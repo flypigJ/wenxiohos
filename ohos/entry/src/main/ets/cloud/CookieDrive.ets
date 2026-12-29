@@ -14,6 +14,14 @@ import { DriveFile, fileTime } from './Files'
 type Params = Record<string, string>
 type Result = Record<string, Object>
 interface FileOp { path: string, newname: string, dest?: string }
+interface BaiduTarget {
+  path: string
+  name: string
+  fsid: string
+  folder: boolean
+  bytes: number
+  modified?: number
+}
 
 function form(input: Params): string {
   return Object.keys(input).map((k: string) => encodeURIComponent(k) + '=' + encodeURIComponent(input[k])).join('&')
@@ -22,6 +30,28 @@ function form(input: Params): string {
 function value(row: Result, key: string): string {
   const v = row[key]
   return typeof v === 'number' || typeof v === 'string' ? String(v) : ''
+}
+
+// A successful outer state cannot override an explicit failure inside the receipt.
+function failedReceipt(row: Result): boolean {
+  for (const key of ['state', 'success']) {
+    if (row[key] !== undefined && row[key] !== true && row[key] !== 1 && row[key] !== '1') return true
+  }
+  for (const key of ['errno', 'errNo', 'error_code', 'code']) {
+    if (row[key] !== undefined && value(row, key) !== '0' && !(key === 'code' && value(row, key) === '200')) return true
+  }
+  return false
+}
+
+function wrongBaiduReceipt(row: Result, paths: string[], ids: string[], pass: string, days: number): boolean {
+  if (failedReceipt(row) || (row['schannel'] !== undefined && value(row, 'schannel') !== '4') ||
+    (row['pwd'] !== undefined && value(row, 'pwd') !== pass) ||
+    (row['period'] !== undefined && value(row, 'period') !== String(days)) ||
+    wrongShareItems(paths, row['path_list'])) return true
+  for (const key of ['fs_id_list', 'fsid_list', 'fid_list', 'fsids']) {
+    if (wrongShareItems(ids, row[key])) return true
+  }
+  return row['fs_id'] !== undefined && (ids.length !== 1 || value(row, 'fs_id') !== ids[0])
 }
 
 export class CookieDrive {
@@ -175,7 +205,10 @@ export class CookieDrive {
           download: '', modified: fileTime(this.baidu ? value(row, 'server_mtime') : value(row, 'te') || value(row, 't')) }
         // A Baidu path can be reused after deletion. Folder uploads also pin
         // the provider's stable identifier before continuing a previous batch.
-        if (this.baidu && value(row, 'fs_id')) entry.grant = value(row, 'fs_id')
+        if (this.baidu && /^[1-9]\d{0,31}$/.test(value(row, 'fs_id')) && ['0', '1'].includes(value(row, 'isdir'))) {
+          entry.grant = value(row, 'fs_id')
+        }
+        if (this.baidu && !folder && !/^\d+$/.test(value(row, 'size'))) entry.exactBytes = false
         if (!folder) {
           if (!this.baidu) entry.grant = value(row, 'pc') || value(row, 'pick_code')
           entry.thumbnail = this.baidu ? baiduThumbnail(row) :
@@ -248,12 +281,69 @@ export class CookieDrive {
     } finally { this.content = undefined }
   }
 
+  // The upstream share/pset and filemanager APIs write by path. Resolve those
+  // exact paths on the original account immediately before the single write.
+  private async verifiedBaiduTargets(files: DriveFile[]): Promise<BaiduTarget[]> {
+    const stale = '百度文件信息已变化或不完整，请刷新目录后重试'
+    if (!this.baidu || !files.length || files.length > 100) throw new Error(stale)
+    const targets: BaiduTarget[] = []
+    const paths = new Set<string>()
+    const ids = new Set<string>()
+    for (const file of files) {
+      const path = file.id
+      const fsid = file.grant ?? ''
+      if (typeof fsid !== 'string' || !/^[1-9]\d{0,31}$/.test(fsid) || !path.startsWith('/') ||
+        !file.name || /[\/\\\x00-\x1f]/.test(file.name) ||
+        !path.endsWith('/' + file.name) || path.includes('//') || /[\\\x00-\x1f]|\/\.{1,2}(?:\/|$)/.test(path) ||
+        file.space || file.readOnly || typeof file.folder !== 'boolean' || file.exactBytes === false ||
+        !Number.isSafeInteger(file.bytes) || file.bytes < 0 || paths.has(path) || ids.has(fsid)) throw new Error(stale)
+      paths.add(path)
+      ids.add(fsid)
+      targets.push({ path, fsid, name: file.name, folder: file.folder, bytes: file.bytes, modified: file.modified })
+    }
+    // Bound the URL, including percent-encoded filenames. Every batch must
+    // match in full before any item is shared, moved, renamed or removed.
+    let offset = 0
+    while (offset < targets.length) {
+      const batch = new Map<string, BaiduTarget>()
+      const names: string[] = []
+      let length = 6
+      while (offset < targets.length) {
+        const item = targets[offset]
+        length += encodeURIComponent(JSON.stringify(item.path)).length + 3
+        if (length > 6000) break
+        batch.set(item.path, item)
+        names.push(item.path)
+        offset++
+      }
+      if (!names.length) throw new Error('文件路径过长，请到百度网盘官网操作')
+      const meta = await this.send('filemetas', { 'target': JSON.stringify(names), 'web': '5' })
+      const rows = (meta['info'] ?? meta['list']) as Result[]
+      if (failedReceipt(meta) || !Array.isArray(rows) || rows.length !== batch.size) throw new Error(stale)
+      for (const row of rows) {
+        if (!row) throw new Error(stale)
+        const item = batch.get(value(row, 'path'))
+        if (!item || failedReceipt(row) || value(row, 'fs_id') !== item.fsid ||
+          value(row, 'isdir') !== (item.folder ? '1' : '0') ||
+          (row['server_filename'] !== undefined && value(row, 'server_filename') !== item.name) ||
+          ((!item.folder || row['size'] !== undefined || item.bytes !== 0) && value(row, 'size') !== String(item.bytes)) ||
+          (item.modified && row['server_mtime'] !== undefined && fileTime(value(row, 'server_mtime')) !== item.modified)) {
+          throw new Error(stale)
+        }
+        batch.delete(item.path)
+      }
+    }
+    return targets
+  }
+
   private async manage(op: string, files: DriveFile[], dest?: string, name?: string): Promise<void> {
-    const targets = files.map((file: DriveFile): FileOp => ({ path: file.id, newname: name ?? file.name, dest }))
-    const list = op === 'delete' ? JSON.stringify(files.map((file: DriveFile) => file.id)) : JSON.stringify(targets)
+    const checked = await this.verifiedBaiduTargets(files)
+    const targets = checked.map((file: BaiduTarget): FileOp => ({ path: file.path, newname: name ?? file.name, dest }))
+    const list = op === 'delete' ? JSON.stringify(checked.map((file: BaiduTarget) => file.path)) : JSON.stringify(targets)
     const args: Params = { 'opera': op, 'async': '0', 'onnest': 'fail' }
     if (op === 'delete') args['newVerify'] = '1'
     await this.send('filemanager', args, { 'filelist': list })
+    await this.current()
   }
 
   async createUploadFolder(parent: string, name: string): Promise<string> {
@@ -298,19 +388,23 @@ export class CookieDrive {
   async share(items: DriveFile[], pass: string, days: number): Promise<string> {
     checkShare(this.baidu ? 'baidu' : 'pan115', items, pass, days)
     if (this.baidu) {
-      const paths = items.map((item: DriveFile) => item.id)
+      const checked = await this.verifiedBaiduTargets(items)
+      const paths = checked.map((item: BaiduTarget) => item.path)
+      const ids = checked.map((item: BaiduTarget) => item.fsid)
       const result = await this.send('pset', {}, { 'path_list': JSON.stringify(paths), 'schannel': '4',
         'channel_list': '[]', 'period': String(days), 'pwd': pass })
       await this.current()
       return shareReceipt('baidu', pass, days, {
         url: value(result, 'shorturl') || value(result, 'link'), password: result['pwd'], period: result['period'],
-        invalid: (result['schannel'] !== undefined && value(result, 'schannel') !== '4') ||
-          result['success'] === false || wrongShareItems(paths, result['path_list'])
+        invalid: wrongBaiduReceipt(result, paths, ids, pass, days) ||
+          (result['data'] !== undefined && (!result['data'] || wrongBaiduReceipt(result['data'] as Result, paths, ids, pass, days)))
       })
     }
     const reply = await this.send('share/send', {}, { 'file_ids': this.ids(items), 'ignore_warn': '1',
       'is_asc': '1', 'order': 'file_name' })
-    const code = value((reply['data'] as Result) ?? {}, 'share_code')
+    const created = (reply['data'] as Result) ?? {}
+    if (failedReceipt(reply) || failedReceipt(created)) throw new Error('分享未确认，请在 115 官网核对分享记录')
+    const code = value(created, 'share_code')
     if (!/^[a-z0-9]+$/i.test(code)) throw new Error('未返回分享标识，请在官网核对分享记录')
     try {
       const result = await this.send('share/updateshare', {}, { 'share_code': code, 'share_duration': String(days),
@@ -318,7 +412,11 @@ export class CookieDrive {
       await this.current()
       const data = (result['data'] as Result) ?? result
       return shareReceipt('pan115', pass, days, { id: code, password: data['receive_code'], period: data['share_duration'],
-        invalid: data['share_code'] !== undefined && value(data, 'share_code') !== code })
+        invalid: failedReceipt(result) || failedReceipt(data) || result['data'] === false ||
+          (data['share_code'] !== undefined && value(data, 'share_code') !== code) ||
+          (result['share_code'] !== undefined && value(result, 'share_code') !== code) ||
+          (result['receive_code'] !== undefined && value(result, 'receive_code') !== pass) ||
+          (result['share_duration'] !== undefined && value(result, 'share_duration') !== String(days)) })
     } catch {
       throw new Error('分享已创建，但有效期和提取码未确认。请到 115 官网检查或取消分享。')
     }

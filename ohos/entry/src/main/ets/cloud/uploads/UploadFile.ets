@@ -79,15 +79,18 @@ export class UploadFile {
   private lastPhase: string = ''
   private lastDone: number = -1
 
-  constructor(file: fs.File, initial: fs.Stat, guard: () => void, progress: (value: UploadProgress) => void) {
-    if (!validName(file.name)) throw new Error('name')
+  constructor(file: fs.File, initial: fs.Stat, guard: () => void, progress: (value: UploadProgress) => void,
+    sourceName?: string) {
+    // For a relay the temporary file has an unrelated, private cache name.
+    const name = sourceName ?? file.name
+    if (!validName(name)) throw new Error('name')
     checkLocal(initial)
     this.file = file
     this.initial = initial
     this.size = initial.size
     this.modified = Math.floor(initial.mtime * 1000)
-    this.name = file.name
-    const mime = mimeOf(extension(file.name, ''))
+    this.name = name
+    const mime = mimeOf(extension(name, ''))
     this.mime = typeof mime === 'string' && mime.includes('/') ? mime : 'application/octet-stream'
     this.guard = guard
     this.progress = progress

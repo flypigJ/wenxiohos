@@ -8,7 +8,7 @@ const source = 'function canList(id) {return false}\n' + ['core/Providers.ts', '
   .map(f => readFileSync(new URL('../entry/src/main/ets/'+f,import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
 const load = new Function('http','fs','picker','preferences','hash','util','rcp','accountCookie','Secrets',
-  stripTypeScriptTypes(source,{ mode: 'transform' }) + '\nreturn { parseLinks, publicHistory, libraryLink, providers, githubRoute, filterFiles, fileTime, ShareSession, Library }')
+  stripTypeScriptTypes(source,{ mode: 'transform' }) + '\nreturn { parseLinks, publicHistory, libraryLink, displayUrl, providers, githubRoute, filterFiles, fileTime, ShareSession, Library }')
 const {parseLinks,publicHistory,providers,githubRoute,filterFiles} = load()
 test('domain boundaries, aliases, mixed pasted shares and distinct passcodes', () => {
   assert.equal(providers.length,18)
@@ -32,6 +32,44 @@ test('do not rewrite signed downloads, duplicate shares, links with unicode sepa
   assert.deepEqual(parseLinks('magnet:?xt=urn:btih:'+'a'.repeat(40)+'\ned2k://|file|x|20|'+'1'.repeat(32)+'|/').map(v=>v.platform),['magnet','ed2k'])
   assert.equal(parseLinks('https://github.com/example/repo/releases/download/v1/x.zip')[0].platform,'direct')
 })
+test('public fragment routes retain their IDs while credentials and untrusted paths are never stored',()=>{
+  const {libraryLink,displayUrl}=load()
+  const mobile='https://yun.139.com/shareweb/#/w/i/share'
+  const plane='https://www.feijipan.com/#/s/Share123'
+  for(const url of [mobile,plane,'https://feijipan.com/#/s/A123/','https://caiyun.139.com/shareweb/#/m/i?AbC9']) {
+    const [link]=parseLinks(url+' 提取码：Ax12')
+    assert.equal(publicHistory(link),true,url)
+    assert.equal(libraryLink(link).url,url)
+    assert.equal(displayUrl(url),url.slice(8))
+    assert.equal(link.code,'Ax12')
+    assert.equal(publicHistory({...link,platform:'baidu'}),false)
+  }
+  const [coded]=parseLinks(plane+'?code=Ax12')
+  assert.equal(coded.code,'Ax12')
+  assert.equal(publicHistory(coded),false)
+  assert.equal(displayUrl(coded.url),plane.slice(8))
+  assert.equal(libraryLink(coded).url,plane)
+  assert.equal(libraryLink({...coded,code:'X456'}),undefined)
+  for(const url of [mobile,plane]) {
+    const [link]=parseLinks(url)
+    for(const bad of [url+'#token=secret',url+'?token=secret',url+'?token=secret&pwd=Ax12',url+'?code=Ax12&key=private',
+      url+'%3ftoken%3Dprivate',url+'#pwd=Ax12',url+'/../private',url+'%2Fextra',url+';password=private',
+      url.replace('https://','http://'),url.replace('https://','https://user:private@'),
+      url.replace('.com/','.com:8443/'),url.replace('.com/','.com.evil.invalid/'),
+      url.replace('/#/','/private/#/'),url.replace('/#/','/?token=private#/'),url.replace('#/','#//')]) {
+      const item={...link,url:bad,code:'Ax12'}
+      assert.equal(publicHistory(item),false,bad)
+      assert.equal(libraryLink(item),undefined,bad)
+      assert.doesNotMatch(displayUrl(bad),/secret|Ax12|token=|user:private/)
+    }
+  }
+  for(const url of ['https://www.feijipan.com/#/s/abc','https://www.feijipan.com/#/s/'+'x'.repeat(65),
+    'https://api.feijipan.com/#/s/Share123','https://yun.139.com/shareweb/#/m/i?linkID=share',
+    'https://yun.139.com/shareweb/#/w/i/','https://pan.quark.cn/#/s/Share123']) {
+    assert.equal(libraryLink(parseLinks(url)[0]),undefined,url)
+  }
+})
+
 test('GitHub tree, release tags, local sort and directory priority',()=>{
   assert.equal(githubRoute('https://github.com/a/b/releases/tag/v1%2B2').root,'tags/v1%2B2')
   assert.equal(githubRoute('https://github.com/a/b/tree/main/a%20b/c').root,'a b/c')
@@ -284,6 +322,22 @@ test('favorites keep explicit extraction codes in protected storage only; copyin
   assert.equal(secrets.size,1)
   await lib.favorite(saved,true)
   assert.equal(secrets.size,0)
+  for(const [address,path] of [
+    ['https://yun.139.com/shareweb/#/w/i/share 提取码：Ax12','https://yun.139.com/shareweb/#/w/i/share'],
+    ['https://www.feijipan.com/#/s/Share123?code=Ax12','https://www.feijipan.com/#/s/Share123']]) {
+    const entry=libraryLink(parseLinks(address)[0])
+    await lib.favorite(entry,false)
+    lib.persist('history',[entry])
+    for(const data of records.values()) assert.doesNotMatch(data,/Ax12|[?&]code=/)
+    const [recent]=lib.read('history')
+    assert.equal(recent.url,path)
+    assert.equal(recent.code,'')
+    const [favorite]=await lib.favoriteCodes(lib.read('favorites'))
+    assert.equal(favorite.url,path)
+    assert.equal(favorite.code,'Ax12')
+    await lib.favorite(favorite,true)
+    assert.equal(secrets.size,0)
+  }
 })
 
 test('Quark and UC reject account and grant errors inside otherwise successful HTTP replies',async()=>{

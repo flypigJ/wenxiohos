@@ -213,7 +213,36 @@ export class ShareSession {
     return new Error(message)
   }
 
-  async prepareDownload(parent: string, selected: DriveFile[], afterLogin: boolean): Promise<DriveFile[]> {
+  // A fresh Feijipan leaf listing only knows the root and its immediate
+  // parent. Rebuild membership from the root, one real directory at a time.
+  private async preparePlane(content: ShareContent, parent: string, selected: DriveFile[], path: DriveFile[]): Promise<DriveFile[]> {
+    const changed = '分享内容已变化，请刷新目录后重新选择'
+    if (!selected.length || path.length > 64 || (path.length ? path[path.length - 1].id : '') !== parent) {
+      throw new Error(changed)
+    }
+    const snapshot = (file: DriveFile): DriveFile => ({ id: file.id, folder: file.folder, name: file.name,
+      bytes: file.bytes, modified: file.modified, download: '' })
+    const route = path.map(snapshot)
+    const targets = selected.map(snapshot)
+    const seen = new Set<string>()
+    for (const folder of route) {
+      if (!folder.folder || !/^\d{1,32}$/.test(folder.id) || seen.has(folder.id)) throw new Error(changed)
+      seen.add(folder.id)
+    }
+    if (targets.some((file: DriveFile) => file.folder && seen.has(file.id))) throw new Error(changed)
+    let rows = await this.list('')
+    for (const dir of route) {
+      const next = this.reselect([dir], rows)
+      await content.checkPlaneSelection(next)
+      rows = await this.list(next[0].id)
+    }
+    const fresh = this.reselect(targets, rows)
+    await content.checkPlaneSelection(fresh)
+    if (this.disposed || this.content !== content) throw new Error('已停止')
+    return fresh
+  }
+
+  async prepareDownload(parent: string, selected: DriveFile[], afterLogin: boolean, path: DriveFile[] = []): Promise<DriveFile[]> {
     if (this.disposed) throw new Error('已停止')
     if (this.xunlei) {
       try { return await this.xunlei.prepareDownload(parent, selected, afterLogin) }
@@ -224,15 +253,22 @@ export class ShareSession {
       this.content?.cancel()
       try {
         this.content = new ShareContent(this.link)
+        if (this.link.platform === 'feijipan') {
+          const selection = this.content
+          try { return await this.preparePlane(selection, parent, selected, path) }
+          catch (error) {
+            selection.cancel()
+            if (this.content === selection) this.extra?.cancel()
+            throw new Error((error as Error).message)
+          }
+        }
         if (this.link.platform === 'ctfile' || this.link.platform === 'guangya') {
           // These services issue a fresh per-file grant when resolving the file itself.
           this.extra?.cancel()
           this.extra = new ExtraShares(this.link, '', this.content)
           return selected
         }
-        const fresh = this.reselect(selected, await this.list(parent))
-        if (this.link.platform === 'feijipan') this.content.checkPlaneSelection(fresh)
-        return fresh
+        return this.reselect(selected, await this.list(parent))
       } catch (error) { throw this.contentError((error as Error).message, afterLogin) }
     }
     if (this.link.platform === 'pan115') {
@@ -284,7 +320,8 @@ export class ShareSession {
   private reselect(selected: DriveFile[], refreshed: DriveFile[]): DriveFile[] {
     return selected.map((original: DriveFile) => {
       const found = refreshed.filter((f: DriveFile) => f.id === original.id && f.folder === original.folder)
-      if (found.length !== 1 || found[0].bytes !== original.bytes || found[0].name !== original.name) {
+      if (found.length !== 1 || found[0].bytes !== original.bytes || found[0].name !== original.name ||
+        (this.link.platform === 'feijipan' && original.modified !== undefined && original.modified !== found[0].modified)) {
         throw new Error('分享内容已变化，请刷新目录后重新选择')
       }
       return found[0]
@@ -363,7 +400,9 @@ export class ShareSession {
   }
   private register(parent: string, files: DriveFile[]): DriveFile[] {
     if (this.disposed) throw new Error('已停止')
-    if (!['aliyun', 'pan123', 'pikpak', 'weiyun', 'ilanzou', 'feijipan'].includes(this.link.platform)) return files
+    // A Feijipan browse link cannot authorize a download. Only its checked
+    // selection in ShareContent may return a URL, including a public one.
+    if (!['aliyun', 'pan123', 'pikpak', 'weiyun', 'ilanzou'].includes(this.link.platform)) return files
     // A recursive scan may visit children before enqueueing their siblings.
     // Refreshing one folder revokes only that folder's previous grants.
     this.receipts.forEach((value: PublicReceipt, key: string) => {

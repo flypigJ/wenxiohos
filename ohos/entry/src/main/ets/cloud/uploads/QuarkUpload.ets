@@ -20,11 +20,18 @@ function keyPath(key: string): string {
   return parts.map((s: string) => encodeURIComponent(s)).join('/')
 }
 
-function receipt(data: UploadReply, session: UploadSession, file: UploadFile): string {
+function checkHashes(data: UploadReply, sums: FileHashes): void {
+  if ((data['md5'] !== undefined && replyValue(data, 'md5').toLowerCase() !== sums.md5) ||
+    (data['sha1'] !== undefined && replyValue(data, 'sha1').toLowerCase() !== sums.sha1)) throw new Error('receipt')
+}
+
+function receipt(data: UploadReply, session: UploadSession, file: UploadFile, previous: string = ''): string {
   if ((data['file_name'] !== undefined && data['file_name'] !== file.name) ||
     (data['pdir_fid'] !== undefined && replyValue(data, 'pdir_fid') !== session.parent) ||
     (data['size'] !== undefined && replyValue(data, 'size') !== String(file.size))) throw new Error('receipt')
-  return replyValue(data, 'fid')
+  const id = replyValue(data, 'fid')
+  if (data['fid'] !== undefined && (!id || (previous && previous !== id))) throw new Error('receipt')
+  return id || previous
 }
 
 export class QuarkUpload {
@@ -45,7 +52,7 @@ export class QuarkUpload {
       (quark ? 'Chrome/130.0.0.0 Safari/537.36 quark-cloud-drive/2.5.20' : 'Chrome/120.0.0.0 Safari/537.36')
   }
 
-  private async post(path: string, body: UploadReply): Promise<UploadReply> {
+  private async post(path: string, body: UploadReply, sums?: FileHashes): Promise<UploadReply> {
     const response = await this.session.send('POST', this.session.api + path + this.query, {
       'Origin': this.origin, 'Referer': this.origin + '/', 'User-Agent': this.ua,
       'Content-Type': 'application/json;charset=UTF-8'
@@ -57,6 +64,7 @@ export class QuarkUpload {
     if (code === '32003') throw new Error('quota')
     if ((status && status !== '200') || (code && code !== '0') || (!status && !code)) throw new Error('refused')
     checkUploadFlags(reply)
+    if (sums) checkHashes(reply, sums)
     const server = Date.parse(response.date)
     if (Number.isFinite(server)) this.clockOffset = server - Date.now()
     if (path === 'file/upload/pre') {
@@ -64,9 +72,15 @@ export class QuarkUpload {
       if (meta && meta['part_size'] !== undefined) this.partSize = Number(meta['part_size'])
     }
     const data = reply['data'] as UploadReply
-    if (!data && path === 'file/upload/finish') return {}
+    const task = replyValue(body, 'task_id') || (data ? replyValue(data, 'task_id') : '')
+    if (reply['task_id'] !== undefined && replyValue(reply, 'task_id') !== task) throw new Error('receipt')
+    if ((data === undefined || data === null) && path === 'file/upload/finish') return {}
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('reply')
     checkUploadFlags(data)
+    if (sums) checkHashes(data, sums)
+    if (data['status'] !== undefined && /^(?:false|failed|failure|error|denied|rejected|-[0-9]+|[45][0-9]{2})$/i
+      .test(String(data['status']))) throw new Error('refused')
+    if (data['task_id'] !== undefined && replyValue(data, 'task_id') !== task) throw new Error('receipt')
     return data
   }
 
@@ -88,13 +102,16 @@ export class QuarkUpload {
       'ccp_hash_update': true, 'dir_name': '', 'file_name': file.name, 'format_type': file.mime,
       'pdir_fid': this.session.parent, 'size': file.size, 'l_created_at': file.modified, 'l_updated_at': file.modified,
       'same_path_reuse': false
-    })
+    }, sums)
     const task = replyValue(pre, 'task_id')
     if (!task || task.length > 2048) throw new Error('reply')
-    receipt(pre, this.session, file)
+    const before = receipt(pre, this.session, file)
     this.session.submitted = true
-    const hashed = await this.post('file/update/hash', { 'task_id': task, 'md5': sums.md5, 'sha1': sums.sha1 })
-    if (hashed['finish'] === true || replyValue(hashed, 'finish') === '1') return receipt(hashed, this.session, file)
+    const hashed = await this.post('file/update/hash', { 'task_id': task, 'md5': sums.md5, 'sha1': sums.sha1 }, sums)
+    const identified = receipt(hashed, this.session, file, before)
+    const finish = String(hashed['finish'])
+    if (finish === 'true' || finish === '1') return identified
+    if (finish !== 'false' && finish !== '0') throw new Error('receipt')
     this.session.submitted = false
     const bucket = replyValue(pre, 'bucket')
     const object = replyValue(pre, 'obj_key')
@@ -147,7 +164,8 @@ export class QuarkUpload {
       'Authorization': key, 'Content-Type': 'application/xml', 'Content-MD5': md5, 'Referer': this.origin + '/',
       'x-oss-callback': callback, 'x-oss-date': date, 'x-oss-user-agent': OSS_AGENT
     }, xml)
-    const result = await this.post('file/upload/finish', { 'obj_key': object, 'task_id': task })
-    return receipt(result, this.session, file)
+    const result = await this.post('file/upload/finish', { 'obj_key': object, 'task_id': task }, sums)
+    if (result['finish'] !== undefined && !['true', '1'].includes(String(result['finish']))) throw new Error('receipt')
+    return receipt(result, this.session, file, identified)
   }
 }

@@ -25,6 +25,7 @@ import { CloudPanel } from '../cloud/CloudPanel'
 import { MediaPanel, MediaItem } from '../media/MediaPanel'
 import { TransferPanel } from '../transfers/TransferPanel'
 import { Queue } from '../transfers/Queue'
+import { DriveCopy } from '../cloud/copy/DriveCopy'
 import { Phase, displaySize } from '../transfers/TransferModel'
 
 const tabs: string[] = ['解析', '网盘', '传输', '我的']
@@ -149,6 +150,7 @@ struct Index {
       this.reload()
     } catch { this.toast('未能读取本地收藏和偏好') }
     try {
+      DriveCopy.cleanup(this.context()).catch(() => this.toast('复制缓存未能清理'))
       await Queue.init(this.context())
       this.ready = true
     } catch { this.toast('传输服务启动失败，其他页面仍可使用') }

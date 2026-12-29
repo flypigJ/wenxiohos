@@ -199,7 +199,7 @@ export class Queue {
     expectedSize: number = 0, platform: string = '', owner: string = '',
     valid: () => boolean = () => true): Promise<void> {
     if (!Queue.initialized) throw new Error('下载服务尚未就绪')
-    const current = (): boolean => valid() && (!owner || AccountStore.ownerId(platform) === owner)
+    const current = (): boolean => valid() && (!owner || AccountStore.downloadId(platform) === owner)
     if (!current()) throw new Error('账号已变更或下载已停止')
     const source = checkedUrl(url)
     const item = new Download()

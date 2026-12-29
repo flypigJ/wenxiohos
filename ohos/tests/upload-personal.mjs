@@ -713,3 +713,105 @@ test('Folder preflight rejects duplicate, escaping and excessively deep paths be
     released(s)
   }
 })
+
+test('Quark and UC cannot replace a conflicting task, state or receipt hash with a same-size directory entry', async () => {
+  for (const platform of ['quark', 'uc']) {
+    for (const [stage, fields] of [
+      ['pre', { state: false }], ['pre', { sha1: '1'.repeat(40) }],
+      ['hash', { task_id: 'different' }], ['hash', { state: false }], ['hash', { md5: '1'.repeat(32) }],
+      ['hash', { status: 'failed' }], ['hash', { status: 500 }],
+      ['hash', { finish: 'unknown' }], ['finish', { task_id: 'different' }], ['finish', { state: false }],
+      ['finish', { sha1: '1'.repeat(40) }], ['finish', { finish: false }],
+      ['finish', { outer: { md5: '1'.repeat(32) } }]
+    ]) {
+      const s = quark(platform)
+      s.rapid = stage === 'hash'
+      const normal = s.respond
+      s.respond = request => {
+        const response = normal(request)
+        if (request.url.pathname.endsWith('/' + stage)) {
+          if (fields.outer) Object.assign(response.body, fields.outer)
+          else Object.assign(response.body.data, { fid: 'id1' }, fields)
+        }
+        return response
+      }
+      await s.queue.pick(s.context, platform, '0')
+      const [row] = await settled(s)
+      assert.equal(row.finished, false, platform + ' ' + stage + ' ' + JSON.stringify(fields))
+      assert.equal(row.uncertain, stage !== 'pre')
+      if (stage !== 'finish') assert.equal(s.uploads.length, 0)
+      s.queue.remove(row.id)
+      released(s)
+    }
+  }
+})
+
+test('a confirmed Baidu name conflict allows a manual retry but an inconsistent precreate remains locked', async () => {
+  for (const errno of [-8, 31061]) {
+    const s = baidu()
+    const normal = s.respond
+    s.respond = () => ({ body: { errno } })
+    await s.queue.pick(s.context, 'baidu', '0')
+    const [refusal] = await settled(s)
+    assert.ok(!refusal.finished && !refusal.uncertain && refusal.retryable)
+    assert.match(refusal.error, /同名/)
+    assert.equal(s.calls.length, 1)
+    s.respond = normal
+    s.queue.start(refusal.id)
+    assert.equal((await settled(s))[0].finished, true)
+    s.queue.remove(refusal.id)
+    released(s)
+  }
+  for (const body of [
+    { errno: -8, return_type: 2, info: { fs_id: '90' } }, { errno: -8, success: 1 },
+    { errno: 0 }, { errno: 0, return_type: 1, fs_id: '90', uploadid: 'task', block_list: [] }
+  ]) {
+    const s = baidu()
+    s.respond = () => ({ body })
+    await s.queue.pick(s.context, 'baidu', '0')
+    const [row] = await settled(s)
+    assert.ok(row.uncertain && !row.retryable && !row.finished)
+    s.queue.remove(row.id)
+    await assert.rejects(s.queue.pick(s.context, 'baidu', '0'), /未确认/)
+    assert.equal(s.calls.length, 1)
+    released(s)
+  }
+})
+
+test('copying to each cookie drive uses the selected cloud name and type instead of the private cache filename', async () => {
+  for (const platform of ['quark', 'uc', 'baidu']) {
+    const s = platform === 'baidu' ? baidu() : quark(platform)
+    s.name = 'original'
+    s.after[0].name = 'photo.jpg'
+    let disposed = 0
+    const source = {
+      name: 'photo.jpg', bytes: src.length,
+      valid() { return true },
+      async prepare(check, progress) {
+        check()
+        progress(src.length)
+        return s.fs.open('/cache/original', s.fs.OpenMode.READ_ONLY)
+      },
+      cancel() {},
+      async dispose() {
+        assert.equal(s.opened, s.closed)
+        disposed++
+      }
+    }
+    assert.equal(await s.queue.copy(s.context, platform, '0', [source]), 1)
+    const [row] = await settled(s)
+    assert.ok(row.finished && row.copying, row.error)
+    assert.equal(row.name, source.name)
+    assert.equal(disposed, 1)
+    if (platform === 'baidu') {
+      assert.equal(new URLSearchParams(s.calls[0].body).get('path'), '/photo.jpg')
+      assert.equal(s.calls.find(c => c.url.pathname.endsWith('/superfile2')).body.fields.file.remoteFileName, source.name)
+    } else {
+      const fields = JSON.parse(s.calls[0].body)
+      assert.equal(fields.file_name, source.name)
+      assert.equal(fields.format_type, 'image/jpeg')
+    }
+    s.queue.remove(row.id)
+    released(s)
+  }
+})

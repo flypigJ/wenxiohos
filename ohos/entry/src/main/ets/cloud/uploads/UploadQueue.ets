@@ -5,10 +5,11 @@ import { picker } from '@kit.CoreFileKit'
 import { deviceInfo } from '@kit.BasicServicesKit'
 import { AccountStore } from '../AccountStore'
 import { uploadAccess, uploadParent } from './UploadSession'
-import { uploadSupported, validParent } from './UploadFile'
+import { CopySource } from '../copy/CopySource'
+import { BAIDU_BLOCK, MAX_PART, uploadSupported, validName, validParent } from './UploadFile'
 import { UploadSelection } from './UploadSelection'
 import { uploadError } from './PersonalUpload'
-import { UploadRow, UploadTask, uploadKey } from './UploadTask'
+import { UploadRow, UploadTask, uploadKey, copyCurrent } from './UploadTask'
 
 export { UploadRow }
 
@@ -104,8 +105,9 @@ export class UploadQueue {
       if (!UploadQueue.foreground) return
       let changed = false
       for (const job of UploadQueue.jobs) {
-        if (!job.revoked()) continue
-        job.stop('account')
+        if (job.revoked()) job.stop('account')
+        else if (job.networkInterrupted()) job.stop('copy-wifi')
+        else continue
         changed = true
       }
       if (changed) {
@@ -117,6 +119,29 @@ export class UploadQueue {
 
   static async pick(context: common.UIAbilityContext, platform: string, parent: string,
     folder: boolean = false, workspace: string = ''): Promise<number> {
+    return UploadQueue.enqueue(context, platform, parent, folder, workspace)
+  }
+
+  static async copy(context: common.UIAbilityContext, platform: string, parent: string,
+    sources: CopySource[], workspace: string = ''): Promise<number> {
+    if (!sources.length) return 0
+    if (sources.length > MAX_SELECTION) throw new Error(uploadError('copy-limit', false))
+    // Check the known target limits before spending bandwidth or local space.
+    let limit = MAX_PART * 10000
+    if (platform === 'baidu') limit = BAIDU_BLOCK * 10000
+    if (platform === 'aliyun') limit = MAX_PART * 9000
+    if (platform === 'pan115') limit = 5 * 1024 * 1024 * 1024
+    if ((platform === 'lanzou' || platform === 'pan115') && deviceInfo.sdkApiVersion < 26) limit = MAX_PART
+    for (const source of sources) {
+      if (!validName(source.name)) throw new Error(uploadError('name', false))
+      if (!Number.isSafeInteger(source.bytes) || source.bytes <= 0) throw new Error(uploadError('copy-reply', false))
+      if (source.bytes > limit) throw new Error(uploadError('large', false))
+    }
+    return UploadQueue.enqueue(context, platform, parent, false, workspace, sources.slice())
+  }
+
+  private static async enqueue(context: common.UIAbilityContext, platform: string, parent: string,
+    folder: boolean, workspace: string, sources?: CopySource[]): Promise<number> {
     if (platform === 'ctfile' && !/^[1-9]\d{0,31}$/.test(workspace)) throw new Error(uploadError('space', false))
     if (!UploadQueue.supports(platform) || !validParent(platform, parent)) throw new Error('请重新进入个人网盘')
     if (folder && !UploadQueue.supportsFolder(platform)) throw new Error(uploadError('capability', false))
@@ -124,7 +149,7 @@ export class UploadQueue {
     const current = AccountStore.watching(platform)
     const guard = (): void => {
       if (!UploadQueue.foreground) throw new Error('background')
-      if (!current()) throw new Error('account')
+      if (!current() || (sources && !sources.every((source: CopySource) => copyCurrent(source)))) throw new Error('account')
     }
     UploadQueue.picking = true
     try {
@@ -136,22 +161,9 @@ export class UploadQueue {
       const destination = await uploadParent(platform, parent, secret)
       guard()
       const binding = uploadKey(platform + '\n' + secret)
-      const options = new picker.DocumentSelectOptions()
-      options.maxSelectNumber = folder ? 1 : MAX_SELECTION
-      if (folder) options.selectMode = picker.DocumentSelectMode.FOLDER
-      const picked = await new picker.DocumentViewPicker(context).select(options)
-      if (!picked.length) return 0
-      if (picked.length > options.maxSelectNumber) throw new Error('tree')
-      for (let i = 0; !UploadQueue.foreground && i < 20; i++) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 50))
-      }
-      guard()
-      if (await uploadAccess(platform, secret) !== secret) throw new Error('account')
       const pending: UploadTask[] = []
       const targets = new Set<string>()
-      for (const uri of new Set<string>(picked)) {
-        guard()
-        const selection = await UploadSelection.inspect(uri, folder, guard)
+      const add = (selection: UploadSelection | CopySource): void => {
         const id = 'upload-' + (++UploadQueue.serial)
         const task = new UploadTask(id, platform, destination, selection, binding, current, UploadQueue.unconfirmed, workspace)
         if (UploadQueue.unconfirmed.has(task.target)) throw new Error('pending')
@@ -159,6 +171,25 @@ export class UploadQueue {
           item.target === task.target && (item.pending() || item.running))) throw new Error('repeat')
         targets.add(task.target)
         pending.push(task)
+      }
+      if (sources) {
+        for (const source of sources) add(source)
+      } else {
+        const options = new picker.DocumentSelectOptions()
+        options.maxSelectNumber = folder ? 1 : MAX_SELECTION
+        if (folder) options.selectMode = picker.DocumentSelectMode.FOLDER
+        const picked = await new picker.DocumentViewPicker(context).select(options)
+        if (!picked.length) return 0
+        if (picked.length > options.maxSelectNumber) throw new Error('tree')
+        for (let i = 0; !UploadQueue.foreground && i < 20; i++) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 50))
+        }
+        guard()
+        if (await uploadAccess(platform, secret) !== secret) throw new Error('account')
+        for (const uri of new Set<string>(picked)) {
+          guard()
+          add(await UploadSelection.inspect(uri, folder, guard))
+        }
       }
       guard()
       if (await uploadAccess(platform, secret) !== secret) throw new Error('account')

@@ -19,6 +19,7 @@ export struct Destination {
   platform: string = ''
   selection: DriveFile[] = []
   source: string = ''
+  copying: boolean = false
   title: string = ''
   commit?: (parent: string) => Promise<void>
   close: () => void = () => {}
@@ -79,6 +80,7 @@ export struct Destination {
     this.current = []
     try {
       if (!this.levels.length && !this.source) await this.owner.connect()
+      if (this.disposed) return
       const entries = await this.owner.list(this.parent())
       if (this.disposed) return
       this.current = entries
@@ -157,13 +159,20 @@ export struct Destination {
   build() {
     Column() {
       Row({ space: 8 }) {
-        FileAction({ title: '取消', icon: $r('sys.symbol.xmark'), active: !this.saving, action: () => this.close() })
-        Text(this.source ? '移动到' : '转存到').fontSize(20).fontWeight(FontWeight.Bold)
+        FileAction({ title: this.copying ? '选择其他网盘' : '取消',
+          icon: this.copying ? $r('sys.symbol.chevron_left') : $r('sys.symbol.xmark'),
+          active: !this.saving, action: () => this.close() })
+        Text(this.copying ? '复制到' : this.source ? '移动到' : '转存到').fontSize(20).fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.ink')).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         FileAction({ title: '新建文件夹', icon: $r('sys.symbol.folder_badge_plus'),
           active: !this.busy && !this.saving && !this.error && !this.spaces, action: () => { this.nameDialog.open() } })
-        FileAction({ title: this.source ? '确认移动' : '确认转存', icon: $r('sys.symbol.checkmark'),
-          active: !this.busy && !this.saving && !this.error, action: () => { this.accept() } })
+        if (this.copying) {
+          Button('复制到此处').fontSize(14).height(40).attributeModifier(pressLight)
+            .enabled(!this.busy && !this.saving && !this.error && !this.spaces).onClick(() => this.accept())
+        } else {
+          FileAction({ title: this.source ? '确认移动' : '确认转存', icon: $r('sys.symbol.checkmark'),
+            active: !this.busy && !this.saving && !this.error, action: () => { this.accept() } })
+        }
       }.width('100%').height(68)
       Row({ space: 12 }) {
         Image(driveIcon(this.platform)).width(24).height(24).objectFit(ImageFit.Contain).borderRadius(6)

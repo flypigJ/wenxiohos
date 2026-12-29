@@ -25,6 +25,7 @@ export interface ShareTicket {
 interface PlaneGrant {
   parent: string
   revision: number
+  ancestor?: PlaneGrant
   share: string
   uuid: string
   id: string
@@ -92,6 +93,7 @@ export class ShareContent {
   private stopped: boolean = false
   private release?: () => void
   private planeGrants: WeakMap<DriveFile, PlaneGrant> = new WeakMap()
+  private planeFolders: Map<string, PlaneGrant> = new Map()
   private planeRevisions: Map<string, number> = new Map()
   private planeBlocked: Set<string> = new Set()
   private planeAccount?: RecordDisk
@@ -120,6 +122,7 @@ export class ShareContent {
     this.planeAccount = undefined
     this.planeRevisions.clear()
     this.planeBlocked.clear()
+    this.planeFolders.clear()
     this.login = undefined
   }
 
@@ -165,37 +168,61 @@ export class ShareContent {
     headers['User-Agent'] = ticketAgent
   }
 
-  // Keep grants local to this selection. Recursive traversal can replace an
-  // ExtraShares instance before a sibling is enqueued, so key by the actual
-  // freshly listed row, and invalidate only the directory being refreshed.
+  // A recursive scan can move between branches. A refresh (even a failed
+  // one) invalidates the whole affected subtree without revoking siblings.
+  private checkPlaneLineage(grant: PlaneGrant): void {
+    let row: PlaneGrant | undefined = grant
+    while (row) {
+      if (this.planeRevisions.get(row.parent) !== row.revision ||
+        (row.folder && (this.planeBlocked.has(row.id) || this.planeFolders.get(row.id) !== row))) {
+        throw new Error(staleFile)
+      }
+      row = row.ancestor
+    }
+  }
+
+  private planeParent(parent: string): PlaneGrant | undefined {
+    if (!parent) return undefined
+    const folder = this.planeFolders.get(parent)
+    if (!folder || this.planeBlocked.has(parent)) throw new Error('该分享目录未开放下载，请核对权限')
+    this.checkPlaneLineage(folder)
+    return folder
+  }
+
   beginPlaneDirectory(parent: string): void {
     if (this.stopped || this.link.platform !== 'feijipan') throw new Error('已停止')
-    if (this.planeBlocked.has(parent)) throw new Error('该分享目录未开放下载')
+    this.planeParent(parent)
     this.planeRevisions.set(parent, (this.planeRevisions.get(parent) ?? 0) + 1)
   }
 
   planeDirectory(parent: string, share: string, uuid: string, rows: DriveFile[], allowed: Set<DriveFile>): void {
     const revision = this.planeRevisions.get(parent)
     if (this.stopped || !revision) throw new Error('已停止')
+    const ancestor = this.planeParent(parent)
     for (const file of rows) {
-      if (!allowed.has(file)) {
+      const prior = file.folder ? this.planeFolders.get(file.id) : undefined
+      if (!allowed.has(file) || (prior && prior.parent !== parent)) {
         if (file.folder) this.planeBlocked.add(file.id)
         continue
       }
-      this.planeGrants.set(file, { parent, revision, share, uuid, id: file.id, name: file.name, folder: file.folder,
-        bytes: file.bytes, download: file.download })
+      const grant: PlaneGrant = { parent, revision, ancestor, share, uuid, id: file.id, name: file.name,
+        folder: file.folder, bytes: file.bytes, download: file.download }
+      if (file.folder) this.planeFolders.set(file.id, grant)
+      this.planeGrants.set(file, grant)
     }
   }
 
   private planeGrant(file: DriveFile): PlaneGrant {
     const grant = this.planeGrants.get(file)
     if (!grant) throw new Error('分享文件未开放下载，请核对权限')
-    if (this.planeRevisions.get(grant.parent) !== grant.revision || file.id !== grant.id || file.folder !== grant.folder ||
+    this.checkPlaneLineage(grant)
+    if (file.id !== grant.id || file.folder !== grant.folder ||
       file.name !== grant.name || file.bytes !== grant.bytes || file.download !== grant.download) throw new Error(staleFile)
     return grant
   }
 
-  checkPlaneSelection(files: DriveFile[]): void {
+  async checkPlaneSelection(files: DriveFile[]): Promise<void> {
+    await this.check()
     for (const file of files) this.planeGrant(file)
   }
 

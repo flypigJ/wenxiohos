@@ -47,23 +47,122 @@ test('Baidu and 115 read the authenticated user from the fixed profile route, no
   }
 })
 
+const baiduFile={path:'/a.txt',server_filename:'a.txt',fs_id:'111',size:4,isdir:0,server_mtime:1770000000}
+const baiduItem=row=>({id:row.path,name:row.server_filename,grant:row.fs_id,folder:row.isdir===1,bytes:row.size??0})
+const shareOk={errno:0,shorturl:'https://pan.baidu.com/s/1fixture'}
+test('Baidu never shares or mutates a replacement at a cached path',async()=>{
+  for(const action of ['share','delete','move','rename']){
+    const s=fixture('baidu',[{errno:0,list:[baiduFile]},state=>
+      state.calls.at(-1).method==='POST'?shareOk:{errno:0,info:[{...baiduFile,fs_id:'222'}]}
+    ],'BDUSS=synthetic')
+    const rows=await s.drive.list('0')
+    assert.equal(rows[0].grant,'111')
+    const request=action==='share'?s.drive.share(rows,'x3Y7',7):action==='delete'?s.drive.remove(rows):
+      action==='move'?s.drive.move(rows,'/target'):s.drive.writeName('0','new.txt',rows[0])
+    await assert.rejects(request,/刷新/,action)
+    assert.deepEqual(s.calls.map(req=>req.method),['GET','GET'])
+  }
+})
+
+test('115 cannot claim a protected link after an inner failure in the second receipt',async()=>{
+  for(const data of [{success:false},{state:false},{errno:401},{errNo:99},{error_code:'123'},
+    {code:403},{success:0},{state:0}]){
+    const s=fixture('pan115',[{state:true,data:{share_code:'abc'}},{state:true,data}])
+    await assert.rejects(s.drive.share([{id:'4'}],'Ab12',1),/已创建/,JSON.stringify(data))
+    assert.equal(s.calls.length,2)
+    const first=fixture('pan115',[{state:true,data:{share_code:'abc',...data}},{state:true}])
+    await assert.rejects(first.drive.share([{id:'4'}],'Ab12',1))
+    assert.equal(first.calls.length,1)
+  }
+})
+
+test('Baidu requires stable identity and complete live metadata, not inferred or partial matches',async()=>{
+  for(const fs_id of [undefined,null,'','0','-1','1.1','abc']){
+    const s=fixture('baidu',[{errno:0,list:[{...baiduFile,fs_id}]}],'BDUSS=synthetic')
+    const rows=await s.drive.list('0')
+    await assert.rejects(s.drive.share(rows,'x3Y7',7),/刷新/)
+    assert.equal(s.calls.length,1)
+  }
+  for(const changes of [{path:'/other'},{path:undefined},{fs_id:'222'},{fs_id:undefined},
+    {size:3},{size:undefined},{isdir:1},{isdir:undefined},{errno:12},{server_filename:'other'},
+    {server_mtime:1770000001}]){
+    const s=fixture('baidu',[{errno:0,list:[baiduFile]},{errno:0,info:[{...baiduFile,...changes}]}],'BDUSS=synthetic')
+    await assert.rejects(s.drive.share(await s.drive.list('0'),'x3Y7',7),/刷新/)
+    assert.deepEqual(s.calls.map(r=>r.method),['GET','GET'])
+  }
+  for(const changes of [{size:undefined},{size:-1},{isdir:undefined},{isdir:9}]){
+    const s=fixture('baidu',[{errno:0,list:[{...baiduFile,...changes}]}],'BDUSS=synthetic')
+    await assert.rejects(s.drive.share(await s.drive.list('0'),'x3Y7',7),/刷新/)
+    assert.equal(s.calls.length,1)
+  }
+  const other={...baiduFile,path:'/b.txt',server_filename:'b.txt',fs_id:'222'}
+  for(const info of [[],[baiduFile],[baiduFile,baiduFile],[baiduFile,other,{...baiduFile,fs_id:333}]]){
+    const s=fixture('baidu',[{errno:0,info}],'BDUSS=synthetic')
+    await assert.rejects(s.drive.share([baiduItem(baiduFile),baiduItem(other)],'x3Y7',7),/刷新/)
+    assert.deepEqual(s.calls.map(r=>r.method),['GET'])
+  }
+})
+
+test('Baidu validates every metadata batch before one immutable write, including late replacements',async()=>{
+  const files=Array.from({length:12},(_,i)=>{
+    const name='样'.repeat(96)+i+'.txt'
+    return {...baiduFile,path:'/'+name,server_filename:name,fs_id:String(i+1)}
+  })
+  for(const replaced of [true,false]){
+    const selection=files.map(baiduItem)
+    const exchange=state=>{
+      const req=state.calls.at(-1)
+      if(req.method==='POST')return shareOk
+      assert.ok(req.url.href.length<8192)
+      const paths=JSON.parse(req.url.searchParams.get('target'))
+      // Simulate the visible list changing while the background request resolves.
+      selection.at(-1).id='/replacement.txt'
+      const info=files.filter(f=>paths.includes(f.path)).map(f=>replaced&&f===files.at(-1)?{...f,fs_id:'999'}:f)
+      return {errno:0,info}
+    }
+    const s=fixture('baidu',Array(files.length+1).fill(exchange),'BDUSS=synthetic')
+    const operation=s.drive.share(selection,'x3Y7',7)
+    if(replaced) await assert.rejects(operation,/刷新/)
+    else assert.equal(await operation,shareOk.shorturl+' 提取码：x3Y7')
+    const reads=s.calls.filter(req=>req.method==='GET')
+    const writes=s.calls.filter(req=>req.method==='POST')
+    const expected=files.map(f=>f.path)
+    assert.ok(reads.length>1)
+    assert.deepEqual(reads.flatMap(req=>JSON.parse(req.url.searchParams.get('target'))),expected)
+    assert.equal(writes.length,replaced?0:1)
+    if(!replaced)assert.deepEqual(JSON.parse(writes[0].body.get('path_list')),expected)
+  }
+})
+
 test('Baidu posts one protected share for exact paths and refuses unstable or mismatched receipts',async()=>{
-  const rows=[{id:'/课程/A & B.mp4'},{id:'/课程/材料',folder:true}]
-  const reply={errno:0,shorturl:'https://pan.baidu.com/s/1fixture'}
-  const s=fixture('baidu',[reply],'BDUSS=synthetic')
+  const file={path:'/课程/A & B.mp4',server_filename:'A & B.mp4',size:5,fs_id:'90071992547409937',isdir:0}
+  const folder={path:'/课程/材料',server_filename:'材料',fs_id:'42',isdir:1}
+  const rows=[file,folder].map(baiduItem)
+  const metadata={errno:0,info:[folder,file]}
+  const reply={...shareOk,fs_id_list:[42,file.fs_id]}
+  const s=fixture('baidu',[metadata,reply],'BDUSS=synthetic')
   assert.equal(await s.drive.share(rows,'x3Y7',30),reply.shorturl+' 提取码：x3Y7')
-  assert.equal(s.calls.length,1)
-  const [req]=s.calls
+  assert.equal(s.calls.length,2)
+  const [check,req]=s.calls
+  assert.equal(check.method,'GET')
+  assert.equal(check.url.origin+check.url.pathname,'https://pan.baidu.com/api/filemetas')
+  assert.deepEqual(JSON.parse(check.url.searchParams.get('target')),rows.map(item=>item.id))
+  assert.equal(check.url.searchParams.has('dlink'),false)
+  assert.equal(check.headers.Cookie,req.headers.Cookie)
   assert.equal(req.method,'POST')
   assert.equal(req.url.origin+req.url.pathname,'https://pan.baidu.com/share/pset')
   assert.doesNotMatch(req.url.href,/x3Y7|synthetic/)
   assert.deepEqual(Object.fromEntries(req.body),{path_list:JSON.stringify(rows.map(row=>row.id)),schannel:'4',
     channel_list:'[]',period:'30',pwd:'x3Y7'})
+  const exact=fixture('baidu',[metadata,'{"errno":0,"shorturl":"https://pan.baidu.com/s/1fixture","fs_id_list":[90071992547409937,42]}'],'BDUSS=synthetic')
+  assert.equal(await exact.drive.share(rows,'x3Y7',30),reply.shorturl+' 提取码：x3Y7')
   for(const patch of [{shorturl:'https://pan.baidu.com.evil/s/1fake'},{errno:115},{pwd:'wrong'},{period:0},
+    {fs_id_list:[42,'90071992547409938']},{fs_id_list:[42,42]},{fs_id_list:[42]},
+    {fsid_list:[42,43]},{fid_list:[42,43]},{fsids:[42,43]},{data:{fs_id_list:[42,43]}},{fs_id:42},
     {path_list:['/other']},{schannel:0},{errno:-6},{http:503},{shorturl:'https://pan.baidu.com/s/1a?token=secret'}]){
-    const fail=fixture('baidu',[{...reply,...patch}],'BDUSS=synthetic')
+    const fail=fixture('baidu',[metadata,{...reply,...patch}],'BDUSS=synthetic')
     await assert.rejects(fail.drive.share(rows,'x3Y7',30))
-    assert.equal(fail.calls.length,1)
+    assert.deepEqual(fail.calls.map(r=>r.method),['GET','POST'])
   }
   for(const bad of ['', '/', '/a/../b','/a//b','/folder/', 'relative','/a\\b']){
     const reject=fixture('baidu',[],'BDUSS=synthetic')
@@ -74,24 +173,32 @@ test('Baidu posts one protected share for exact paths and refuses unstable or mi
 
 test('a late response after a browser account switch cannot be copied or drive a 115 update',async()=>{
   for(const platform of ['pan115','baidu']){
-    const s=fixture(platform,[state=>{
+    const responses=platform==='baidu'?[{errno:0,info:[baiduFile]}]:[]
+    responses.push(state=>{
       state.cookie='BDUSS=other'
       return platform==='baidu'?{errno:0,shorturl:'https://pan.baidu.com/s/1s'}:{state:true,data:{share_code:'id'}}
-    }])
+    })
+    const s=fixture(platform,responses)
     s.cookie='BDUSS=fixture'
-    await assert.rejects(s.drive.share([{id:platform==='baidu'?'/x':'4'}],'Bd12',1))
-    assert.equal(s.calls.length,1)
+    await assert.rejects(s.drive.share([platform==='baidu'?baiduItem(baiduFile):{id:'4'}],'Bd12',1))
+    assert.equal(s.calls.filter(r=>r.method==='POST').length,1)
   }
+  const changed=fixture('baidu',[state=>{state.cookie='BDUSS=other';return {errno:0,info:[baiduFile]}}])
+  changed.cookie='BDUSS=fixture'
+  await assert.rejects(changed.drive.share([baiduItem(baiduFile)],'Bd12',1),/登录/)
+  assert.deepEqual(changed.calls.map(r=>r.method),['GET'])
 })
 
 test('Baidu uses exact parent and refuses a changed identity before mutation',async()=>{
-  const s=fixture('baidu',[{errno:0,list:[{path:'/a/test',server_filename:'test',isdir:0,size:5}]},{errno:0}])
+  const file={path:'/a/test',server_filename:'test',isdir:0,size:5,fs_id:'123'}
+  const s=fixture('baidu',[{errno:0,list:[file]},{errno:0,list:[file]},{errno:0}])
+  s.cookie='BDUSS=fixture'
   const [row]=await s.drive.list('/a')
   await s.drive.move([row],'0')
-  assert.deepEqual(JSON.parse(s.calls[1].body.get('filelist')),[{path:'/a/test',dest:'/',newname:'test'}])
+  assert.deepEqual(JSON.parse(s.calls[2].body.get('filelist')),[{path:'/a/test',dest:'/',newname:'test'}])
   s.cookie='other'
   await assert.rejects(s.drive.remove([row]),/登录/)
-  assert.equal(s.calls.length,2)
+  assert.equal(s.calls.length,3)
   await assert.rejects(fixture('baidu',[{errno:0,list:[{path:'/outside',server_filename:'outside'}]}]).drive.list('/a'))
 })
 test('115 paginates using returned count, writes form fields to the pinned host',async()=>{
@@ -134,12 +241,13 @@ test('Batch actions keep the full list and the destination for 115 and Baidu',as
   assert.deepEqual(Object.fromEntries(pan.calls[0].body),{'fid[0]':'3','fid[1]':'9',pid:'12'})
   assert.equal(pan.calls[1].body.get('fid[1]'),'9')
   assert.equal(pan.calls[2].body.get('cid'),'13')
-  const baidu=fixture('baidu',[{errno:0},{errno:0}])
-  const paths=rows.map(f=>({...f,id:'/source/'+f.name}))
+  const info=rows.map(f=>({path:'/source/'+f.name,server_filename:f.name,fs_id:f.id,isdir:f.folder?1:0,size:0}))
+  const baidu=fixture('baidu',[{errno:0,info},{errno:0},{errno:0,info},{errno:0}],'BDUSS=fixture')
+  const paths=info.map(baiduItem)
   await baidu.drive.move(paths,'/target')
   await baidu.drive.remove(paths)
-  assert.deepEqual(JSON.parse(baidu.calls[0].body.get('filelist')),paths.map(f=>({path:f.id,newname:f.name,dest:'/target'})))
-  assert.deepEqual(JSON.parse(baidu.calls[1].body.get('filelist')),paths.map(f=>f.id))
+  assert.deepEqual(JSON.parse(baidu.calls[1].body.get('filelist')),paths.map(f=>({path:f.id,newname:f.name,dest:'/target'})))
+  assert.deepEqual(JSON.parse(baidu.calls[3].body.get('filelist')),paths.map(f=>f.id))
 })
 
 const diskFixture=Object.freeze({fs_id:'90071992547409937',path:'/photo.jpg',server_filename:'photo.jpg',isdir:0,size:41})

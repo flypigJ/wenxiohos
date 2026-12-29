@@ -2,6 +2,7 @@
 // Only UploadRow snapshots reach ArkUI. Never expose a grant or a session.
 import { fileIo as fs, hash } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
+import { CopySource } from '../copy/CopySource'
 import { UploadFile, UploadProgress } from './UploadFile'
 import { UploadNode, UploadSelection } from './UploadSelection'
 import { sendFile, uploadError } from './PersonalUpload'
@@ -20,10 +21,15 @@ export interface UploadRow {
   completed: number
   skipped: number
   folder: boolean
+  copying: boolean
   active: boolean
   finished: boolean
   retryable: boolean
   uncertain: boolean
+}
+
+export function copyCurrent(source: CopySource): boolean {
+  try { return source.valid() } catch { return false }
 }
 
 export function uploadKey(value: string): string {
@@ -38,6 +44,7 @@ export class UploadTask {
   readonly parent: string
   readonly name: string
   readonly folder: boolean
+  readonly copying: boolean
   readonly target: string
   running: boolean = false
   queued: boolean = true
@@ -59,22 +66,37 @@ export class UploadTask {
   private activeTarget: string = ''
   private owner: () => boolean
   private selection?: UploadSelection
+  private source?: CopySource
+  private sourceCancelled: boolean = false
   private session?: UploadSession
 
-  constructor(id: string, platform: string, parent: string, selection: UploadSelection,
+  constructor(id: string, platform: string, parent: string, selection: UploadSelection | CopySource,
     binding: string, owner: () => boolean, blocked: Set<string>, workspace: string = '') {
     this.workspace = workspace
     this.id = id
     this.platform = platform
     this.parent = parent
-    this.selection = selection
-    this.name = selection.root.name
-    this.folder = selection.root.stat.isDirectory()
-    this.total = selection.total
-    this.files = selection.files.length
     this.binding = binding
     this.blocked = blocked
-    this.owner = owner
+    if (selection instanceof UploadSelection) {
+      this.copying = false
+      this.selection = selection
+      this.name = selection.root.name
+      this.folder = selection.root.stat.isDirectory()
+      this.total = selection.total
+      this.files = selection.files.length
+      this.owner = owner
+    } else {
+      const source: CopySource = selection
+      this.copying = true
+      this.source = source
+      this.name = source.name
+      this.folder = false
+      this.total = source.bytes
+      this.files = 1
+      this.owner = (): boolean => owner() && copyCurrent(source) &&
+        source.name === this.name && source.bytes === this.total
+    }
     this.target = this.targetKey(parent, this.name)
   }
 
@@ -85,28 +107,45 @@ export class UploadTask {
 
   snapshot(): UploadRow {
     return { id: this.id, platform: this.platform, parent: this.parent, name: this.name, folder: this.folder,
+      copying: this.copying,
       phase: this.phase, error: this.error, done: this.done, total: this.total, files: this.files,
       completed: this.completed, skipped: this.skipped, active: this.running || this.queued, finished: this.finished,
-      retryable: !!this.selection && !this.queued && !this.running && !this.uncertain, uncertain: this.uncertain }
+      retryable: this.pending() && !this.queued && !this.running && !this.uncertain, uncertain: this.uncertain }
   }
 
-  pending(): boolean { return !!this.selection }
+  pending(): boolean { return !!this.selection || !!this.source }
 
-  revoked(): boolean { return !!this.selection && !this.owner() && this.stopped !== 'account' }
+  revoked(): boolean { return this.pending() && !this.owner() && this.stopped !== 'account' }
+
+  networkInterrupted(): boolean {
+    if (!this.source || !this.running || !!this.stopped || this.completed > 0) return false
+    try {
+      this.source.checkNetwork?.()
+      return false
+    } catch { return true }
+  }
+
+  private cancelSource(): void {
+    if (!this.source || this.sourceCancelled) return
+    this.sourceCancelled = true
+    try { this.source.cancel() } catch {}
+  }
 
   private forget(): void {
     this.binding = ''
     this.workspace = ''
     this.selection = undefined
+    this.source = undefined
     this.owner = () => false
   }
 
   stop(reason: string): void {
     if (reason === 'remove') this.removed = true
-    if (!this.selection || (this.stopped && reason === 'background')) return
+    if (!this.pending() || (this.stopped && reason === 'background') || (this.copying && this.completed > 0)) return
     this.queued = false
     this.stopped = reason
     this.session?.close(reason === 'account')
+    this.cancelSource()
     if (this.running) {
       this.phase = '正在暂停'
       return
@@ -122,10 +161,11 @@ export class UploadTask {
   }
 
   start(foregroundOnly: boolean = false): void {
-    if (!this.selection || this.running || this.queued || this.uncertain || this.removed ||
+    if (!this.pending() || this.running || this.queued || this.uncertain || this.removed ||
       (foregroundOnly && this.stopped !== 'background')) return
     if (!this.owner()) { this.stop('account'); return }
     this.stopped = ''
+    this.sourceCancelled = false
     this.phase = '排队中'
     this.done = this.verified
     this.error = ''
@@ -147,13 +187,17 @@ export class UploadTask {
   }
 
   private openSession(node: UploadNode, cookie: string): UploadSession {
+    return this.openTarget(node.parent?.remote ?? this.parent, node.name, cookie)
+  }
+
+  private openTarget(parent: string, name: string, cookie: string): UploadSession {
     this.check()
-    const parent = node.parent?.remote ?? this.parent
     if (!parent) throw new Error('replaced')
-    this.activeTarget = this.targetKey(parent, node.name)
+    this.activeTarget = this.targetKey(parent, name)
     if (this.blocked.has(this.activeTarget)) throw new Error('pending')
     this.session?.close()
-    const session = new UploadSession(this.platform, parent, cookie, this.owner, this.workspace)
+    const session = new UploadSession(this.platform, parent, cookie, this.owner, this.workspace,
+      this.source ? (): boolean => !this.networkInterrupted() : undefined)
     this.session = session
     return session
   }
@@ -163,18 +207,84 @@ export class UploadTask {
     await session.checkAccount()
     const handle = await node.open(() => this.check())
     try {
-      this.check()
-      const file = new UploadFile(handle, node.stat, () => this.check(), (p: UploadProgress) => {
-        if (this.stopped || !this.owner()) return
-        this.phase = p.phase
-        const hashing = p.phase === '检查文件'
-        if (hashing && p.total > 0) this.phase += ' ' + Math.floor(100 * p.done / p.total) + '%'
-        this.done = this.verified + (hashing ? 0 : p.done)
-        publish()
-      })
-      return await sendFile(session, file, cookie)
+      return await this.send(session, handle, node.stat, cookie, publish)
     } finally {
       try { await fs.close(handle) } catch {}
+    }
+  }
+
+  private async send(session: UploadSession, handle: fs.File, stat: fs.Stat,
+    cookie: string, publish: () => void): Promise<string> {
+    this.check()
+    const file = new UploadFile(handle, stat, () => this.check(), (p: UploadProgress) => {
+      if (this.stopped || !this.owner()) return
+      this.phase = p.phase
+      const hashing = p.phase === '检查文件'
+      if (hashing && p.total > 0) this.phase += ' ' + Math.floor(100 * p.done / p.total) + '%'
+      this.done = this.verified + (hashing ? 0 : p.done)
+      publish()
+    }, this.copying ? this.name : undefined)
+    return sendFile(session, file, cookie)
+  }
+
+  private async download(source: CopySource, session: UploadSession, publish: () => void): Promise<fs.File> {
+    this.phase = '正在下载'
+    this.done = 0
+    publish()
+    this.check()
+    let last = 0
+    try {
+      return await source.prepare(() => this.check(), (received: number) => {
+        if (this.session !== session || this.stopped || this.phase !== '正在下载' || !this.owner() ||
+          !Number.isSafeInteger(received) || received <= this.done || received > this.total) return
+        const now = Date.now()
+        if (received !== this.total && now - last < 150) return
+        last = now
+        this.done = received
+        publish()
+      })
+    } catch (err) {
+      this.check()
+      // Do not surface a source URL or let a read error masquerade as an
+      // uncertain write at the destination.
+      const reason = (err as Error)?.message ?? ''
+      if (['copy-space', 'copy-changed', 'copy-reply', 'copy-network', 'copy-wifi', 'account', 'stopped']
+        .includes(reason)) throw new Error(reason)
+      throw new Error('copy-network')
+    }
+  }
+
+  private async relay(source: CopySource, publish: () => void, saved: (parent: string) => void): Promise<void> {
+    let handle: fs.File | undefined
+    try {
+      this.phase = '检查目标目录'
+      publish()
+      const session = this.openTarget(this.parent, this.name, await this.credentials())
+      await session.vacantName(this.name)
+      await session.checkAccount()
+      handle = await this.download(source, session, publish)
+      session.check()
+      const stat = await fs.stat(handle.fd)
+      this.check()
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== this.total) throw new Error('copy-changed')
+      session.check()
+      // The original target and file name are checked again by sendFile
+      // after the download. Neither account may change in between.
+      const cookie = await this.credentials()
+      await this.send(session, handle, stat, cookie, publish)
+      session.submitted = false
+      this.completed = 1
+      this.verified = this.total
+      this.done = this.total
+      saved(session.parent)
+    } finally {
+      if (!this.owner() || this.networkInterrupted()) this.cancelSource()
+      let failed = false
+      if (handle) {
+        try { await fs.close(handle) } catch { failed = true }
+      }
+      try { await source.dispose() } catch { failed = true }
+      if (failed) throw new Error('copy-cleanup')
     }
   }
 
@@ -227,16 +337,21 @@ export class UploadTask {
 
   async run(publish: () => void, saved: (parent: string) => void): Promise<void> {
     const plan = this.selection
-    if (!plan || !this.queued || this.running || this.removed) return
+    const source = this.source
+    if ((!plan && !source) || !this.queued || this.running || this.removed) return
     this.queued = false
     this.running = true
     try {
-      await this.process(plan, publish, saved)
+      if (plan) await this.process(plan, publish, saved)
+      else if (source) await this.relay(source, publish, saved)
       this.finished = true
       this.phase = '已完成'
       this.forget()
     } catch (err) {
-      const reason = !this.owner() ? 'account' : this.stopped || (err as Error).message
+      const failure = (err as Error)?.message ?? ''
+      // Never resume a paused relay if the previous attempt's temporary
+      // handle or cache could not be released.
+      const reason = !this.owner() ? 'account' : failure === 'copy-cleanup' ? failure : this.stopped || failure
       this.uncertain = this.session?.submitted === true || reason === 'pending'
       if (this.uncertain) {
         // Keep the specific child target blocked even after removing the row.
@@ -252,10 +367,11 @@ export class UploadTask {
         this.phase = '已暂停'
         this.done = this.verified
       } else {
-        this.phase = '上传失败'
+        this.phase = this.copying ? '复制失败' : '上传失败'
         this.done = this.verified
         this.error = uploadError(reason, false)
-        if (!['network', 'list', 'checksum', 'refused', 'quota', 'reply'].includes(reason)) this.forget()
+        if (!['network', 'list', 'checksum', 'refused', 'quota', 'reply', 'conflict',
+          'copy-network', 'copy-space', 'copy-wifi'].includes(reason)) this.forget()
       }
     } finally {
       this.session?.close()

@@ -17,6 +17,8 @@ import { DirectoryTrail } from './DirectoryTrail'
 import { DirectoryFinder } from './DirectoryFinder'
 import { DirectoryHistory } from './DirectorySearchModel'
 import { Destination } from './Destination'
+import { CopyDestination } from './copy/CopyDestination'
+import { copyable } from './copy/CopyPolicy'
 import { FileFavorite, FileFavorites } from './FileFavorites'
 import { SavedFiles } from './SavedFiles'
 import { SpaceChooser } from './SpaceChooser'
@@ -747,7 +749,6 @@ export struct CloudPanel {
     const session = this.session?.fork() ?? new ShareSession(this.link)
     const drive = this.account
     const platform = this.link.platform
-    const owner = AccountStore.ownerId(platform)
     const signed = platform === 'github' ? (): boolean => true : AccountStore.watching(platform)
     const valid = (): boolean => !this.disposed && this.job === job && this.account === drive && signed()
     this.pendingDownload = []
@@ -759,7 +760,7 @@ export struct CloudPanel {
     let expired = false
     const title = roots.length === 1 ? roots[0].name : this.link.label + ' · ' + roots.length + ' 项'
     try {
-      const current = drive ? roots : await session.prepareDownload(this.stack.length ? this.parent() : '', roots, afterLogin)
+      const current = drive ? roots : await session.prepareDownload(this.stack.length ? this.parent() : '', roots, afterLogin, this.stack.slice())
       if (this.job !== job || this.disposed) return
       if (!valid()) throw new Error('账号已变更，请重新打开网盘')
       const result = await job.start(util.generateRandomUUID(true), title, current,
@@ -768,8 +769,9 @@ export struct CloudPanel {
           if (!valid()) { job.cancel(); throw new Error('已停止') }
           const source = await this.resolveFile(row, session, drive)
           if (!valid()) { job.cancel(); throw new Error('已停止') }
+          const owner = drive || session.usesAccount() ? await AccountStore.downloadOwner(platform) : ''
           await Queue.add(source.url, row.name, source.headers, single ? undefined : batch,
-            row.exactBytes === false ? 0 : row.bytes, platform, drive || session.usesAccount() ? owner : '', valid)
+            row.exactBytes === false ? 0 : row.bytes, platform, owner, valid)
         }, (n: number) => { this.batchMessage = '已加入 ' + n + ' 个文件' })
       expired = !!result.reason && DriveLogin.expired(new Error(result.reason))
       if (single) {
@@ -839,6 +841,11 @@ export struct CloudPanel {
   private movable(items: DriveFile[]): boolean {
     return this.drive && !this.readOnly() && !items.some((item: DriveFile) => item.readOnly || item.space) &&
       (this.link.platform !== 'lanzou' || (items.length === 1 && !items[0].folder))
+  }
+
+  private canCopy(): boolean {
+    return this.drive && !!this.account && this.downloadable() && !this.readOnly() &&
+      !!AccountStore.ownerId(this.link.platform) && !this.parent().startsWith('@')
   }
 
   private closeSheet(): void {
@@ -995,7 +1002,7 @@ export struct CloudPanel {
     let expired = false
     try {
       const current = drive ? file :
-        (await session.prepareDownload(this.stack.length ? this.parent() : '', [file], afterLogin))[0]
+        (await session.prepareDownload(this.stack.length ? this.parent() : '', [file], afterLogin, this.stack.slice()))[0]
       if (this.reader !== session || !current || this.disposed || !active()) return
       const source = await this.resolveFile(current, session, drive)
       if (this.reader !== session || this.disposed || this.account !== drive || !active()) return
@@ -1021,7 +1028,7 @@ export struct CloudPanel {
     const item = items[0]
     if (item.space && !['打开', '详情', '复制名称', '原网页'].includes(name)) return
     if ((this.readOnly() || items.some((file: DriveFile) => file.readOnly)) &&
-      ['移动', '转存', '重命名', '删除', '分享'].includes(name)) return
+      ['移动', '转存', '复制到', '重命名', '删除', '分享'].includes(name)) return
     if (name === '打开') {
       if (this.picking) this.toggleItem(fileKey(item))
       else if (item.folder) this.load(this.stack.concat([item]))
@@ -1035,6 +1042,11 @@ export struct CloudPanel {
     else if (name === '取消收藏') {
       const saved = this.shelf?.find(this.savedFiles, this.stack, item)
       if (saved) this.updateFavorite(saved.id)
+    } else if (name === '复制到') {
+      if (!this.canCopy() || !items.every(copyable)) return
+      if (items.length > 500) { this.toast('一次最多复制 500 个文件'); return }
+      this.targets = items
+      this.mode = name
     } else if (name === '移动' || name === '转存') this.destination(items)
     else if (name === '下载') this.downloadBatch(items)
     else if (name === '重命名') this.nameItem(item)
@@ -1075,6 +1087,16 @@ export struct CloudPanel {
       SpaceChooser({ owner: this.account, platform: this.link.platform, selected: this.spaceId(),
         close: () => this.closeSheet(), onError: (err: Error) => this.sheetError(err),
         onSelect: (space: DriveFile) => this.chooseSpace(space) })
+    } else if (this.mode === '复制到') {
+      CopyDestination({ platform: this.link.platform, parent: this.parent(), selection: this.targets,
+        close: () => this.closeSheet(), onBackReady: (back: () => boolean) => { this.destinationBack = back },
+        onPending: (value: boolean) => { this.pending = value },
+        onQueued: (count: number) => {
+          this.pending = false
+          this.closeSheet()
+          this.clearSelection()
+          this.toast('已加入 ' + count + ' 项复制任务')
+        } })
     } else if (this.mode === '目标' && this.destinationOwner) {
       Destination({ platform: this.link.platform, owner: this.destinationOwner, selection: this.targets, source: this.drive ? this.parent() : '',
         title: this.link.label, commit: (id: string) => this.submitDestination(id),
@@ -1307,6 +1329,9 @@ export struct CloudPanel {
   @Builder
   private moreMenu() {
     Menu() {
+      if (this.canCopy() && this.selected().every(copyable)) {
+        MenuItem({ content: '复制到' }).onClick(() => this.action('复制到', this.selected()))
+      }
       if (this.movable(this.selected())) {
         MenuItem({ content: '移动' }).onClick(() => this.destination(this.selected()))
       }
@@ -1392,7 +1417,7 @@ export struct CloudPanel {
               restoreOffset: this.scrollOffset, onOffset: (value: number) => { if (stamp === this.folderStamp) this.scrollOffset = value },
               platform: this.link.platform, downloadable: this.downloadable(), share: this.canShare(),
               highlight: this.highlight, selectable: this.selectable(),
-                canSave: this.favoritesReady && !this.readOnly(), saved: this.savedKeys(),
+                canCopy: this.canCopy(), canSave: this.favoritesReady && !this.readOnly(), saved: this.savedKeys(),
               action: (name: string, item: DriveFile) => {
                 if (stamp !== this.folderStamp) return
                 const current = this.items.find((row: DriveFile) => fileKey(row) === fileKey(item))
@@ -1474,8 +1499,8 @@ export struct CloudPanel {
     }.width('100%').height('100%').backgroundColor($r('app.color.files_background'))
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       .bindSheet(!!this.mode, this.operations(), {
-        height: this.mode === '目标' || this.mode === '收藏' ? SheetSize.LARGE : SheetSize.FIT_CONTENT,
-        showClose: false, dragBar: this.mode !== '目标',
+        height: this.mode === '目标' || this.mode === '复制到' || this.mode === '收藏' ? SheetSize.LARGE : SheetSize.FIT_CONTENT,
+        showClose: false, dragBar: this.mode !== '目标' && this.mode !== '复制到',
         onWillDismiss: (event: DismissSheetAction) => {
           if (this.pending || (event.reason === DismissReason.PRESS_BACK && this.destinationBack?.())) return
           event.dismiss()

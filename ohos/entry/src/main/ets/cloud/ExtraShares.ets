@@ -10,7 +10,7 @@ import { lanzouFile } from './LanzouContent'
 import { recordField, planeTime, packShare, unpackShare, woHeader } from './ShareCodec'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { util } from '@kit.ArkTS'
-import { Link, hostOf, classify } from '../core/Links'
+import { Link, hostOf, classify, publicShareRoute } from '../core/Links'
 import { DriveFile, fileTime } from './Files'
 
 type Json = Record<string, Object>
@@ -329,6 +329,9 @@ export class ExtraShares {
       throw new Error('网盘地址与来源不一致')
     }
     if (!/^[A-Za-z0-9_-]{0,32}$/.test(this.pass) || folder.length > 512) throw new Error('请核对分享链接或提取码')
+    const routed = this.link.platform === 'c139' || this.link.platform === 'feijipan'
+    const share = routed ? publicShareRoute(this.link.url) : undefined
+    if (routed && this.link.url.includes('#/') && !share) throw new Error('请核对分享链接或提取码')
     const route = this.link.url.replace(/^https?:\/\/[^/?#]+/i, '').replace(/^\/?#\//, '/').split(/[?#]/)[0]
     if (this.link.platform === 'pan115') {
       const code = /^\/s\/([a-z0-9]+)\/?$/i.exec(route)?.[1]
@@ -336,7 +339,7 @@ export class ExtraShares {
       return this.pan115(code, folder || '0')
     }
     if (this.link.platform === 'c139') {
-      const id = parameter(this.link.url, 'linkID') || /^\/w\/(?:i\/)?([A-Za-z0-9_-]+)\/?$/.exec(route)?.[1] ||
+      const id = share?.id || parameter(this.link.url, 'linkID') || /^\/w\/(?:i\/)?([A-Za-z0-9_-]+)\/?$/.exec(route)?.[1] ||
         /\/m\/i\?([A-Za-z0-9]+)(?:&|$)/.exec(this.link.url)?.[1]
       if (!id) throw new Error('请使用移动云盘完整分享链接，口令需要在网页登录')
       return this.mobile(id, folder)
@@ -353,7 +356,7 @@ export class ExtraShares {
       return this.recordList(id, folder)
     }
     if (this.link.platform === 'feijipan') {
-      const id = /^\/s\/([a-zA-Z0-9]{4,64})\/?$/.exec(route)?.[1]
+      const id = share?.id || /^\/s\/([a-zA-Z0-9]{4,64})\/?$/.exec(route)?.[1]
       if (!id || (folder && !/^\d+$/.test(folder))) throw new Error('请核对小飞机分享地址')
       return this.recordList(id, folder)
     }

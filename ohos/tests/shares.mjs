@@ -4,12 +4,12 @@ import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
-const source = ['core/Providers.ts','core/Links.ts','cloud/Files.ts','cloud/ContentLinks.ts','cloud/BaiduContent.ets','cloud/LanzouContent.ets',
+const source = ['core/Providers.ts','core/Links.ts','cloud/Files.ts','cloud/ShareCapabilities.ts','cloud/ContentLinks.ts','cloud/BaiduContent.ets','cloud/LanzouContent.ets',
   'cloud/shares/WeiyunShare.ets','cloud/shares/ShareContent.ets','cloud/ExtraShares.ets','cloud/ShareSession.ets'].map(file =>
   readFileSync(new URL('../entry/src/main/ets/' + file, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
 const build = new Function('rcp', 'util', 'planeTime', 'packShare', 'unpackShare', 'woHeader', 'accountCookie', 'recordField', stripTypeScriptTypes(source, { mode: 'transform' }) +
-  '\nreturn { ExtraShares, ShareSession, parseLinks, canList }')
+  '\nreturn { ExtraShares, ShareSession, parseLinks, canList, shareReceipt }')
 
 function browse(address, fixtures, code = '', read = async()=>'') {
   const calls = []
@@ -170,6 +170,39 @@ test('Lanzou rejects external forms and untrusted folder paths', async () => {
   await assert.rejects(session.list(''))
   assert.equal(calls.length, 1)
   assert.equal(calls[0].body, undefined)
+})
+
+test('Mobile and Feijipan share receipts reopen with their exact route, ID and explicit extraction code', async () => {
+  const {shareReceipt}=build()
+  for(const [url,id] of [['https://yun.139.com/shareweb/#/w/i/share','share'],
+    ['https://caiyun.139.com/shareweb/#/w/i/s-2_A/','s-2_A'],['https://yun.139.com/shareweb/#/m/i?AbC9','AbC9']]) {
+    const text=shareReceipt('c139','',7,{url,id,password:'Ax12'})
+    const {share,calls}=browse(text,[
+      {resultCode:0,data:{getOutLinkGeneralResp:{outLinkGeneral:[{passwd:'other'}]}}},
+      {resultCode:0,data:{getOutLinkInfoResp:{coLst:[{coID:'file',coName:'demo',coSize:5}]}}}
+    ])
+    assert.equal((await share.list(''))[0].id,'file')
+    assert.equal(calls[0].body.getOutLinkGeneralReq.linkID,id)
+    assert.equal(calls[1].body.getOutLinkInfoReq.linkID,id)
+    assert.equal(calls[1].body.getOutLinkInfoReq.passwd,'Ax12')
+    assert.ok(calls.every(call=>!call.headers.Cookie && !call.headers.Authorization))
+  }
+  const text=shareReceipt('feijipan','Q3ab',7,{url:'https://www.feijipan.com/#/s/Share123'})
+  const {share,calls}=browse(text,[{code:200,uuid:'fixture-1234'},{code:200,list:[]}])
+  assert.deepEqual(await share.list(''),[])
+  assert.equal(calls[1].url.searchParams.get('shareId'),'Share123')
+  assert.equal(calls[1].url.searchParams.get('code'),'Q3ab')
+})
+
+test('Mobile and Feijipan reject ambiguous hash routes before any requests',async()=>{
+  for(const url of ['https://yun.139.com/shareweb/#/w/i/share?linkID=other',
+    'https://yun.139.com/shareweb/#/m/i?share&token=private','https://yun.139.com/private/#/w/i/share',
+    'https://www.feijipan.com/#/s/Share123?code=Ax12&token=private','https://www.feijipan.com/#/s/Share123#x',
+    'https://api.feijipan.com/#/s/Share123','https://www.feijipan.com/help/#/s/Share123']){
+    const {share,calls}=browse(url,[])
+    await assert.rejects(share.list(''))
+    assert.equal(calls.length,0,url)
+  }
 })
 
 test('Mobile directory uses the resolved password and exact parent, no sign-in data', async () => {

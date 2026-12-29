@@ -1,0 +1,60 @@
+import { baiduMedia, providerContent } from '../ContentLinks'
+import { DriveFile } from '../Files'
+import { validName } from '../uploads/UploadFile'
+
+// Only an already-authorized original returned by Personal.direct can enter
+// the reader. Login cookies have a stricter host policy than anonymous CDNs.
+function cookieTarget(platform: string, url: string): boolean {
+  if (platform === 'quark') return providerContent(url, ['quark.cn'])
+  if (platform === 'uc') return providerContent(url, ['uc.cn'])
+  if (platform === 'baidu') return baiduMedia(url)
+  if (platform === 'pan115') return providerContent(url, ['115.com', '115cdn.com', '115cdn.net', '115cdn.cn'])
+  if (platform === 'weiyun') return providerContent(url, ['weiyun.com', 'weiyun.cn', 'qq.com', 'qq.net', 'gtimg.com'])
+  return false
+}
+
+export function checkCopyTarget(platform: string, url: string, headers: Record<string, string>): void {
+  const host = /^https:\/\/([a-z0-9.-]{1,253})(?::443)?\//i.exec(url)?.[1]?.toLowerCase() ?? ''
+  if (!/\.[a-z]{2,24}$/.test(host) || /\.(?:internal|local|localhost|lan|home|arpa|invalid)$/.test(host) ||
+    !providerContent(url, [host])) throw new Error('copy-reply')
+  let decoded = ''
+  try { decoded = decodeURIComponent(url) } catch { throw new Error('copy-reply') }
+  if (/[\x00-\x1f\x7f\\]|[?&](?:authorization|cookie|apptoken|access_token|refresh_token|bduss|stoken|__puus?)=/i.test(decoded) ||
+    /\.(?:m3u8|mpd)(?:$|[?#])/i.test(decoded)) throw new Error('copy-reply')
+  for (const key of Object.keys(headers)) {
+    if (!/^(?:user-agent|origin|referer|cookie|accept|accept-language|accept-encoding|content-transfer-encoding)$/i.test(key) ||
+      /[\x00-\x1f\x7f]/.test(headers[key]) || (/^cookie$/i.test(key) && !cookieTarget(platform, url))) {
+      throw new Error('copy-reply')
+    }
+  }
+}
+
+export function copyable(file: DriveFile): boolean {
+  return !file.folder && !file.space && !file.readOnly && !!file.id && !file.id.startsWith('@') &&
+    file.id.length <= 8192 && !/[\x00-\x1f\x7f]/.test(file.id) && validName(file.name) &&
+    !/\.(?:m3u8|mpd)$/i.test(file.name) && file.exactBytes !== false &&
+    Number.isSafeInteger(file.bytes) && file.bytes > 0
+}
+
+export function checkCopyContent(name: string, type: string, bytes: ArrayBuffer, first: boolean): void {
+  const json = /\.json$/i.test(name)
+  const html = /\.html?$/i.test(name)
+  if (/mpegurl|dash\+xml|smoothstreaming|multipart\/byteranges/.test(type) ||
+    (!html && /^(?:text\/html|application\/xhtml\+xml)$/.test(type)) ||
+    (!json && /(?:\/|\+)json$/.test(type))) throw new Error('copy-reply')
+  if (!first) return
+  // An interstitial can be served as application/octet-stream, even with a
+  // correct range length. Inspect only the first bounded prefix, never log it.
+  const prefix = new Uint8Array(bytes, 0, Math.min(bytes.byteLength, 8192))
+  let text = ''
+  for (let i = 0; i < prefix.length; i++) {
+    if (prefix[i]) text += String.fromCharCode(prefix[i])
+  }
+  const start = text.replace(/^(?:\xef\xbb\xbf|\xff\xfe|\xfe\xff)?\s*/, '')
+  if (/^#EXTM3U\b|^(?:<\?xml[^>]*>\s*)?<(?:MPD|SmoothStreamingMedia|Error)\b/i.test(start) ||
+    (!html && /^(?:<!--[\s\S]*?-->\s*)*<(?:!DOCTYPE\s+html|html|head|script|body|title|form|meta)\b/i.test(start)) ||
+    (/^[\[{]/.test(start) && (!json && /^\s*(?:\{\s*["}]|\[\s*(?:["{\]]|true|false|null))/.test(start) ||
+      /"(?:error|err(?:no|orCode)|error_code|error_description)"\s*:|"(?:code|status)"\s*:\s*"?-?[45]\d\d\b/i.test(start)))) {
+    throw new Error('copy-reply')
+  }
+}

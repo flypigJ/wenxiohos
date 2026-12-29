@@ -1,0 +1,184 @@
+import { common } from '@kit.AbilityKit'
+import { pressLight } from '../../core/TouchLight'
+import { touchFeedback } from '../../core/Feedback'
+import { driveIcon } from '../../core/DriveIcons'
+import { providers } from '../../core/Providers'
+import { Queue } from '../../transfers/Queue'
+import { AccountStore } from '../AccountStore'
+import { Destination } from '../Destination'
+import { DriveLogin } from '../DriveLogin'
+import { FileAction, selectionSize } from '../FileControls'
+import { DriveFile } from '../Files'
+import { Personal } from '../Personal'
+import { UploadQueue } from '../uploads/UploadQueue'
+import { DriveCopy } from './DriveCopy'
+
+interface TargetAccount {
+  platform: string
+  label: string
+  name: string
+  current: () => boolean
+}
+
+@Component
+export struct CopyDestination {
+  platform: string = ''
+  parent: string = ''
+  selection: DriveFile[] = []
+  close: () => void = () => {}
+  onQueued: (count: number) => void = () => {}
+  onPending: (pending: boolean) => void = () => {}
+  onBackReady: (handler: () => boolean) => void = () => {}
+  @State private entries: TargetAccount[] = []
+  @State private opening: string = ''
+  @State private browsing: boolean = false
+  private owner?: Personal
+  private target?: TargetAccount
+  private source: () => boolean = () => false
+  private back?: () => boolean
+  private disposed: boolean = false
+  private submitting: boolean = false
+
+  aboutToAppear(): void {
+    this.source = AccountStore.watching(this.platform)
+    const options: TargetAccount[] = []
+    for (const p of providers) {
+      if (p.id === this.platform || !UploadQueue.supports(p.id)) continue
+      const id = AccountStore.ownerId(p.id)
+      if (!id) continue
+      options.push({ platform: p.id, label: p.label, name: AccountStore.ownerTitle(p.id, id),
+        current: AccountStore.watching(p.id) })
+    }
+    this.entries = options
+    this.onBackReady((): boolean => {
+      if (this.submitting || this.back?.()) return true
+      if (!this.browsing) return false
+      this.reset()
+      return true
+    })
+  }
+
+  aboutToDisappear(): void {
+    this.disposed = true
+    this.owner?.close()
+  }
+
+  private reset(): void {
+    if (this.submitting || this.disposed) return
+    this.back = undefined
+    this.owner?.close()
+    this.owner = undefined
+    this.target = undefined
+    this.browsing = false
+  }
+
+  private notify(message: string): void {
+    if (!this.disposed) this.getUIContext().getPromptAction().showToast({ message })
+  }
+
+  private async choose(target: TargetAccount): Promise<void> {
+    if (this.disposed || this.browsing || this.opening) return
+    this.opening = target.platform
+    try {
+      if (!this.source() || !target.current()) throw new Error('account')
+      const owner = await DriveLogin.open(target.platform)
+      if (this.disposed || !this.source() || !target.current()) {
+        owner?.close()
+        throw new Error('account')
+      }
+      if (!owner) throw new Error('login')
+      this.owner = owner
+      this.target = target
+      this.browsing = true
+    } catch {
+      this.notify('请重新登录网盘后再复制')
+    } finally {
+      if (!this.disposed) this.opening = ''
+    }
+  }
+
+  private async submit(destination: string): Promise<void> {
+    const owner = this.owner
+    const target = this.target
+    if (this.disposed || this.submitting || !owner || !target) return
+    if (!this.source() || !target.current()) {
+      this.notify('账号已变更，请重新选择文件')
+      this.close()
+      return
+    }
+    this.submitting = true
+    this.onPending(true)
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+      const wifi = Queue.options().wifi
+      const sources = this.selection.map((file: DriveFile) =>
+        new DriveCopy(context, this.platform, this.parent, file, wifi, this.source))
+      const count = await UploadQueue.copy(context, target.platform, destination, sources, owner.uploadSpace())
+      if (count && !this.disposed) {
+        touchFeedback()
+        this.onQueued(count)
+      }
+    } catch (err) {
+      this.notify((err as Error).message || '无法创建复制任务')
+    } finally {
+      this.submitting = false
+      if (!this.disposed) this.onPending(false)
+    }
+  }
+
+  build() {
+    if (this.browsing && this.owner && this.target) {
+      Destination({ owner: this.owner, platform: this.target.platform, copying: true, selection: this.selection,
+        title: this.target.label + (this.target.name ? ' · ' + this.target.name : ''),
+        close: () => this.reset(), commit: (id: string) => this.submit(id),
+        onError: (err: Error) => {
+          if (DriveLogin.expired(err)) {
+            this.notify('目标网盘登录已过期')
+            this.reset()
+          }
+        },
+        onBackReady: (back: () => boolean) => { this.back = back } })
+    } else {
+      Column() {
+        Row({ space: 8 }) {
+          FileAction({ title: '取消', icon: $r('sys.symbol.xmark'), action: () => this.close() })
+          Text('复制到其他网盘').fontSize(20).fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.ink')).layoutWeight(1)
+        }.width('100%').height(68)
+        Text(this.selection.length + ' 项  ' + selectionSize(this.selection) + '，先缓存到本机，再上传到所选网盘。')
+          .fontColor($r('app.color.muted')).fontSize(14).width('100%').padding({ left: 12, right: 12, bottom: 12 })
+        if (!this.entries.length) {
+          Text('请先在“网盘”中登录另一个支持上传的网盘').fontSize(15)
+            .fontColor($r('app.color.muted')).margin(24)
+          Blank()
+        } else {
+          List() {
+            ForEach(this.entries, (row: TargetAccount) => {
+              ListItem() {
+                Row({ space: 12 }) {
+                  Image(driveIcon(row.platform)).width(36).height(36).borderRadius(8).objectFit(ImageFit.Contain)
+                    .accessibilityLevel('no')
+                  Column({ space: 2 }) {
+                    Text(row.label).fontColor($r('app.color.ink')).fontSize(16)
+                    if (row.name) {
+                      Text(row.name).fontSize(13).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .fontColor($r('app.color.muted'))
+                    }
+                  }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                  if (this.opening === row.platform) {
+                    LoadingProgress().width(20).height(20)
+                  } else {
+                    SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(16).fontColor([$r('app.color.files_chevron')])
+                  }
+                }.width('100%').height(68).padding({ left: 12, right: 12 }).borderRadius(16)
+                  .attributeModifier(pressLight).accessibilityGroup(true).onClick(() => this.choose(row))
+              }
+            }, (row: TargetAccount) => row.platform)
+          }.width('100%').layoutWeight(1).enabled(!this.opening)
+            .divider({ strokeWidth: 0.5, color: $r('app.color.files_divider'), startMargin: 60, endMargin: 12 })
+        }
+      }.width('100%').height('100%').padding({ left: 16, right: 16 })
+        .backgroundColor($r('app.color.files_sheet'))
+    }
+  }
+}

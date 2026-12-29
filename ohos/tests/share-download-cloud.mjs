@@ -278,6 +278,111 @@ const selectedPlane={id:'9876543210987654321',name:'test.bin',bytes:1536,folder:
 const planeRow={fileType:1,fileId:selectedPlane.id,fileName:selectedPlane.name,fileSize:1.5}
 const planeList=(...rows)=>({code:200,status:0,totalPage:1,list:[{fileList:rows}]})
 const issued=async(url=cdn)=>({code:200,shareId:'Share123',fileId:selectedPlane.id,downloadUrl:await plane.recordField(url,true)})
+const pathFolder=(id,name)=>({id,name,bytes:0,folder:true,download:''})
+const planeFolder=folder=>({fileType:2,folderId:folder.id,folderName:folder.name})
+const ancestor=pathFolder('41','家人')
+const branch=pathFolder('52','相册')
+const parentDir=pathFolder('63','旅行')
+const planePath=[ancestor,branch,parentDir]
+const planeRoot=planeList(planeFolder(ancestor))
+const throughParent=(leaf=planeList(planeRow))=>[
+  device,planeRoot,
+  device,planeRoot,planeList(planeFolder(branch)),
+  device,planeRoot,planeList(planeFolder(parentDir)),
+  device,planeRoot,leaf
+]
+const visitedFolders=state=>state.calls.filter(req=>req.url.pathname==='/ws/share/list')
+  .map(req=>req.url.searchParams.get('folderId'))
+
+test('Feijipan deep selection cannot skip a disabled ancestor when opening a fresh or forked session',async()=>{
+  for(const fork of [true,false]){
+    const blocked=planeList({...planeFolder(ancestor),allowDownload:false})
+    // A direct request for the leaf would return a valid file. It must never be sent.
+    const state=open(planeShare,[device,blocked,planeList(planeRow),await issued()],accountPlane)
+    const session=fork?state.share.fork():state.share
+    await assert.rejects(session.prepareDownload(parentDir.id,[selectedPlane],false,planePath),/权限|未开放/)
+    assert.equal(state.calls.length,2)
+    assert.ok(state.calls.every(req=>!req.url.searchParams.has('folderId')&&!req.url.searchParams.has('appToken')))
+    assert.equal(session.loginRequired,false)
+  }
+})
+
+test('Feijipan requires a complete root-to-parent path before any child or ticket request',async()=>{
+  for(const [parent,path] of [[parentDir.id,undefined],[parentDir.id,[]],[parentDir.id,[ancestor]],
+    ['',planePath],[parentDir.id,[ancestor,ancestor,parentDir]],[parentDir.id,[selectedPlane,parentDir]]]){
+    const state=open(planeShare,[device,planeRoot,planeList(planeRow)])
+    await assert.rejects(state.share.prepareDownload(parent,[selectedPlane],false,path),/目录|分享内容/)
+    assert.equal(state.calls.length,0)
+  }
+  const skip=open(planeShare,[device,planeRoot])
+  await assert.rejects(skip.share.prepareDownload(parentDir.id,[selectedPlane],false,planePath.slice(1)),/变化/)
+  assert.equal(skip.calls.length,2)
+})
+
+test('Feijipan rechecks every ancestor before using a deep preview or download, even with a cached public link',async()=>{
+  const source={...planeRow,downloadUrl:'https://cdn.feijipan.com/content?sig=obsolete'}
+  const state=open(planeShare,[device,planeRoot,planeList(source),...throughParent(),await issued()],accountPlane)
+  const [old]=await state.share.list(parentDir.id)
+  const scan=state.share.fork()
+  assert.throws(()=>scan.publicDownload(old),/变化/)
+  const [file]=await scan.prepareDownload(parentDir.id,[old],true,planePath)
+  assert.deepEqual(visitedFolders(state),[parentDir.id,ancestor.id,branch.id,parentDir.id])
+  assert.ok(state.calls.every(req=>!req.url.searchParams.has('appToken')&&req.url.pathname!=='/ws/file/download'))
+  await assert.rejects(scan.direct(old),/权限/)
+  assert.equal((await scan.direct(file)).url,cdn)
+  assert.equal(state.calls.at(-1).url.pathname,'/ws/file/download')
+  assert.equal(state.calls.at(-1).url.searchParams.get('appToken'),accountPlane.access)
+})
+
+test('Feijipan rejects a stale, forbidden, cancelled or switched middle directory without asking for deeper content',async()=>{
+  const row=planeFolder(branch)
+  for(const listing of [planeList(),planeList({...row,folderName:'renamed'}),planeList({...row,folderId:'53'}),
+    planeList({...row,canDownload:0}),{...planeList(row),allowDownload:false},
+    {...planeList(row),list:[{disableDownload:true,fileList:[row]}]}]){
+    const state=open(planeShare,[device,planeRoot,device,planeRoot,listing],accountPlane)
+    await assert.rejects(state.share.prepareDownload(parentDir.id,[selectedPlane],false,planePath),/变化|权限|未开放/)
+    assert.deepEqual(visitedFolders(state),[ancestor.id])
+    assert.equal(state.calls.length,5)
+    assert.equal(state.share.loginRequired,false)
+  }
+  for(const cancel of [true,false]){
+    const state=open(planeShare,[device,planeRoot,device,planeRoot,()=>{
+      if(cancel)state.share.cancel()
+      else state.account={...accountPlane,subject:'different'}
+      return planeList(row)
+    }],accountPlane)
+    await assert.rejects(state.share.prepareDownload(parentDir.id,[selectedPlane],false,planePath),/停止|变更/)
+    assert.equal(state.calls.length,5)
+  }
+})
+
+test('Feijipan folder jobs keep sibling grants while denied or unlisted directories stay closed',async()=>{
+  const FolderJob=new Function(source(['transfers/Folder.ts'])+'\nreturn FolderJob')()
+  const sibling={...planeRow,fileId:'22',downloadUrl:'https://cdn.feijipan.com/content?sig=valid'}
+  const blocked={fileType:2,folderId:'74',folderName:'locked',disableDownload:1}
+  const responses=throughParent(planeList(blocked,planeRow))
+  responses[7]=planeList(planeFolder(parentDir),sibling)
+  const state=open(planeShare,[...responses,await issued(),device,planeRoot])
+  const job=state.share.fork()
+  const targets=await job.prepareDownload(branch.id,[parentDir,{...selectedPlane,id:'22'}],false,planePath.slice(0,2))
+  const received=[]
+  let nested
+  const result=await new FolderJob().start('fixture','test',targets,dir=>job.list(dir.id),async file=>{
+    if(file.id===selectedPlane.id)nested=file
+    received.push((await job.direct(file)).url)
+  },()=>{})
+  assert.deepEqual(received,[cdn,sibling.downloadUrl])
+  assert.equal(result.added,2)
+  assert.equal(result.failed,1)
+  assert.deepEqual(visitedFolders(state),planePath.map(dir=>dir.id))
+  const count=state.calls.length
+  await assert.rejects(job.list('888'),/未开放|权限/)
+  assert.equal(state.calls.length,count)
+  await job.list('')
+  await assert.rejects(job.direct(nested),/变化/)
+  await assert.rejects(job.list(parentDir.id),/变化/)
+  assert.equal(state.calls.length,count+2)
+})
 
 test('Feijipan refreshes membership before requesting the original file for a guest or a bound account',async()=>{
   for(const account of [undefined,accountPlane,{...accountPlane,subject:''}]) {

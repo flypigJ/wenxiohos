@@ -47,6 +47,9 @@ export function parseReply(raw: string, baidu: boolean = false): UploadReply {
 // receipt on one level must not mask an explicit failure on another.
 export function checkUploadFlags(row: UploadReply): void {
   if (!row || typeof row !== 'object' || Array.isArray(row)) throw new Error('reply')
+  if (row['state'] !== undefined && /^(?:false|0|failed|error|denied|rejected)$/i.test(String(row['state']))) {
+    throw new Error('refused')
+  }
   for (const key of ['success', 'ok']) {
     if (row[key] !== undefined && !['true', '1'].includes(String(row[key]))) throw new Error('refused')
   }
@@ -151,6 +154,7 @@ export class UploadSession {
   readonly api: string
   private cookie: string
   private current: () => boolean
+  private network?: () => boolean
   readonly workspace: string
   private drive: Personal | Aliyun | Pan123 | WebDisk | CookieDrive | Mobile
   private disk115?: CookieDrive
@@ -164,9 +168,19 @@ export class UploadSession {
   private changed: boolean = false
   private storage: string = ''
   private verifiedFolder?: Map<string, DriveFile[]>
-  submitted: boolean = false
+  private sent: boolean = false
 
-  constructor(platform: string, parent: string, access: string, current: () => boolean, workspace: string = '') {
+  get submitted(): boolean { return this.sent }
+
+  set submitted(value: boolean) {
+    // Never lock a relay that is already offline before starting a write.
+    if (value) this.check()
+    this.sent = value
+  }
+
+  constructor(platform: string, parent: string, access: string, current: () => boolean, workspace: string = '',
+    network?: () => boolean) {
+    this.network = network
     this.workspace = workspace
     if (!validParent(platform, parent) || !current()) throw new Error('account')
     this.platform = platform
@@ -205,6 +219,7 @@ export class UploadSession {
   check(): void {
     if (this.changed || !this.current()) throw new Error('account')
     if (this.stopped) throw new Error('cancel')
+    if (this.network && !this.network()) throw new Error('copy-wifi')
   }
 
   async checkAccount(): Promise<void> {
@@ -267,8 +282,12 @@ export class UploadSession {
     return entries.filter((row: DriveFile) => row.name.normalize('NFC').toLowerCase() === name)
   }
 
+  async vacantName(name: string): Promise<void> {
+    if ((await this.matches(name)).length) throw new Error('duplicate')
+  }
+
   async vacant(file: UploadFile): Promise<void> {
-    if ((await this.matches(file.name)).length) throw new Error('duplicate')
+    await this.vacantName(file.name)
     await file.unchanged()
   }
 

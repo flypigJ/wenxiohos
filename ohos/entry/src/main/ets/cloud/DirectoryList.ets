@@ -2,6 +2,7 @@ import { pressLight } from '../core/TouchLight'
 import { touchFeedback } from '../core/Feedback'
 import { SymbolGlyphModifier } from '@kit.ArkUI'
 import { DriveFile } from './Files'
+import { copyable } from './copy/CopyPolicy'
 import { DirectoryRows } from './DirectoryRows'
 import { FileGlyph } from './FileIcons'
 import { ActionTile, fileMaterial, fileSummary } from './FileControls'
@@ -26,6 +27,7 @@ export struct DirectoryList {
   @Prop platform: string
   @Prop downloadable: boolean
   @Prop share: boolean
+  @Prop canCopy: boolean = false
   @Prop canSave: boolean = false
   @Prop saved: string[] = []
   @Prop @Watch('reveal') highlight: string = ''
@@ -91,6 +93,9 @@ export struct DirectoryList {
       MenuItemGroup() {
         if (!item.folder && this.direct(item) && kind(item.name) !== 'file') {
           this.command(kind(item.name) === 'media' ? '播放' : '预览', $r('sys.symbol.eye'), item)
+        }
+        if (this.canCopy && copyable(item)) {
+          this.command('复制到', $r('sys.symbol.rectangle_on_rectangle'), item)
         }
         if (this.canSave && !item.space && !item.readOnly) {
           if (this.saved.includes(fileKey(item))) { this.command('取消收藏', $r('sys.symbol.star_fill'), item) }

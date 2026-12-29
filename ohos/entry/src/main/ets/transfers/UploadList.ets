@@ -12,14 +12,15 @@ struct UploadLine {
   private caption(): string {
     const p = providers.find((provider: Provider) => provider.id === this.item.platform)
     const counts = this.item.folder ? '  ' + this.item.completed + '/' + this.item.files + ' 个文件' : ''
-    return (p?.label ?? '') + '  ' + this.item.phase + counts
+    return (this.item.copying ? '复制到' : '') + (p?.label ?? '') + '  ' + this.item.phase + counts
   }
 
   private remove(): void {
     const id = this.item.id
+    const operation = this.item.copying ? '复制' : '上传'
     this.getUIContext().showAlertDialog({
-      title: this.item.finished ? '移除上传记录？' : '移除上传任务？',
-      message: '已上传的内容和本机原文件会保留。',
+      title: '移除' + operation + (this.item.finished ? '记录？' : '任务？'),
+      message: this.item.copying ? '原文件和已复制到目标网盘的文件会保留。' : '已上传的内容和本机原文件会保留。',
       primaryButton: { value: '取消', action: () => {} },
       secondaryButton: { value: '移除', fontColor: $r('app.color.danger'), action: () => {
         UploadQueue.remove(id)
@@ -51,15 +52,15 @@ struct UploadLine {
         }
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       if (this.item.active) {
-        IconAction({ glyph: $r('sys.symbol.pause'), label: '暂停上传',
+        IconAction({ glyph: $r('sys.symbol.pause'), label: this.item.copying ? '暂停复制' : '暂停上传',
           action: () => { UploadQueue.pause(this.item.id); touchFeedback() } })
       } else if (this.item.retryable && !this.item.uncertain) {
-        IconAction({ glyph: $r('sys.symbol.play_fill'), label: '开始上传',
+        IconAction({ glyph: $r('sys.symbol.play_fill'), label: this.item.copying ? '开始复制' : '开始上传',
           action: () => { UploadQueue.start(this.item.id); touchFeedback() } })
       } else if (this.item.finished) {
         SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([$r('app.color.done')])
       }
-      IconAction({ glyph: $r('sys.symbol.trash'), label: '移除上传', action: () => this.remove() })
+      IconAction({ glyph: $r('sys.symbol.trash'), label: this.item.copying ? '移除复制' : '移除上传', action: () => this.remove() })
     }.width('100%').padding({ left: 16, top: 16, bottom: 16, right: 10 }).borderRadius(20)
       .backgroundColor($r('app.color.surface'))
   }

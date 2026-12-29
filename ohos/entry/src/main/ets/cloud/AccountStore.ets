@@ -36,6 +36,7 @@ class Book {
   webRemoved: boolean = false
   webKnown: boolean = false
   webExpired: boolean = false
+  webDownload?: string
   entries: StoredAccount[] = []
 }
 
@@ -73,7 +74,8 @@ export class AccountStore {
   private static page: number = 0
   private static candidate?: Login
   private static candidateBook?: Book
-  private static issued: WeakMap<Login, Book> = new WeakMap()
+  private static issued: WeakMap<Login, () => boolean> = new WeakMap()
+  private static generations: Map<string, number> = new Map()
   private static revoked?: (platform: string, localId: string) => void
 
   static async init(context: common.UIAbilityContext): Promise<void> {
@@ -118,14 +120,38 @@ export class AccountStore {
     return book.entries.find((row: StoredAccount) => row.id === book.active && !!row.login.access)?.id ?? ''
   }
 
+  // The original web profile is a single revocable session. It can own
+  // downloads but cannot identify a person for favorites or cross-drive copies.
+  static downloadId(platform: string): string {
+    if (AccountStore.legacy(platform)) return AccountStore.books.get(platform)?.webDownload ?? ''
+    return AccountStore.ownerId(platform)
+  }
+
+  static async downloadOwner(platform: string): Promise<string> {
+    const existing = AccountStore.downloadId(platform)
+    if (existing) return existing
+    const current = AccountStore.watching(platform)
+    if (!AccountStore.legacy(platform)) throw new Error('请先登录网盘')
+    await AccountStore.edit(platform, (next: Book) => {
+      if (!next.webDownload) next.webDownload = util.generateRandomUUID(true)
+    }, current, '', true)
+    const owner = AccountStore.downloadId(platform)
+    if (!current() || !owner) throw new Error('登录状态已变更，请重新打开')
+    return owner
+  }
+
   static ownerTitle(platform: string, localId: string): string {
     if (!AccountStore.db || !localId || localId === LEGACY) return ''
-    return AccountStore.books.get(platform)?.entries.find((row: StoredAccount) => row.id === localId)?.label ?? ''
+    const book = AccountStore.books.get(platform)
+    if (book?.webDownload === localId) return '原网页登录账号'
+    return book?.entries.find((row: StoredAccount) => row.id === localId)?.label ?? ''
   }
 
   static ownerAvailable(platform: string, localId: string): boolean {
     if (!AccountStore.db || !localId || localId === LEGACY) return false
-    return AccountStore.books.get(platform)?.entries.some((row: StoredAccount) =>
+    const book = AccountStore.books.get(platform)
+    if (book && book.webDownload === localId) return !book.webRemoved && !book.webExpired
+    return book?.entries.some((row: StoredAccount) =>
       row.id === localId && !!row.login.access) ?? false
   }
 
@@ -182,7 +208,7 @@ export class AccountStore {
   // One atomic encrypted row per provider. A cancelled login may not become
   // current just because a database write finished after the Web was dismissed.
   private static async edit(id: string, change: (next: Book) => void, active: () => boolean = () => true,
-    forget: string = ''): Promise<void> {
+    forget: string = '', metadataOnly: boolean = false): Promise<void> {
     const result = AccountStore.queue.then(async () => {
       const db = AccountStore.db
       if (!db || !active()) throw new Error('登录已取消')
@@ -200,6 +226,7 @@ export class AccountStore {
         throw new Error('登录已取消')
       }
       AccountStore.books.set(id, next)
+      if (!metadataOnly || current.active !== next.active) AccountStore.advance(id)
     })
     AccountStore.queue = result.catch(() => {})
     await result
@@ -278,13 +305,21 @@ export class AccountStore {
         next.active = id
       }
     }, alive)
-    AccountStore.issued.set(login, AccountStore.book(platform))
+    AccountStore.issued.set(login, AccountStore.watching(platform))
     AccountStore.end(request)
   }
 
+  private static advance(platform: string): void {
+    AccountStore.generations.set(platform, (AccountStore.generations.get(platform) ?? 0) + 1)
+  }
+
+  // Notes and removing another account replace the encrypted record without
+  // invalidating an operation. A -> B -> A must still revoke the old handle.
   static watching(platform: string): () => boolean {
-    const value = AccountStore.books.get(platform)
-    return (): boolean => !!value && AccountStore.books.get(platform) === value
+    const books = AccountStore.books
+    const version = AccountStore.generations.get(platform)
+    return (): boolean => books === AccountStore.books && books.has(platform) &&
+      AccountStore.generations.get(platform) === version
   }
 
   static legacy(platform: string): boolean {
@@ -301,7 +336,7 @@ export class AccountStore {
     const entry = book.entries.find((e: StoredAccount) => e.id === book.active)
     if (!entry?.login.access) return undefined
     const login = cloneLogin(entry.login)
-    AccountStore.issued.set(login, book)
+    AccountStore.issued.set(login, AccountStore.watching(platform))
     return login
   }
 
@@ -314,7 +349,7 @@ export class AccountStore {
 
   static bindWeb(login: Login): void {
     if (!AccountStore.legacy(login.platform)) throw new Error('登录状态已变更，请重新打开')
-    AccountStore.issued.set(login, AccountStore.book(login.platform))
+    AccountStore.issued.set(login, AccountStore.watching(login.platform))
   }
 
   static async confirm(login: Login): Promise<boolean> {
@@ -324,8 +359,10 @@ export class AccountStore {
   }
 
   static valid(login: Login): boolean {
-    const issued = AccountStore.candidate === login ? AccountStore.candidateBook : AccountStore.issued.get(login)
-    return !!issued && issued === AccountStore.books.get(login.platform)
+    if (AccountStore.candidate === login) {
+      return !!AccountStore.candidateBook && AccountStore.candidateBook === AccountStore.books.get(login.platform)
+    }
+    return AccountStore.issued.get(login)?.() === true
   }
 
   static async cookie(origin: string, pinned?: string): Promise<string> {
@@ -336,10 +373,10 @@ export class AccountStore {
       if (!AccountStore.valid(pending)) throw new Error('登录状态已变更，请重新打开')
       return pinned
     }
-    const before = AccountStore.book(id)
+    const current = AccountStore.watching(id)
     const stored = AccountStore.active(id)
     const value = AccountStore.legacy(id) ? await browserCookie(id, false) : stored?.cookie ? stored.access : ''
-    if (before !== AccountStore.book(id) || (pinned && pinned !== value)) throw new Error('登录状态已变更，请重新打开')
+    if (!current() || (pinned && pinned !== value)) throw new Error('登录状态已变更，请重新打开')
     return value
   }
 
@@ -367,7 +404,7 @@ export class AccountStore {
       if (!row || !name || name.length > 32 || /[\x00-\x1f\x7f]/.test(name) ||
         book.entries.some((e: StoredAccount) => e.id !== id && e.label === name)) throw new Error('备注重复或无效')
       row.label = name
-    })
+    }, () => true, '', true)
   }
 
   static async select(platform: string, id: string): Promise<void> {
@@ -383,8 +420,12 @@ export class AccountStore {
   static async expire(platform: string): Promise<void> {
     const current = AccountStore.book(platform)
     if (!current.active || AccountStore.expired(platform)) return
+    const valid = AccountStore.watching(platform)
     await AccountStore.edit(platform, (book: Book) => {
-      if (book.active === LEGACY) book.webExpired = true
+      if (book.active === LEGACY) {
+        book.webExpired = true
+        book.webDownload = undefined
+      }
       else {
         const entry = book.entries.find((e: StoredAccount) => e.id === book.active)
         if (entry) {
@@ -394,14 +435,18 @@ export class AccountStore {
             client: '', device: '', access: '' }
         }
       }
-    }, () => AccountStore.book(platform) === current)
-    if (current.active !== LEGACY) AccountStore.notifyRevoked(platform, current.active)
+    }, valid)
+    const owner = current.active === LEGACY ? current.webDownload : current.active
+    if (owner) AccountStore.notifyRevoked(platform, owner)
   }
 
   static async forget(platform: string, id: string): Promise<void> {
     let removed = false
+    let webDownload = ''
     await AccountStore.edit(platform, (next: Book) => {
       if (id === LEGACY) {
+        webDownload = next.webDownload ?? ''
+        next.webDownload = undefined
         next.webRemoved = true
         next.webKnown = false
         next.webExpired = false
@@ -412,7 +457,8 @@ export class AccountStore {
       }
       // Do not silently switch a share operation to another signed-in account.
       if (next.active === id) next.active = ''
-    }, () => true, id === LEGACY ? '' : id)
+    }, () => true, id === LEGACY ? '' : id, true)
+    if (webDownload) AccountStore.notifyRevoked(platform, webDownload)
     if (id === LEGACY) forgetWeb(platform, loginSites(platform))
     if (removed) AccountStore.notifyRevoked(platform, id)
   }
@@ -435,7 +481,10 @@ export class AccountStore {
         rows.push('(?,?)')
       })
       await AccountStore.signOut(db, 'INSERT OR REPLACE INTO sessions (provider,state) VALUES ' + rows.join(','), args)
-      AccountStore.books.forEach((_old: Book, id: string) => { AccountStore.books.set(id, decode(id, value)) })
+      AccountStore.books.forEach((_old: Book, id: string) => {
+        AccountStore.books.set(id, decode(id, value))
+        AccountStore.advance(id)
+      })
       AccountStore.notifyRevoked('', '')
     })
     AccountStore.queue = result.catch(() => {})

@@ -4,7 +4,7 @@ import { Login, Adapter } from './drives/Protocol'
 import { createAdapter } from './drives/Factory'
 import { WebDisk } from './WebDisk'
 import { CookieDrive } from './CookieDrive'
-import { accountCookie } from './AccountStore'
+import { accountCookie, AccountStore } from './AccountStore'
 import { checkShare, shareReceipt } from './ShareCapabilities'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { DriveFile, fileTime } from './Files'
@@ -135,8 +135,9 @@ export class Personal {
   private async send(path: string, more: string = '', body?: Mutation): Promise<Result> {
     if (this.closed) throw new Error('操作已取消')
     if (this.extra || this.other || this.disk) throw new Error('此网盘不支持该操作')
+    const current = AccountStore.watching(this.quark ? 'quark' : 'uc')
     const cookie = await accountCookie(this.base, this.pinned)
-    if (!cookie || this.closed) throw new Error('请先在该网盘的官方网页登录')
+    if (!cookie || this.closed || !current()) throw new Error('请先在该网盘的官方网页登录')
     if (this.session && this.session !== cookie) throw new Error('登录状态已变更，请重新打开网盘')
     this.session = cookie
     // The web profile is on the provider's own site. Never send the
@@ -164,6 +165,10 @@ export class Personal {
     } finally {
       this.client = undefined
       session.close()
+    }
+    if (this.closed) throw new Error('操作已取消')
+    if (!current() || cookie !== await accountCookie(this.base, this.pinned) || !current()) {
+      throw new Error('登录状态已变更，请重新打开')
     }
     if (this.closed) throw new Error('操作已取消')
     if (status === 401) throw new Error('登录已过期，请重新登录')
@@ -361,13 +366,18 @@ export class Personal {
     else op.public_search = 0
     const task = await this.finish(await this.send('share', '', op))
     if (!task.share_id) throw new Error('没有返回分享编号，请在网页中核对')
+    const conflict = (reply: Result): boolean =>
+      (reply.expired_type !== undefined && Number(reply.expired_type) !== op.expired_type) ||
+      (reply.url_type !== undefined && Number(reply.url_type) !== 2) ||
+      (reply.passcode !== undefined && reply.passcode !== pass)
+    const failure = '分享结果未确认，请到网盘官网检查或取消分享，勿重复创建'
+    if (conflict(task)) throw new Error(failure)
     const info = await this.send('share/password', '', { share_id: task.share_id })
+    if (conflict(info) || (!info.share_url && !info.pwd_id)) throw new Error(failure)
     // The write returns a private task ID. The external link can have a distinct pwd_id.
-    const link = info.share_url || this.origin + '/s/' + (info.pwd_id || task.share_id)
+    const link = info.share_url || this.origin + '/s/' + info.pwd_id
     if (!link.startsWith(this.origin + '/') || hostOf(link) !== hostOf(this.origin)) throw new Error('分享域名异常')
     return shareReceipt(platform, pass, days, { id: info.pwd_id, url: link, password: info.passcode,
-      invalid: (info.share_id !== undefined && info.share_id !== task.share_id) ||
-        (info.expired_type !== undefined && Number(info.expired_type) !== op.expired_type) ||
-        (info.url_type !== undefined && Number(info.url_type) !== 2) })
+      invalid: info.share_id !== undefined && info.share_id !== task.share_id })
   }
 }

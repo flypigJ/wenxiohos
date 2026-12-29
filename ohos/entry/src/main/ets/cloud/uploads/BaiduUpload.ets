@@ -19,9 +19,20 @@ function parameters(cookie: string): string {
     'devuid': device, 'cuid': device, 'freeisp': '0', 'queryfree': '2', 'apn_id': '0_0' })
 }
 
-function baiduReply(raw: string, optionalCode: boolean = false): UploadReply {
+function baiduReply(raw: string, optionalCode: boolean = false, write?: UploadSession): UploadReply {
   const data = parseReply(raw, true)
   const code = replyValue(data, 'errno') || replyValue(data, 'error_code')
+  // Only an unambiguous refusal proves this write did not commit. A lost
+  // response, positive receipt or conflicting status must keep the lock.
+  const denied = write && ['-8', '31061', '-6'].includes(code) &&
+    (data['errno'] === undefined || replyValue(data, 'errno') === code) &&
+    (data['error_code'] === undefined || replyValue(data, 'error_code') === code) &&
+    !data['info'] && !data['fs_id'] && !data['uploadid'] && replyValue(data, 'return_type') !== '2' &&
+    !['success', 'ok', 'state'].some((key: string) => ['true', '1'].includes(String(data[key])))
+  if (write && denied) {
+    write.submitted = false
+    throw new Error(code === '-6' ? 'login' : 'conflict')
+  }
   if (code === '-6') throw new Error('login')
   if (code === '-8' || code === '31061') throw new Error('duplicate')
   if (code !== '0' && (!optionalCode || data['errno'] !== undefined || data['error_code'] !== undefined)) {
@@ -84,13 +95,14 @@ export async function uploadBaidu(session: UploadSession, file: UploadFile, sums
     'path': path, 'isdir': '0', 'size': String(file.size), 'autoinit': '1', 'block_list': blocks,
     'rtype': '0', 'content-md5': sums.md5, 'slice-md5': sums.slice
   }))
-  const pre = baiduReply(start.raw)
+  const pre = baiduReply(start.raw, false, session)
   if (replyValue(pre, 'return_type') === '2') {
     return checkReceipt((pre['info'] as UploadReply) ?? pre, path, file)
   }
-  session.submitted = false
   const uploadId = replyValue(pre, 'uploadid')
-  if (!uploadId || uploadId.length > 2048) throw new Error('reply')
+  if (!uploadId || uploadId.length > 2048 || pre['fs_id'] !== undefined ||
+    (pre['info'] && (pre['info'] as UploadReply)['fs_id'] !== undefined)) throw new Error('receipt')
+  session.submitted = false
   const indexes = neededParts(pre['block_list'], sums.blocks.length)
   let origin = ''
   if (indexes.length) {
@@ -128,5 +140,5 @@ export async function uploadBaidu(session: UploadSession, file: UploadFile, sums
     'path': path, 'isdir': '0', 'size': String(file.size), 'uploadid': uploadId, 'block_list': blocks,
     'rtype': '0', 'local_mtime': String(Math.floor(file.modified / 1000))
   }))
-  return checkReceipt(baiduReply(response.raw), path, file)
+  return checkReceipt(baiduReply(response.raw, false, session), path, file)
 }

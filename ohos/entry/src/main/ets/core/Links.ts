@@ -32,6 +32,26 @@ export function kind(name: string): string {
   if (/\.(png|bmp|gif|jpe?g|webp|heic|heif|avif|pdf|docx?|xlsx?|pptx?|ofd)$/i.test(name)) return 'preview'
   return 'file'
 }
+
+export interface PublicShareRoute {
+  url: string
+  id: string
+  code: string
+}
+
+// These providers place a public ID in the fragment or in a bare /m/i?ID.
+// Match the entire address. Trimming an unknown suffix could change which
+// share is opened or accidentally preserve a private URL in the library.
+export function publicShareRoute(url: string): PublicShareRoute | undefined {
+  if (url.length > 560 || /[\s\\\x00-\x1f\x7f]/.test(url)) return undefined
+  const mobile = /^https:\/\/(?:yun|caiyun)\.139\.com\/shareweb\/#\/w\/i\/([A-Za-z0-9_-]+)\/?$/.exec(url) ??
+    /^https:\/\/(?:yun|caiyun)\.139\.com\/(?:shareweb\/#\/)?m\/i\?([A-Za-z0-9]+)$/.exec(url)
+  if (mobile) return { url, id: mobile[1], code: '' }
+  const plane = /^(https:\/\/(?:www\.)?feijipan\.com\/#\/s\/([A-Za-z0-9]{4,64})\/?)(?:\?(?:code|pwd|passcode|password|pass)=([A-Za-z0-9]{4}))?$/.exec(url)
+  if (plane) return { url: plane[1], id: plane[2], code: plane[3] ?? '' }
+  return undefined
+}
+
 export function parseLinks(raw: string): Link[] {
   const input = raw.slice(0, 32768).replace(/https?\\:\/\//gi, (s: string) => s.replace('\\', ''))
     .replace(/([a-z0-9.:/?&=_%-])(?:删|%e5%88%a0)+(?=[a-z0-9.:/?&=_%-])/ig, '$1')
@@ -60,27 +80,33 @@ export function parseLinks(raw: string): Link[] {
     const pwd = /[?&#](?:pwd|passcode|password|pass)=([a-z0-9]{1,12})(?:[&#]|$)/i.exec(url) ??
       /(?:提取码|密码|访问码|口令|pwd)\s*[:：=]?\s*[\[【（(]?\s*([a-z0-9]{1,12})/i.exec(after)
     const provider = providers.find((p) => p.id === platform)
-    const code = provider && pwd ? pwd[1] : ''
+    const route = platform === 'c139' || platform === 'feijipan' ? publicShareRoute(url) : undefined
+    const code = route?.code || (provider && pwd ? pwd[1] : '')
     const existing = links.find((v: Link) => v.url === url)
     if (existing) {
       if (!existing.code) existing.code = code
       continue
     }
     const label = provider ? provider.label : platform === 'magnet' ? '磁力' : platform === 'ed2k' ? 'ED2K' : '直链'
-    links.push({ url, platform, label, code, name: host ? leaf(url) : label })
+    links.push({ url, platform, label, code, name: route?.id || (host ? leaf(url) : label) })
   }
   return links
 }
 
 export function displayUrl(url: string): string {
   if (/^(magnet|ed2k):/i.test(url)) return url.slice(0, 56)
+  if (!hostOf(url)) return ''
+  const route = publicShareRoute(url)
+  if (route) return route.url.slice(8)
   return url.split(/[?#]/)[0].replace(/^https?:\/\//, '')
 }
 
 // Store only a stable public address. Never strip arbitrary parameters from a
 // signed URL. An explicit share passcode is the only permitted exception.
 export function libraryLink(link: Link): Link | undefined {
-  const url = link.code && /^[a-z0-9]{1,12}$/i.test(link.code) ?
+  const route = publicShareRoute(link.url)
+  if ((link.url.includes('#/') && !route) || (route?.code && route.code !== link.code)) return undefined
+  const url = route ? route.url : link.code && /^[a-z0-9]{1,12}$/i.test(link.code) ?
     link.url.replace(/[?#](?:pwd|passcode|password|pass)=([a-z0-9]{1,12})$/i,
       (whole: string, code: string) => code === link.code ? '' : whole) : link.url
   const entry: Link = { url, name: link.name, label: link.label, platform: link.platform, code: link.code }
@@ -88,6 +114,8 @@ export function libraryLink(link: Link): Link | undefined {
 }
 
 export function publicHistory(link: Link): boolean {
-  return link.platform !== 'direct' && link.platform !== 'magnet' && link.platform !== 'ed2k' &&
-    !link.url.includes('?') && !link.url.includes('#') && link.url.length <= 512
+  const host = hostOf(link.url)
+  if (!host || link.platform === 'direct' || classify(host) !== link.platform || link.url.length > 512) return false
+  if (!link.url.includes('?') && !link.url.includes('#')) return true
+  return publicShareRoute(link.url)?.url === link.url
 }

@@ -83,7 +83,7 @@ const stateFor=(platform='aliyun',opts={})=>{
         return ali?{file_id:id,type:'folder'}:ok({Info:{FileId:id,Type:1}})
       }
       assert.equal(body.size,s.bytes.length)
-      s.file={parent,name,id}
+      s.file={parent,name,id,first:s.exports.length}
       if(ali) {
         const parts=body.part_info_list.map(p=>({part_number:p.part_number,
           content_type:'text/plain',upload_url:s.url?.(p.part_number)??objectUrl(true,p.part_number)})).reverse()
@@ -105,7 +105,7 @@ const stateFor=(platform='aliyun',opts={})=>{
       const {parent,id,name}=s.file
       assert.equal(ali?body.file_id:body.fileId,id)
       assert.equal(ali?body.upload_id:body.uploadId,'job')
-      assert.ok(Buffer.concat(s.exports).equals(s.bytes))
+      assert.ok(Buffer.concat(s.exports.slice(s.file.first)).equals(s.bytes))
       const row=add(parent,id,name)
       if(opts.mismatch)ali?row.size++:row.Size++
       s.onCommit?.()
@@ -154,11 +154,48 @@ const stateFor=(platform='aliyun',opts={})=>{
     ...['UploadGrant','UploadFile','UploadSession','TokenUpload','PersonalUpload','UploadSelection','UploadTask','UploadQueue'].map(v=>'uploads/'+v+'.ets')
   ],['UploadQueue','verifyUploadURL','sendFile','validParent'],{
     AccountStore:store,rcp,fs,hash,picker,UploadRow:undefined,
-    canIUse:()=>true,deviceInfo:{sdkApiVersion:26},setInterval:()=>1,clearInterval:()=>{},
+    canIUse:()=>true,deviceInfo:{sdkApiVersion:26},setInterval:tick=>{s.tick=tick;return 1},clearInterval:()=>{},
     extension:()=>'.txt',mimeOf:()=>'text/plain',signDevice:async()=>({publicKey:'fixture',signature:'fixture'}),
     fileUri:{FileUri:class {isRemoteUri(){return false}}}
   })
-  const context={getApplicationContext:()=>({on(){},off(){}})}
+  const context={getApplicationContext:()=>({on:(_,fn)=>s.lifecycle=fn,off(){}})}
+  s.copy=(...sources)=>q.copy(context,platform,s.dir,sources)
+  s.source=(name='shared.txt',properties={})=>{
+    const copy={name,bytes:s.bytes.length,active:true,prepares:0,disposals:0,cancels:0,
+      valid(){return this.active},
+      async prepare(check,progress){
+        this.prepares++
+        check()
+        assert.equal(s.open.size,0)
+        progress(3)
+        this.whileReading?.(progress)
+        if(this.failure)throw new Error(this.failure)
+        if(this.wait)await this.wait
+        const fd=++s.serial
+        const path='/sandbox/temporary-'+fd
+        table.set(path,{...table.get('/data/docs/report.txt'),size:this.actual??s.bytes.length,
+          isFile:()=>!this.folder,isDirectory:()=>!!this.folder})
+        s.open.set(fd,path)
+        this.handle=fd
+        progress(s.bytes.length)
+        return {fd,path,name:'random.cache'}
+      },
+      cancel(){this.cancels++;this.cancelRead?.()},
+      async dispose(){
+        this.disposals++
+        if(this.handle)assert.ok(!s.open.has(this.handle))
+        if(this.cleanup)await this.cleanup
+        if(this.cleanupError)throw new Error('unexpected cache path')
+      },
+      ...properties}
+    return copy
+  }
+  s.wait=async()=>{
+    for(let i=0;i<100&&q.rows().some(row=>row.active);i++)await new Promise(resolve=>setImmediate(resolve))
+    assert.ok(q.rows().every(row=>!row.active))
+    assert.equal(s.open.size,0)
+    return q.rows()
+  }
   s.q=q
   s.verify=verifyUploadURL
   s.send=sendFile
@@ -357,4 +394,243 @@ test('Quark, UC and Baidu reject conflicting business receipts and unexpected AP
   }
   checkStorageReply('<?xml version="1.0"?><CompleteMultipartUploadResult/>',true)
   assert.throws(()=>checkStorageReply('<CompleteMultipartUploadResult><s:Error/></CompleteMultipartUploadResult>',true))
+})
+
+test('cross-drive queue streams selected files one at a time with their original names, closing before cleanup',async()=>{
+  const s=stateFor('aliyun')
+  const history=[]
+  s.q.watch(rows=>history.push(...rows))
+  let finishCleanup
+  const a=s.source('first.txt',{cleanup:new Promise(resolve=>finishCleanup=resolve)})
+  const b=s.source('second.txt')
+  assert.equal(await s.copy(a,b),2)
+  for(let i=0;i<30&&!a.disposals;i++)await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(a.disposals,1)
+  assert.equal(b.prepares,0)
+  assert.equal(s.open.size,0)
+  assert.equal(s.q.rows().find(row=>row.name===a.name).active,true)
+  finishCleanup()
+  const rows=await s.wait()
+  assert.ok(rows.every(row=>row.copying&&row.finished&&row.completed===1&&row.done===s.bytes.length),JSON.stringify(rows))
+  assert.deepEqual(s.remote.get(s.root).map(entry=>entry.name),[a.name,b.name])
+  assert.equal(b.disposals,1)
+  assert.ok(history.some(row=>row.phase==='正在下载'&&row.done===3))
+  assert.ok(history.some(row=>row.phase==='正在上传'))
+  assert.ok(!JSON.stringify(history).includes('random.cache'))
+  assert.equal(s.commits,2)
+})
+
+test('cross-drive batch validates sources, names, size and parent before reading any file',async()=>{
+  const s=stateFor('pan123')
+  assert.equal(await s.copy(),0)
+  for(const opts of [{active:false},{name:'../evil'},{bytes:0},{bytes:NaN},{bytes:16*1024*1024*10000+1}]) {
+    const source=s.source('a',opts)
+    await assert.rejects(s.copy(s.source('b'),source))
+    assert.equal(source.prepares,0)
+  }
+  await assert.rejects(s.copy(s.source('Share'),s.source('share')),/重复|同名/)
+  assert.deepEqual(s.q.rows(),[])
+  const family=stateFor('pan123',{parent:'@family:only'})
+  await assert.rejects(family.copy(family.source()))
+  assert.equal(s.writes,0)
+  assert.equal(family.writes,0)
+})
+
+test('cross-drive detects remote collisions both before reading and immediately before upload',async()=>{
+  for(const late of [false,true]) {
+    const s=stateFor('pan123')
+    const source=s.source('photo.jpg')
+    const add=()=>s.add(s.root,'42','Photo.jpg')
+    if(late)source.whileReading=add
+    else add()
+    await s.copy(source)
+    const [row]=await s.wait()
+    assert.match(row.error,/同名/)
+    assert.equal(source.prepares,late?1:0)
+    assert.equal(source.disposals,1)
+    assert.equal(s.writes,0)
+    assert.equal(row.uncertain,false)
+  }
+})
+
+test('a revoked source, stale destination, directory or wrong size stops without a write and disposes the handle',async()=>{
+  for(const reason of ['source','target','folder','truncated']) {
+    const s=stateFor('pan123')
+    const source=s.source('a')
+    if(reason==='source')source.whileReading=()=>source.active=false
+    if(reason==='target')source.whileReading=()=>s.active=false
+    if(reason==='folder')source.folder=true
+    if(reason==='truncated')source.actual=2
+    await s.copy(source)
+    const [row]=await s.wait()
+    assert.ok(!row.uncertain&&!row.finished&&!row.retryable)
+    assert.equal(source.disposals,1)
+    assert.equal(s.writes,0)
+  }
+})
+
+test('pausing a relay cancels reading, rejects new uploads of the same name and downloads afresh on resume',async()=>{
+  const s=stateFor('pan123')
+  const source=s.source('report.txt')
+  let cancel
+  source.wait=new Promise(resolve=>cancel=resolve)
+  source.cancelRead=cancel
+  await s.copy(source)
+  for(let i=0;i<20&&!source.prepares;i++)await new Promise(resolve=>setImmediate(resolve))
+  await assert.rejects(s.pick(),/重复/)
+  const job=s.q.rows()[0].id
+  s.q.pause(job)
+  const [paused]=await s.wait()
+  assert.ok(paused.retryable&&!paused.finished&&!paused.uncertain)
+  assert.equal(source.cancels,1)
+  assert.equal(source.disposals,1)
+  assert.equal(s.writes,0)
+  s.q.start(job)
+  const [finished]=await s.wait()
+  assert.equal(finished.finished,true)
+  assert.equal(source.prepares,2)
+  assert.equal(source.disposals,2)
+  assert.equal(s.commits,1)
+})
+
+test('a lost cross-drive receipt never replays after removing the row or opening a normal picker',async()=>{
+  const s=stateFor('aliyun',{lostAfter:true})
+  const source=s.source('report.txt')
+  await s.copy(source)
+  const [row]=await s.wait()
+  assert.ok(row.uncertain&&!row.retryable&&!row.finished)
+  assert.equal(source.disposals,1)
+  s.q.remove(row.id)
+  await assert.rejects(s.copy(source),/未确认/)
+  await assert.rejects(s.pick(),/未确认/)
+  assert.equal(s.commits,1)
+  assert.equal(source.prepares,1)
+})
+
+test('relay read errors stay distinct from an unknown commit, avoid leaking provider data and clean up',async()=>{
+  for(const [failure,pattern,retryable] of [
+    ['copy-space',/空间/,true],['copy-network',/读取|网络/,true],['copy-wifi',/Wi-Fi/,true],
+    ['copy-changed',/来源/,false],['copy-reply',/原文件|原件/,false],['account',/登录/,false],
+    ['stopped',/停止/,false],['pending',/读取|网络/,true]
+  ]) {
+    const s=stateFor('pan123')
+    const source=s.source('data.txt',{failure})
+    await s.copy(source)
+    const [row]=await s.wait()
+    assert.match(row.error,pattern)
+    assert.equal(row.retryable,retryable)
+    assert.ok(!row.uncertain&&!row.finished)
+    assert.equal(source.disposals,1)
+    assert.equal(s.writes,0)
+  }
+})
+
+test('a backgrounded relay cancels the active read and starts with a different handle only on foreground',async()=>{
+  const s=stateFor('pan123')
+  const source=s.source()
+  source.whileReading=()=>{if(source.prepares===1)s.lifecycle.onApplicationBackground()}
+  await s.copy(source)
+  const [paused]=await s.wait()
+  assert.equal(paused.phase,'已暂停')
+  assert.equal(source.cancels,1)
+  assert.equal(source.disposals,1)
+  assert.equal(s.writes,0)
+  const first=source.handle
+  s.lifecycle.onApplicationForeground()
+  const [done]=await s.wait()
+  assert.ok(done.finished)
+  assert.equal(source.prepares,2)
+  assert.notEqual(source.handle,first)
+  assert.equal(source.disposals,2)
+  assert.equal(s.commits,1)
+})
+
+test('removal or account revocation cancels outstanding preparation and waits for disposal before the next file',async()=>{
+  for(const revoke of [false,true]){
+    const s=stateFor('pan123')
+    const source=s.source('a.txt')
+    const next=s.source('b.txt')
+    let release
+    source.wait=new Promise(resolve=>release=resolve)
+    source.cancelRead=release
+    await s.copy(source,next)
+    for(let i=0;i<40&&!source.prepares;i++)await new Promise(resolve=>setImmediate(resolve))
+    const id=s.q.rows().find(r=>r.name===source.name).id
+    if(revoke){
+      source.active=false
+      s.tick()
+    }else s.q.remove(id)
+    const rows=await s.wait()
+    assert.equal(source.cancels,1)
+    assert.equal(source.disposals,1)
+    assert.equal(s.commits,1)
+    assert.equal(rows.find(r=>r.name===next.name).finished,true)
+    if(revoke)assert.match(rows.find(r=>r.id===id).error,/登录/)
+    else assert.ok(!rows.some(r=>r.id===id))
+  }
+})
+
+test('copy never continues to merge a prepared payload after source revocation or retries after failed cache disposal',async()=>{
+  const switched=stateFor('aliyun')
+  const source=switched.source()
+  switched.onPut=()=>source.active=false
+  await switched.copy(source)
+  const [stopped]=await switched.wait()
+  assert.ok(!stopped.finished&&!stopped.retryable)
+  assert.equal(switched.commits,0)
+  assert.equal(source.disposals,1)
+  const failed=stateFor('pan123')
+  const stale=failed.source('photo.jpg',{cleanupError:true})
+  stale.whileReading=()=>failed.q.pause(failed.q.rows()[0].id)
+  await failed.copy(stale)
+  const [cleanup]=await failed.wait()
+  assert.ok(!cleanup.retryable&&!cleanup.finished&&!cleanup.uncertain)
+  assert.match(cleanup.error,/缓存/)
+  assert.equal(failed.commits,0)
+  assert.equal(stale.disposals,1)
+})
+
+test('Wi-Fi enforcement spans the prepared cache and storage PUT, cancelling before merge and allowing only a fresh retry',async()=>{
+  for(const phase of ['prepared','upload','outstanding']) {
+    const s=stateFor('pan123')
+    let online=true
+    const source=s.source('private.dat',{checkNetwork(){if(!online)throw new Error('copy-wifi')}})
+    if(phase==='prepared')source.whileReading=()=>online=false
+    else s.onPut=()=>{
+      online=false
+      if(phase==='outstanding')s.tick()
+    }
+    await s.copy(source)
+    const [interrupted]=await s.wait()
+    assert.ok(!interrupted.finished&&interrupted.retryable&&!interrupted.uncertain)
+    assert.match(interrupted.error,/Wi-Fi/)
+    assert.equal(s.commits,0)
+    if(phase==='prepared')assert.equal(s.writes,0)
+    if(phase==='outstanding')assert.equal(source.cancels,1)
+    assert.equal(source.disposals,1)
+    online=true
+    source.whileReading=undefined
+    s.onPut=undefined
+    s.q.start(interrupted.id)
+    const [done]=await s.wait()
+    assert.ok(done.finished)
+    assert.equal(s.commits,1)
+    assert.equal(source.prepares,2)
+    assert.equal(source.disposals,2)
+  }
+})
+
+test('Wi-Fi loss during commit retains the unknown-write lock even after removal',async()=>{
+  const s=stateFor('aliyun')
+  let connected=true
+  const source=s.source('camera.jpg',{checkNetwork(){if(!connected)throw new Error('copy-wifi')}})
+  s.onCommit=()=>{connected=false;s.tick()}
+  await s.copy(source)
+  const [row]=await s.wait()
+  assert.ok(!row.finished&&row.uncertain&&!row.retryable)
+  s.q.remove(row.id)
+  connected=true
+  await assert.rejects(s.copy(source),/未确认/)
+  assert.equal(source.disposals,1)
+  assert.equal(s.commits,1)
 })

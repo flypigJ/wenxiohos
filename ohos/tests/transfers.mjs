@@ -675,7 +675,7 @@ test('revoking an account pauses only its unfinished transfers and never starts 
   t.after(()=>sys.rmSync(filesDir,{recursive:true,force:true}))
   const local='14850064-76e0-44f1-abff-000000000001'
   const {task,agent}=singleTask()
-  const accounts={live:true, ownerId:()=>local, ownerAvailable:(platform,owner)=>
+  const accounts={live:true, downloadId:()=>local, ownerAvailable:(platform,owner)=>
     platform==='quark'&&owner===local&&accounts.live,
     onRevoked:cb=>{accounts.revoke=cb}}
   const {Queue,Phase}=load(agent,null,null,null,null,{accounts})

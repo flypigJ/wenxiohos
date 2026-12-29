@@ -7,7 +7,7 @@ import { stripTypeScriptTypes } from 'node:module'
 const source = ['core/Links.ts', 'cloud/Files.ts', 'cloud/ContentLinks.ts', 'cloud/ShareCapabilities.ts', 'cloud/Personal.ets'].map(file =>
   readFileSync(new URL('../entry/src/main/ets/' + file, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
-const build = new Function('accountCookie', 'rcp', 'setTimeout',
+const build = new Function('AccountStore', 'accountCookie', 'rcp', 'setTimeout',
   stripTypeScriptTypes(source, { mode: 'transform' }) + '\nreturn Personal')
 const file = { id: '42', name: 'demo.txt', folder: false, bytes: 10, grant: 'file-grant' }
 
@@ -38,7 +38,7 @@ function fixture(platform, data) {
       }
     }
   }
-  const Personal = build(webview.WebCookieManager.fetchCookie, rcp, fn => fn())
+  const Personal = build({watching:()=>()=>true}, webview.WebCookieManager.fetchCookie, rcp, fn => fn())
   return { account: new Personal(platform), calls, state }
 }
 
@@ -88,7 +88,7 @@ test('Quark identifies the account and sends scoped requests even for reserved f
   assert.equal(calls[1].url.searchParams.get('pdir_fid'), 'a&b=3')
   assert.ok(calls.every(request => request.url.origin === 'https://drive-pc.quark.cn' &&
     request.headers.Cookie === 'fixture' && request.headers.Origin === 'https://pan.quark.cn'))
-  assert.deepEqual(state.reads, Array(2).fill('https://drive-pc.quark.cn/1/clouddrive/'))
+  assert.deepEqual(state.reads, Array(4).fill('https://drive-pc.quark.cn/1/clouddrive/'))
   assert.equal(state.closed, 2)
 })
 
@@ -106,7 +106,7 @@ test('A change of login, logout or panel dismissal stops subsequent mutations', 
 })
 
 test('UC share waits for the final task and uses a private seven-day link', async () => {
-  const { account, calls } = fixture('uc', [{ task_id: '1' }, { task_status: 2, share_id: 'x' }, { passcode: 'Z8f3' }])
+  const { account, calls } = fixture('uc', [{ task_id: '1' }, { task_status: 2, share_id: 'x' }, { pwd_id: 'x', passcode: 'Z8f3' }])
   await assert.rejects(account.share(file, '12'), /四位/)
   assert.equal(await account.share(file, 'Z8f3'), 'https://drive.uc.cn/s/x 提取码：Z8f3')
   assert.equal(calls[0].body.expired_type, 3)
@@ -172,7 +172,7 @@ test('UC public link uses pwd_id independently of the internal task share_id', a
 test('share creation rejects conflicting server replies and never sends the write twice', async () => {
   for (const ack of [{share_id:'other'}, {pwd_id:'public',share_url:'https://pan.quark.cn/s/other'}, {passcode:'zzzz'},
     {expired_type:4}, {url_type:1}, {share_url:'https://pan.quark.cn/s/x?pwd=zzzz'}]) {
-    const { account, calls } = fixture('quark', [{share_id:'x'},ack])
+    const { account, calls } = fixture('quark', [{share_id:'x'},{pwd_id:'x',...ack}])
     await assert.rejects(account.share(file, 'ab12', 7), /未确认/)
     assert.equal(calls.length,2)
     assert.equal(calls.filter(req=>req.url.pathname.endsWith('/share')).length,1)
@@ -197,7 +197,7 @@ test('batch saves preserve ID and grant pairs and require a task acknowledgement
 })
 test('share expiry is restricted to supported finite durations',async()=>{
   for(const [days,wire] of [[1,2],[7,3],[30,4]]){
-    const {account,calls}=fixture('quark',[{share_id:'x'},{}])
+    const {account,calls}=fixture('quark',[{share_id:'x'},{pwd_id:'public'}])
     await assert.rejects(account.share(file,'Aa12',0),/期限/)
     await account.share(file,'Aa12',days)
     assert.equal(calls[0].body.expired_type,wire)
@@ -253,4 +253,20 @@ test('read-only space selections fail before any mutation is sent',async()=>{
   await assert.rejects(account.move([file,locked],'99'),/浏览/)
   await assert.rejects(account.shareBatch([locked],'xY10'),/空间/)
   assert.deepEqual(calls,[])
+})
+
+test('creating a link never substitutes a private share_id for an unconfirmed public URL', async () => {
+  for (const ack of [{},{passcode:'ab12'},{pwd_id:'link',url_type:1}]) {
+    const {account,calls}=fixture('uc',[{share_id:'private'},ack])
+    await assert.rejects(account.share(file,'ab12'),/未确认/)
+    assert.equal(calls.length,2)
+  }
+  const {account,calls}=fixture('quark',[{share_id:'private',expired_type:4},{pwd_id:'public'}])
+  await assert.rejects(account.share(file,'ab12',7),/未确认/)
+  assert.ok(calls.length<=2)
+})
+
+test('changing account while waiting for a response invalidates the original result',async()=>{
+  const {account,state}=fixture('quark',[{get list(){state.value='changed';return []}}])
+  await assert.rejects(account.list('0'),/变更/)
 })
