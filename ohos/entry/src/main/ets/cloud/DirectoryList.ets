@@ -1,3 +1,4 @@
+import { pressLight } from '../core/TouchLight'
 import { SymbolGlyphModifier } from '@kit.ArkUI'
 import { DriveFile } from './Files'
 import { fileIcon } from './FileIcons'
@@ -97,7 +98,7 @@ export struct DirectoryList {
   private download(item: DriveFile) {
     Button({ type: ButtonType.Circle }) {
       SymbolGlyph($r('sys.symbol.arrow_down_circle')).fontSize(22).fontColor([$r('app.color.link')])
-    }.height(40).width(40).padding(0).backgroundColor(Color.Transparent)
+    }.attributeModifier(pressLight).height(40).width(40).padding(0).backgroundColor(Color.Transparent)
       .accessibilityText('下载 ' + item.name)
       .onClick(() => this.action('下载', item))
   }

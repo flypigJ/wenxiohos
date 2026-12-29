@@ -1,3 +1,4 @@
+import { pressLight } from '../core/TouchLight'
 import { DriveFile, fileDate } from './Files'
 import { displaySize } from '../transfers/TransferModel'
 
@@ -108,10 +109,10 @@ export struct NameDialog {
         Text(this.errorText()).width('86%').fontSize(12).fontColor($r('app.color.danger'))
       }
       Row() {
-        Button('取消').fontSize(16).fontColor($r('app.color.link')).backgroundColor(Color.Transparent)
+        Button('取消').attributeModifier(pressLight).fontSize(16).fontColor($r('app.color.link')).backgroundColor(Color.Transparent)
           .layoutWeight(1).onClick(() => this.controller?.close())
         Divider().vertical(true).height(20).color($r('app.color.files_edge'))
-        Button('确定').fontSize(16).fontColor($r('app.color.link')).backgroundColor(Color.Transparent)
+        Button('确定').attributeModifier(pressLight).fontSize(16).fontColor($r('app.color.link')).backgroundColor(Color.Transparent)
           .layoutWeight(1).enabled(!this.errorText() && this.draft.trim() !== this.original)
           .onClick(() => this.submit())
       }.height(44).width('100%')

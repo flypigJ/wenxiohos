@@ -7,8 +7,8 @@ import { createHash } from 'node:crypto'
 const source = 'function canList(id) {return false}\n' + ['core/Providers.ts', 'core/Links.ts', 'cloud/Files.ts', 'cloud/ShareSession.ets','core/Library.ets']
   .map(f => readFileSync(new URL('../entry/src/main/ets/'+f,import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
-const load = new Function('http','fs','picker','preferences','hash','util','rcp','webview',
-  stripTypeScriptTypes(source,{ mode: 'transform' }) + '\nreturn { parseLinks, publicHistory, providers, githubRoute, filterFiles, fileTime, ShareSession, Library }')
+const load = new Function('http','fs','picker','preferences','hash','util','rcp','webview','Secrets',
+  stripTypeScriptTypes(source,{ mode: 'transform' }) + '\nreturn { parseLinks, publicHistory, libraryLink, providers, githubRoute, filterFiles, fileTime, ShareSession, Library }')
 const {parseLinks,publicHistory,providers,githubRoute,filterFiles} = load()
 test('domain boundaries, aliases, mixed pasted shares and distinct passcodes', () => {
   assert.equal(providers.length,18)
@@ -258,4 +258,30 @@ test('移动目录与来源独立，拒绝自身、后代、原地和冲突名�
   assert.equal(destinationIssue([item],'from',[next],[]),'')
   assert.equal(destinationIssue([item],'',[item],[]),'')
   assert.equal(destinationIssue([item],'from',[],[]),'')
+})
+
+test('favorites keep explicit extraction codes in protected storage only; copying a URL to history never copies a code',async()=>{
+  const secrets=new Map(), records=new Map()
+  const {libraryLink,Library}=load(null,null,null,{getPreferencesSync:()=>({
+    getSync:(key,fallback)=>records.get(key)??fallback, putSync:(key,value)=>records.set(key,value), flush(){}
+  })},{createHash:algorithm=>{const h=createHash(algorithm);return{
+    update:v=>h.update(Buffer.from(v)),digest:()=>h.digest('hex')}}},
+    {TextEncoder:class{encodeInto(v){return new TextEncoder().encode(v)}}},null,null,
+    {async put(k,v){secrets.set(k,v)},async read(k){return secrets.get(k)||''},async remove(k){secrets.delete(k)}})
+  const url='https://pan.baidu.com/s/1example'
+  const saved=libraryLink(parseLinks(url+'?pwd=q3xy')[0])
+  assert.equal(saved.url,url)
+  assert.equal(saved.code,'q3xy')
+  assert.equal(libraryLink(parseLinks(url+'?sig=authentication&pwd=q3xy')[0]),undefined)
+  assert.equal(libraryLink(parseLinks('https://example.org/private?pwd=q3xy')[0]),undefined)
+  const lib=new Library({})
+  await lib.favorite(saved,false)
+  lib.persist('history',[saved])
+  lib.persist('favorites',[saved])
+  for(const data of records.values()) assert.doesNotMatch(data,/q3xy|pwd=/)
+  assert.equal(lib.read('history')[0].code,'')
+  assert.equal((await lib.favoriteCodes(lib.read('favorites')))[0].code,'q3xy')
+  assert.equal(secrets.size,1)
+  await lib.favorite(saved,true)
+  assert.equal(secrets.size,0)
 })

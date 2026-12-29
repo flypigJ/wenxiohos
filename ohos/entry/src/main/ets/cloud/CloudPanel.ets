@@ -1,3 +1,4 @@
+import { pressLight } from '../core/TouchLight'
 import { Presence } from './AccountGroups'
 import { touchFeedback } from '../core/Feedback'
 import { providers, Provider } from '../core/Providers'
@@ -87,7 +88,7 @@ export struct CloudPanel {
 
   aboutToAppear(): void {
     this.domain = hostOf(this.link.url)
-    this.onBackReady(() => this.previous())
+    this.onBackReady(() => this.previous(false))
     this.accountPage = this.personal
     if (this.personal && this.nativeDrive()) this.enterDrive()
     else if (!this.web) this.load([])
@@ -104,7 +105,7 @@ export struct CloudPanel {
     this.session?.cancel()
   }
 
-  private previous(): boolean {
+  private previous(close: boolean = true): boolean {
     if (this.scanning) { this.stopBatch(); return true }
     if (this.pending) return true
     if (this.mode) {
@@ -125,6 +126,7 @@ export struct CloudPanel {
       this.load(this.stack.slice(0, -1))
       return true
     }
+    if (!close) return false
     this.onClose()
     return true
   }
@@ -612,11 +614,11 @@ export struct CloudPanel {
           Row({ space: 8 }) {
             Text('有效期').fontSize(14)
             ForEach([1, 7, 30], (day: number) => {
-              Button(day + ' 天').fontSize(14).fontColor(this.days === day ? Color.White : $r('app.color.link'))
+              Button(day + ' 天').attributeModifier(pressLight).fontSize(14).fontColor(this.days === day ? Color.White : $r('app.color.link'))
                 .backgroundColor(this.days === day ? '#0A59F7' : $r('app.color.soft')).onClick(() => { this.days = day })
             })
           }
-          Button('创建并复制链接').width('100%').height(44).enabled(/^[a-z0-9]{4}$/i.test(this.text))
+          Button('创建并复制链接').attributeModifier(pressLight).width('100%').height(44).enabled(/^[a-z0-9]{4}$/i.test(this.text))
             .onClick(() => { this.sendShare() })
         } else {
           this.property('位置', this.link.label + this.stack.map((f: DriveFile) => ' / ' + f.name).join(''))
@@ -624,7 +626,7 @@ export struct CloudPanel {
             this.property('类型', this.target.folder ? '文件夹' : (fileType(this.target.name).toUpperCase() || '普通') + ' 文件')
             if (this.target.modified) { this.property('修改时间', fileDate(this.target.modified)) }
           }
-          Button('复制名称').width('100%').height(44)
+          Button('复制名称').attributeModifier(pressLight).width('100%').height(44)
             .onClick(() => { this.closeSheet(); this.action('复制名称', this.targets) })
         }
       }.width('100%').padding({ left: 24, right: 24, bottom: 20, top: 8 }).enabled(!this.pending)
@@ -646,7 +648,7 @@ export struct CloudPanel {
   private heading(): string {
     if (this.web) return this.domain
     if (this.picking) return this.chosen.length ? '已选择 ' + this.chosen.length + ' 项' : '请选择项目'
-    return this.stack.length ? this.stack[this.stack.length - 1].name : this.link.label
+    return this.link.label
   }
 
   @Builder
@@ -720,7 +722,7 @@ export struct CloudPanel {
       if (this.drive && this.info && !this.picking) {
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.ellipsis_circle')).fontSize(20).fontColor([$r('app.color.ink')])
-        }.width(38).height(38).backgroundColor(Color.Transparent).accessibilityText('网盘账户和操作')
+        }.attributeModifier(pressLight).width(38).height(38).backgroundColor(Color.Transparent).accessibilityText('网盘账户和操作')
           .bindMenu(this.driveMenu())
       }
     }.width('100%').height(40).padding({ left: 16, right: this.drive && !this.picking ? 4 : 16 })
@@ -778,7 +780,7 @@ export struct CloudPanel {
             .fontColor($r('app.color.ink')).maxLines(1)
           SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(12).fontColor([$r('app.color.ink')])
         }
-      }.height(40).padding({ left: 24, right: 24 }).backgroundBlurStyle(BlurStyle.COMPONENT_THIN)
+      }.attributeModifier(pressLight).height(40).padding({ left: 24, right: 24 }).backgroundBlurStyle(BlurStyle.COMPONENT_THIN)
         .backgroundColor($r('app.color.files_glass')).border({ width: 0.5, color: $r('app.color.files_edge'), radius: 20 })
         .bindMenu(this.orderMenu(), { placement: Placement.Top })
       Blank()
@@ -862,8 +864,8 @@ export struct CloudPanel {
       Column({ space: 12 }) {
         EmptyList({ label: this.error, glyph: $r('sys.symbol.icloud') })
         Row({ space: 12 }) {
-          Button('原网页').fontColor($r('app.color.link')).backgroundColor($r('app.color.soft')).onClick(() => this.showWeb())
-          Button('重新加载').onClick(() => { this.load(this.stack) })
+          Button('原网页').attributeModifier(pressLight).fontColor($r('app.color.link')).backgroundColor($r('app.color.soft')).onClick(() => this.showWeb())
+          Button('重新加载').attributeModifier(pressLight).onClick(() => { this.load(this.stack) })
         }
       }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
     } else {
@@ -899,7 +901,7 @@ export struct CloudPanel {
               WebCode({ revision: this.webRevision, controller: this.controller, platform: this.link.platform })
             }
             if (!this.loginPage && !this.accountPage && this.nativeDrive()) {
-              Button('打开我的网盘').fontSize(14).backgroundColor('#0A59F7').onClick(() => this.openDrive())
+              Button('打开我的网盘').attributeModifier(pressLight).fontSize(14).backgroundColor('#0A59F7').onClick(() => this.openDrive())
             }
           }.width('100%')
         }

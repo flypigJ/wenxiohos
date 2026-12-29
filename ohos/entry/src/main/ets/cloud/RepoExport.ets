@@ -1,3 +1,4 @@
+import { pressLight } from '../core/TouchLight'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { common } from '@kit.AbilityKit'
 import { fileIo as fs, picker } from '@kit.CoreFileKit'
@@ -485,7 +486,7 @@ export struct RepoExport {
         Text('导出目录').fontSize(21).fontColor($r('app.color.ink')).fontWeight(FontWeight.Bold)
         Blank()
         if (this.stage !== 'save') {
-          Button(this.stage === 'write' || this.stage === 'read' ? '取消' : '关闭')
+          Button(this.stage === 'write' || this.stage === 'read' ? '取消' : '关闭').attributeModifier(pressLight)
             .height(34).backgroundColor($r('app.color.soft')).fontColor($r('app.color.link')).fontSize(14)
             .onClick(() => this.dismiss())
         }
@@ -501,7 +502,7 @@ export struct RepoExport {
           TextInput({ text: this.search, placeholder: '筛选文件路径' }).layoutWeight(1)
             .fontColor($r('app.color.ink')).fontSize(14).backgroundColor($r('app.color.start_window_background'))
             .onChange((v: string) => this.search = v)
-          Button('切换全选').fontSize(13).height(34).fontColor($r('app.color.link')).backgroundColor($r('app.color.soft'))
+          Button('切换全选').attributeModifier(pressLight).fontSize(13).height(34).fontColor($r('app.color.link')).backgroundColor($r('app.color.soft'))
             .onClick(() => this.chooseAll())
         }.width('100%')
         if (this.unsupported() > 0) {
@@ -515,7 +516,7 @@ export struct RepoExport {
         }.width('100%').layoutWeight(1).divider({ strokeWidth: 1, color: $r('app.color.track') })
         Text('已选 ' + this.selected.length + ' / ' + this.rows.length + ' 项，共 ' + displaySize(this.bytes()) +
           '。每次最多 200 项、256 MB。').fontSize(13).fontColor($r('app.color.muted'))
-        Button('下载并导出 ZIP').backgroundColor('#0A59F7').width('100%')
+        Button('下载并导出 ZIP').attributeModifier(pressLight).backgroundColor('#0A59F7').width('100%')
           .enabled(this.selected.length > 0 && this.selected.length <= MAX_SELECTED && this.bytes() <= MAX_BYTES)
           .onClick(() => this.confirm())
       } else {
@@ -528,14 +529,14 @@ export struct RepoExport {
           Text(this.current).fontSize(13).fontColor($r('app.color.muted')).maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         if (this.stage === 'error') {
-          Button('重新读取').backgroundColor('#0A59F7').onClick(() => this.show())
+          Button('重新读取').attributeModifier(pressLight).backgroundColor('#0A59F7').onClick(() => this.show())
         }
       }
     }.padding(20).height('100%').width('100%').alignItems(HorizontalAlign.Start).backgroundColor($r('app.color.surface'))
   }
 
   build() {
-    Button('导出目录为 ZIP').fontColor($r('app.color.link')).fontSize(14).height(40)
+    Button('导出目录为 ZIP').attributeModifier(pressLight).fontColor($r('app.color.link')).fontSize(14).height(40)
       .backgroundColor($r('app.color.soft')).padding({ left: 12, right: 12 })
       .onClick(() => this.show())
       .bindSheet($$this.opened, this.sheet(), {

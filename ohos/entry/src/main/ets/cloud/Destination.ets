@@ -1,3 +1,4 @@
+import { pressLight } from '../core/TouchLight'
 import { driveIcon } from '../core/DriveIcons'
 import { touchFeedback } from '../core/Feedback'
 import { DriveFile, destinationIssue, fileDate, filterFiles, sameFile } from './Files'
@@ -172,7 +173,7 @@ export struct Destination {
         .onClick(() => { this.open([]) })
       if (this.error) {
         Text(this.error).fontSize(14).fontColor($r('app.color.muted')).margin(16)
-        Button('重新加载').onClick(() => { this.open(this.path) })
+        Button('重新加载').attributeModifier(pressLight).onClick(() => { this.open(this.path) })
         Blank()
       } else {
         List({ scroller: this.scroller }) {

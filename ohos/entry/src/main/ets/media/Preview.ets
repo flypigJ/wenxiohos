@@ -1,3 +1,4 @@
+import { pressLight } from '../core/TouchLight'
 import { fileIo as fs, fileUri } from '@kit.CoreFileKit'
 import { IconAction } from '../core/Controls'
 import { common, wantConstant } from '@kit.AbilityKit'
@@ -171,7 +172,7 @@ export struct DocumentPreview {
         IconAction({ action: () => this.onClose() })
         Text(this.title).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           .fontWeight(FontWeight.Bold).fontSize(20).fontColor($r('app.color.ink')).layoutWeight(1)
-        Button('其他应用').fontSize(14).fontColor($r('app.color.link')).backgroundColor($r('app.color.soft'))
+        Button('其他应用').attributeModifier(pressLight).fontSize(14).fontColor($r('app.color.link')).backgroundColor($r('app.color.soft'))
           .onClick(() => {
             this.getUIContext().showAlertDialog({ title: '允许其他应用读取此文件？', message: this.title,
               primaryButton: { value: '取消', action: () => {} },
@@ -202,11 +203,11 @@ export struct DocumentPreview {
                 .lineHeight(this.font * 1.65).copyOption(CopyOptions.LocalDevice)
             }.layoutWeight(1).align(Alignment.TopStart)
             Row({ space: 14 }) {
-              Button('缩小').fontColor($r('app.color.link')).backgroundColor($r('app.color.soft')).onClick(() => {
+              Button('缩小').attributeModifier(pressLight).fontColor($r('app.color.link')).backgroundColor($r('app.color.soft')).onClick(() => {
                 this.font = Math.max(12, this.font - 2)
               })
               Text(this.font.toString()).fontColor($r('app.color.ink'))
-              Button('放大').fontColor($r('app.color.link')).backgroundColor($r('app.color.soft')).onClick(() => {
+              Button('放大').attributeModifier(pressLight).fontColor($r('app.color.link')).backgroundColor($r('app.color.soft')).onClick(() => {
                 this.font = Math.min(32, this.font + 2)
               })
             }.padding(12)

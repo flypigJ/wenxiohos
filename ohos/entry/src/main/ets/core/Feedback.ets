@@ -1,14 +1,18 @@
 import { vibrator } from '@kit.SensorServiceKit'
 
 let lastTap = 0
+let supported: boolean | undefined
 
 // The "touch" usage follows the system haptic feedback switch.
 export function touchFeedback(): void {
   const now = Date.now()
-  if (now - lastTap < 115) return
+  if (now - lastTap < 75) return
   lastTap = now
   try {
-    vibrator.startVibration({ type: 'preset', effectId: 'haptic.effect.soft', count: 1 },
+    const effectId = vibrator.HapticFeedback.EFFECT_HARD
+    if (supported === undefined) supported = vibrator.isSupportEffectSync(effectId)
+    if (!supported) return
+    vibrator.startVibration({ type: 'preset', effectId, count: 1 },
       { usage: 'touch' }).catch(() => {})
   } catch {}
 }

@@ -1,3 +1,4 @@
+import { pressLight } from '../core/TouchLight'
 import { IconAction, Sections } from '../core/Controls'
 import { preferences } from '@kit.ArkData'
 import { common } from '@kit.AbilityKit'
@@ -8,6 +9,7 @@ import { filterHits, githubSource, readSources, SearchHit, Source } from './Look
 @Component
 export struct SearchPanel {
   onClose: () => void = () => {}
+  onBackReady: (handler: (() => boolean) | undefined) => void = () => {}
   onLink: (url: string) => void = () => {}
   @State private term: string = ''
   @State private channel: number = 0
@@ -34,7 +36,14 @@ export struct SearchPanel {
   private store?: preferences.Preferences
   private serial: number = 0
 
+  private back(): boolean {
+    if (this.catalog) { this.stop(); this.catalog = false; return true }
+    if (this.advanced) { this.advanced = false; return true }
+    return false
+  }
+
   aboutToAppear(): void {
+    this.onBackReady(() => this.back())
     try {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext
       this.store = preferences.getPreferencesSync(ctx, { name: 'wenxi_public_sources' })
@@ -51,6 +60,7 @@ export struct SearchPanel {
   }
 
   aboutToDisappear(): void {
+    this.onBackReady(undefined)
     this.stop()
   }
 
@@ -222,7 +232,7 @@ export struct SearchPanel {
 
   @Builder
   chip(label: string, selected: boolean, tap: () => void) {
-    Button(label).height(34).fontSize(13).fontWeight(FontWeight.Medium)
+    Button(label).attributeModifier(pressLight).height(34).fontSize(13).fontWeight(FontWeight.Medium)
       .backgroundColor(selected ? '#0A59F7' : $r('app.color.soft'))
       .fontColor(selected ? Color.White : $r('app.color.link'))
       .padding({ left: 12, right: 12 })
@@ -295,22 +305,32 @@ export struct SearchPanel {
 
   @Builder
   resultRow(hit: SearchHit) {
-    Column({ space: 8 }) {
-      Text(hit.title).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).fontSize(16)
-        .maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
-      Text(hit.origin + '  ·  ' + (hit.link.startsWith('magnet:') ? '磁力链接' : hit.link.split('/')[2]) +
-        (hit.pass ? '  ·  提取码 ' + hit.pass : '')).fontSize(12).fontColor($r('app.color.link'))
-      if (hit.info) {
-        Text(hit.info).fontSize(13).fontColor($r('app.color.muted')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-      }
-      Row({ space: 8 }) {
-        this.chip('交给解析页', true, () => this.onLink(this.raw(hit)))
-        this.chip('复制', false, () => this.copy(hit))
-        if (hit.link.startsWith('https://')) {
-          this.chip('打开链接', false, () => this.open(hit))
+    Row({ space: 8 }) {
+      Column({ space: 4 }) {
+        Text(hit.title).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).fontSize(16)
+          .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(hit.origin + '  ' + (hit.link.startsWith('magnet:') ? '磁力链接' : hit.link.split('/')[2]) +
+          (hit.pass ? '  提取码 ' + hit.pass : '')).fontSize(12).fontColor($r('app.color.link'))
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (hit.info) {
+          Text(hit.info).fontSize(13).fontColor($r('app.color.muted')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
-      }.margin({ top: 4 })
-    }.alignItems(HorizontalAlign.Start).padding(16).borderRadius(18).backgroundColor($r('app.color.surface')).width('100%')
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+      IconAction({ glyph: $r('sys.symbol.doc_text_on_doc_text'), label: '复制链接', action: () => { this.copy(hit) } })
+    }.padding({ left: 16, right: 8, top: 12, bottom: 12 }).borderRadius(18)
+      .backgroundColor($r('app.color.surface')).width('100%').attributeModifier(pressLight)
+      .onClick(() => this.onLink(this.raw(hit)))
+      .bindContextMenu(this.resultActions(hit), ResponseType.LongPress)
+  }
+
+  @Builder
+  resultActions(hit: SearchHit) {
+    Menu() {
+      MenuItem({ content: '复制链接' }).onClick(() => this.copy(hit))
+      if (hit.link.startsWith('https://')) {
+        MenuItem({ content: '在浏览器中打开' }).onClick(() => this.open(hit))
+      }
+    }
   }
 
   @Builder
@@ -325,7 +345,7 @@ export struct SearchPanel {
           .fontSize(18).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
         Text('选择公开站点后再搜索。部分结果需要在来源网站打开详情页。')
           .fontSize(14).fontColor($r('app.color.muted')).textAlign(TextAlign.Center).lineHeight(22)
-        this.chip('选择来源', true, () => this.catalog = true)
+        this.chip('选择来源', true, () => { this.catalog = true; if (!this.rules.length && !this.pending.length) this.fetchGroup() })
       }.padding(24).backgroundColor($r('app.color.surface')).width('100%').borderRadius(18)
     } else {
       Row({ space: 8 }) {
@@ -346,7 +366,7 @@ export struct SearchPanel {
         Scroll() {
           Row({ space: 6 }) {
             ForEach(this.recent, (word: string) => {
-              this.chip(word, false, () => { this.term = word })
+              this.chip(word, false, () => { this.term = word; this.run(false) })
             }, (word: string) => word)
           }
         }.scrollable(ScrollDirection.Horizontal).width('100%').scrollBar(BarState.Off)
@@ -406,9 +426,7 @@ export struct SearchPanel {
     Column({ space: 13 }) {
       Row({ space: 12 }) {
         IconAction({ action: () => {
-          this.stop()
-          if (this.catalog) this.catalog = false
-          else this.onClose()
+          if (!this.back()) this.onClose()
         } })
         Text(this.catalog ? '搜索来源' : '资源搜索')
           .fontSize(22).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink')).layoutWeight(1)

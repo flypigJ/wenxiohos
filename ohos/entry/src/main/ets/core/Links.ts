@@ -75,6 +75,16 @@ export function displayUrl(url: string): string {
   return url.split(/[?#]/)[0].replace(/^https?:\/\//, '')
 }
 
+// Store only a stable public address. Never strip arbitrary parameters from a
+// signed URL. An explicit share passcode is the only permitted exception.
+export function libraryLink(link: Link): Link | undefined {
+  const url = link.code && /^[a-z0-9]{1,12}$/i.test(link.code) ?
+    link.url.replace(/[?#](?:pwd|passcode|password|pass)=([a-z0-9]{1,12})$/i,
+      (whole: string, code: string) => code === link.code ? '' : whole) : link.url
+  const entry: Link = { url, name: link.name, label: link.label, platform: link.platform, code: link.code }
+  return publicHistory(entry) ? entry : undefined
+}
+
 export function publicHistory(link: Link): boolean {
   return link.platform !== 'direct' && link.platform !== 'magnet' && link.platform !== 'ed2k' &&
     !link.url.includes('?') && !link.url.includes('#') && link.url.length <= 512

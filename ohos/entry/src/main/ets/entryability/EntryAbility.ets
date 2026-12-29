@@ -1,13 +1,31 @@
 import { UIAbility, Want, Configuration, ConfigurationConstant } from '@kit.AbilityKit'
-import { window } from '@kit.ArkUI'
+import { window, display } from '@kit.ArkUI'
 import { systemShare } from '@kit.ShareKit'
 
 export default class EntryAbility extends UIAbility {
   private sequence: number = 0
   private main?: window.Window
 
+  private full: boolean = false
+
+  private insets = (): void => {
+    if (!this.main || !this.full) return
+    try {
+      const scale = display.getDefaultDisplaySync().densityPixels || 1
+      const system = this.main.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM)
+      const bottom = this.main.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR)
+      const cut = this.main.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT)
+      AppStorage.setOrCreate('edgeTop', Math.max(system.topRect.height, cut.topRect.height) / scale)
+      AppStorage.setOrCreate('edgeBottom', Math.max(bottom.bottomRect.height, system.bottomRect.height) / scale)
+      AppStorage.setOrCreate('edgeLeft', Math.max(system.leftRect.width, cut.leftRect.width) / scale)
+      AppStorage.setOrCreate('edgeRight', Math.max(system.rightRect.width, cut.rightRect.width) / scale)
+    } catch {}
+  }
+
   private updateBars(config: Configuration): void {
     const dark = config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK
+    this.insets()
+    try { this.main?.setWindowBackgroundColor(dark ? '#000000' : '#F1F3F5') } catch {}
     const foreground = dark ? '#FFFFFF' : '#000000'
     try {
       this.main?.setWindowSystemBarProperties({
@@ -19,7 +37,11 @@ export default class EntryAbility extends UIAbility {
 
   onConfigurationUpdate(config: Configuration): void { this.updateBars(config) }
 
-  onWindowStageDestroy(): void { this.main = undefined }
+  onWindowStageDestroy(): void {
+    try { this.main?.off('avoidAreaChange', this.insets) } catch {}
+    this.full = false
+    this.main = undefined
+  }
 
   private async receive(want: Want): Promise<void> {
     const current = ++this.sequence
@@ -46,9 +68,15 @@ export default class EntryAbility extends UIAbility {
 
   onCreate(want: Want): void { this.receive(want) }
   onNewWant(want: Want): void { this.receive(want) }
-  onWindowStageCreate(stage: window.WindowStage): void {
+  async onWindowStageCreate(stage: window.WindowStage): Promise<void> {
     this.main = stage.getMainWindowSync()
+    try {
+      await this.main.setWindowLayoutFullScreen(true)
+      this.full = true
+      this.insets()
+      this.main.on('avoidAreaChange', this.insets)
+    } catch {}
+    await stage.loadContent('pages/Index')
     this.updateBars(this.context.config)
-    stage.loadContent('pages/Index')
   }
 }

@@ -1,3 +1,4 @@
+import { pressLight } from './TouchLight'
 import { ColorMetrics, LengthMetrics, TabSegmentButtonV2, SegmentButtonV2Items, SegmentButtonV2ItemOptions } from '@kit.ArkUI'
 
 @Component
@@ -9,7 +10,7 @@ export struct IconAction {
   build() {
     Button({ type: ButtonType.Circle }) {
       SymbolGlyph(this.glyph).fontSize(21).fontColor([$r('app.color.ink')])
-    }.width(40).height(40).backgroundColor($r('app.color.surface'))
+    }.attributeModifier(pressLight).width(40).height(40).backgroundColor($r('app.color.surface'))
       .accessibilityText(this.label).onClick(() => this.action())
   }
 }

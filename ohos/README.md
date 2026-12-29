@@ -25,7 +25,7 @@
 
 ## 构建与验证
 
-使用安装了 API 23 或更高版本 SDK 的 DevEco Studio 构建。目标版本为 HarmonyOS 6.0.1（API 21），最低兼容版本为 5.1.0（API 18）。设备类型为手机、平板和二合一。配置好 HarmonyOS SDK 及命令行工具后，在本目录运行以下命令。
+使用安装了 API 26 SDK 的 DevEco Studio 构建。目标版本为 HarmonyOS 26.0.0（API 26），最低兼容版本为 5.1.0（API 18）。设备类型为手机、平板和二合一。配置好 HarmonyOS SDK 及命令行工具后，在本目录运行以下命令。
 
 ```sh
 ohpm install

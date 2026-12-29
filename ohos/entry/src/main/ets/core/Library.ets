@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit'
 import { fileIo as fs, picker, hash } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
 import { preferences } from '@kit.ArkData'
+import { Secrets } from './Secrets'
 import { Link, parseLinks, publicHistory } from './Links'
 
 interface Origin { normalizedUrl: string }
@@ -58,6 +59,30 @@ export class Library {
     const raw = this.db.getSync(key, '[]') as string
     return this.links(JSON.parse(raw) as SavedLink[])
   }
+  private codeKey(url: string): string {
+    const digest = hash.createHash('sha256')
+    digest.update(new util.TextEncoder().encodeInto(url).buffer as ArrayBuffer)
+    return 'share.' + digest.digest()
+  }
+
+  async favoriteCodes(links: Link[]): Promise<Link[]> {
+    const result: Link[] = []
+    for (const item of links) {
+      let code = ''
+      try { code = await Secrets.read(this.codeKey(item.url)) } catch {}
+      result.push({ url: item.url, label: item.label, name: item.name, platform: item.platform,
+        code: /^[a-z0-9]{1,12}$/i.test(code) ? code : '' })
+    }
+    return result
+  }
+
+  async favorite(link: Link, remove: boolean): Promise<void> {
+    if (!publicHistory(link)) throw new Error('无法收藏此链接')
+    const alias = this.codeKey(link.url)
+    if (remove) await Secrets.remove(alias)
+    else if (/^[a-z0-9]{1,12}$/i.test(link.code)) await Secrets.put(alias, link.code)
+  }
+
   persist(key: string, values: Link[]): void {
     const list = values.filter(publicHistory).slice(0, 100).map((link: Link): SavedLink => {
       const item = new SavedLink()

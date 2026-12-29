@@ -1,3 +1,4 @@
+import { pressLight } from '../core/TouchLight'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { socket } from '@kit.NetworkKit'
 import { util } from '@kit.ArkTS'
@@ -182,7 +183,7 @@ export struct CastPanel {
     Column({ space: 8 }) {
       Row() {
         Text('投屏设备').fontWeight(FontWeight.Medium).fontSize(18).fontColor(Color.White).layoutWeight(1)
-        Button(this.scanning ? '搜索中' : '重新搜索').fontSize(13).height(32)
+        Button(this.scanning ? '搜索中' : '重新搜索').attributeModifier(pressLight).fontSize(13).height(32)
           .enabled(!this.scanning && !this.busy).onClick(() => { this.discover() })
       }.width('100%')
       if (this.message || (!this.scanning && this.devices.length === 0)) {
@@ -191,9 +192,9 @@ export struct CastPanel {
       }
       if (this.selected !== undefined) {
         Row({ space: 10 }) {
-          Button('暂停').onClick(() => { this.control('Pause') })
-          Button('继续').onClick(() => { this.control('Play') })
-          Button('停止').onClick(() => { this.control('Stop') })
+          Button('暂停').attributeModifier(pressLight).onClick(() => { this.control('Pause') })
+          Button('继续').attributeModifier(pressLight).onClick(() => { this.control('Play') })
+          Button('停止').attributeModifier(pressLight).onClick(() => { this.control('Stop') })
         }.enabled(!this.busy)
       }
       ForEach(this.devices, (device: Renderer) => {

@@ -1,3 +1,4 @@
+import { pressLight } from '../core/TouchLight'
 import { touchFeedback } from '../core/Feedback'
 import { kind } from '../core/Links'
 import { fileIcon } from '../cloud/FileIcons'
@@ -165,7 +166,7 @@ export struct TransferPanel {
 
   @Builder
   chip(title: string, checked: boolean, onTap: () => void) {
-    Button(title)
+    Button(title).attributeModifier(pressLight)
       .height(34)
       .fontSize(13)
       .fontWeight(FontWeight.Medium)

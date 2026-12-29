@@ -1,3 +1,4 @@
+import { pressLight } from '../core/TouchLight'
 import { avSession } from '@kit.AVSessionKit'
 import { saveFrame } from './Capture'
 import { Renderer } from './CastProtocol'
@@ -517,7 +518,7 @@ export struct MediaPanel {
 
   @Builder
   private chip(label: string, selected: boolean, action: () => void) {
-    Button(label).backgroundColor(selected ? '#0A59F7' : '#38383C').fontColor(Color.White)
+    Button(label).attributeModifier(pressLight).backgroundColor(selected ? '#0A59F7' : '#38383C').fontColor(Color.White)
       .height(36).fontSize(14).padding({ left: 15, right: 15 }).onClick(action)
   }
 
@@ -542,7 +543,7 @@ export struct MediaPanel {
         this.chip('后退 10 秒', false, () => this.seek(this.playhead - 10000))
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph(this.playing ? $r('sys.symbol.pause') : $r('sys.symbol.play_fill')).fontSize(24).fontColor([Color.Black])
-        }.height(52).width(52).backgroundColor(Color.White).accessibilityText(this.playing ? '暂停' : '播放')
+        }.attributeModifier(pressLight).height(52).width(52).backgroundColor(Color.White).accessibilityText(this.playing ? '暂停' : '播放')
           .onClick(() => this.toggle())
         this.chip('前进 10 秒', false, () => this.seek(this.playhead + 10000))
       }.width('100%').justifyContent(FlexAlign.Center).enabled(this.ready)
@@ -728,7 +729,7 @@ export struct MediaPanel {
           Row({ space: 10 }) {
             Button({ type: ButtonType.Circle }) {
               SymbolGlyph($r('sys.symbol.chevron_left')).fontColor([Color.White]).fontSize(20)
-            }.backgroundColor('#6638383C').width(40).height(40).accessibilityText('返回').onClick(() => this.onClose())
+            }.attributeModifier(pressLight).backgroundColor('#6638383C').width(40).height(40).accessibilityText('返回').onClick(() => this.onClose())
             Text(this.currentTitle).layoutWeight(1).fontSize(15).fontWeight(FontWeight.Medium)
               .fontColor(Color.White).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
             this.chip('外部播放', false, () => {

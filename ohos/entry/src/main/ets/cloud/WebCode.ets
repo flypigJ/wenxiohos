@@ -1,3 +1,4 @@
+import { pressLight } from '../core/TouchLight'
 import { webview } from '@kit.ArkWeb'
 import { util } from '@kit.ArkTS'
 import { ScanTarget, loginOrigin, loginQrScript, frameBox } from './LoginQr'
@@ -204,7 +205,7 @@ export struct WebCode {
         SymbolGlyph($r('sys.symbol.qrcode')).fontSize(18).fontColor([$r('app.color.link')])
         Text(this.reading ? '正在获取登录码' : '提取二维码').fontSize(14).fontColor($r('app.color.link'))
       }
-    }.backgroundColor($r('app.color.surface')).height(40).enabled(!this.reading && !this.saving)
+    }.attributeModifier(pressLight).backgroundColor($r('app.color.surface')).height(40).enabled(!this.reading && !this.saving)
       .onClick(() => this.extract())
       .bindSheet($$this.visible, this.preview(), { height: SheetSize.FIT_CONTENT, showClose: true,
         onDisappear: () => this.dismiss() })

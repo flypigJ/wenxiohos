@@ -1,3 +1,4 @@
+import { pressLight } from '../core/TouchLight'
 import { IconAction, Sections, EmptyList } from '../core/Controls'
 import { mobileCommand, ThunderCommand } from '../cloud/Commands'
 import { canList } from '../cloud/ExtraShares'
@@ -14,7 +15,7 @@ import { common, ConfigurationConstant } from '@kit.AbilityKit'
 import { deviceInfo, pasteboard } from '@kit.BasicServicesKit'
 import { scanBarcode } from '@kit.ScanKit'
 import { webview } from '@kit.ArkWeb'
-import { Link, parseLinks, kind, publicHistory, displayUrl } from '../core/Links'
+import { Link, parseLinks, kind, libraryLink, displayUrl } from '../core/Links'
 import { Provider, providers } from '../core/Providers'
 import { Library, colors } from '../core/Library'
 import { CloudPanel } from '../cloud/CloudPanel'
@@ -34,6 +35,11 @@ const emptyLink: Link = { url: '', platform: '', code: '', name: '', label: '' }
 @Entry
 @Component
 struct Index {
+  private routes: NavPathStack = new NavPathStack()
+  @StorageProp('edgeTop') private edgeTop: number = 0
+  @StorageProp('edgeBottom') private edgeBottom: number = 0
+  @StorageProp('edgeLeft') private edgeLeft: number = 0
+  @StorageProp('edgeRight') private edgeRight: number = 0
   @State private tab: number = 0
   @State private page: string = ''
   @State private raw: string = ''
@@ -53,6 +59,8 @@ struct Index {
   @State private remember: boolean = true
   @State private ready: boolean = false
   @State private favorites: Link[] = []
+  private savingFavorite: boolean = false
+  private favoriteRevision: number = 0
   @State private history: Link[] = []
   @State @Watch('makeGroups') private filter: string = ''
   @State private driveGroups: DriveGroup[] = []
@@ -60,6 +68,7 @@ struct Index {
   private refreshingAccounts: boolean = false
   @StorageLink('sharedText') @Watch('receive') received: string = ''
   private cloudBack?: () => boolean
+  private searchBack?: () => boolean
   private library?: Library
   private command?: ThunderCommand
   @State private resolving: boolean = false
@@ -130,6 +139,10 @@ struct Index {
   private reload(): void {
     if (!this.library) return
     this.favorites = this.library.read('favorites')
+    const revision = ++this.favoriteRevision
+    this.library.favoriteCodes(this.favorites).then((items: Link[]) => {
+      if (revision === this.favoriteRevision) this.favorites = items
+    })
     this.history = this.library.read('history')
     this.remember = this.library.option('remember', true)
     this.compact = this.library.option('compact', false)
@@ -168,10 +181,27 @@ struct Index {
     }
   }
 
+  private go(name: string): void {
+    const names = this.routes.getAllPathName()
+    if (names.includes(name)) return
+    if (name !== 'media') this.page = name
+    this.routes.pushPathByName(name, undefined)
+  }
+
+  private routeBack(name: string): void {
+    const names = this.routes.getAllPathName()
+    if (names[names.length - 1] === name) this.routes.pop()
+  }
+
+  private syncRoute(): void {
+    const names = this.routes.getAllPathName()
+    if (!names.includes('media')) this.mediaUrl = ''
+    this.page = names.includes('cloud') ? 'cloud' : names.includes('search') ? 'search' : ''
+    if (!this.page && !this.mediaUrl && this.tab === 1) this.refreshAccounts()
+  }
+
   onBackPress(): boolean {
-    if (this.mediaUrl) { this.mediaUrl = ''; return true }
-    if (this.page === 'cloud' && this.cloudBack) return this.cloudBack()
-    if (this.page) { this.page = ''; return true }
+    if (this.routes.size()) return false
     if (this.tab !== 0) { this.tab = 0; return true }
     return false
   }
@@ -190,6 +220,7 @@ struct Index {
 
   private fill(text: string): void {
     this.stopCommand()
+    if (this.routes.size()) this.routes.clear()
     this.page = ''
     this.tab = 0
     this.raw = text.slice(0, 32768)
@@ -253,19 +284,49 @@ struct Index {
     this.mediaTitle = title
     this.preview = preview
     this.mediaUrl = url
+    this.go('media')
+  }
+
+  private saved(link: Link): Link | undefined {
+    const entry = libraryLink(link)
+    return entry ? this.favorites.find((item: Link) => item.url === entry.url) : undefined
   }
 
   private starred(link: Link): boolean {
-    return this.favorites.some((item: Link) => item.url === link.url)
+    const stored = this.saved(link)
+    return !!stored && (!link.code || link.code === stored.code)
   }
 
-  private star(link: Link): void {
+  private async star(link: Link): Promise<void> {
+    const entry = libraryLink(link)
+    if (!entry || !this.library || this.savingFavorite) return
     const remove = this.starred(link)
-    if (!remove && this.favorites.length >= 100) { this.toast('收藏已满，请先移除不再使用的链接'); return }
-    const next = remove ? this.favorites.filter((item: Link) => item.url !== link.url) : [link].concat(this.favorites)
-    this.library?.persist('favorites', next)
-    this.favorites = next
-    this.toast(remove ? '已移除收藏' : '已收藏链接，不保存提取码')
+    const other = this.favorites.filter((item: Link) => item.url !== entry.url)
+    if (!remove && other.length >= 100) { this.toast('收藏已满，请先移除不再使用的链接'); return }
+    this.savingFavorite = true
+    try {
+      await this.library.favorite(entry, remove)
+      const next = remove ? other : [entry].concat(other)
+      this.library.persist('favorites', next)
+      this.favoriteRevision++
+      this.favorites = next
+      touchFeedback()
+      this.toast(remove ? '已移除收藏' : entry.code ? '已收藏链接和提取码' : '已收藏链接')
+    } catch {
+      this.toast('未能更新收藏，请解锁设备后重试')
+    } finally { this.savingFavorite = false }
+  }
+
+  private clearRecent(): void {
+    this.getUIContext().showAlertDialog({
+      title: '清空最近打开？', message: '将移除全部打开记录，收藏和网盘文件会保留。',
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: { value: '清空', fontColor: $r('app.color.warning'), action: () => {
+        this.library?.persist('history', [])
+        this.history = []
+        touchFeedback()
+      } }
+    })
   }
 
   private async open(link: Link): Promise<void> {
@@ -280,14 +341,16 @@ struct Index {
       } catch { this.toast('未找到处理该链接的应用，可复制链接') }
       return
     }
-    if (this.remember && publicHistory(link)) {
-      this.history = [link].concat(this.history.filter((item: Link) => item.url !== link.url)).slice(0, 30)
+    const entry = libraryLink(link)
+    if (this.remember && entry) {
+      const recent: Link = { url: entry.url, name: entry.name, platform: entry.platform, label: entry.label, code: '' }
+      this.history = [recent].concat(this.history.filter((item: Link) => item.url !== recent.url)).slice(0, 30)
       this.library?.persist('history', this.history)
     }
-    this.selected = link
+    this.selected = link.code ? link : this.saved(link) ?? link
     this.personal = false
     this.web = !canList(link.platform) && !['aliyun', 'quark', 'uc', 'github'].includes(link.platform)
-    this.page = 'cloud'
+    this.go('cloud')
   }
 
   private chooseDrive(p: Provider): void {
@@ -311,7 +374,7 @@ struct Index {
     this.selected = link
     this.personal = manage
     this.web = !manage
-    this.page = 'cloud'
+    this.go('cloud')
   }
 
   private async backup(save: boolean): Promise<void> {
@@ -358,47 +421,49 @@ struct Index {
 
   @Builder
   private action(text: string, run: () => void) {
-    Button(text).height(40).fontSize(14).fontColor($r('app.color.link')).backgroundColor($r('app.color.soft'))
+    Button(text).attributeModifier(pressLight).height(40).fontSize(14).fontColor($r('app.color.link')).backgroundColor($r('app.color.soft'))
       .padding({ left: 14, right: 14 }).onClick(run)
   }
 
   @Builder
   private linkCard(item: Link) {
-    Column({ space: 10 }) {
-      Row({ space: 8 }) {
-        if (nativeManagement(item.platform) || item.platform === 'github') {
-          Image(driveIcon(item.platform)).width(26).height(26).borderRadius(6).objectFit(ImageFit.Contain)
-            .accessibilityLevel('no')
-        } else {
-          SymbolGlyph($r('sys.symbol.link')).fontSize(22).fontColor([$r('app.color.link')])
-        }
-        Text(item.label).fontWeight(FontWeight.Medium).fontColor(ink).fontSize(16).maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-        if (item.code) {
-          Text('提取码  ' + item.code).fontColor(sub).fontSize(13).onClick(() => this.copy(item.code))
-        }
-        if (publicHistory(item)) {
+    Row({ space: 10 }) {
+      if (nativeManagement(item.platform) || item.platform === 'github') {
+        Image(driveIcon(item.platform)).width(36).height(36).borderRadius(9).objectFit(ImageFit.Contain)
+          .draggable(false).accessibilityLevel('no')
+      } else {
+        SymbolGlyph($r('sys.symbol.link')).fontSize(26).fontColor([$r('app.color.link')]).width(36)
+      }
+      Column({ space: 3 }) {
+        Row({ space: 8 }) {
+          Text(item.label).fontWeight(FontWeight.Medium).fontColor(ink).fontSize(16)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+          if (item.code) {
+            Text('提取码 ' + item.code).fontColor(sub).fontSize(12).maxLines(1)
+              .onClick(() => this.copy(item.code)).accessibilityText('复制提取码')
+          }
+        }.width('100%')
+        Text(displayUrl(item.url)).fontSize(13).fontColor(sub).width('100%').lineHeight(18)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+      Row() {
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.doc_text_on_doc_text')).fontSize(20).fontColor([ink])
+        }.attributeModifier(pressLight).width(40).height(40).backgroundColor(Color.Transparent)
+          .accessibilityText('复制链接').onClick(() => this.copy(item.url))
+        if (libraryLink(item)) {
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph(this.starred(item) ? $r('sys.symbol.star_fill') : $r('sys.symbol.star')).fontSize(21)
               .fontColor([this.starred(item) ? '#ED9913' : sub])
-          }.width(40).height(40).backgroundColor(Color.Transparent)
+          }.attributeModifier(pressLight).width(40).height(40).backgroundColor(Color.Transparent)
             .accessibilityText(this.starred(item) ? '取消收藏' : '收藏').onClick(() => this.star(item))
-        }
-      }.width('100%')
-      Text(displayUrl(item.url)).fontSize(15).fontColor(sub).width('100%').lineHeight(22).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-        .onClick(() => this.open(item))
-      Row({ space: 8 }) {
-        IconAction({ glyph: $r('sys.symbol.doc_text_on_doc_text'), label: '复制链接', action: () => { this.copy(item.url) } })
-        Blank()
-        if (item.platform === 'direct' && kind(item.name) !== 'file') {
+        } else if (item.platform === 'direct' && kind(item.name) !== 'file') {
           IconAction({ glyph: $r('sys.symbol.arrow_down_circle'), label: '下载', action: () => { this.add(item.url, item.name) } })
         }
-        Button(item.platform === 'direct' ? (kind(item.name) === 'file' ? '下载' : kind(item.name) === 'media' ? '播放' : '预览') :
-          (item.platform === 'magnet' || item.platform === 'ed2k' ? '外部打开' : '打开'))
-          .height(40).fontSize(14).backgroundColor(this.accent).onClick(() => this.open(item))
-      }.width('100%')
-    }.padding(this.compact ? 10 : 16).backgroundColor($r('app.color.surface')).borderRadius(18)
-    .width('100%').alignItems(HorizontalAlign.Start)
+      }
+    }.padding({ left: 14, right: 6, top: this.compact ? 6 : 11, bottom: this.compact ? 6 : 11 })
+      .backgroundColor($r('app.color.surface')).borderRadius(18).width('100%')
+      .attributeModifier(pressLight).onClick(() => this.open(item))
   }
 
   @Builder
@@ -411,7 +476,7 @@ struct Index {
     Column({ space: 8 }) {
       SymbolGlyph(icon).fontSize(26).fontColor([$r('app.color.link')])
       Text(label).fontSize(14).fontColor(ink).maxLines(1).minFontSize(12).maxFontSize(14)
-    }.layoutWeight(1).padding({ top: 16, bottom: 16 }).accessibilityGroup(true).onClick(action)
+    }.layoutWeight(1).padding({ top: 16, bottom: 16 }).accessibilityGroup(true).attributeModifier(pressLight).onClick(action)
   }
 
   @Builder
@@ -458,22 +523,19 @@ struct Index {
           }
         } else {
           Row() {
-            this.shortcut($r('sys.symbol.magnifyingglass'), '资源搜索', () => { this.page = 'search' })
+            this.shortcut($r('sys.symbol.magnifyingglass'), '资源搜索', () => this.go('search'))
             this.shortcut($r('sys.symbol.folder'), '本地文件', () => { this.openLocal() })
           }.width('100%').backgroundColor($r('app.color.surface')).borderRadius(20)
           if (this.history.length > 0) {
             Row() {
               Text('最近打开').fontWeight(FontWeight.Bold).fontColor(ink).fontSize(18)
               Blank()
-              IconAction({ glyph: $r('sys.symbol.trash'), label: '清除记录', action: () => {
-                this.history = []
-                this.library?.persist('history', [])
-              } })
+              IconAction({ glyph: $r('sys.symbol.trash'), label: '清除记录', action: () => this.clearRecent() })
             }.width('100%').margin({ top: 10 })
             this.linkList(this.history)
           }
         }
-      }.alignItems(HorizontalAlign.Start).padding({ top: 16, left: 16, right: 16, bottom: this.floating() ? 92 : 20 })
+      }.alignItems(HorizontalAlign.Start).padding({ top: 16, left: 16, right: 16, bottom: this.floating() ? 92 + this.edgeBottom : 20 })
       .width('100%').constraintSize({ maxWidth: 850 })
     }.width('100%').height('100%').align(Alignment.Top)
   }
@@ -524,7 +586,7 @@ struct Index {
         .padding({ left: 16, right: 16, top: 8, bottom: 8 })
     }.backgroundColor($r('app.color.surface')).borderRadius({
       topLeft: first ? 20 : 0, topRight: first ? 20 : 0, bottomLeft: last ? 20 : 0, bottomRight: last ? 20 : 0
-    }).accessibilityGroup(true).accessibilityText(p.label)
+    }).attributeModifier(pressLight).accessibilityGroup(true).accessibilityText(p.label)
       .onClick(() => this.chooseDrive(p))
   }
 
@@ -550,7 +612,7 @@ struct Index {
             this.driveRow(providers.find((p: Provider) => p.id === 'github')!, true, true)
           }
         }
-      }.width('100%').layoutWeight(1).contentEndOffset(this.floating() ? 92 : 12)
+      }.width('100%').layoutWeight(1).contentEndOffset(this.floating() ? 92 + this.edgeBottom : 12)
     }.alignItems(HorizontalAlign.Start).padding({ left: 16, right: 16, top: 16 })
       .height('100%').width('100%').constraintSize({ maxWidth: 900 })
   }
@@ -560,7 +622,7 @@ struct Index {
     Row() {
       Text(label).fontSize(16).fontColor(ink).layoutWeight(1)
       SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(15).fontColor([sub])
-    }.width('100%').constraintSize({ minHeight: 52 }).accessibilityGroup(true).onClick(action)
+    }.width('100%').constraintSize({ minHeight: 52 }).accessibilityGroup(true).attributeModifier(pressLight).onClick(action)
   }
 
   @Builder
@@ -584,7 +646,7 @@ struct Index {
                 if (this.accent === color) {
                   SymbolGlyph($r('sys.symbol.checkmark')).fontColor([Color.White]).fontSize(20)
                 }
-              }.width(40).height(40).backgroundColor(color)
+              }.attributeModifier(pressLight).width(40).height(40).backgroundColor(color)
                 .accessibilityText(['蓝色', '青色', '紫色', '橙色', '青灰色'][i] + (this.accent === color ? '，已选中' : ''))
                 .onClick(() => {
                   this.accent = color
@@ -619,7 +681,7 @@ struct Index {
         }
         this.linkList(this.favorites)
       }.alignItems(HorizontalAlign.Start).width('100%')
-        .padding({ top: 16, left: 16, right: 16, bottom: this.floating() ? 92 : 16 }).constraintSize({ maxWidth: 850 })
+        .padding({ top: 16, left: 16, right: 16, bottom: this.floating() ? 92 + this.edgeBottom : 16 }).constraintSize({ maxWidth: 850 })
     }.width('100%').height('100%').align(Alignment.Top)
   }
 
@@ -649,11 +711,11 @@ struct Index {
     TabContent() {
       if (this.ready) {
         TransferPanel({ revision: this.revision, activeTab: this.tab === 2 && !this.page,
-          bottomInset: this.floating() ? 92 : 8,
+          bottomInset: this.floating() ? 92 + this.edgeBottom : 8,
           onPlay: (url: string, name: string) => this.play(url, name, false),
           onPreview: (path: string, title: string) => this.play(path, title, true) })
       } else {
-        Button('重试初始化传输').onClick(() => this.start())
+        Button('重试初始化传输').attributeModifier(pressLight).onClick(() => this.start())
       }
     }.tabBar(this.tabStyle(2))
     TabContent() { this.mine() }.tabBar(this.tabStyle(3))
@@ -665,7 +727,7 @@ struct Index {
       HdsTabs({ index: this.tab }) {
         this.content()
       }.barPosition(BarPosition.End).barOverlap(true).barHeight(60)
-        .barFloatingStyle({ barSideMargin: 16, barBottomMargin: 8, lightColor: this.accent,
+        .barFloatingStyle({ barSideMargin: 16, barBottomMargin: this.edgeBottom + 8, lightColor: this.accent,
           systemMaterialEffect: { materialType: hdsMaterial.MaterialType.IMMERSIVE,
             materialLevel: hdsMaterial.MaterialLevel.ADAPTIVE } })
         .animationDuration(240).onChange((index: number) => this.switchTab(index))
@@ -678,45 +740,48 @@ struct Index {
     }
   }
 
-  private pageMotion(): TransitionEffect {
-    return TransitionEffect.asymmetric(
-      TransitionEffect.move(TransitionEdge.END).animation({ duration: 290, curve: Curve.EaseOut }),
-      TransitionEffect.move(TransitionEdge.END).animation({ duration: 235, curve: Curve.EaseInOut }))
+  private searchResult(value: string): void {
+    const hit = parseLinks(value)[0]
+    if (hit && hit.platform !== 'direct') this.open(hit)
+    else this.fill(value)
+  }
+
+  @Builder
+  private destination(name: string) {
+    NavDestination() {
+      Column() {
+        if (name === 'cloud') {
+          CloudPanel({ link: this.selected, web: this.web, personal: this.personal, onClose: () => this.routeBack('cloud'),
+            onPresence: (id: string, state: Presence) => this.noteLogin(id, state),
+            onBackReady: (handler: (() => boolean) | undefined) => { this.cloudBack = handler },
+            onCopy: (value: string) => { this.copy(value) },
+            onDownload: (url: string, title: string) => { this.add(url, title) },
+            onMedia: (url: string, title: string, preview: boolean) => this.play(url, title, preview) })
+        } else if (name === 'search') {
+          SearchPanel({ onClose: () => this.routeBack('search'), onLink: (value: string) => this.searchResult(value),
+            onBackReady: (handler: (() => boolean) | undefined) => { this.searchBack = handler } })
+        } else if (name === 'media') {
+          MediaPanel({ url: this.mediaUrl, title: this.mediaTitle, preview: this.preview, playlist: this.playlist,
+            onClose: () => this.routeBack('media') })
+        }
+      }.width('100%').height('100%')
+        .padding({ top: this.edgeTop, bottom: this.edgeBottom, left: this.edgeLeft, right: this.edgeRight })
+        .backgroundColor(name === 'cloud' ? $r('app.color.files_background') : paper)
+    }.hideTitleBar(true).backgroundColor(name === 'cloud' ? $r('app.color.files_background') : paper)
+      .onBackPressed(() => name === 'cloud' ? this.cloudBack?.() ?? false :
+        name === 'search' ? this.searchBack?.() ?? false : false)
+      .onShown(() => this.syncRoute())
+      .onWillDisappear(() => this.syncRoute())
   }
 
   build() {
-    Stack() {
+    Navigation(this.routes) {
       Stack() { this.navigation() }
-        .width('100%').height('100%').enabled(!this.page && !this.mediaUrl)
-        .translate({ x: this.page || this.mediaUrl ? '-18%' : 0 })
-        .opacity(this.page || this.mediaUrl ? 0.77 : 1)
-        .animation({ duration: this.page || this.mediaUrl ? 290 : 235, curve: Curve.EaseOut })
-      if (this.page) {
-        Column() {
-          if (this.page === 'cloud') {
-            CloudPanel({ link: this.selected, web: this.web, personal: this.personal, onClose: () => { this.page = '' },
-              onPresence: (id: string, state: Presence) => this.noteLogin(id, state),
-              onBackReady: (handler: (() => boolean) | undefined) => { this.cloudBack = handler },
-              onCopy: (value: string) => { this.copy(value) },
-              onDownload: (url: string, name: string) => { this.add(url, name) },
-              onMedia: (url: string, name: string, preview: boolean) => this.play(url, name, preview) })
-          } else if (this.page === 'search') {
-            SearchPanel({ onClose: () => { this.page = '' }, onLink: (url: string) => this.fill(url) })
-          }
-        }.width('100%').height('100%').backgroundColor(paper)
-          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
-          .translate({ x: this.mediaUrl ? '-18%' : 0 }).animation({ duration: 240, curve: Curve.EaseOut })
-          .transition(this.pageMotion())
-      }
-      if (this.mediaUrl) {
-        Column() {
-          MediaPanel({ url: this.mediaUrl, title: this.mediaTitle, preview: this.preview, playlist: this.playlist,
-            onClose: () => { this.mediaUrl = '' } })
-        }.width('100%').height('100%').backgroundColor(paper)
-          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM]).transition(this.pageMotion())
-      }
-    }.width('100%').height('100%').backgroundColor(paper)
-    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
-    .onAreaChange((_old: Area, area: Area) => { this.wide = Number(area.width) >= 720 })
+        .width('100%').height('100%').backgroundColor(paper)
+        .padding({ top: this.edgeTop, bottom: this.floating() ? 0 : this.edgeBottom,
+          left: this.edgeLeft, right: this.edgeRight })
+    }.mode(NavigationMode.Stack).hideTitleBar(true).hideToolBar(true).navDestination(this.destination)
+      .backgroundColor(paper).width('100%').height('100%')
+      .onAreaChange((_old: Area, area: Area) => { this.wide = Number(area.width) >= 720 })
   }
 }
