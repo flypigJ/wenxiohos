@@ -32,6 +32,9 @@
             "uris": [
               {
                 "type": "general.plain-text"
+              },
+              {
+                "type": "general.hyperlink"
               }
             ]
           }

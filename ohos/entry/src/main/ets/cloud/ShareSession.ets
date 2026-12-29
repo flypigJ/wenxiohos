@@ -16,6 +16,7 @@ interface Release {
   assets: HubItem[]
 }
 interface QuarkFile {
+  share_fid_token?: string
   fid: string
   file_name: string
   fname: string
@@ -65,6 +66,9 @@ export class ShareSession {
   private extra?: ExtraShares
   private link: Link
   private token: string = ''
+  shareId: string = ""
+  parent: string = ""
+  grant(): string { return this.token }
   private home: string = ''
   private request?: http.HttpRequest
   private disposed: boolean = false
@@ -146,6 +150,8 @@ export class ShareSession {
       headers['Origin'] = 'https://fast.uc.cn'
       headers['Referer'] = 'https://fast.uc.cn/'
     }
+    this.shareId = id
+    this.parent = folder || this.home
     const limit = q ? 100 : 50
     const url = base + (q ? 'share/sharepage/detail' : 'transfer_share/detail') + query +
       '&pwd_id=' + id + '&stoken=' + encodeURIComponent(this.token) + '&pdir_fid=' + encodeURIComponent(folder || this.home) +
@@ -162,7 +168,7 @@ export class ShareSession {
         if (!f.fid || seen.has(f.fid)) continue
         seen.add(f.fid)
         out.push({ id: f.fid, name: f.file_name || f.fname, bytes: f.size || f.fsize || 0,
-          folder: f.dir === true || f.dir === 1 || f.isdir === 1, download: '' })
+          grant: f.share_fid_token, folder: f.dir === true || f.dir === 1 || f.isdir === 1, download: '' })
       }
       if (entries.length < limit || count === out.length) return out
     }

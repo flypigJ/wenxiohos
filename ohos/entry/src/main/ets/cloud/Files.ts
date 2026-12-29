@@ -4,6 +4,7 @@ export interface DriveFile {
   folder: boolean
   bytes: number
   download: string
+  grant?: string
 }
 export function filterFiles(files: DriveFile[], query: string, bySize: boolean, reverse: boolean): DriveFile[] {
   const word = query.toLowerCase().trim()

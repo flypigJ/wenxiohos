@@ -1,3 +1,4 @@
+import { mobileCommand, ThunderCommand } from '../cloud/Commands'
 import { canList } from '../cloud/ExtraShares'
 import { SearchPanel } from '../search/SearchPanel'
 import { LanPanel } from '../lan/LanPanel'
@@ -45,6 +46,48 @@ struct Index {
   @State private filter: string = ''
   @StorageLink('sharedText') @Watch('receive') received: string = ''
   private library?: Library
+  private command?: ThunderCommand
+  @State private resolving: boolean = false
+
+  private stopCommand(): void {
+    this.command?.cancel()
+    this.command = undefined
+    this.resolving = false
+  }
+
+  aboutToDisappear(): void { this.stopCommand() }
+
+  private async resolveThunder(text: string): Promise<void> {
+    if (this.raw !== text || this.resolving || this.tab !== 0) return
+    const task = new ThunderCommand()
+    this.command = task
+    this.resolving = true
+    try {
+      const link = await task.resolve(text)
+      if (task === this.command && this.raw === text) this.fill(link)
+    } catch {
+      if (task === this.command) this.toast('未找到有效的迅雷分享，请检查口令或粘贴完整链接')
+    } finally {
+      if (task === this.command) this.stopCommand()
+    }
+  }
+
+  private chooseCommand(): void {
+    const text = this.raw
+    if (text.length > 2000) { this.toast('请只粘贴本次口令，最多 2000 字'); return }
+    this.getUIContext().showActionSheet({
+      title: '选择口令所属的网盘',
+      message: '移动云盘口令在本地转换。选择迅雷会将输入框里的全部文字发送给迅雷。转换后需要手动打开分享。',
+      sheets: [
+        { title: '移动云盘', action: () => {
+          if (this.raw !== text) return
+          try { this.fill(mobileCommand(text)) } catch { this.toast('未能识别，请只粘贴一条移动云盘口令') }
+        } },
+        { title: '发送给迅雷解析', action: () => { this.resolveThunder(text) } }
+      ],
+      confirm: { value: '取消', action: () => {} }
+    })
+  }
 
   aboutToAppear(): void {
     this.start()
@@ -77,6 +120,7 @@ struct Index {
 
   private receive(): void {
     if (this.received) {
+      this.mediaUrl = ''
       this.fill(this.received)
       this.received = ''
     }
@@ -106,6 +150,7 @@ struct Index {
   }
 
   private fill(text: string): void {
+    this.stopCommand()
     this.page = ''
     this.tab = 0
     this.raw = text.slice(0, 32768)
@@ -318,7 +363,12 @@ struct Index {
           }.width('100%')
           this.linkList(this.links)
         } else if (this.raw.trim().length > 0) {
-          Text('没有识别到链接，请检查分享内容是否完整。').fontColor(sub).fontSize(14)
+          Text('未识别到链接。如果收到的是网盘口令，可以选择对应平台。').fontColor(sub).fontSize(14)
+          if (this.resolving) {
+            this.action('取消解析', () => this.stopCommand())
+          } else {
+            this.action('解析口令', () => this.chooseCommand())
+          }
         } else {
           Row({ space: 10 }) {
             Button('资源搜索').layoutWeight(1).height(46).backgroundColor(this.accent).onClick(() => { this.page = 'search' })
@@ -442,7 +492,7 @@ struct Index {
           .backgroundColor(this.tab === index ? '#EDF3FF' : Color.Transparent)
           .borderRadius(21).height(42).width(68).textAlign(TextAlign.Center)
           .accessibilityText(name + (this.tab === index ? '，已选中' : ''))
-          .onClick(() => { this.tab = index })
+          .onClick(() => { this.stopCommand(); this.tab = index })
       }, (name: string) => name)
     }.width(this.wide ? 90 : '100%').height(this.wide ? '100%' : 64).flexShrink(0).backgroundColor(Color.White)
       .borderRadius(this.wide ? 0 : 32)
