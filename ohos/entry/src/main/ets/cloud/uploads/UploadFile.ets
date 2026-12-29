@@ -10,6 +10,14 @@ export interface UploadProgress {
   total: number
 }
 
+// Only created from the refreshed personal-drive listing for a selected
+// source. Never accept a digest pasted by a user or stored in a favorite.
+export interface RapidFile {
+  name: string
+  size: number
+  md5: string
+}
+
 export interface FileHashes {
   md5: string
   sha1: string
@@ -87,6 +95,9 @@ export class UploadFile {
   private lastUpdate: number = 0
   private lastPhase: string = ''
   private lastDone: number = -1
+  private original: string = ''
+
+  get originalMd5(): string { return this.original }
 
   constructor(file: fs.File, initial: fs.Stat, guard: () => void, progress: (value: UploadProgress) => void,
     sourceName?: string) {
@@ -224,7 +235,8 @@ export class UploadFile {
       this.report('检查文件', end)
     }
     await this.unchanged()
-    return { md5: full.digest().toLowerCase(), sha1: sha1?.digest().toLowerCase() ?? '', slice, blocks }
+    this.original = full.digest().toLowerCase()
+    return { md5: this.original, sha1: sha1?.digest().toLowerCase() ?? '', slice, blocks }
   }
 }
 

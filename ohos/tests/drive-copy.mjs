@@ -1,5 +1,6 @@
 // The only filesystem reads load source. Simulate the provider, HTTP, cache,
 // account, network binding, timers and consumer handle entirely in memory.
+import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { stripTypeScriptTypes } from 'node:module'
@@ -7,10 +8,10 @@ import { readFileSync } from 'node:fs'
 
 const code = path => readFileSync(new URL('../entry/src/main/ets/' + path, import.meta.url), 'utf8')
 const validName = code('cloud/uploads/UploadFile.ets').match(/export function validName[\s\S]*?\n}/)[0]
-const source = [validName,...['cloud/Capabilities.ts','cloud/ContentLinks.ts','media/OnlineReader.ets',
+const source = [validName,...['cloud/Files.ts','cloud/Capabilities.ts','cloud/ContentLinks.ts','media/OnlineReader.ets',
   'cloud/copy/CopySource.ets','cloud/copy/CopyPolicy.ets','cloud/copy/CopyCache.ets','cloud/copy/DriveCopy.ets'].map(code)]
   .join('\n').replace(/^import .+$/gm, '').replace(/^export /gm, '')
-const build = new Function('fs','statfs','util','rcp','DriveLogin','AccountStore','WifiAccess','setInterval',
+const build = new Function('hash','fs','statfs','util','rcp','DriveLogin','AccountStore','WifiAccess','setInterval',
   'clearInterval','Date',stripTypeScriptTypes(source,{mode:'transform'})+'\nreturn DriveCopy')
 
 const root = '/sandbox/cache'
@@ -103,6 +104,10 @@ function fixture(data = Buffer.from('fixture-data')) {
           events.push('list')
           return state.list?.(state.lists)??[{...state.row}]
         },
+        async transferMd5(row){
+          assert.equal(row.grant,state.row.grant)
+          return state.metadata
+        },
         async direct(row){
           assert.notEqual(row,state.row)
           assert.equal(row.id,state.row.id)
@@ -149,7 +154,11 @@ function fixture(data = Buffer.from('fixture-data')) {
     async release(){state.releases++}
   }
   const util={generateRandomUUID:()=>String(++state.directory).padStart(32,'0')}
-  const DriveCopy=build(fs,{getFreeSize:async()=>state.free},util,rcp,login,accountStore,wifi,
+  const hash={createHash(algorithm){
+    const instance=createHash(algorithm)
+    return {update:block=>instance.update(Buffer.from(block)),digest:()=>instance.digest('hex').toUpperCase()}
+  }}
+  const DriveCopy=build(hash,fs,{getFreeSize:async()=>state.free},util,rcp,login,accountStore,wifi,
     fn=>{timers.set(++seq,fn);return seq},id=>timers.delete(id),{now:()=>clock})
   const context={cacheDir:root}
   const source=(wifi=true,file=state.row,platform='quark')=>
@@ -439,4 +448,98 @@ test('Wopan source is bound to one reader revision for the entire download',asyn
     assert.equal(f.state.lists,changed==='before'?1:2)
     assert.equal(f.state.directs,changed==='before'?0:1)
   }
+})
+
+const original=createHash('md5').update('fixture-data').digest('hex')
+test('known personal original uses only fresh metadata on a confirmed hit, even without cache space',async()=>{
+  for(const platform of ['uc','aliyun','pan123','guangya','xunlei','tianyi','baidu']) {
+    const f=fixture()
+    if(platform==='baidu'){f.state.row.grant='9007199254740993';f.state.metadata=original}
+    else f.state.row.md5=original.toUpperCase()
+    f.state.free=0
+    const copy=f.source(true,f.state.row,platform)
+    const got=[]
+    const handle=await copy.prepare(()=>{},()=>assert.fail('no relay'),async md5=>{got.push(md5);return true})
+    assert.deepEqual(got,[original])
+    assert.equal(handle,undefined)
+    assert.equal(f.state.directs,0)
+    assert.equal(f.requests.length,0)
+    assert.equal(f.state.lists,1)
+    assert.equal(f.state.directory,0)
+    assert.equal(f.state.releases,0)
+    await f.cleanup(copy)
+    assert.equal(f.state.releases,1)
+  }
+})
+
+test('only an explicit miss falls back, and only after checking the source again',async()=>{
+  for(const outcome of ['miss','changed','uncertain','switch','wifi','stale','blocked']){
+    const f=fixture()
+    f.state.url='https://cdn.uc.cn/files/file'
+    f.state.row.md5=original
+    const copy=f.source(true,f.state.row,'uc')
+    if(outcome==='stale') f.state.row.md5='b'.repeat(32)
+    if(outcome==='blocked') f.state.row.downloadBlocked=true
+    let probes=0
+    const task=copy.prepare(()=>{},()=>{},async md5=>{
+      probes++
+      assert.equal(md5,original)
+      assert.equal(f.state.directory,0)
+      if(outcome==='uncertain')throw new Error('unexpected remote response')
+      if(outcome==='changed')f.state.row.md5='a'.repeat(32)
+      if(outcome==='switch')f.state.owner='different'
+      if(outcome==='wifi')f.state.validWifi=false
+      return false
+    })
+    if(outcome==='miss'){
+      const file=await task
+      assert.equal(f.state.lists,3)
+      assert.equal(f.state.directs,1)
+      assert.equal(f.requests.length,1)
+      await f.cleanup(copy,file)
+    }else{
+      await reject(task,{changed:'copy-changed',uncertain:'copy-network',stale:'copy-changed',
+        blocked:'copy-changed',switch:'account',wifi:'copy-wifi'}[outcome])
+      assert.equal(f.state.directs,0)
+      await f.cleanup(copy)
+    }
+    assert.equal(probes,['blocked','stale'].includes(outcome)?0:1)
+    assert.equal(f.state.releases,1)
+  }
+})
+
+test('a Quark identifier or partial digest cannot be offered as the whole file',async()=>{
+  for(const [platform,md5] of [['quark',original],['uc',original.slice(0,30)],['uc',[original]]]){
+    const f=fixture()
+    f.state.row.md5=md5
+    if(platform==='uc')f.state.url='https://cdn.uc.cn/files/file'
+    const copy=f.source(false,f.state.row,platform)
+    const file=await copy.prepare(()=>{},()=>{},()=>assert.fail('untrusted hash'))
+    assert.equal(f.state.directs,1)
+    await f.cleanup(copy,file)
+  }
+})
+
+test('a same-length response for different bytes cannot be passed to the destination after a miss',async()=>{
+  for(const platform of ['uc','baidu']){
+    const f=fixture(Buffer.from('other bytes'))
+    const md5=createHash('md5').update('real object').digest('hex')
+    if(platform==='uc')f.state.row.md5=md5
+    else{f.state.metadata=md5;f.state.row.grant='353'}
+    f.state.url=platform==='uc'?'https://cdn.uc.cn/files/file':'https://d.pcs.baidu.com/file/record'
+    const copy=f.source(true,f.state.row,platform)
+    await reject(copy.prepare(()=>{},()=>{},async ()=>false),'copy-changed')
+    assert.equal(f.requests.length,1)
+    await f.cleanup(copy)
+  }
+})
+
+test('multi-block relay verifies the original before handing a read handle to a non-rapid destination',async()=>{
+  const f=fixture(Buffer.alloc(chunk+8311,46))
+  f.state.row.md5=createHash('md5').update(f.state.data).digest('hex')
+  f.state.url='https://cdn.uc.cn/files/file'
+  const copy=f.source(true,f.state.row,'uc')
+  const file=await prepare(copy)
+  assert.equal(f.requests.length,2)
+  await f.cleanup(copy,file)
 })

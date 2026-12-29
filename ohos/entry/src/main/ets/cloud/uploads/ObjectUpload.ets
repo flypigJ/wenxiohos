@@ -21,6 +21,7 @@ export interface UploadState {
   reservation?: string
   check(): void
   checkAccount(): Promise<void>
+  vacantName(name: string): Promise<void>
   vacant(file: UploadFile, reserved?: string): Promise<void>
 }
 

@@ -2,11 +2,11 @@
 // A retry verifies membership and requests a fresh original; no link, session
 // or local checkpoint is retained between attempts.
 import { common } from '@kit.AbilityKit'
-import { fileIo as fs } from '@kit.CoreFileKit'
-import { CopySource } from './CopySource'
+import { fileIo as fs, hash } from '@kit.CoreFileKit'
+import { CopySource, ReuseFile } from './CopySource'
 import { CopyCache } from './CopyCache'
 import { checkCopyContent, checkCopyTarget, copyable } from './CopyPolicy'
-import { DriveFile } from '../Files'
+import { DriveFile, contentMd5 } from '../Files'
 import { DriveLogin } from '../DriveLogin'
 import { AccountStore } from '../AccountStore'
 import { Personal } from '../Personal'
@@ -39,6 +39,7 @@ export class DriveCopy implements CopySource {
   private readonly space?: string
   private readonly baiduId?: string
   private readonly contentRevision?: string
+  private readonly originalMd5: string
   private readonly wifi: boolean
   private readonly selected: boolean
   private readonly owner: string
@@ -51,7 +52,7 @@ export class DriveCopy implements CopySource {
   private abort?: () => void
   private deadline: number = 0
   private bound: boolean = false
-  private work?: Promise<fs.File>
+  private work?: Promise<fs.File | undefined>
   private cleanupWork?: Promise<void>
 
   constructor(context: common.UIAbilityContext, platform: string, parent: string, file: DriveFile,
@@ -66,6 +67,8 @@ export class DriveCopy implements CopySource {
     this.space = file.spaceId
     this.baiduId = platform === 'baidu' ? file.grant : undefined
     this.contentRevision = platform === 'wopan' ? file.contentRevision : undefined
+    this.originalMd5 = ['uc', 'aliyun', 'xunlei', 'pan123', 'guangya', 'tianyi'].includes(platform) ?
+      contentMd5(file.md5 ?? '') : ''
     this.wifi = wifi
     this.selected = personalDownload(platform) && copyable(file) && !!parent && parent.length <= 8192 &&
       !parent.startsWith('@') && !/[\x00-\x1f\x7f]/.test(parent)
@@ -137,12 +140,14 @@ export class DriveCopy implements CopySource {
     const file = matches[0]
     if (matches.length !== 1 || !copyable(file) || file.name !== this.name || file.bytes !== this.bytes ||
       file.modified !== this.modified || file.spaceId !== this.space ||
+      (!!this.originalMd5 && contentMd5(file.md5 ?? '') !== this.originalMd5) ||
       (this.platform === 'wopan' && (!this.contentRevision || this.contentRevision !== file.contentRevision)) ||
       (this.platform === 'baidu' && (!this.baiduId || file.grant !== this.baiduId))) throw new Error('copy-changed')
     return file
   }
 
-  private async read(cache: CopyCache, check: () => void, progress: (done: number) => void): Promise<fs.File> {
+  private async read(cache: CopyCache, check: () => void, progress: (done: number) => void,
+    reuse?: ReuseFile): Promise<fs.File | undefined> {
     let writer: fs.File | undefined
     let fallback = 'copy-network'
     const timer = setInterval(() => {
@@ -157,9 +162,12 @@ export class DriveCopy implements CopySource {
         if (!this.bound) throw new Error('copy-wifi')
         this.guard(check)
       }
-      fallback = 'copy-space'
-      writer = await cache.create(this.bytes)
-      this.guard(check)
+      const probe = !!reuse && (!!this.originalMd5 || this.platform === 'baidu')
+      if (!probe) {
+        fallback = 'copy-space'
+        writer = await cache.create(this.bytes)
+        this.guard(check)
+      }
       fallback = 'copy-network'
       const opening = DriveLogin.open(this.platform).then((drive: Personal | undefined) => {
         if (this.cache !== cache || this.reason) {
@@ -173,13 +181,35 @@ export class DriveCopy implements CopySource {
       this.drive = drive
       this.guard(check)
       await this.network(drive.connect())
-      const current = await this.verify(drive, check)
+      let current = await this.verify(drive, check)
+      let expected = this.originalMd5
+      if (probe && reuse) {
+        // Metadata is only used from this fresh, account-bound selection.
+        // A hit requires neither a device cache reservation nor a direct URL.
+        if (this.platform === 'baidu') expected = contentMd5(await this.network(drive.transferMd5(current)))
+        this.guard(check)
+        if (expected) {
+          const copied = await reuse(expected)
+          this.guard(check)
+          if (copied) return undefined
+          current = await this.verify(drive, check)
+        }
+      }
+      if (!writer) {
+        fallback = 'copy-space'
+        writer = await cache.create(this.bytes)
+        this.guard(check)
+        fallback = 'copy-network'
+      }
       const url = await this.network(drive.direct(current))
       this.guard(check)
       const headers = drive.downloadHeaders(url)
       checkCopyTarget(this.platform, url, headers)
       const reader = new OnlineReader(url, headers, true)
       this.reader = reader
+      // A stable length and ETag can still describe another object. Use
+      // the provider's original checksum before handing any bytes to upload.
+      const checksum = expected ? hash.createHash('md5') : undefined
       let version = ''
       let offset = 0
       progress(0)
@@ -195,6 +225,7 @@ export class DriveCopy implements CopySource {
           if (length < this.bytes && !version) throw new Error('copy-reply')
         } else if (block.version !== version) throw new Error('copy-changed')
         checkCopyContent(this.name, block.type, block.data, offset === 0)
+        checksum?.update(block.data)
         fallback = 'copy-space'
         if (await fs.write(writer.fd, block.data, { offset }) !== length) throw new Error('copy-space')
         cache.consumed(length)
@@ -205,6 +236,7 @@ export class DriveCopy implements CopySource {
       this.guard(check)
       reader.close()
       this.reader = undefined
+      if (checksum && checksum.digest().toLowerCase() !== expected) throw new Error('copy-changed')
       await fs.fsync(writer.fd)
       await fs.close(writer)
       writer = undefined
@@ -228,19 +260,20 @@ export class DriveCopy implements CopySource {
     }
   }
 
-  async prepare(check: () => void, progress: (done: number) => void): Promise<fs.File> {
+  async prepare(check: () => void, progress: (done: number) => void,
+    reuse?: ReuseFile): Promise<fs.File | undefined> {
     if (this.cache || this.cleanupWork) throw new Error('stopped')
     const cache = new CopyCache(this.root)
     this.cache = cache
     this.reason = undefined
-    this.work = this.read(cache, check, progress)
+    this.work = this.read(cache, check, progress, reuse)
     try {
       const file = await this.work
       try {
         this.guard(check)
         return file
       } catch (error) {
-        await fs.close(file).catch(() => {})
+        if (file) await fs.close(file).catch(() => {})
         throw error as Error
       }
     } catch (error) {

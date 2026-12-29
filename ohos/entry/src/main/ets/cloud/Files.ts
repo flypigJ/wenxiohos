@@ -12,10 +12,16 @@ export interface DriveFile {
   thumbnail?: string
   grant?: string
   contentRevision?: string
+  // An unmodified provider digest of the original, never a download token.
+  md5?: string
   space?: boolean
   spaceId?: string
   readOnly?: boolean
 }
+export function contentMd5(value: string): string {
+  return typeof value === 'string' && /^[a-f0-9]{32}$/i.test(value) ? value.toLowerCase() : ''
+}
+
 // Compare digit runs as strings so long sequence numbers retain precision.
 function compareName(left: string, right: string): number {
   const a = left.match(/\d+|\D+/g) ?? []
@@ -112,7 +118,8 @@ export function sameFile(left: DriveFile, right: DriveFile): boolean {
 
 // A destination must come from the current account's visible folder tree.
 // Moving a folder into itself or into one of its descendants is never valid.
-export function destinationIssue(selection: DriveFile[], source: string, path: DriveFile[], entries: DriveFile[]): string {
+export function destinationIssue(selection: DriveFile[], source: string, path: DriveFile[], entries: DriveFile[],
+  wholePackage: boolean = false): string {
   const target = path.length ? path[path.length - 1].id : '0'
   if (path.some((file: DriveFile) => file.readOnly) || selection.some((file: DriveFile) => file.readOnly)) {
     return '此空间仅供浏览'
@@ -124,6 +131,8 @@ export function destinationIssue(selection: DriveFile[], source: string, path: D
   if (source && path.some((dir: DriveFile) => selection.some((item: DriveFile) => sameFile(item, dir)))) {
     return '无法移入自身或其子文件夹'
   }
+  // A package title is not the name of an item in the destination.
+  if (wholePackage && !source) return ''
   const names = new Set(selection.map((file: DriveFile) => file.name))
   if (entries.some((file: DriveFile) => names.has(file.name))) return '目标目录已有同名项目'
   return ''

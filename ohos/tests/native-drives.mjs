@@ -342,3 +342,24 @@ test('file rows accept only the matching service’s preview metadata, never an 
   assert.equal(item.thumbnail,'https://img.xunlei.com/small')
   assert.equal(folder.thumbnail,undefined)
 })
+
+test('Xunlei only trusts a named MD5 inside file hash metadata, never a plain hash or a folder',async()=>{
+  const digest='a'.repeat(32)
+  const entries=[{hash:digest},{hash:{md5:digest}},{hashes:{md5:digest}},{hash:{md5:digest},kind:'drive#folder'}]
+  const files=entries.map((fields,i)=>({name:'row'+i,id:'k'+i,kind:'drive#file',...fields}))
+  for(const platform of ['xunlei','pikpak']){
+    const {drive}=driveFixture(DriveV1,platform,[{files}])
+    const md5=platform==='xunlei'?digest:undefined
+    assert.deepEqual((await drive.list('0')).map(f=>f.md5),[undefined,md5,md5,undefined])
+  }
+})
+
+test('a mismatched Xunlei parent or contradictory hash aliases cannot attest the selected original',async()=>{
+  const item={id:'x',kind:'drive#file',name:'x.bin',size:30,hash:{md5:'a'.repeat(32)}}
+  for(const parent_id of ['other',null,'',0]){
+    const {drive}=driveFixture(DriveV1,'xunlei',[{files:[{...item,parent_id}]}])
+    await assert.rejects(drive.list('requested'),/目录已变化/)
+  }
+  const {drive}=driveFixture(DriveV1,'xunlei',[{files:[{...item,hashes:{md5:'b'.repeat(32)}}]}])
+  assert.equal((await drive.list('requested'))[0].md5,undefined)
+})

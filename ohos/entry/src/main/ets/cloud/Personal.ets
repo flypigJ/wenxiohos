@@ -7,7 +7,7 @@ import { CookieDrive } from './CookieDrive'
 import { accountCookie, AccountStore } from './AccountStore'
 import { checkShare, shareReceipt } from './ShareCapabilities'
 import { rcp } from '@kit.RemoteCommunicationKit'
-import { DriveFile, fileTime } from './Files'
+import { DriveFile, contentMd5, fileTime } from './Files'
 import { providerContent, thumbnailUrl } from './ContentLinks'
 import { hostOf } from '../core/Links'
 
@@ -15,7 +15,12 @@ interface CloudRow {
   updated_at?: number
   mtime?: number
   fid: string
-  file_name: string
+  pdir_fid?: string | number
+  file_name?: string
+  fname?: string
+  fsize?: number
+  modify_time?: number
+  md5?: string
   dir: boolean | number
   isdir: number
   size: number
@@ -218,7 +223,8 @@ export class Personal {
     if (this.extra || (this.platform === 'baidu' && !includeQuota)) return
     const adapter = this.disk ?? this.other
     if (adapter) {
-      await adapter.connect()
+      if (this.disk) await this.disk.connect(includeQuota)
+      else await adapter.connect()
       this.name = adapter.name
       this.used = adapter.used
       this.total = adapter.total
@@ -243,11 +249,18 @@ export class Personal {
       if (!Array.isArray(data.list)) throw new Error('无法读取网盘目录')
       const before = ids.size
       for (const row of data.list) {
+        if (row.pdir_fid !== undefined && (typeof row.pdir_fid !== 'string' && row.pdir_fid !== 0 ||
+          (String(row.pdir_fid) || '0') !== (parent || '0'))) throw new Error('文件所在目录已变化，请刷新')
         if (!row.fid || ids.has(row.fid)) continue
         ids.add(row.fid)
         const folder = row.dir === true || row.dir === 1 || row.isdir === 1
-        const file: DriveFile = { name: row.file_name, id: row.fid, bytes: row.size || 0, download: '',
-          modified: fileTime(row.updated_at ?? row.mtime), folder }
+        const size = Number(row.size ?? row.fsize)
+        const file: DriveFile = { name: row.file_name || row.fname || '', id: row.fid,
+          bytes: Number.isSafeInteger(size) && size > 0 ? size : 0, download: '',
+          modified: fileTime(row.updated_at ?? row.modify_time ?? row.mtime), folder }
+        // Quark can return an identifier that does not describe the original bytes.
+        const digest = !this.quark && !folder ? contentMd5(row.md5 ?? '') : ''
+        if (digest && (row.fsize === undefined || Number(row.fsize) === size)) file.md5 = digest
         if (!folder) file.thumbnail = thumbnailUrl(this.quark ? 'quark' : 'uc',
           [row.thumbnail ?? '', row.thumb_url ?? '', row.thumbnail_url ?? ''])
         files.push(file)
@@ -352,6 +365,11 @@ export class Personal {
       .filter((pair: string) => /^__(?:pus|puus|pugs)=[!-~]+$/.test(pair)).join('; ')
     if (cookies) headers['Cookie'] = cookies
     return headers
+  }
+
+  async transferMd5(item: DriveFile): Promise<string> {
+    if (this.other && this.platform === 'baidu') return this.other.transferMd5(item)
+    return contentMd5(item.md5 ?? '')
   }
 
   async direct(item: DriveFile): Promise<string> {

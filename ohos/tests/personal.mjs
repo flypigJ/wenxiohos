@@ -270,3 +270,31 @@ test('changing account while waiting for a response invalidates the original res
   const {account,state}=fixture('quark',[{get list(){state.value='changed';return []}}])
   await assert.rejects(account.list('0'),/变更/)
 })
+
+test('UC metadata retains a complete original checksum while Quark and folders never supply it',async()=>{
+  const digest='1234567890abcdef1234567890abcdef'
+  for(const platform of ['uc','quark']){
+    const {account}=fixture(platform,[{list:[
+      {fid:'1',fname:'report.txt',fsize:'16',modify_time:1780000000,md5:digest.toUpperCase()},
+      {fid:'2',file_name:'folder',dir:true,md5:digest},
+      {fid:'3',file_name:'error.txt',size:3,md5:[digest]}
+    ]}])
+    const rows=await account.list('0')
+    assert.equal(rows[0].bytes,16)
+    assert.equal(rows[0].name,'report.txt')
+    assert.equal(rows[0].modified,1780000000000)
+    assert.deepEqual(rows.map(f=>f.md5),[platform==='uc'?digest:undefined,undefined,undefined])
+  }
+})
+
+test('personal UC listings reject stale parent identities, preserve root aliases and discard conflicting sizes',async()=>{
+  const file={fid:'100',file_name:'fixture',size:20,md5:'a'.repeat(32)}
+  for(const pdir_fid of ['elsewhere',null,0,'']){
+    const {account}=fixture('uc',[{list:[{...file,pdir_fid}]}])
+    await assert.rejects(account.list('requested'),/目录已变化/)
+  }
+  for(const pdir_fid of [0,'','0']){
+    const {account}=fixture('uc',[{list:[{...file,pdir_fid,fsize:45}]}])
+    assert.equal((await account.list('0'))[0].md5,undefined)
+  }
+})

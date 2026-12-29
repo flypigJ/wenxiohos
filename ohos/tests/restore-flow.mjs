@@ -161,3 +161,68 @@ test('Feijipan keeps file and folder ids separate and never uses the upload or d
   await assert.rejects(other.drive.restore(req,'0'))
   assert.equal(other.calls.length,0)
 })
+
+function fastFixture(change={}) {
+  const bundle={name:'package',id:'aliyun-fast-transfer:a1B2',folder:false,downloadBlocked:true,download:'',bytes:0}
+  const destination={...target,id:'48:root',space:true}
+  const request={...input('aliyun',[bundle]),code:'',shareId:'a1B2',aliyunFast:true,...change}
+  const source={prepareRestore:async()=>request}
+  const state={writes:0,result:['48:foo','48:bar'],active:true,after:[],before:[]}
+  const drive={
+    async list(id){assert.equal(id,destination.id);return state.writes?state.after.shift()??[]:state.before},
+    async restore(pkg,id){
+      assert.equal(id,destination.id)
+      assert.equal(pkg,request)
+      state.writes++
+      state.afterSubmit?.()
+      return state.result
+    }
+  }
+  state.task=new ShareRestore()
+  state.run=(rows=[bundle],path=[])=>state.task.run('aliyun',source,drive,rows,path,destination.id,destination,()=>state.active)
+  return state
+}
+
+test('fast transfer resolves a single package to all new IDs in the chosen Aliyun space, including delayed results',async()=>{
+  const s=fastFixture()
+  const file={...a,id:'48:foo'}, folder={...b,id:'48:bar'}
+  s.before=[{...a,id:'48:old',name:'package'}]
+  const confirmed=[...s.before,folder,file]
+  s.after=[[file],confirmed]
+  await s.run()
+  assert.equal(s.writes,1)
+  assert.equal(s.task.confirmedRows,confirmed)
+  await assert.rejects(s.run(),/重新/)
+  assert.equal(s.writes,1)
+})
+
+test('an incomplete, stale, cross-space, replayed or ambiguous package result is never accepted',async()=>{
+  const first={...a,id:'48:foo'},second={...b,id:'48:bar'}
+  for(const id of ['partial','duplicated','existing','switched','empty','root','wrong','twice','mixed']){
+    const s=fastFixture()
+    s.after=[[first,second]]
+    if(id==='partial')s.after=[[first]]
+    if(id==='duplicated')s.result=['48:foo','48:foo']
+    if(id==='existing')s.before=[first]
+    if(id==='switched')s.afterSubmit=()=>s.active=false
+    if(id==='empty')s.result=[]
+    if(id==='root')s.result=['48:root']
+    if(id==='wrong')s.result=['99:foo']
+    if(id==='twice')s.after=[[first,second,first]]
+    if(id==='mixed')s.after=[[first,{...second,spaceId:'88:root'}]]
+    await assert.rejects(s.run(),/未确认/,id)
+    assert.equal(s.task.confirmedRows,undefined)
+    assert.equal(s.writes,1)
+  }
+})
+
+test('package selection is not interchangeable with a folder, a preview item or a normal share',async()=>{
+  for(const delta of [{aliyunFast:false},{code:'abc'},{token:'ordinary'},{shareId:'other'},{parent:'p'},{ancestors:['d']}]){
+    const s=fastFixture(delta)
+    await assert.rejects(s.run(),/重新/)
+    assert.equal(s.writes,0)
+  }
+  const s=fastFixture()
+  await assert.rejects(s.run(undefined,[b]),/重新/)
+  assert.equal(s.writes,0)
+})

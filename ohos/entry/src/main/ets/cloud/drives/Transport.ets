@@ -2,6 +2,7 @@ import { AccountStore } from '../AccountStore'
 import { TianyiSpace } from './TianyiSpace'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { Call, Json, Login, Transport, record } from './Protocol'
+import { aliyunFastError } from '../../core/Links'
 
 const sites: Record<string, string[]> = {
   'xunlei': ['https://api-pan.xunlei.com', 'https://pan.xunlei.com'],
@@ -134,6 +135,21 @@ export class DriveTransport implements Transport {
         throw new Error('网盘返回了无效下载地址')
       }
       const creating = call.uploadCreate === true && call.method === 'POST'
+      // The fast-transfer APIs also return HTTP 401 for a revoked share.
+      // Only known provider codes qualify. Never surface the response body.
+      if (response.statusCode >= 400 && this.login.platform === 'aliyun' && call.method === 'POST' &&
+        ['/adrive/v1/share/getShareToken', '/adrive/v1/share/saveFile'].includes(call.path)) {
+        const raw = response.toString() ?? ''
+        let code = ''
+        if (raw.length <= 16384) {
+          try {
+            const value = record(JSON.parse(raw) as Object)['code']
+            if (typeof value === 'string') code = value
+          } catch {}
+        }
+        const message = aliyunFastError(code)
+        if (message) throw new Error(message)
+      }
       if (response.statusCode === 401) {
         if (creating) {
           const message = response.toString()?.trim() ?? ''

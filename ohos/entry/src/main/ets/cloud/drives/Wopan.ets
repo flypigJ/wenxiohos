@@ -42,6 +42,17 @@ function woAllowed(row: Json): boolean {
     '401', '403', '429', '451'].includes(String(row['status']).toLowerCase())
 }
 
+// Authentication, file permissions and challenges share the same envelope.
+// Require an explicit account-session expiry on a rejected response.
+function woExpired(response: Json): boolean {
+  const code = field(response, ['RSP_CODE'])
+  const message = field(response, ['RSP_DESC'])
+  if (!code || code === '0000' || !message || message.length > 128) return false
+  const reason = message.replace(/[\s_-]+/g, '')
+  return /^(?:您的?|当前|用户|账号)?(?:登录(?:状态|信息|凭证|会话)?|令牌|(?:access)?token)(?:已(?:经)?)?(?:失效|过期|无效)(?:[,，。]?请(?:您)?重新登录)?[。！!]?$/i.test(reason) ||
+    /^(?:(?:invalid|expired)(?:access)?token|(?:access)?token(?:is|has)?(?:invalid|expired))[.!]?$/i.test(reason)
+}
+
 function woHeaderValue(headers: rcp.ResponseHeaders, key: string): string {
   let value = ''
   for (const name of Object.keys(headers)) {
@@ -109,6 +120,7 @@ export class Wopan extends Adapter {
       headers, body: JSON.stringify(request) })
     const resp = record(result['RSP'])
     if (String(result['STATUS']) !== '200' || resp['RSP_CODE'] !== '0000') {
+      if (woExpired(resp)) throw new Error('登录已过期，请重新登录')
       throw new Error('联通云盘未完成操作，请检查账号权限和文件状态')
     }
     const value = resp['DATA']
@@ -125,11 +137,18 @@ export class Wopan extends Adapter {
 
   async identify(): Promise<string> {
     const user = await this.dispatch('AppQueryUser', {})
-    return field(user, ['userId'])
+    const value = user['userId']
+    if (typeof value === 'number' && !Number.isSafeInteger(value)) return ''
+    const id = field(user, ['userId'])
+    if (user['success'] === false || user['error'] || !/^[a-zA-Z0-9_-]{1,128}$/.test(id) ||
+      /^(?:0+|-1|null|undefined|unknown|guest|anonymous|true|false)$/i.test(id)) return ''
+    return id
   }
 
   async capacity(): Promise<Capacity | undefined> {
-    const user = this.login.quotaUser || this.login.subject
+    // Legacy records may have only a browser hint. Do not turn that hint
+    // into an account identity or use it to request another user's quota.
+    const user = this.login.subject ? (this.login.quotaUser || this.login.subject) : await this.identify()
     if (!user || user.length > 128 || /[\x00-\x20]/.test(user)) return undefined
     const result = await this.dispatch('QueryCloudUsageInfo', { 'phoneNum': user })
     const data = record(result['usageInfo'])

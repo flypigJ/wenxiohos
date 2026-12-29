@@ -90,6 +90,13 @@ const stateFor=(platform='aliyun',opts={})=>{
         return {file_id:id,drive_id:body.drive_id,upload_id:'job',part_info_list:parts}
       }
       assert.equal(body.etag,md5(s.bytes))
+      if(opts.rapid) {
+        const row=add(parent,id,name)
+        if(opts.rapid!=='missing')row.Etag=opts.rapid==='wrong'?'a'.repeat(32):body.etag
+        if(opts.rapid==='switch')s.active=false
+        if(opts.rapid==='ambiguous')return ok({FileId:id})
+        return ok({Reuse:true,FileId:id,Info:{...row,Etag:body.etag}})
+      }
       if(opts.reuse)return ok({Reuse:true,FileId:'1000',Info:{...add(parent,id,name),Etag:body.etag}})
       return ok({Reuse:false,FileId:id,StorageNode:'node',Bucket:'bucket',Key:'object',UploadId:'job',
         ...(opts.keys?{AccessKeyId:'unsupported',SecretAccessKey:'unsupported'}:{})})
@@ -163,10 +170,11 @@ const stateFor=(platform='aliyun',opts={})=>{
   s.source=(name='shared.txt',properties={})=>{
     const copy={name,bytes:s.bytes.length,active:true,prepares:0,disposals:0,cancels:0,
       valid(){return this.active},
-      async prepare(check,progress){
+      async prepare(check,progress,reuse){
         this.prepares++
         check()
         assert.equal(s.open.size,0)
+        if(this.known && reuse && await reuse(md5(s.bytes)))return
         progress(3)
         this.whileReading?.(progress)
         if(this.failure)throw new Error(this.failure)
@@ -633,4 +641,56 @@ test('Wi-Fi loss during commit retains the unknown-write lock even after removal
   await assert.rejects(s.copy(source),/未确认/)
   assert.equal(source.disposals,1)
   assert.equal(s.commits,1)
+})
+
+test('the 123 copy queue verifies the destination listing and skips local bytes on a rapid hit',async()=>{
+  const s=stateFor('pan123',{rapid:'yes'})
+  const source=s.source('report.txt',{known:true})
+  await s.copy(source)
+  const [row]=await s.wait()
+  assert.equal(row.phase,'已秒传',row.error)
+  assert.ok(row.finished && row.copying)
+  assert.equal(row.done,s.bytes.length)
+  assert.equal(row.completed,1)
+  assert.equal(s.writes,1)
+  assert.equal(s.exports.length,0)
+  assert.equal(source.handle,undefined)
+  assert.equal(source.disposals,1)
+  assert.ok(!JSON.stringify(row).includes(md5(s.bytes)))
+})
+
+test('a declined 123 probe relays once, an uncertain write never opens the byte path or retries',async()=>{
+  for(const rapid of [false,'missing','wrong','ambiguous','switch']){
+    const s=stateFor('pan123',{rapid})
+    const source=s.source('report.txt',{known:true})
+    await s.copy(source)
+    const [row]=await s.wait()
+    assert.equal(source.disposals,1)
+    if(!rapid){
+      assert.equal(row.phase,'已完成',row.error)
+      assert.equal(s.writes,2)
+      assert.deepEqual(Buffer.concat(s.exports),s.bytes)
+      assert.equal(s.commits,1)
+    }else{
+      assert.equal(row.finished,false,rapid)
+      assert.equal(row.uncertain,true,rapid)
+      assert.equal(row.retryable,false)
+      assert.equal(s.writes,1)
+      assert.equal(s.exports.length,0)
+      assert.equal(source.handle,undefined)
+      if(rapid!=='switch')await assert.rejects(s.copy(s.source('REPORT.txt',{known:true})),/未确认/)
+    }
+  }
+})
+
+test('a confirmed 123 miss cannot report a successful relay against a different digest',async()=>{
+  const s=stateFor('pan123')
+  s.onCommit=()=>{s.remote.get(s.dir)[0].Etag='a'.repeat(32)}
+  await s.copy(s.source('report.txt',{known:true}))
+  const [row]=await s.wait()
+  assert.equal(s.commits,1)
+  assert.equal(row.finished,false)
+  assert.equal(row.uncertain,true)
+  assert.equal(row.retryable,false)
+  assert.equal(s.writes,2)
 })

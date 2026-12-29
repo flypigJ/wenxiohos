@@ -21,7 +21,8 @@ export struct Destination {
   source: string = ''
   copying: boolean = false
   title: string = ''
-  commit?: (parent: string, directory?: DriveFile) => Promise<void>
+  wholePackage: boolean = false
+  commit?: (parent: string, directory?: DriveFile, path?: DriveFile[]) => Promise<void>
   close: () => void = () => {}
   onError: (error: Error) => void = () => {}
   onBackReady: (handler: () => boolean) => void = () => {}
@@ -85,7 +86,7 @@ export struct Destination {
       if (this.disposed) return
       this.current = entries
       this.spaces = path.some((f: DriveFile) => f.readOnly) || entries.some((f: DriveFile) => f.space)
-      this.issue = destinationIssue(this.selection, this.source, path, entries)
+      this.issue = destinationIssue(this.selection, this.source, path, entries, this.wholePackage)
       const children = entries.filter((f: DriveFile) => f.folder)
       this.levels = this.levels.slice(0, path.length).concat([filterFiles(children, '', '名称', false)])
       const result: Line[] = []
@@ -127,7 +128,7 @@ export struct Destination {
       return
     }
     this.saving = true
-    try { await this.commit(this.parent(), this.path[this.path.length - 1]) }
+    try { await this.commit(this.parent(), this.path[this.path.length - 1], this.path.slice()) }
     finally { this.saving = false }
   }
 
@@ -162,7 +163,7 @@ export struct Destination {
         FileAction({ title: this.copying ? '选择其他网盘' : '取消',
           icon: this.copying ? $r('sys.symbol.chevron_left') : $r('sys.symbol.xmark'),
           active: !this.saving, action: () => this.close() })
-        Text(this.copying ? '复制到' : this.source ? '移动到' : '转存到').fontSize(20).fontWeight(FontWeight.Bold)
+        Text(this.copying ? '复制到' : this.source ? '移动到' : this.wholePackage ? '整包转存到' : '转存到').fontSize(20).fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.ink')).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         FileAction({ title: '新建文件夹', icon: $r('sys.symbol.folder_badge_plus'),
           active: !this.busy && !this.saving && !this.error && !this.spaces, action: () => { this.nameDialog.open() } })
@@ -170,7 +171,7 @@ export struct Destination {
           Button('复制到此处').fontSize(14).height(40).attributeModifier(pressLight)
             .enabled(!this.busy && !this.saving && !this.error && !this.spaces).onClick(() => this.accept())
         } else {
-          FileAction({ title: this.source ? '确认移动' : '确认转存', icon: $r('sys.symbol.checkmark'),
+          FileAction({ title: this.source ? '确认移动' : this.wholePackage ? '确认整包转存' : '确认转存', icon: $r('sys.symbol.checkmark'),
             active: !this.busy && !this.saving && !this.error, action: () => { this.accept() } })
         }
       }.width('100%').height(68)
@@ -201,11 +202,15 @@ export struct Destination {
       }
       if (this.selection.length) {
         Row({ space: 14 }) {
-          FileGlyph({ name: this.selection[0].name, folder: this.selection[0].folder, extent: 36 })
+          if (this.wholePackage) {
+            Image(driveIcon(this.platform)).width(36).height(36).borderRadius(9).accessibilityLevel('no')
+          } else {
+            FileGlyph({ name: this.selection[0].name, folder: this.selection[0].folder, extent: 36 })
+          }
           Column({ space: 1 }) {
             Text(this.selection[0].name).fontSize(14).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
               .fontColor($r('app.color.ink'))
-            Text(this.selection.length + ' 项  ' + selectionSize(this.selection)).fontSize(12)
+            Text(this.wholePackage ? '阿里云盘快传' : this.selection.length + ' 项  ' + selectionSize(this.selection)).fontSize(12)
               .fontColor($r('app.color.muted')).maxLines(1)
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         }.height(60).padding({ left: 16, right: 16 }).width('100%').borderRadius(30)

@@ -70,7 +70,9 @@ export class WebDisk {
 
   private async call(path: string, fields: Fields): Promise<Fields> {
     const cookie = await accountCookie(this.endpoint, this.pinned)
-    if (this.closed || !cookie || (this.cookie && this.cookie !== cookie)) throw new Error('请重新登录网盘')
+    if (this.closed) throw new Error('操作已取消')
+    if (this.cookie && this.cookie !== cookie) throw new Error('登录状态已变更，请重新打开网盘')
+    if (!cookie) throw new Error('请先登录网盘')
     this.cookie = cookie
     const headers: Record<string, string> = { 'Accept': 'application/json', 'Accept-Language': 'zh-CN',
       'Referer': this.ct ? 'https://my.ctfile.com/' : this.endpoint + 'mydisk.php?item=files&action=index',
@@ -102,8 +104,9 @@ export class WebDisk {
     this.client = client
     try {
       const reply = await client.fetch(new rcp.Request(this.endpoint + path, 'POST', headers, body))
+      if (this.closed) throw new Error('操作已取消')
       if (reply.statusCode === 401) throw new Error('登录已过期，请重新登录')
-      if (this.closed || reply.statusCode !== 200) throw new Error('请求未完成，请回到官网核对')
+      if (reply.statusCode !== 200) throw new Error('请求未完成，请回到官网核对')
       const text = reply.toString() ?? ''
       if (text.length > 8 * 1024 * 1024) throw new Error('目录响应过大')
       const data = JSON.parse(text.replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
@@ -114,6 +117,8 @@ export class WebDisk {
         const content = data['data'] as Fields
         if (content) for (const k of Object.keys(content)) data[k] = content[k]
         if (data['success'] === false) throw new Error('城通操作失败，请刷新文件列表')
+      } else if (data['zt'] === 9 || data['zt'] === '9') {
+        throw new Error('登录已过期，请重新登录')
       } else if (Number(data['zt']) !== 1 &&
         !(Number(data['zt']) === 2 && (fields['task'] === 5 || fields['task'] === 47))) {
         throw new Error('蓝奏请求未完成，请在官网核对')
@@ -137,8 +142,11 @@ export class WebDisk {
     try {
       const response = await client.fetch(new rcp.Request(this.endpoint + 'mydisk.php?item=files&action=index', 'GET',
         { 'Cookie': cookie, 'Referer': this.endpoint + 'mydisk.php', 'Origin': 'https://pc.woozooo.com' }))
+      if (this.closed || this.cookie !== cookie || await accountCookie(this.endpoint, this.pinned) !== cookie) {
+        throw new Error('登录状态已变更，请重新打开网盘')
+      }
       if (response.statusCode === 401) throw new Error('登录已过期，请重新登录')
-      if (this.closed || response.statusCode !== 200) return ''
+      if (response.statusCode !== 200) return ''
       const html = response.toString() ?? ''
       if (html.length > 2 * 1024 * 1024) return ''
       // Only the dashboard's own upload configuration is an identity
@@ -163,8 +171,21 @@ export class WebDisk {
     }
   }
 
-  async connect(): Promise<void> {
-    if (!this.ct) return
+  async connect(checkPresence: boolean = false): Promise<void> {
+    if (!this.ct) {
+      // Opening a drive already verifies its root. A background status
+      // check only needs the official dashboard's own identity metadata.
+      if (!checkPresence) return
+      const cookie = await accountCookie(this.endpoint, this.pinned)
+      if (this.closed || (this.cookie && this.cookie !== cookie)) throw new Error('登录状态已变更')
+      const expected = /(?:^|;\s*)ylogin=([1-9]\d{0,19})(?:;|$)/.exec(cookie)?.[1]
+      if (!expected) throw new Error('暂时无法确认蓝奏云登录状态')
+      this.cookie = cookie
+      // A cookie is only a consistency check, never a substitute for the
+      // authenticated ID. Challenges and template changes remain pending.
+      if (await this.identify() !== expected) throw new Error('暂时无法确认蓝奏云登录状态')
+      return
+    }
     const auth = await this.call('user/auth/exchange-token', { 'rotate_token': false })
     this.token = field(auth, 'token')
     if (!/^[!-~]+$/.test(this.token) || !(field(auth, 'userid') || field((auth['user'] as Fields) ?? {}, 'userid'))) {

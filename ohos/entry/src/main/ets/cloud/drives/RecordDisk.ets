@@ -28,8 +28,12 @@ export class RecordDisk extends Adapter {
       (Object.keys(extra).length ? '&' + query(extra) : '')
     const data = await this.http.send({ method: body ? 'POST' : 'GET', path: route,
       headers: { 'Accept-Language': 'zh-CN' }, body: body ? JSON.stringify(body) : undefined, location: download })
-    if (download && !data['code'] && data['url']) return data
-    if (Number(data['code']) !== 200) throw new Error('网盘未接受操作，请核对登录状态和权限')
+    const code = data['code']
+    if (code === -2 || code === '-2' || (!plane && (code === -1 || code === '-1'))) {
+      throw new Error('登录已过期，请重新登录')
+    }
+    if (download && !code && data['url']) return data
+    if (Number(code) !== 200) throw new Error('网盘未接受操作，请核对登录状态和权限')
     return data
   }
 

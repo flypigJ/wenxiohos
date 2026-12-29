@@ -424,3 +424,19 @@ test('Baidu directory fallback never retries denials, failures or a switched acc
   await assert.rejects(expired.drive.list('0'),/登录已过期/)
   assert.equal(expired.calls.length,2)
 })
+
+test('a Baidu copy accepts content_md5 only from the selected path and original fs_id',async()=>{
+  const digest='1234567890abcdef1234567890abcdef'
+  for(const content_md5 of [undefined,digest.toUpperCase(),[digest]]){
+    const detail={...baiduFile,md5:digest,content_md5}
+    const s=fixture('baidu',[{errno:0,list:[detail]},{errno:0,info:[detail]}],'BDUSS=synthetic')
+    const [item]=await s.drive.list('0')
+    assert.equal(item.md5,undefined)
+    assert.equal(await s.drive.transferMd5(item),typeof content_md5==='string'?digest:'')
+    assert.equal(s.calls[1].url.searchParams.get('dlink'),'1')
+    assert.equal(s.calls.length,2)
+  }
+  const s=fixture('baidu',[{errno:0,list:[baiduFile]},
+    {errno:0,info:[{...baiduFile,fs_id:'22',content_md5:digest}]}],'BDUSS=synthetic')
+  await assert.rejects(s.drive.transferMd5((await s.drive.list('0'))[0]),/变化/)
+})

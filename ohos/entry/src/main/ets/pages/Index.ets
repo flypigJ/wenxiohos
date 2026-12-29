@@ -611,7 +611,7 @@ struct Index {
           }
         }.width('100%')
         Text(displayUrl(item.url)).fontSize(13).fontColor(sub).width('100%').lineHeight(18)
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).ellipsisMode(EllipsisMode.CENTER)
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       Row() {
         Button({ type: ButtonType.Circle }) {

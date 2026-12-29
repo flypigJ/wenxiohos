@@ -1,5 +1,6 @@
 import { util } from '@kit.ArkTS'
-import { DriveFile } from '../Files'
+import { DriveFile, contentMd5 } from '../Files'
+import { aliyunFastError } from '../../core/Links'
 import { shareReceipt, wrongExpiry, wrongShareItems } from '../ShareCapabilities'
 import { signDevice } from './AliDevice'
 import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, record, RestoreRequest } from './Protocol'
@@ -58,6 +59,47 @@ function check(data: Json, album: boolean = false): Json {
 
 const WEB = 'client=web,app=adrive,version=v6.8.12'
 const DIRECT = 'client=Android,app=adrive,version=v4.1.0'
+const FAST_CANARY = 'client=web,app=adrive,version=v0.0.1'
+const FAST_TOKEN = '/adrive/v1/share/getShareToken'
+const FAST_SAVE = '/adrive/v1/share/saveFile'
+const FAST_UNKNOWN = '阿里快传结果未确认，请先到目标目录核对，勿重复提交'
+
+function fastFailed(row: Json): boolean {
+  return copyFailed(row) || (row['code'] !== undefined && field(row, ['code']) !== '0') ||
+    (row['exist'] !== undefined && !['false', '0'].includes(String(row['exist']))) ||
+    ['success', 'ok'].some((key: string) => row[key] !== undefined && !['true', '1'].includes(String(row[key]))) ||
+    ['errorCode', 'errno'].some((key: string) => row[key] !== undefined && field(row, [key]) !== '0') ||
+    ['failed', 'error', 'cancelled', 'canceled', 'rejected'].includes(field(row, ['status']).toLowerCase())
+}
+
+// Network and JSON exceptions can contain request details. Only expose
+// fixed app-generated messages, even on the first credential or task read.
+export function safeFastMessage(message: string): string {
+  if (['登录状态已变更，请重新打开', '登录已过期，请重新登录', '阿里云盘登录已过期，请重新登录',
+    '阿里云盘账号已变更，请重新登录', '阿里云盘空间不足', '阿里快传凭据无效，请重新打开分享',
+    '阿里快传未完成，请到目标目录核对', '此空间仅支持浏览和下载', '请先选择阿里云盘中的具体目录'].includes(message) ||
+    /^阿里快传已转存 [0-9]+ 项，另有 [0-9]+ 项未完成，请到目标目录核对$/.test(message)) return message
+  for (const code of ['ShareExpired', 'ShareNotFound', 'SharePunished', 'ShareMaxSaveUserCountExceed',
+    'ShareNoValidFile', 'ShareTokenExpired']) {
+    const text = aliyunFastError(code)
+    if (text && text === message) return text
+  }
+  return FAST_UNKNOWN
+}
+
+function checkFastBundle(request: RestoreRequest): void {
+  const item = request.items[0]
+  if (request.platform !== 'aliyun' || typeof request.shareId !== 'string' || !/^[a-zA-Z0-9]{1,128}$/.test(request.shareId) ||
+    request.parent !== '' || request.ancestors.length || request.token !== '' || request.code !== '' ||
+    request.owner || request.destinationId || request.details || request.items.length !== 1 ||
+    !item || item.id !== 'aliyun-fast-transfer:' + request.shareId || item.folder !== false ||
+    item.bytes !== 0 || item.download !== '' || item.downloadBlocked !== true || item.restoreBlocked ||
+    item.grant || item.readOnly || item.space || item.spaceId || typeof item.name !== 'string' || !item.name || item.name.length > 255 ||
+    item.name.trim() !== item.name || item.name === '.' || item.name === '..' ||
+    /[\/\\\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(item.name)) {
+    throw new Error('阿里快传仅支持整包转存，请重新打开快传链接')
+  }
+}
 
 export class Aliyun extends Adapter {
   private user: string = ''
@@ -65,14 +107,24 @@ export class Aliyun extends Adapter {
   private album?: DriveFile
   private revision: number = 0
   private lastPage: number = 0
+  private savingFast: boolean = false
 
   private async post(path: string, body: Json, signature: string, canary: string = WEB, shareToken: string = ''): Promise<Json> {
     const headers: Fields = { 'Authorization': 'Bearer ' + this.login.access, 'X-Device-Id': this.login.device,
       'X-Canary': canary, 'X-Request-Id': util.generateRandomUUID(true) }
     if (signature) headers['X-Signature'] = signature
-    if (shareToken && path === '/adrive/v4/batch') headers['X-Share-Token'] = shareToken
-    return check(await this.http.send({ path, headers, method: 'POST', body: JSON.stringify(body) }),
-      path === '/adrive/v1/user/albums_info')
+    if (shareToken && (path === '/adrive/v4/batch' || path === FAST_SAVE)) headers['X-Share-Token'] = shareToken
+    const data = await this.http.send({ path, headers, method: 'POST', body: JSON.stringify(body) })
+    if (path === FAST_TOKEN || path === FAST_SAVE) {
+      const code = field(data, ['code'])
+      const message = aliyunFastError(code)
+      if (message) throw new Error(message)
+      if (code === 'QuotaExhausted.Drive') throw new Error('阿里云盘空间不足')
+      if (['AccessTokenExpired', 'AccessTokenInvalid', 'InvalidAccessToken'].includes(code)) {
+        throw new Error('阿里云盘登录已过期，请重新登录')
+      }
+    }
+    return check(data, path === '/adrive/v1/user/albums_info')
   }
 
   private async register(): Promise<DeviceSession> {
@@ -244,9 +296,14 @@ export class Aliyun extends Adapter {
         const type = field(item, ['type'])
         const space = field(item, ['drive_id'])
         if (!id || id === 'root' || id.includes(':') || (space && space !== location.drive) ||
+          (item['parent_file_id'] !== undefined && field(item, ['parent_file_id']) !== location.file) ||
           !['file', 'folder'].includes(type)) throw new Error('阿里云盘目录项目不完整')
         listing.add(location.drive + ':' + id, field(item, ['name']), type === 'folder', field(item, ['size']),
           field(item, ['updated_at', 'created_at']), thumbnail(this.login.platform, item))
+        if (type === 'file' && field(item, ['content_hash_name']).toLowerCase() === 'md5') {
+          const digest = contentMd5(item['content_hash'] as string)
+          if (digest) listing.files[listing.files.length - 1].md5 = digest
+        }
       }
       marker = field(data, ['next_marker'])
       if (marker) listing.next(marker)
@@ -279,6 +336,14 @@ export class Aliyun extends Adapter {
   }
 
   async restore(request: RestoreRequest, destination: string): Promise<string[]> {
+    if (request.aliyunFast === true) {
+      if (this.savingFast) throw new Error('阿里快传转存中，请勿重复提交')
+      checkFastBundle(request)
+      this.savingFast = true
+      try { return await this.saveFast(request.shareId, destination) }
+      catch (error) { throw new Error(safeFastMessage((error as Error).message)) }
+      finally { this.savingFast = false }
+    }
     const invalid = '阿里分享信息已变化，请重新打开分享'
     const share = request.shareId
     const token = request.token
@@ -309,14 +374,77 @@ export class Aliyun extends Adapter {
     return grant.targets.map((id: string) => id ? target.drive + ':' + id : '')
   }
 
-  private async finish(body: Json, source?: Json): Promise<string> {
+  // A fast transfer is indivisible. Its anonymous preview may contain only
+  // a subset, so neither /file/copy nor preview IDs can be used for this save.
+  private async saveFast(share: string, destination: string): Promise<string[]> {
+    if (this.login.platform !== 'aliyun' || this.login.cookie || !this.login.access || !this.login.device) {
+      throw new Error('请先登录阿里云盘')
+    }
+    const target = this.location(await this.uploadTarget(destination), false, true)
+    const grant = await this.api(FAST_TOKEN, { 'share_id': share }, FAST_CANARY)
+    const token = grant['share_token']
+    if (typeof token !== 'string' || !/^[!-~]{1,8192}$/.test(token) || token === this.login.access || fastFailed(grant) ||
+      (grant['share_id'] !== undefined && field(grant, ['share_id']) !== share)) {
+      throw new Error('阿里快传凭据无效，请重新打开分享')
+    }
+    const body: Json = { 'share_id': share, 'to_drive_id': target.drive, 'to_parent_file_id': target.file }
+    const data = await this.post(FAST_SAVE, body, await this.signature(), FAST_CANARY, token)
+    if (fastFailed(data) || field(data, ['to_drive_id']) !== target.drive ||
+      field(data, ['to_parent_file_id']) !== target.file ||
+      (data['share_id'] !== undefined && field(data, ['share_id']) !== share)) throw new Error(FAST_UNKNOWN)
+    const replies = dataRows(data['items'])
+    if (!replies.length) throw new Error(FAST_UNKNOWN)
+    const keys = new Set<string>()
+    const tasks = new Set<string>()
+    const accepted: Json[] = []
+    let quota = false
+    for (const reply of replies) {
+      const key = field(reply, ['id'])
+      const status = field(reply, ['status'])
+      if (!/^[!-~]{1,512}$/.test(key) || keys.has(key) || !/^[1-5][0-9]{2}$/.test(status)) throw new Error(FAST_UNKNOWN)
+      for (const name of ['share_id', 'to_drive_id', 'to_parent_file_id']) {
+        if (reply[name] !== undefined && field(reply, [name]) !== body[name]) throw new Error(FAST_UNKNOWN)
+      }
+      keys.add(key)
+      const result = record(reply['body'])
+      const task = field(result, ['async_task_id'])
+      if (!status.startsWith('2') || fastFailed(reply) || fastFailed(result)) {
+        if (task || result['file_id']) throw new Error(FAST_UNKNOWN)
+        if (field(result, ['code']) === 'QuotaExhausted.Drive') quota = true
+        continue
+      }
+      if (!task && ['running', 'waiting', 'pending', 'processing'].includes(field(result, ['state']).toLowerCase())) {
+        throw new Error(FAST_UNKNOWN)
+      }
+      if (task && tasks.has(task)) throw new Error(FAST_UNKNOWN)
+      if (task) tasks.add(task)
+      accepted.push(result)
+    }
+    const saved = new Set<string>()
+    const deadline = Date.now() + 120000
+    for (const result of accepted) {
+      const id = await this.finish(result, body, deadline)
+      if (!id || ['0', 'null', 'undefined', target.file].includes(id) || saved.has(id)) throw new Error(FAST_UNKNOWN)
+      saved.add(id)
+    }
+    if (!saved.size) throw new Error(quota ? '阿里云盘空间不足' : '阿里快传未完成，请到目标目录核对')
+    if (saved.size !== replies.length) {
+      throw new Error('阿里快传已转存 ' + saved.size + ' 项，另有 ' + (replies.length - saved.size) + ' 项未完成，请到目标目录核对')
+    }
+    return Array.from(saved).map((id: string) => target.drive + ':' + id)
+  }
+
+  private async finish(body: Json, source?: Json, deadline: number = 0): Promise<string> {
     const id = field(body, ['async_task_id'])
-    const saved = source ? copyReceipt(body, source, id) : ''
+    let saved = source ? copyReceipt(body, source, id) : ''
     if (!id) return saved
     for (let n = 0; n < 40; n++) {
+      if (deadline && Date.now() >= deadline) throw new Error(FAST_UNKNOWN)
       const reply = await this.api('/v2/async_task/get', { 'async_task_id': id })
+      if (deadline && fastFailed(reply)) throw new Error(FAST_UNKNOWN)
       const state = field(reply, ['state']).toLowerCase()
       const result = source ? copyReceipt(reply, source, id, saved) : ''
+      if (deadline && result) saved = result
       if (['succeed', 'success'].includes(state)) return result
       if (!['running', 'pending', 'waiting'].includes(state)) throw new Error('阿里云盘部分操作未完成，请刷新核对')
       await new Promise<void>((resolve) => setTimeout(resolve, 750))

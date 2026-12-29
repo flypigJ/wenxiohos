@@ -17,10 +17,11 @@ function open(platform,replies) {
       assert.equal(options.requestConfiguration.transfer.autoRedirect,false)
       return {close(){},async fetch(req){
         state.calls.push(req)
-        const data=replies.shift()
+        const supplied=replies.shift()
+        const data=typeof supplied==='function'?supplied(req):supplied
       assert.ok(data,'unexpected request')
       if(req.destination) req.destination(new TextEncoder().encode(typeof data==='string'?data:JSON.stringify(data)).buffer)
-      return {statusCode:200,headers:{},toString:()=>typeof data==='string'?data:JSON.stringify(data)}
+      return {statusCode:data.http??200,headers:{},toString:()=>typeof data==='string'?data:JSON.stringify(data)}
       }}
     }
   },url=>new URL(url).hostname,{TextDecoder:{create:()=>({decodeToString:v=>new TextDecoder().decode(v)})}})
@@ -105,4 +106,47 @@ test('Lanzou uses the existing file link, sends no account cookie to its web for
   assert.equal(s.drive.downloadHeaders(url).Referer,'https://pan.lanzoui.com/')
   s.drive.close()
   assert.deepEqual(s.drive.downloadHeaders(url),{})
+})
+
+const presenceSource=['Personal.ets','DriveLogin.ets'].map(file=>
+  readFileSync(new URL('../entry/src/main/ets/cloud/'+file,import.meta.url),'utf8')
+    .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
+const presenceFor=new Function('WebDisk','AccountStore','accountCookie','checkFor','Presence',
+  stripTypeScriptTypes(presenceSource,{mode:'transform'})+'\nreturn DriveLogin')
+const presence={Off:'off',Check:'check',Active:'active'}
+async function check(s,last=presence.Check) {
+  const service=presenceFor(s.drive.constructor,{
+    watching:()=>()=>true,legacy:()=>false,expired:()=>s.expired===true,expire:async()=>{s.expired=true}
+  },async()=>s.cookie,()=>({origin:'https://pc.woozooo.com/'}),presence)
+  return service.presence('lanzou',last,undefined,true)
+}
+
+test('Lanzou account state requires official, unambiguous metadata without an extra file listing',async()=>{
+  const script="<script>var vei='value';var api='/doupload.php?uid=123';</script>"
+  for (const [reply,expected,expired] of [
+    [script,presence.Active,false], [script.replace('123','567'),presence.Check,false],
+    ['<html>verify</html>',presence.Check,false], [{http:401},presence.Check,true],
+    [{http:403},presence.Check,false],[{http:429},presence.Check,false],
+    [()=>{throw Error('network unavailable')},presence.Check,false]
+  ]) {
+    const s=open('lanzou',[reply])
+    assert.equal(await check(s),expected)
+    assert.equal(!!s.expired,expired)
+    assert.equal(s.calls.length,1)
+    assert.equal(s.calls[0].method,'GET')
+    assert.equal(s.calls[0].url.href,'https://pc.woozooo.com/mydisk.php?item=files&action=index')
+  }
+  const timeout=open('lanzou',[{http:503}])
+  assert.equal(await check(timeout,presence.Active),undefined)
+  assert.ok(!timeout.expired)
+  const changed=open('lanzou',[()=>{changed.cookie='ylogin=567; phpdisk_info=changed';return {http:401}}])
+  assert.equal(await check(changed),presence.Check)
+  assert.ok(!changed.expired)
+})
+
+test('only explicit Lanzou rejection 9 expires the account; throttling and permission errors do not',async()=>{
+  for(const zt of [9,'9',4,0,403,[9]]) {
+    const s=open('lanzou',[{zt}])
+    await assert.rejects(s.drive.list('0'),err=>/登录已过期/.test(err.message)===(zt===9||zt==='9'))
+  }
 })

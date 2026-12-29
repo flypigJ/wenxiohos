@@ -1,9 +1,10 @@
 // AGPL-3.0-only. Adapted from lib/data/providers/{aliyun,pan123,c139}.dart.
 // Only the logged-in drive signs API requests. A storage grant is good for
 // a single uncommitted part. No commit request is ever replayed.
-import { UploadFile, MAX_PART, SelectedBytes, wireMd5 } from './UploadFile'
+import { contentMd5 } from '../Files'
+import { UploadFile, RapidFile, MAX_PART, SelectedBytes, validName, validParent, wireMd5 } from './UploadFile'
 import { checkUploadFlags, UploadReply, UploadSession, replyValue } from './UploadSession'
-import { Pan123 } from '../drives/Pan123'
+import { Pan123, panFileMatches } from '../drives/Pan123'
 
 function uploadRecord(value: Object): UploadReply {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('reply')
@@ -113,6 +114,41 @@ function panReceipt(info: UploadReply, parent: string, file: UploadFile, md5: st
   sameField(info, 'Type', '0')
   const digest = replyValue(info, 'Etag')
   if (digest && digest.toLowerCase() !== md5) throw new Error('receipt')
+  return id
+}
+
+// The 123 upload initializer can acknowledge an allocation even on a miss.
+// Never exchange its grant for storage URLs or submit a completion request.
+export async function rapidPan123(session: UploadSession, source: RapidFile): Promise<string | undefined> {
+  const drive = session.pan
+  if (!drive || session.platform !== 'pan123') throw new Error('unsupported')
+  const md5 = contentMd5(source.md5)
+  const file: RapidFile = { name: source.name, size: source.size, md5: md5 }
+  if (!md5 || !validName(file.name) || !validParent('pan123', session.parent) ||
+    !Number.isSafeInteger(file.size) || file.size <= 0) throw new Error('range')
+  if (session.submitted) throw new Error('pending')
+  await session.checkAccount()
+  if (session.submitted) throw new Error('pending')
+  session.submitted = true
+  const start = await drive.beginUpload(session.parent, file.name, file.size, md5)
+  session.check()
+  if (start['Reuse'] === undefined) throw new Error('receipt')
+  const reuse = uploadFlag(start, 'Reuse')
+  const info: UploadReply = start['Info'] === undefined ? {} : uploadRecord(start['Info'])
+  const id = replyValue(info, 'FileId') || replyValue(start, 'FileId')
+  for (const row of [start, info]) {
+    checkUploadFlags(row)
+    sameField(row, 'FileName', file.name)
+    if (!panFileMatches(row, session.parent, id, file.size, md5) ||
+      (row['Reuse'] !== undefined && uploadFlag(row, 'Reuse') !== reuse) ||
+      (row['reuse'] !== undefined && uploadFlag(row, 'reuse') !== reuse) ||
+      /^(failed|error|canceled|cancelled|rejected|denied)$/i.test(replyValue(row, 'status'))) throw new Error('receipt')
+  }
+  if (!reuse) {
+    session.submitted = false
+    return undefined
+  }
+  if (!id) throw new Error('receipt')
   return id
 }
 

@@ -16,8 +16,8 @@ import { DriveTransport } from '../drives/Transport'
 import { verifyUploadURL, ctUploadURL } from './UploadGrant'
 import { accountFields, checkFor } from '../AccountCookies'
 import { Personal } from '../Personal'
-import { DriveFile } from '../Files'
-import { UploadFile, driveUpload, uploadSupported, validParent } from './UploadFile'
+import { DriveFile, contentMd5 } from '../Files'
+import { UploadFile, RapidFile, driveUpload, uploadSupported, validParent } from './UploadFile'
 import { DriveV1 } from '../drives/DriveV1'
 import { Guangya } from '../drives/Guangya'
 import { DriveUpload } from './DriveUpload'
@@ -488,17 +488,37 @@ export class UploadSession implements UploadState {
 
   async confirm(file: UploadFile, id: string): Promise<string> {
     file.confirming()
+    const remote = await this.receipt(file.name, file.size, id, file.originalMd5)
+    await file.unchanged()
+    await this.checkAccount()
+    return remote
+  }
+
+  async confirmRapid(file: RapidFile, id: string): Promise<void> {
+    if (!this.submitted || !contentMd5(file.md5)) throw new Error('receipt')
+    await this.receipt(file.name, file.size, id, file.md5, true)
+    await this.checkAccount()
+  }
+
+  private async receipt(name: string, size: number, id: string, digest: string = '',
+    rapid: boolean = false): Promise<string> {
     for (let trial = 0; trial < 4; trial++) {
       if (trial > 0) await new Promise<void>((resolve) => setTimeout(resolve, 650))
-      const matches = await this.matches(file.name)
+      const matches = await this.matches(name)
       if (!matches.length) continue
       const entry = matches[0]
       const remote = this.identity(entry)
-      if (matches.length !== 1 || entry.folder || entry.name !== file.name || !this.sameSize(entry, file.size) ||
+      if (matches.length !== 1 || entry.folder || entry.name !== name || !this.sameSize(entry, size) ||
         !remote || (id && id !== remote)) throw new Error('receipt')
+      if (rapid) {
+        if (entry.exactBytes === false || entry.downloadBlocked) throw new Error('receipt')
+        // An eventually consistent list may show the item before its metadata.
+        if (!entry.md5) continue
+      }
+      // Relays use the checksum computed while reading the upload file.
+      // Some drives omit it from ordinary receipts, but a conflict is never OK.
+      if (digest && entry.md5 && contentMd5(entry.md5) !== digest) throw new Error('receipt')
       if (this.platform === 'wopan' && this.remote instanceof WopanUpload) this.remote.verifyReceipt(entry)
-      await file.unchanged()
-      await this.checkAccount()
       return remote
     }
     throw new Error('pending')

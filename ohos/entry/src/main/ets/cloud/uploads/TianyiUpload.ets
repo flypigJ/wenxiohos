@@ -3,11 +3,12 @@
 // short lived. Each control request has its own encrypted parameter block.
 import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { util } from '@kit.ArkTS'
-import { field, Fields, Json, Login, record } from '../drives/Protocol'
+import { field, Fields, Json, Login, query, record } from '../drives/Protocol'
+import { contentMd5 } from '../Files'
 import { DriveTransport } from '../drives/Transport'
 import { Tianyi } from '../drives/Tianyi'
 import { ObjectSender, UploadState } from './ObjectUpload'
-import { UploadFile, validName, wireMd5 } from './UploadFile'
+import { RapidFile, UploadFile, validName, wireMd5 } from './UploadFile'
 
 const SLICE = 10 * 1024 * 1024
 const SERVICE = 'https://upload.cloud.189.cn'
@@ -15,6 +16,11 @@ const BEGIN = '/person/initMultiUpload'
 const ADDRESS = '/person/getMultiUploadUrls'
 const COMMIT = '/person/commitMultiUploadFile'
 const CLIENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+const RAPID_APP = '8025431004'
+const RAPID_CLIENT = 'clientType=TELEPC&version=6.2&channelId=web_cloud.189.cn'
+const RAPID_API = 'https://api.cloud.189.cn'
+const RAPID_CREATE = RAPID_API + '/createUploadFile.action'
+const RAPID_COMMIT = SERVICE + '/commitFile.action'
 
 interface SessionInfo {
   session: string
@@ -23,14 +29,28 @@ interface SessionInfo {
   keyId: string
 }
 
+interface RapidSession {
+  key: string
+  secret: string
+}
+
 export function tianyiEndpoint(method: string, url: string): boolean {
   if (url.length > 16384 || /[\\\s#\x00-\x1f\x7f]|%(?:00|0d|0a)/i.test(url)) return false
+  if (method === 'POST') return url === RAPID_CREATE + '?' + RAPID_CLIENT || url === RAPID_COMMIT + '?' + RAPID_CLIENT
   if (method === 'GET') {
+    const prefix = RAPID_API + '/getSessionForPC.action?appId=' + RAPID_APP + '&accessToken='
+    if (url.startsWith(prefix) && url.endsWith('&' + RAPID_CLIENT)) {
+      const token = url.slice(prefix.length, -(RAPID_CLIENT.length + 1))
+      return /^(?:[A-Za-z0-9._~-]|%2B|%2F|%3D|%3A){1,4096}$/.test(token)
+    }
     return /^https:\/\/upload\.cloud\.189\.cn\/person\/(?:initMultiUpload|getMultiUploadUrls|commitMultiUploadFile)\?params=(?:[0-9a-f]{32})+$/.test(url)
   }
   if (method !== 'PUT' || !/^https:\/\/(?:[a-z0-9][a-z0-9-]{0,62}\.){1,6}cloud\.189\.cn\/[^?#]+(?:\?[^#]*)?$/.test(url)) return false
   try {
     const decoded = decodeURIComponent(url)
+    // A data part must not be relayed to a control endpoint, even if that
+    // endpoint is otherwise a valid HTTPS service with the same domain.
+    if (decoded.startsWith(RAPID_API + '/') || decoded.split('?')[0] === RAPID_COMMIT) return false
     if (/[\x00-\x1f\x7f\\]|\/\.\.?(?:\/|$)|[?&](?:sessionkey|cookie|access_token|authorization)=/i.test(decoded)) return false
   } catch { return false }
   return true
@@ -44,6 +64,20 @@ function skyHex(bytes: Uint8Array): string {
   let out = ''
   for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0')
   return out
+}
+
+async function skyMac(secret: string, text: string): Promise<string> {
+  const hmac = cryptoFramework.createMac('SHA1')
+  await hmac.init(await cryptoFramework.createSymKeyGenerator('HMAC').convertKey({ data: skyBytes(secret) }))
+  await hmac.update({ data: skyBytes(text) })
+  return skyHex((await hmac.doFinal()).data)
+}
+
+function skyJson(raw: string): Json {
+  try {
+    return record(JSON.parse(raw.replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
+      (s: string) => /^\d{16,}$/.test(s) ? '"' + s + '"' : s)) as Object)
+  } catch { throw new Error('reply') }
 }
 
 function skyBase64(md5: string): string {
@@ -78,7 +112,11 @@ function skyHeaders(raw: string, checksum: string, size: number): Fields {
 }
 
 function skyResult(reply: Json): void {
-  if (field(reply, ['code']) === 'InsufficientStorageSpace') throw new Error('quota')
+  for (const key of ['errorCode', 'res_code', 'code']) {
+    const code = field(reply, [key])
+    if (code === 'UserDayFlowOverLimited') throw new Error('flow')
+    if (['InsufficientStorageSpace', 'InsufficientSpace', 'NotEnoughSpace'].includes(code)) throw new Error('quota')
+  }
   for (const name of ['code', 'res_code', 'errorCode', 'status']) {
     if (reply[name] !== undefined && !/^(?:success|0+|200)$/i.test(field(reply, [name]))) throw new Error('refused')
   }
@@ -87,12 +125,36 @@ function skyResult(reply: Json): void {
   }
 }
 
-function skyReceipt(row: Json, parent: string, file: UploadFile, md5: string): void {
+function skyReceipt(row: Json, parent: string, file: UploadFile | RapidFile, md5: string): void {
   skyResult(row)
   if ((row['parentFolderId'] !== undefined && field(row, ['parentFolderId']) !== parent) ||
     (row['fileName'] !== undefined && row['fileName'] !== file.name) ||
     (row['fileSize'] !== undefined && field(row, ['fileSize']) !== String(file.size)) ||
     (row['fileMd5'] !== undefined && field(row, ['fileMd5']).toLowerCase() !== md5)) throw new Error('receipt')
+}
+
+function rapidGrant(row: Json, name: string): string {
+  skyResult(row)
+  const value = row[name]
+  if (typeof value !== 'string' || !/^[a-zA-Z0-9._~:+\/=-]{1,4096}$/.test(value)) throw new Error('login')
+  return value
+}
+
+function rapidReceipt(row: Json, parent: string, file: RapidFile, job: string = ''): string {
+  skyReceipt(row, parent, file, file.md5)
+  if ((row['name'] !== undefined && row['name'] !== file.name) ||
+    (row['size'] !== undefined && field(row, ['size']) !== String(file.size)) ||
+    (row['md5'] !== undefined && field(row, ['md5']).toLowerCase() !== file.md5) ||
+    (row['familyId'] !== undefined && field(row, ['familyId']) !== '0') ||
+    (job && row['uploadFileId'] !== undefined && field(row, ['uploadFileId']) !== job)) throw new Error('receipt')
+  let id = ''
+  for (const key of ['fileId', 'id']) {
+    if (row[key] === undefined) continue
+    const value = field(row, [key])
+    if (!/^[1-9]\d{0,31}$/.test(value) || (id && id !== value)) throw new Error('receipt')
+    id = value
+  }
+  return id
 }
 
 export class TianyiUpload {
@@ -115,6 +177,95 @@ export class TianyiUpload {
   async folder(name: string): Promise<string> {
     if (!validName(name)) throw new Error('name')
     return this.reader.uploadFolder(this.parent, name)
+  }
+
+  // lib/data/providers/uploads/tianyi_rapid_transfer.dart exchanges a web
+  // session for a short-lived PC grant. Never send the web cookie to storage.
+  private async rapidSession(state: UploadState): Promise<RapidSession> {
+    await state.checkAccount()
+    const brief = await this.http.send({ method: 'GET', path: '/api/portal/v2/getUserBriefInfo.action?noCache=' + Date.now(),
+      headers: { 'Sign-Type': '1', 'Referer': 'https://cloud.189.cn/web/' } })
+    await state.checkAccount()
+    const webKey = rapidGrant(brief, 'sessionKey')
+    const time = String(Date.now())
+    const pairs = ['sessionKey=' + webKey, 'AppKey=' + RAPID_APP, 'Timestamp=' + time]
+    const signed = wireMd5(skyBytes(pairs.sort().join('&')).buffer as ArrayBuffer)
+    const path = '/api/open/oauth2/getAccessTokenBySsKey.action?sessionKey=' + encodeURIComponent(webKey) + '&noCache=' + time
+    const result = await this.http.send({ method: 'GET', path, headers: {
+      'AppKey': RAPID_APP, 'Timestamp': time, 'Sign-Type': '1', 'Referer': 'https://cloud.189.cn/web/', 'Signature': signed
+    } })
+    await state.checkAccount()
+    const token = rapidGrant(result, 'accessToken')
+    const url = RAPID_API + '/getSessionForPC.action?appId=' + RAPID_APP + '&accessToken=' +
+      encodeURIComponent(token) + '&' + RAPID_CLIENT
+    if (!tianyiEndpoint('GET', url)) throw new Error('host')
+    const reply = await this.send('GET', url, { 'Accept': 'application/json;charset=UTF-8',
+      'User-Agent': CLIENT, 'X-Request-ID': util.generateRandomUUID(true) }, undefined)
+    await state.checkAccount()
+    const info = skyJson(reply.raw)
+    return { key: rapidGrant(info, 'sessionKey'), secret: rapidGrant(info, 'sessionSecret') }
+  }
+
+  private async rapidPost(info: RapidSession, state: UploadState, commit: boolean, fields: Fields): Promise<string> {
+    const url = commit ? RAPID_COMMIT : RAPID_CREATE
+    const date = new Date().toUTCString()
+    const path = url.slice(url.indexOf('/', 8))
+    const signature = await skyMac(info.secret, 'SessionKey=' + info.key + '&Operate=POST&RequestURI=' + path + '&Date=' + date)
+    const payload = query(fields).replace(/%20/g, '+')
+    await state.checkAccount()
+    if (state.submitted) throw new Error('receipt')
+    if (commit) state.submitted = true
+    const response = await this.send('POST', url + '?' + RAPID_CLIENT, {
+      'SessionKey': info.key, 'Signature': signature.toUpperCase(), 'Date': date,
+      'X-Request-ID': util.generateRandomUUID(true), 'Accept': 'application/json;charset=UTF-8',
+      'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8', 'User-Agent': CLIENT
+    }, payload)
+    await state.checkAccount()
+    return response.raw.trim()
+  }
+
+  async rapid(file: RapidFile, state: UploadState): Promise<string | undefined> {
+    if (state.submitted) throw new Error('receipt')
+    if (!validName(file.name)) throw new Error('name')
+    if (!Number.isSafeInteger(file.size) || file.size <= 0 || !file.md5 || contentMd5(file.md5) !== file.md5) {
+      throw new Error('checksum')
+    }
+    const selected: RapidFile = { name: file.name, size: file.size, md5: file.md5 }
+    await state.vacantName(selected.name)
+    const session = await this.rapidSession(state)
+    const created = skyJson(await this.rapidPost(session, state, false, {
+      'parentFolderId': this.folderId, 'fileName': selected.name, 'size': String(selected.size),
+      'md5': selected.md5, 'opertype': '3', 'flag': '1', 'resumePolicy': '1', 'isLog': '0'
+    }))
+    const id = rapidReceipt(created, this.folderId, selected)
+    const exists = field(created, ['fileDataExists'])
+    // No implicit fallback on malformed, conflicting or incomplete responses.
+    if (created['data'] !== undefined || !['0', '1'].includes(exists)) throw new Error('reply')
+    if (exists === '0') {
+      if (id) throw new Error('receipt')
+      return undefined
+    }
+    const job = field(created, ['uploadFileId'])
+    if (!/^[A-Za-z0-9_.:-]{1,256}$/.test(job) || created['fileCommitUrl'] !== RAPID_COMMIT) throw new Error('receipt')
+    await state.vacantName(selected.name)
+    const raw = await this.rapidPost(session, state, true, {
+      'uploadFileId': job, 'opertype': '1', 'resumePolicy': '1', 'isLog': '0'
+    })
+    // A legacy XML receipt is only a target ID. The caller still matches the
+    // refreshed name, file size and original MD5 in the chosen personal folder.
+    const xml = raw.replace(/^<\?xml\s+version="1\.0"(?:\s+encoding="UTF-8")?\s*\?>\s*/i, '')
+    const legacy = /^<file>\s*<id>([1-9]\d{0,31})<\/id>\s*<\/file>$/.exec(xml)
+    if (legacy) {
+      if (id && legacy[1] !== id) throw new Error('receipt')
+      return legacy[1]
+    }
+    const reply = skyJson(raw)
+    const outer = rapidReceipt(reply, this.folderId, selected, job)
+    const inner = reply['data'] === undefined ? '' : rapidReceipt(record(reply['data']), this.folderId, selected, job)
+    const echoed = outer || inner
+    if ((outer && inner && outer !== inner) || (id && echoed && id !== echoed) ||
+      (!echoed && !field(reply, ['res_code', 'code', 'status']) && !reply['success'])) throw new Error('receipt')
+    return echoed || id
   }
 
   private async sessionInfo(state: UploadState): Promise<SessionInfo> {
@@ -154,11 +305,8 @@ export class TianyiUpload {
     const params = skyHex((await aes.doFinal({ data: skyBytes(raw) })).data)
     const url = SERVICE + path + '?params=' + params
     if (!tianyiEndpoint('GET', url)) throw new Error('host')
-    const hmac = cryptoFramework.createMac('SHA1')
-    await hmac.init(await cryptoFramework.createSymKeyGenerator('HMAC').convertKey({ data: skyBytes(secret) }))
-    await hmac.update({ data: skyBytes('SessionKey=' + info.session + '&Operate=GET&RequestURI=' + path +
-      '&Date=' + date + '&params=' + params) })
-    const signature = skyHex((await hmac.doFinal()).data)
+    const signature = await skyMac(secret, 'SessionKey=' + info.session + '&Operate=GET&RequestURI=' + path +
+      '&Date=' + date + '&params=' + params)
     const rsa = cryptoFramework.createCipher(info.cipher)
     await rsa.init(cryptoFramework.CryptoMode.ENCRYPT_MODE, info.pk, null)
     const authorized = new util.Base64Helper().encodeToStringSync((await rsa.doFinal({ data: skyBytes(secret) })).data)
@@ -169,11 +317,7 @@ export class TianyiUpload {
       'SessionKey': info.session, 'Signature': signature, 'X-Request-Date': date, 'X-Request-ID': util.generateRandomUUID(true),
       'EncryptionText': authorized, 'PkId': info.keyId, 'User-Agent': CLIENT }, undefined)
     await state.checkAccount()
-    let result: Json
-    try {
-      result = record(JSON.parse(response.raw.replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
-        (s: string) => /^\d{16,}$/.test(s) ? '"' + s + '"' : s)) as Object)
-    } catch { throw new Error('reply') }
+    const result = skyJson(response.raw)
     skyResult(result)
     if (result['code'] !== 'SUCCESS') throw new Error('reply')
     return result

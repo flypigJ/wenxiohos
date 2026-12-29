@@ -1,5 +1,5 @@
 // The Xunlei and PikPak web clients share the drive/v1 file contract.
-import { DriveFile } from '../Files'
+import { DriveFile, contentMd5 } from '../Files'
 import { shareReceipt, wrongShareItems } from '../ShareCapabilities'
 import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, RestoreRequest, checkLink, dataRows, field, query, record } from './Protocol'
 
@@ -65,7 +65,16 @@ export class DriveV1 extends Adapter {
     }
     if (this.login.verification) headers['X-Captcha-Token'] = this.login.verification
     const result = await this.http.send({ method, path, headers, body: body ? JSON.stringify(body) : undefined })
-    if (result['error'] || Number(result['error_code'] ?? 0) !== 0) {
+    const error = result['error']
+    const code = result['error_code']
+    // A named challenge or authorization error must not sign out the user
+    // even if the response also includes a generic numeric auth failure.
+    if (error === 'unauthenticated' || this.login.platform === 'pikpak' &&
+      (error === 'invalid_grant' || error === 'invalid_refresh_token' ||
+        ((!error || error === 'invalid_token') && (code === 4126 || code === '4126')))) {
+      throw new Error('登录已过期，请重新登录')
+    }
+    if (error || Number(code ?? 0) !== 0) {
       throw new Error('网盘拒绝请求，请在官网登录或完成验证')
     }
     return result
@@ -95,8 +104,24 @@ export class DriveV1 extends Adapter {
         const kind = field(row, ['kind'])
         if (kind !== 'drive#file' && kind !== 'drive#folder') throw new Error('无法确认项目类型')
         if (row['trashed'] === true) continue
+        const container = row['parent_id']
+        if (xunlei && container !== undefined && (typeof container !== 'string' && container !== 0 ||
+          (String(container) || '0') !== (parent || '0'))) throw new Error('文件所在目录已变化，请刷新')
         result.add(field(row, ['id']), field(row, ['name']), kind === 'drive#folder',
           field(row, ['size']), field(row, ['modified_time', 'updated_time', 'created_time']), thumbnail(this.login.platform, row))
+        if (xunlei && kind === 'drive#file') {
+          let digest = ''
+          for (const key of ['hash', 'hashes']) {
+            const hashes = row[key]
+            if (!hashes || typeof hashes !== 'object' || Array.isArray(hashes)) continue
+            const raw = (hashes as Json)['md5']
+            if (raw === undefined) continue
+            const value = contentMd5(raw as string)
+            if (!value || digest && digest !== value) { digest = ''; break }
+            digest = value
+          }
+          if (digest) result.files[result.files.length - 1].md5 = digest
+        }
       }
       cursor = field(response, ['next_page_token'])
       if (cursor) result.next(cursor)

@@ -2,10 +2,11 @@
 // and uploads/guangya_upload.dart. Login checks and browser challenges stay
 // in the existing sign-in flow. A write is never replayed to obtain a grant.
 import { DriveV1 } from '../drives/DriveV1'
-import { Guangya } from '../drives/Guangya'
+import { duckFileMatches, Guangya } from '../drives/Guangya'
 import { DriveTransport } from '../drives/Transport'
 import { Login, Json, Fields, field, record } from '../drives/Protocol'
-import { UploadFile, MAX_PART } from './UploadFile'
+import { contentMd5 } from '../Files'
+import { UploadFile, RapidFile, MAX_PART, validName } from './UploadFile'
 import { ObjectSender, ObjectUpload, UploadState } from './ObjectUpload'
 
 const V1_ROUTE = '/drive/v1/files'
@@ -30,6 +31,20 @@ function objectId(value: string): string {
     throw new Error('receipt')
   }
   return value
+}
+
+function checkDuckFile(row: Json, file: RapidFile, parent: string, id: string): void {
+  if ((row['ok'] !== undefined && !['1', 'true'].includes(String(row['ok']))) ||
+    ['errNo', 'errorCode'].some((key: string) => row[key] !== undefined && field(row, [key]) !== '0') ||
+    /^(failed|error|denied|rejected|cancelled|canceled)$/i.test(field(row, ['status'])) ||
+    /^(denied|rejected|cancelled|canceled)$/i.test(field(row, ['state']))) throw new Error('receipt')
+  driveEcho(row, 'fileName', file.name)
+  driveEcho(row, 'name', file.name)
+  if (!duckFileMatches(row, parent, id, file.size, file.md5)) throw new Error('receipt')
+  if (row['res'] === undefined) return
+  const res = record(row['res'])
+  driveReceipt(res)
+  if (!duckFileMatches(res, parent, id, file.size, file.md5)) throw new Error('receipt')
 }
 
 export class DriveUpload {
@@ -68,7 +83,7 @@ export class DriveUpload {
     return result
   }
 
-  private async duck(operation: string, body: Json): Promise<Json> {
+  private async duck(operation: string, body: Json, probe?: RapidFile): Promise<Json> {
     if (this.login.platform !== 'guangya') throw new Error('unsupported')
     let route = ''
     switch (operation) {
@@ -88,10 +103,21 @@ export class DriveUpload {
     driveReceipt(response)
     const data = response['data'] ? record(response['data']) : response
     driveReceipt(data)
-    if (waiting) return {}
-    if (response['data'] && data['code'] !== undefined && !['0', code].includes(field(data, ['code']))) {
+    if (probe) {
+      if (!code || (response['data'] !== undefined && !response['data'])) throw new Error('receipt')
+      const task = operation === 'file' ? objectId(field(data, ['taskId'])) : field(body, ['taskId'])
+      const id = waiting || (operation === 'file' && !rapid) ? '' : field(data, ['fileId'])
+      for (const row of response === data ? [data] : [response, data]) {
+        checkDuckFile(row, probe, this.parent || '0', id)
+        driveEcho(row, 'taskId', task)
+        if (operation === 'file' && row['instant'] !== undefined &&
+          !(rapid ? ['true', '1'] : ['false', '0']).includes(String(row['instant']))) throw new Error('receipt')
+      }
+    }
+    if ((!waiting || probe) && response['data'] && data['code'] !== undefined && !['0', code].includes(field(data, ['code']))) {
       throw new Error('refused')
     }
+    if (waiting) return {}
     if (rapid) data['instant'] = true
     else if (operation === 'file') data['instant'] = false
     return data
@@ -129,10 +155,10 @@ export class DriveUpload {
     return objectId(field(data, ['id']))
   }
 
-  private async create(body: Json, state: UploadState): Promise<Json> {
+  private async create(body: Json, state: UploadState, probe?: RapidFile): Promise<Json> {
     state.submitted = true
     try {
-      if (this.login.platform === 'guangya') return await this.duck('file', body)
+      if (this.login.platform === 'guangya') return await this.duck('file', body, probe)
       return await this.v1(body)
     } catch (err) {
       const reason = (err as Error).message
@@ -177,13 +203,37 @@ export class DriveUpload {
     throw new Error('pending')
   }
 
+  // Only the verified source listing supplies this descriptor. Code 0
+  // initializes an object upload without writing bytes. Code 156 can already
+  // have saved the file, so a missing task or failed poll must keep the lock.
+  async rapid(file: RapidFile, state: UploadState): Promise<string | undefined> {
+    if (this.login.platform !== 'guangya') throw new Error('unsupported')
+    const expected: RapidFile = { name: file.name, size: file.size, md5: contentMd5(file.md5) }
+    if (!validName(expected.name) || !expected.md5 || !Number.isSafeInteger(expected.size) || expected.size <= 0) {
+      throw new Error('range')
+    }
+    if (state.submitted) throw new Error('pending')
+    await state.checkAccount()
+    if (state.submitted) throw new Error('pending')
+    const descriptor: Json = { 'fileSize': expected.size, 'md5': expected.md5 }
+    const first = await this.create({
+      'capacity': 2, 'name': expected.name, 'parentId': this.parent, 'res': descriptor
+    }, state, expected)
+    state.check()
+    if (!first['instant']) {
+      state.submitted = false
+      return undefined
+    }
+    return this.finishGuangya(first, expected, state, true)
+  }
+
   private async uploadGuangya(file: UploadFile, state: UploadState, md5: string): Promise<string> {
     const descriptor: Json = { 'fileSize': file.size, 'md5': md5 }
     const first = await this.create({
       'capacity': 2, 'name': file.name, 'parentId': this.parent, 'res': descriptor
     }, state)
     state.check()
-    const task = objectId(field(first, ['taskId']))
+    objectId(field(first, ['taskId']))
     driveEcho(first, 'fileName', file.name)
     driveEcho(first, 'fileSize', String(file.size))
     driveEcho(first, 'parentId', this.parent)
@@ -193,10 +243,15 @@ export class DriveUpload {
       await grant.upload(file, state, field(first, ['fileId']))
     }
     file.confirming()
-    for (let i = 0; i < 180; i++) {
+    return this.finishGuangya(first, { name: file.name, size: file.size, md5: md5 }, state, false)
+  }
+
+  private async finishGuangya(first: Json, file: RapidFile, state: UploadState, probe: boolean): Promise<string> {
+    const task = objectId(field(first, ['taskId']))
+    for (let i = 0; i < (probe ? 30 : 180); i++) {
       if (i) await new Promise<void>((resolve) => setTimeout(resolve, 1000))
       await state.checkAccount()
-      const row = await this.duck('result', { 'taskId': task })
+      const row = await this.duck('result', { 'taskId': task }, probe ? file : undefined)
       state.check()
       driveEcho(row, 'taskId', task)
       const id = field(row, ['fileId'])
@@ -204,8 +259,8 @@ export class DriveUpload {
       driveEcho(first, 'fileId', id)
       driveEcho(row, 'fileName', file.name)
       driveEcho(row, 'fileSize', String(file.size))
-      driveEcho(row, 'parentId', this.parent)
-      if (row['md5'] && field(row, ['md5']).toLowerCase() !== md5) throw new Error('receipt')
+      if (!probe) driveEcho(row, 'parentId', this.parent)
+      if (row['md5'] && field(row, ['md5']).toLowerCase() !== file.md5) throw new Error('receipt')
       return objectId(id)
     }
     throw new Error('pending')

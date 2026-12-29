@@ -39,6 +39,37 @@ export interface PublicShareRoute {
   code: string
 }
 
+export interface AliyunShareRoute extends PublicShareRoute {
+  fast: boolean
+}
+
+// The /t/ service transfers a whole package. It never accepts a passcode or
+// an ID taken from a redirect parameter. Keep its namespace separate from /s/.
+export function aliyunShareRoute(url: string): AliyunShareRoute | undefined {
+  if (url.length > 560 || /[\s\\\x00-\x1f\x7f]/.test(url)) return undefined
+  const root = /^(https:\/\/(?:www\.)?(?:alipan|aliyundrive)\.com)(?:\/?#)?\/(s|t)\/(.+)$/.exec(url)
+  if (!root) return undefined
+  const fast = root[2] === 't'
+  const tail = fast ? /^([A-Za-z0-9]{1,128})\/?(?:\?from=copy)?$/.exec(root[3]) :
+    /^([A-Za-z0-9_-]{1,128})\/?(?:\?from=copy|[?#](?:pwd|passcode|pass_code|password|pass|accessCode)=([A-Za-z0-9]{1,12}))?$/.exec(root[3])
+  if (!tail) return undefined
+  return { url: root[1] + '/' + root[2] + '/' + tail[1], id: tail[1], code: tail[2] ?? '', fast }
+}
+
+export function aliyunFastError(code: string): string {
+  switch (code) {
+    case 'ShareExpired': return '阿里快传链接已过期，请让分享者重新发送'
+    case 'ShareNotFound': return '阿里快传链接不存在或已取消'
+    case 'SharePunished': return '阿里快传文件暂不可访问'
+    case 'ShareMaxSaveUserCountExceed': return '阿里快传保存人数已达上限'
+    case 'ShareNoValidFile': return '阿里快传中已没有可保存的文件'
+    case 'ShareTokenExpired':
+    case 'ShareTokenInvalid':
+    case 'ShareTokenlnvalid': return '阿里快传凭据已失效，请刷新链接后重试'
+    default: return ''
+  }
+}
+
 // These providers place a public ID in the fragment or in a bare /m/i?ID.
 // Match the entire address. Trimming an unknown suffix could change which
 // share is opened or accidentally preserve a private URL in the library.
@@ -52,27 +83,117 @@ export function publicShareRoute(url: string): PublicShareRoute | undefined {
   if (mobile && (!pass || pass[1] === '&')) return { url: path, id: mobile[1], code: pass?.[2] ?? '' }
   const plane = /^(https:\/\/(?:www\.)?feijipan\.com\/?#\/s\/([A-Za-z0-9]{4,64})\/?)(?:\?(?:code|pwd|passcode|password|pass)=([A-Za-z0-9]{4}))?$/.exec(url)
   if (plane) return { url: plane[1], id: plane[2], code: plane[3] ?? '' }
-  return undefined
+  return aliyunShareRoute(url)
+}
+
+interface PastedLink {
+  start: number
+  end: number
+  link?: Link
+  embedded: boolean
+}
+
+interface PastedCode {
+  start: number
+  end: number
+  value: string
+}
+
+function pastedCodes(input: string): PastedCode[] {
+  const codes: PastedCode[] = []
+  const labels = /(?:提取码|密码|访问码|口令|pwd)\s*(?:[为是]\s*)?(?:[:：=]\s*)?(?:[\[【（(]\s*)?([a-z0-9]{1,12})(?![a-z0-9])/ig
+  let match = labels.exec(input)
+  while (match) {
+    const param = /^pwd/i.test(match[0]) && /[a-z0-9_?&#]/i.test(input.charAt(match.index - 1))
+    const context = input.slice(Math.max(0, match.index - 12), match.index)
+    const unrelated = /^(?:密码|口令)/.test(match[0]) &&
+      /(?:账号|帐号|账户|登录|登陆|支付|用户|邮箱|解压|压缩包|开机|wi-?fi)的?[ \t]*$/i.test(context)
+    if (!param && !unrelated && !/^https?$/i.test(match[1])) {
+      codes.push({ start: match.index, end: labels.lastIndex, value: match[1] })
+    }
+    match = labels.exec(input)
+  }
+  return codes
+}
+
+function allowsLabel(platform: string, value: string): boolean {
+  if (['github', 'direct', 'magnet', 'ed2k'].includes(platform)) return false
+  if (platform === 'lanzou' || platform === 'ctfile') return true
+  if (platform === 'pikpak') return value.length >= 4 && value.length <= 10
+  return value.length === 4
+}
+
+// Split only after a complete public share path. Never carve a label out
+// of an arbitrary query parameter, signed download or custom Unicode name.
+function beforeLabel(platform: string, url: string): boolean {
+  if (platform === 'aliyun') return !!aliyunShareRoute(url)
+  if ((platform === 'c139' || platform === 'feijipan') && publicShareRoute(url)) return true
+  if (/[?#]/.test(url)) return false
+  if (platform === 'weiyun') return /^https?:\/\/share\.weiyun\.com\/(?:s\/)?[\w-]+\/?$/i.test(url)
+  if (platform === 'c139') return /^https?:\/\/[^/]+\/w\/(?:i\/)?[\w-]+\/?$/i.test(url)
+  if (platform === 'lanzou') return /^https?:\/\/[^/]+\/[\w-]+$/i.test(url)
+  return /^https?:\/\/[^/]+\/(?:s|t|123pan|d|f|file|dir)\/[\w-]+\/?$/i.test(url)
+}
+
+// Some providers read their own query keys in ExtraShares. A nearby
+// label must not replace those values before the provider sees the URL.
+function providerCode(platform: string, url: string): boolean {
+  if (platform === 'quark' || platform === 'uc' || platform === 'pan115') return false
+  if (platform === 'xunlei') return /[?&#]pass_code=[^&#]/i.test(url)
+  if (/[?&#](?:pass_code|accessCode)=[^&#]/.test(url)) return true
+  if (platform === 'wopan') return /[?&#]shareCode=[^&#]/.test(url)
+  if (platform === 'ctfile' && /[?&#]p=[^&#]/.test(url)) return true
+  return ['ctfile', 'feijipan', 'ilanzou'].includes(platform) && /[?&#]code=[^&#]|#[a-z0-9]{1,12}$/i.test(url)
+}
+
+function attachCodes(text: string, entries: PastedLink[], codes: PastedCode[]): void {
+  let i = 0
+  let leading = false
+  for (const code of codes) {
+    while (i < entries.length && entries[i].end <= code.start) i++
+    const before = i > 0 ? entries[i - 1] : undefined
+    const after = entries[i]
+    if (after && code.end > after.start) continue
+    if (!before) leading = true
+    let owner = before ?? after
+    if (before && after) {
+      const left = text.slice(before.end, code.start)
+      const right = text.slice(code.end, after.start)
+      const blank = /\r?\n[ \t]*\r?\n/
+      if (!left.includes('\n')) owner = before
+      else if (!right.includes('\n')) owner = after
+      else if (blank.test(left) !== blank.test(right)) owner = blank.test(left) ? after : before
+      else owner = leading ? after : before
+    }
+    if (owner?.link && !owner.embedded && allowsLabel(owner.link.platform, code.value)) owner.link.code = code.value
+  }
 }
 
 export function parseLinks(raw: string): Link[] {
   const input = raw.slice(0, 32768).replace(/https?\\:\/\//gi, (s: string) => s.replace('\\', ''))
     .replace(/([a-z0-9.:/?&=_%-])(?:删|%e5%88%a0)+(?=[a-z0-9.:/?&=_%-])/ig, '$1')
+    .replace(/\[(https:\/\/(?:www\.)?(?:alipan|aliyundrive)\.com[^\s\[\]()]{1,520})\]\(\1\)/g,
+      (whole: string, address: string) => aliyunShareRoute(address) ? address : whole)
   const re = /magnet:\?xt=urn:btih:[\da-z]+[^\s<>"，。]*|ed2k:\/\/(?:\|file\||%7cfile%7c)[^\s<>，。]+|(?:https?:\/\/|(?:[a-z0-9][a-z0-9.-]*\.[a-z]{2,})\/)[^\s<>"'，。；！、【】《》「」“”‘’\u200b]+/ig
-  const links: Link[] = []
+  const codes = pastedCodes(input)
+  const entries: PastedLink[] = []
+  let nextCode = 0
   let pos = 0
   let match = re.exec(input)
-  while (match !== null && links.length < 100) {
+  while (match !== null) {
     const token = match[0].replace(/[。.,;！!)）\]】}》]+$/, '')
     const start = match.index
     const end = re.lastIndex
+    // Rejected URL candidates are still boundaries between codes. Never
+    // forward a label attached to an invalid address to a different host.
+    const entry: PastedLink = { start, end: start + token.length, embedded: false }
+    entries.push(entry)
     const before = input.slice(pos, start)
     pos = end
     match = re.exec(input)
     if (/[a-z0-9_@%/.\\-]$/i.test(before)) continue
-    const after = input.slice(end, match ? match.index : input.length)
     const bare = !/^(https?:\/\/|magnet:|ed2k:)/i.test(token)
-    const url = bare ? 'https://' + token : token
+    let url = bare ? 'https://' + token : token
     const host = hostOf(url)
     let platform = classify(host)
     if (/^magnet:/i.test(url)) platform = 'magnet'
@@ -80,18 +201,35 @@ export function parseLinks(raw: string): Link[] {
     else if (!host || (bare && platform === 'direct')) continue
     else if (host === 'raw.githubusercontent.com' || host === 'codeload.github.com' ||
       (host === 'github.com' && url.includes('/releases/download/'))) platform = 'direct'
-    const pwd = /[?&#](?:pwd|passcode|password|pass)=([a-z0-9]{1,12})(?:[&#]|$)/i.exec(url) ??
-      /(?:提取码|密码|访问码|口令|pwd)\s*[:：=]?\s*[\[【（(]?\s*([a-z0-9]{1,12})/i.exec(after)
-    const provider = providers.find((p) => p.id === platform)
-    const route = platform === 'c139' || platform === 'feijipan' ? publicShareRoute(url) : undefined
-    const code = route?.code || (provider && pwd ? pwd[1] : '')
-    const existing = links.find((v: Link) => v.url === url)
-    if (existing) {
-      if (!existing.code) existing.code = code
-      continue
+    while (nextCode < codes.length && codes[nextCode].start < start) nextCode++
+    const attached = codes[nextCode]
+    if (attached && attached.start < entry.end && allowsLabel(platform, attached.value)) {
+      const prefix = url.slice(0, url.length - (entry.end - attached.start)).replace(/[(（]+$/, '')
+      if (beforeLabel(platform, prefix) && !/[?#&/%]/.test(input.slice(attached.start, entry.end))) {
+        url = prefix
+        entry.end = attached.start
+      }
     }
+    const pwd = /[?&#](?:pwd|passcode|password|pass)=([a-z0-9]{1,12})(?:[&#]|$)/i.exec(url)
+    const provider = providers.find((p) => p.id === platform)
+    const ali = platform === 'aliyun' ? aliyunShareRoute(url) : undefined
+    if (platform === 'aliyun' && !ali) continue
+    if (ali) url = ali.url
+    const route = platform === 'c139' || platform === 'feijipan' ? publicShareRoute(url) : ali
+    const code = ali?.fast ? '' : route?.code || (provider && pwd ? pwd[1] : '')
+    entry.embedded = ali?.fast === true || !!code || providerCode(platform, url)
     const label = provider ? provider.label : platform === 'magnet' ? '磁力' : platform === 'ed2k' ? 'ED2K' : '直链'
-    links.push({ url, platform, label, code, name: route?.id || (host ? leaf(url) : label) })
+    entry.link = { url, platform, label, code, name: route?.id || (host ? leaf(url) : label) }
+  }
+  attachCodes(input, entries, codes)
+  const links: Link[] = []
+  for (const candidate of entries) {
+    const link = candidate.link
+    if (!link) continue
+    const existing = links.find((v: Link) => v.url === link.url)
+    if (!existing) {
+      if (links.length < 100) links.push(link)
+    } else if (!existing.code) existing.code = link.code
   }
   return links
 }
@@ -107,6 +245,10 @@ export function displayUrl(url: string): string {
 // Store only a stable public address. Never strip arbitrary parameters from a
 // signed URL. An explicit share passcode is the only permitted exception.
 export function libraryLink(link: Link): Link | undefined {
+  if (link.platform === 'aliyun') {
+    const ali = aliyunShareRoute(link.url)
+    if (!ali || (ali.fast && link.code)) return undefined
+  }
   const route = publicShareRoute(link.url)
   if (route?.code && route.code !== link.code) return undefined
   const url = route ? route.url : link.code && /^[a-z0-9]{1,12}$/i.test(link.code) ?
@@ -128,6 +270,7 @@ export function validShareCode(platform: string, code: string): boolean {
 export function correctShareCode(link: Link, raw: string): Link | undefined {
   const clean = libraryLink(link)
   const code = raw.trim()
+  if (clean && aliyunShareRoute(clean.url)?.fast) return undefined
   if (!clean || clean.platform === 'github' || !validShareCode(clean.platform, code)) return undefined
   clean.code = code
   clean.alias = link.alias
@@ -137,6 +280,10 @@ export function correctShareCode(link: Link, raw: string): Link | undefined {
 export function publicHistory(link: Link): boolean {
   const host = hostOf(link.url)
   if (!host || link.platform === 'direct' || classify(host) !== link.platform || link.url.length > 512) return false
+  if (link.platform === 'aliyun') {
+    const route = aliyunShareRoute(link.url)
+    return !!route && route.url === link.url && (!route.fast || !link.code)
+  }
   if ((link.platform === 'c139' || link.platform === 'feijipan') && /%(?:23|3f)/i.test(link.url)) return false
   if (!link.url.includes('?') && !link.url.includes('#')) return true
   return publicShareRoute(link.url)?.url === link.url

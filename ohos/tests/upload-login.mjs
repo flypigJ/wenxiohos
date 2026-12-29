@@ -26,7 +26,7 @@ function fixture(platform, responses) {
   const adapter = new DriveUpload(login,'0', () => assert.fail('unexpected storage request'))
   const state = {submitted:false, check(){}, async checkAccount(){}, async vacant(){}}
   const file = {name:'sample', size:32, async gcid(){return 'TEST'}, async hashes(){return {md5:'digest'}}, confirming(){}}
-  return {calls, state, upload:() => adapter.upload(file,state), folder:() => adapter.folder('folder'),
+  return {calls, state, rapid:()=>adapter.rapid({...file,md5:'a'.repeat(32)},state), upload:() => adapter.upload(file,state), folder:() => adapter.folder('folder'),
     ordinary:() => new DriveTransport(login).send({method:'POST', path:'/drive/v1/files', headers:{}, body:'{}'})}
 }
 
@@ -83,5 +83,22 @@ test('PikPak login expiry does not unlock another service or an ambiguous grant'
     const mixed=fixture('pikpak',[[200,{...denial,task:{id:'maybe'}}]])
     await assert.rejects(mixed.upload())
     assert.equal(mixed.state.submitted,true)
+  }
+})
+
+test('Guangya rapid unlocks a definite initial login refusal only, never a partial receipt or a failed poll', async()=>{
+  for(const response of [[401,''], [401,{error:'unauthenticated'}], [200,{code:401, success:false}]]){
+    const s=fixture('guangya',[response])
+    await assert.rejects(s.rapid(),{message:'login'})
+    assert.equal(s.state.submitted,false)
+    assert.equal(s.calls.length,1)
+  }
+  for(const responses of [[[401,{file:{id:'server-id'}}]], [[200,{code:401,data:{taskId:'partial'}}]],
+    [[200,{code:156,data:{taskId:'created'}}],[401,'']]]){
+    const count=responses.length
+    const s=fixture('guangya',responses)
+    await assert.rejects(s.rapid())
+    assert.equal(s.state.submitted,true)
+    assert.equal(s.calls.length,count)
   }
 })

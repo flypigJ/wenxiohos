@@ -32,6 +32,7 @@ export interface RestoreDetail {
 export interface RestoreRequest {
   platform: string
   shareId: string
+  aliyunFast?: boolean
   parent: string
   ancestors: string[]
   items: DriveFile[]

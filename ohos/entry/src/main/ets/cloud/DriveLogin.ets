@@ -36,8 +36,8 @@ export class DriveLogin {
     return login ? new Personal(platform, login) : undefined
   }
 
-  // Check metadata only. Never load a web page or list the user's files for
-  // the account switcher. A quota outage is not proof that a login expired.
+  // Do not navigate a browser or list files for the account switcher. For
+  // Lanzou inspect only the dashboard identity. Quota errors do not expire a login.
   static async presence(platform: string, last: Presence,
     onCapacity?: (id: string, used: number, total: number) => void, force: boolean = false): Promise<Presence | undefined> {
     const current = AccountStore.watching(platform)

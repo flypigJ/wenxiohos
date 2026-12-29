@@ -1,4 +1,4 @@
-import { DriveFile } from '../Files'
+import { contentMd5, DriveFile } from '../Files'
 import { shareReceipt, wrongShareItems } from '../ShareCapabilities'
 import { FamilyRoot, FamilySpaces } from './FamilySpaces'
 import { Adapter, RestoreRequest, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
@@ -109,6 +109,21 @@ export class Tianyi extends Adapter {
           if (key === 'fileList' && !/^\d+$/.test(size)) throw new Error('天翼未返回完整文件信息')
           listing.add(field(row, ['id', 'fileId']), field(row, ['name', 'fileName']), key === 'folderList',
             size, field(row, ['lastOpTime', 'createDate']), thumbnail(this.login.platform, row))
+          // The API's md5 is for the original. Never use an ETag, thumbnail
+          // digest, shared folder or family-cloud record as a copy source.
+          const file = listing.files[listing.files.length - 1]
+          const md5 = row['md5']
+          if (!scope && !file.folder && file.bytes > 0 && typeof md5 === 'string' &&
+            !row['readOnly'] && !row['downloadBlocked'] && (!row['familyId'] || String(row['familyId']) === '0') &&
+            (row['parentFolderId'] === undefined || field(row, ['parentFolderId']) === params['folderId']) &&
+            (row['fileId'] === undefined || field(row, ['fileId']) === file.id) &&
+            (row['fileName'] === undefined || row['fileName'] === file.name) &&
+            (row['fileSize'] === undefined || field(row, ['fileSize']) === size)) {
+            const digest = contentMd5(md5)
+            if (digest && (row['fileMd5'] === undefined || contentMd5(row['fileMd5'] as string) === digest)) {
+              file.md5 = digest
+            }
+          }
         }
       }
       const count = listing.files.length - before

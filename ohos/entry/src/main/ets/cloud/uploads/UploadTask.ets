@@ -5,7 +5,7 @@ import { util } from '@kit.ArkTS'
 import { CopySource } from '../copy/CopySource'
 import { UploadFile, UploadProgress } from './UploadFile'
 import { UploadNode, UploadSelection } from './UploadSelection'
-import { sendFile, uploadError } from './PersonalUpload'
+import { sendFile, uploadError, reuseOriginal, supportsRapid } from './PersonalUpload'
 import { UploadSession, uploadAccess } from './UploadSession'
 
 export interface UploadRow {
@@ -71,6 +71,7 @@ export class UploadTask {
   private selection?: UploadSelection
   private source?: CopySource
   private sourceCancelled: boolean = false
+  private reused: boolean = false
   private session?: UploadSession
 
   constructor(id: string, platform: string, parent: string, selection: UploadSelection | CopySource,
@@ -235,12 +236,34 @@ export class UploadTask {
     return sendFile(session, file, cookie)
   }
 
-  private async download(source: CopySource, session: UploadSession, publish: () => void): Promise<fs.File> {
+  private async download(source: CopySource, session: UploadSession, publish: () => void): Promise<fs.File | undefined> {
     this.phase = '正在下载'
+    this.reused = false
     this.done = 0
     publish()
     this.check()
     let last = 0
+    let targetError = ''
+    let attempted = false
+    const reuse = async (md5: string): Promise<boolean> => {
+      this.check()
+      if (attempted || this.session !== session || this.done > 0) throw new Error('copy-reply')
+      attempted = true
+      this.phase = '正在秒传'
+      publish()
+      try {
+        this.reused = await reuseOriginal(session, { name: this.name, size: this.total, md5 })
+        this.check()
+        if (!this.reused) {
+          this.phase = '正在下载'
+          publish()
+        }
+        return this.reused
+      } catch (err) {
+        targetError = (err as Error)?.message || 'reply'
+        throw new Error(targetError)
+      }
+    }
     try {
       return await source.prepare(() => this.check(), (received: number) => {
         if (this.session !== session || this.stopped || this.phase !== '正在下载' || !this.owner() ||
@@ -250,9 +273,10 @@ export class UploadTask {
         last = now
         this.done = received
         publish()
-      })
+      }, supportsRapid(this.platform) ? reuse : undefined)
     } catch (err) {
       this.check()
+      if (targetError) throw new Error(targetError)
       // Do not surface a source URL or let a read error masquerade as an
       // uncertain write at the destination.
       const reason = (err as Error)?.message ?? ''
@@ -272,14 +296,16 @@ export class UploadTask {
       await session.checkAccount()
       handle = await this.download(source, session, publish)
       session.check()
-      const stat = await fs.stat(handle.fd)
-      this.check()
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== this.total) throw new Error('copy-changed')
-      session.check()
-      // The original target and file name are checked again by sendFile
-      // after the download. Neither account may change in between.
-      const cookie = await this.credentials()
-      await this.send(session, handle, stat, cookie, publish)
+      if (handle && !this.reused) {
+        const stat = await fs.stat(handle.fd)
+        this.check()
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== this.total) throw new Error('copy-changed')
+        session.check()
+        // A miss returns to the verified relay. Recheck both accounts and
+        // the original target name before sending any local bytes.
+        const cookie = await this.credentials()
+        await this.send(session, handle, stat, cookie, publish)
+      } else if (!this.reused || handle || !session.submitted) throw new Error('copy-reply')
       session.submitted = false
       this.completed = 1
       this.verified = this.total
@@ -353,7 +379,7 @@ export class UploadTask {
       if (plan) await this.process(plan, publish, saved)
       else if (source) await this.relay(source, publish, saved)
       this.finished = true
-      this.phase = '已完成'
+      this.phase = this.reused ? '已秒传' : '已完成'
       this.forget()
     } catch (err) {
       const failure = (err as Error)?.message ?? ''
@@ -384,7 +410,7 @@ export class UploadTask {
         this.phase = this.copying ? '复制失败' : '上传失败'
         this.done = this.verified
         this.error = uploadError(reason, false)
-        if (!['network', 'list', 'checksum', 'refused', 'quota', 'reply', 'conflict', 'reserved',
+        if (!['network', 'list', 'checksum', 'refused', 'quota', 'flow', 'reply', 'conflict', 'reserved',
           'copy-network', 'copy-space', 'copy-wifi'].includes(reason)) this.forget()
       }
     } finally {

@@ -9,7 +9,7 @@ import { Pan115Content } from './Pan115Content'
 import { BaiduContent, baiduHeaders, baiduOriginal, netdiskAgent } from './BaiduContent'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { baiduThumbnail, thumbnailUrl } from './ContentLinks'
-import { DriveFile, fileTime } from './Files'
+import { DriveFile, contentMd5, fileTime } from './Files'
 import { RestoreRequest } from './drives/Protocol'
 
 type Params = Record<string, string>
@@ -22,6 +22,7 @@ interface BaiduTarget {
   folder: boolean
   bytes: number
   modified?: number
+  md5?: string
 }
 
 function form(input: Params): string {
@@ -330,7 +331,12 @@ export class CookieDrive {
 
   // The upstream share/pset and filemanager APIs write by path. Resolve those
   // exact paths on the original account immediately before the single write.
-  private async verifiedBaiduTargets(files: DriveFile[]): Promise<BaiduTarget[]> {
+  async transferMd5(file: DriveFile): Promise<string> {
+    const targets = await this.verifiedBaiduTargets([file], true)
+    return targets[0].md5 ?? ''
+  }
+
+  private async verifiedBaiduTargets(files: DriveFile[], digest: boolean = false): Promise<BaiduTarget[]> {
     const stale = '百度文件信息已变化或不完整，请刷新目录后重试'
     if (!this.baidu || !files.length || files.length > 100) throw new Error(stale)
     const targets: BaiduTarget[] = []
@@ -364,7 +370,12 @@ export class CookieDrive {
         offset++
       }
       if (!names.length) throw new Error('文件路径过长，请到百度网盘官网操作')
-      const meta = await this.send('filemetas', { 'target': JSON.stringify(names), 'web': '5' })
+      const params: Params = { 'target': JSON.stringify(names), 'web': '5' }
+      if (digest) {
+        params['dlink'] = '1'
+        params['origin'] = 'dlna'
+      }
+      const meta = await this.send('filemetas', params)
       const rows = (meta['info'] ?? meta['list']) as Result[]
       if (failedReceipt(meta) || !Array.isArray(rows) || rows.length !== batch.size) throw new Error(stale)
       for (const row of rows) {
@@ -377,6 +388,8 @@ export class CookieDrive {
           (item.modified && row['server_mtime'] !== undefined && fileTime(value(row, 'server_mtime')) !== item.modified)) {
           throw new Error(stale)
         }
+        // The ordinary Baidu md5 and its ETag are not whole-content digests.
+        if (digest && typeof row['content_md5'] === 'string') item.md5 = contentMd5(row['content_md5'] as string)
         batch.delete(item.path)
       }
     }

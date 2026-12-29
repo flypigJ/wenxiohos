@@ -1,9 +1,12 @@
 // One selected, verified file at a time. Only the queue can open grants.
-import { UploadFile } from './UploadFile'
+import { UploadFile, RapidFile } from './UploadFile'
+import { contentMd5 } from '../Files'
+import { DriveUpload } from './DriveUpload'
+import { TianyiUpload } from './TianyiUpload'
 import { UploadSession } from './UploadSession'
 import { uploadBaidu } from './BaiduUpload'
 import { QuarkUpload } from './QuarkUpload'
-import { uploadAliyun, uploadPan123, uploadMobile } from './TokenUpload'
+import { uploadAliyun, uploadPan123, uploadMobile, rapidPan123 } from './TokenUpload'
 import { uploadCT, uploadLanzou, upload115 } from './WebUpload'
 
 export function uploadError(reason: string, submitted: boolean): string {
@@ -11,6 +14,7 @@ export function uploadError(reason: string, submitted: boolean): string {
   if (reason === 'reserved') return '目录里仍有上次上传的项目，请核对并处理后重试'
   if (reason === 'duplicate' || reason === 'conflict') return '当前目录已有同名文件或文件夹，请重命名后重试'
   if (reason === 'verification') return '网盘要求验证，请在官网登录后重试'
+  if (reason === 'flow') return '天翼今日流量额度已用尽，请明天再试'
   if (reason === 'quota') return '网盘剩余空间不足'
   if (reason === 'account') return '登录状态已变更，请重新进入网盘核对'
   if (submitted || reason === 'receipt' || reason === 'pending') return '上传结果未确认，请先刷新网盘目录核对'
@@ -50,6 +54,34 @@ export function pickedUri(value: string): boolean {
     const part = decodeURIComponent(segment)
     if (!part || part === '.' || part === '..' || /[\x00-\x1f\x7f\\\/]/.test(part)) return false
   }
+  return true
+}
+
+export function supportsRapid(platform: string): boolean {
+  return ['pan123', 'tianyi', 'guangya'].includes(platform)
+}
+
+export async function reuseOriginal(session: UploadSession, file: RapidFile): Promise<boolean> {
+  if (!contentMd5(file.md5) || !supportsRapid(session.platform)) throw new Error('copy-reply')
+  if (session.submitted) throw new Error('pending')
+  await session.vacantName(file.name)
+  await session.checkAccount()
+  let id: string | undefined
+  if (session.platform === 'pan123') id = await rapidPan123(session, file)
+  else if (session.platform === 'tianyi' && session.remote instanceof TianyiUpload) {
+    id = await session.remote.rapid(file, session)
+  } else if (session.platform === 'guangya' && session.remote instanceof DriveUpload) {
+    id = await session.remote.rapid(file, session)
+  } else throw new Error('unsupported')
+  session.check()
+  if (id === undefined) {
+    if (session.submitted) throw new Error('pending')
+    return false
+  }
+  // A positive response is already a write. Never replay it on uncertain
+  // listing results, including loss of the network or an account switch.
+  session.submitted = true
+  await session.confirmRapid(file, id)
   return true
 }
 

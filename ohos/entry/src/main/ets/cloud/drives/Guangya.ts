@@ -1,4 +1,4 @@
-import { DriveFile } from '../Files'
+import { contentMd5, DriveFile } from '../Files'
 import { shareReceipt, wrongShareItems } from '../ShareCapabilities'
 import { Adapter, Capacity, capacityOf, thumbnail, Json, Listing, RestoreRequest, checkLink, dataRows, field, record } from './Protocol'
 
@@ -12,6 +12,34 @@ function duckResult(row: Json): void {
 
 function duckRestoreId(value: string): boolean {
   return /^[a-zA-Z0-9_-]{1,256}$/.test(value) && !['0', 'null', 'undefined'].includes(value)
+}
+
+// The ordinary browser can display a sparse row. A rapid-transfer receipt
+// additionally needs every supplied identity field to agree with that row.
+export function duckFileMatches(row: Json, parent: string, id: string, bytes: number, digest: string): boolean {
+  const algorithm = field(row, ['contentHashAlgorithm', 'content_hash_name']).toLowerCase().replace(/-/g, '')
+  if (!digest || (id && (!duckRestoreId(id) || id === 'root'))) return false
+  for (const key of ['contentHashAlgorithm', 'content_hash_name']) {
+    if (row[key] !== undefined && field(row, [key]).toLowerCase().replace(/-/g, '') !== algorithm) return false
+  }
+  const keys = algorithm === 'md5' ? ['md5', 'MD5', 'contentHash', 'content_hash'] : ['md5', 'MD5']
+  for (const key of keys) {
+    if (row[key] !== undefined && contentMd5(field(row, [key])) !== digest) return false
+  }
+  for (const key of ['parentId', 'parentFileId', 'parent_id', 'parent_file_id']) {
+    if (row[key] === undefined || (parent === '0' && row[key] === '')) continue
+    if (field(row, [key]) !== parent) return false
+  }
+  for (const key of ['fileId', 'file_id', 'id', 'resId', 'resourceId']) {
+    if (row[key] !== undefined && (!id || field(row, [key]) !== id)) return false
+  }
+  for (const key of ['fileSize', 'size', 'file_size']) {
+    if (row[key] !== undefined && field(row, [key]) !== String(bytes)) return false
+  }
+  if (['resType', 'res_type'].some((key: string) => row[key] !== undefined && field(row, [key]) !== '1') ||
+    ['isDir', 'isdir', 'dir', 'isFolder', 'folder'].some((key: string) =>
+      row[key] !== undefined && !['0', 'false'].includes(String(row[key])))) return false
+  return true
 }
 
 export class Guangya extends Adapter {
@@ -60,6 +88,12 @@ export class Guangya extends Adapter {
         result.add(field(row, ['fileId', 'file_id', 'id', 'resId', 'resourceId']),
           field(row, ['fileName', 'name', 'filename', 'dirName', 'title']), folder,
           field(row, ['fileSize', 'size', 'file_size']), field(row, ['updatedAt', 'updateAt', 'updated_at', 'updateTime', 'mtime']), thumbnail(this.login.platform, row))
+        const file = result.files[result.files.length - 1]
+        if (!folder && file.bytes > 0 && (!type || type === '1')) {
+          const algorithm = field(row, ['contentHashAlgorithm', 'content_hash_name']).toLowerCase().replace(/-/g, '')
+          const md5 = contentMd5(field(row, algorithm === 'md5' ? ['contentHash', 'content_hash'] : ['md5']))
+          if (duckFileMatches(row, parent, file.id, file.bytes, md5)) file.md5 = md5
+        }
       }
       const total = Number(data['total'] ?? data['totalCount'] ?? 0)
       if (total > 0 ? result.files.length >= total : rows.length < 100) return result.files

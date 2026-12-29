@@ -64,11 +64,48 @@ function completeRestore(platform: string, items: DriveFile[], ids: string[], ro
   return !missing
 }
 
+// A fast-transfer preview is a single package, not a manifest. Only the
+// returned destination IDs can identify its complete (possibly larger) set.
+function fastPackage(request: RestoreRequest, selected: DriveFile[], path: DriveFile[]): boolean {
+  const prefix = 'aliyun-fast-transfer:'
+  const fast = request.aliyunFast === true
+  if (!fast && !(request.platform === 'aliyun' && selected.concat(request.items)
+    .some((row: DriveFile) => row.id.startsWith(prefix)))) return false
+  const id = prefix + request.shareId
+  if (!fast || request.platform !== 'aliyun' || !/^[a-z0-9]+$/i.test(request.shareId) || request.token ||
+    request.parent || request.code || request.ancestors.length || path.length || selected.length !== 1 ||
+    selected.concat(request.items).some((row: DriveFile) => row.id !== id || row.folder || !row.downloadBlocked ||
+      row.download || row.bytes !== 0)) throw new Error('请重新打开阿里快传链接')
+  return true
+}
+
+function packageIds(ids: string[], before: DriveFile[], parent: string): Set<string> {
+  const required = new Set<string>(ids)
+  const drive = parent === '0' ? ids[0]?.split(':')[0] : parent.split(':')[0]
+  if (!drive || !ids.length || ids.length !== required.size || ids.length > 20000 ||
+    ids.some((id: string) => !/^[a-z0-9_-]{1,128}:[a-z0-9_-]{1,160}$/i.test(id) ||
+      !id.startsWith(drive + ':') || id === parent || id === drive + ':root') ||
+    before.some((row: DriveFile) => required.has(row.id))) throw new Error(uncertainRestore)
+  return required
+}
+
+function packageComplete(required: Set<string>, rows: DriveFile[]): boolean {
+  const seen = new Set<string>()
+  for (const row of rows) {
+    if (!required.has(row.id)) continue
+    if (row.space || row.readOnly || !row.name.trim() || seen.has(row.id) ||
+      (row.spaceId && !row.id.startsWith(row.spaceId.split(':')[0] + ':'))) throw new Error(uncertainRestore)
+    seen.add(row.id)
+  }
+  return seen.size === required.size
+}
+
 // A single instance belongs to one confirmation in the destination sheet.
 // A failed or timed-out write is never retried by this operation.
 export class ShareRestore {
   private started: boolean = false
   submitted: boolean = false
+  confirmedRows?: DriveFile[]
 
   async run(platform: string, source: RestoreSource, drive: RestoreDestination, selected: DriveFile[],
     path: DriveFile[], parent: string, folder: DriveFile | undefined, current: () => boolean): Promise<void> {
@@ -89,10 +126,11 @@ export class ShareRestore {
       request.items.some((row: DriveFile, i: number) => row.name !== selected[i].name || row.folder !== selected[i].folder ||
         row.bytes !== selected[i].bytes)) throw new Error('分享内容已变化，请刷新后重新选择')
     selectedNames(request.items)
+    const fast = fastPackage(request, selected, path)
     const before = await drive.list(parent)
     check()
     if (before.some((file: DriveFile) => file.space)) throw new Error('请选择可写入的个人空间')
-    if (before.some((file: DriveFile) => names.has(normalizedName(file)))) throw new Error('目标目录已有同名项目')
+    if (!fast && before.some((file: DriveFile) => names.has(normalizedName(file)))) throw new Error('目标目录已有同名项目')
     if (platform === 'baidu') {
       request.destinationId = destinationId
       await drive.verifyDestination(parent, destinationId)
@@ -101,7 +139,8 @@ export class ShareRestore {
     this.submitted = true
     const ids = await drive.restore(request, parent)
     check()
-    if (ids.length && ids.length !== request.items.length) throw new Error(uncertainRestore)
+    const required = fast ? packageIds(ids, before, parent) : undefined
+    if (!fast && ids.length && ids.length !== request.items.length) throw new Error(uncertainRestore)
     for (let trial = 0; trial < 4; trial++) {
       if (trial) await new Promise<void>((resolve) => setTimeout(resolve, 650))
       check()
@@ -110,6 +149,11 @@ export class ShareRestore {
       if (platform === 'baidu') {
         await drive.verifyDestination(parent, destinationId)
         check()
+      }
+      if (required) {
+        if (!packageComplete(required, rows)) continue
+        this.confirmedRows = rows
+        return
       }
       if (completeRestore(platform, request.items, ids, rows)) return
     }

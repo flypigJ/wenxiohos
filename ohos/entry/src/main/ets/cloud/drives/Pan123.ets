@@ -1,6 +1,6 @@
 import { util } from '@kit.ArkTS'
 import { cryptoFramework } from '@kit.CryptoArchitectureKit'
-import { DriveFile } from '../Files'
+import { contentMd5, DriveFile } from '../Files'
 import { RestoreRequest, RestoreDetail } from './Protocol'
 import { checkRestoreSelection, RestoreTransport } from './RestoreTransport'
 import { shareReceipt, wrongExpiry } from '../ShareCapabilities'
@@ -37,6 +37,35 @@ function unpack(wrapped: string): string {
 }
 
 interface Location { name: string, etag: string, s3: string }
+
+// Only the original 123 Etag can supply a content digest. An alias may
+// invalidate a conflicting response, but cannot promote an absent Etag.
+export function panFileMatches(row: Json, parent: string, id: string, bytes: number, digest: string): boolean {
+  if (!digest || (id && !/^[1-9]\d{0,31}$/.test(id)) || bytes <= 0) return false
+  const fields: Fields = { 'ParentFileId': parent, 'parentFileId': parent, 'parent_id': parent, 'parent_file_id': parent,
+    'FileId': id, 'fileId': id, 'file_id': id, 'id': id, 'Size': String(bytes), 'size': String(bytes), 'Type': '0', 'type': '0' }
+  for (const key of Object.keys(fields)) {
+    if (row[key] !== undefined && (!fields[key] || field(row, [key]) !== fields[key])) return false
+  }
+  for (const key of ['Etag', 'ETag', 'etag', 'md5', 'MD5']) {
+    if (key === 'Etag' && row[key] === '') continue
+    if (row[key] !== undefined && contentMd5(field(row, [key])) !== digest) return false
+  }
+  return true
+}
+
+// The upload result lives under data. Do not discard failures on the envelope
+// and then interpret a nested Reuse=false as permission for a second write.
+function checkPanUploadEnvelope(row: Json): void {
+  if (['success', 'ok'].some((key: string) => row[key] !== undefined && !['1', 'true'].includes(String(row[key]))) ||
+    ['errorCode', 'error_code', 'errno', 'errNo'].some((key: string) => row[key] !== undefined && field(row, [key]) !== '0') ||
+    ['Code', 'resultCode'].some((key: string) => row[key] !== undefined &&
+      !/^(0|200|201|204|ok|success)$/i.test(field(row, [key]))) ||
+    (row['error'] && !['0', 'false'].includes(String(row['error']))) ||
+    /^(failed|error|denied|canceled|cancelled|rejected)$/i.test(field(row, ['status'])) ||
+    /^(0|false|failed|error|denied|rejected)$/i.test(String(row['state'])) ||
+    row['Reuse'] !== undefined || row['Info'] !== undefined || row['FileId'] !== undefined) throw new Error('receipt')
+}
 
 // Personal share saves have their own official mshare host and task API.
 // No ordinary web checksum or cookie is sent to an mshare node.
@@ -180,6 +209,7 @@ export class Pan123 extends Adapter {
     if (field(response, ['code']) !== '0' || response['success'] === false) {
       throw new Error('123 网盘拒绝请求，请检查登录和文件状态')
     }
+    if (route === '/b/api/file/upload_request') checkPanUploadEnvelope(response)
     return response['data'] ? record(response['data']) : {}
   }
 
@@ -232,7 +262,11 @@ export class Pan123 extends Adapter {
         const owner = field(row, ['ParentFileId'])
         if (owner && owner !== parent) throw new Error('123 网盘返回了其他目录')
         result.add(id, name, Number(row['Type']) === 1, field(row, ['Size']), field(row, ['UpdateAt']), thumbnail(this.login.platform, row))
-        this.metadata.set(id, { name, etag: field(row, ['Etag']), s3: field(row, ['S3KeyFlag']) })
+        const etag = field(row, ['Etag'])
+        this.metadata.set(id, { name, etag, s3: field(row, ['S3KeyFlag']) })
+        const file = result.files[result.files.length - 1]
+        const md5 = contentMd5(etag)
+        if (panFileMatches(row, parent, file.id, file.bytes, md5)) file.md5 = md5
       }
       cursor = field(data, ['Next'])
       if (!rows.length || !cursor || cursor === '-1') return result.files

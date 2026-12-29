@@ -5,7 +5,8 @@ import { ExtraShares, canList } from './ExtraShares'
 import { accountCookie } from './AccountStore'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { http } from '@kit.NetworkKit'
-import { Link, hostOf } from '../core/Links'
+import { util } from '@kit.ArkTS'
+import { Link, hostOf, AliyunShareRoute, aliyunShareRoute, aliyunFastError } from '../core/Links'
 import { Pan115Content } from './Pan115Content'
 import { LanzouContent } from './LanzouContent'
 import { BaiduContent } from './BaiduContent'
@@ -90,6 +91,87 @@ interface AliRequest {
   fields?: string
   url_expire_sec?: number
 }
+
+interface AliFastPreview {
+  file: DriveFile
+  version: string
+}
+
+const FAST_INVALID = '阿里快传未返回有效文件信息，请刷新链接后重试'
+const FAST_ONLY = '阿里快传仅支持整包转存，请重新打开快传链接'
+
+// Compare only stable, visible metadata. Neither preview URLs nor any share
+// credentials are included in this in-memory version or sent to the UI.
+function aliFastVersion(data: Record<string, Object>, fields: string[]): string {
+  const values: string[] = []
+  for (const key of fields) {
+    const value = data[key]
+    if (value === undefined || value === null) values.push('')
+    else if ((typeof value === 'string' && value.length <= 512 && !/[\x00-\x1f\x7f]|:\/\//.test(value)) ||
+      (typeof value === 'number' && Number.isSafeInteger(value))) values.push(String(value))
+    else throw new Error(FAST_INVALID)
+  }
+  return JSON.stringify(values)
+}
+
+function checkAliFast(data: Record<string, Object>): void {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error(FAST_INVALID)
+  const code = data['code']
+  if (typeof code === 'string') {
+    const message = aliyunFastError(code)
+    if (message) throw new Error(message)
+  }
+  for (const key of ['code', 'errorCode', 'errno']) {
+    const value = data[key]
+    if (value !== undefined && value !== 0 && value !== '0') throw new Error(FAST_INVALID)
+  }
+  for (const key of ['success', 'ok']) {
+    const value = data[key]
+    if (value !== undefined && value !== true && value !== 1 && value !== 'true' && value !== '1') throw new Error(FAST_INVALID)
+  }
+  for (const key of ['deleted', 'is_deleted', 'expired', 'is_expired', 'cancelled', 'canceled']) {
+    const value = data[key]
+    if (value !== undefined && value !== false && value !== 0 && value !== 'false' && value !== '0') throw new Error(FAST_INVALID)
+  }
+  const status = data['status']
+  if (data['error'] || (typeof status === 'string' &&
+    /^(failed|error|cancell?ed|deleted|expired|rejected|disabled|forbidden)$/i.test(status))) throw new Error(FAST_INVALID)
+}
+
+function aliFastPackage(id: string, status: number, data: Record<string, Object>): AliFastPreview {
+  checkAliFast(data)
+  const rows = data['preview_file_list'] as Record<string, Object>[]
+  if (status !== 200 || data['share_id'] !== id || !Array.isArray(rows) ||
+    !rows.length || rows.length > 1000) throw new Error(FAST_INVALID)
+  const raw = data['name'] ?? ''
+  if (typeof raw !== 'string' || /[\\\/\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(raw)) throw new Error(FAST_INVALID)
+  const name = raw.trim() || '阿里云盘快传'
+  if (name.length > 255 || name === '.' || name === '..') throw new Error(FAST_INVALID)
+  const file: DriveFile = { id: 'aliyun-fast-transfer:' + id, name, folder: false, bytes: 0, download: '', downloadBlocked: true }
+  if (!restoreAllowed(data)) file.restoreBlocked = true
+  const ids = new Set<string>()
+  const parts: string[] = []
+  for (const row of rows) {
+    checkAliFast(row)
+    const key = row['file_id']
+    const title = row['name']
+    const size = row['size']
+    if (typeof key !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(key) || ids.has(key) ||
+      (row['share_id'] !== undefined && row['share_id'] !== id) ||
+      (row['type'] !== undefined && row['type'] !== 'file' && row['type'] !== 'folder') ||
+      (title !== undefined && (typeof title !== 'string' || !title.trim())) ||
+      (size !== undefined && (typeof size === 'number' ? !Number.isSafeInteger(size) || size < 0 :
+        typeof size !== 'string' || !/^\d{1,20}$/.test(size)))) throw new Error(FAST_INVALID)
+    ids.add(key)
+    if (!restoreAllowed(row)) file.restoreBlocked = true
+    parts.push(aliFastVersion(row, ['file_id', 'parent_file_id', 'type', 'name', 'size', 'version', 'version_id',
+      'revision_id', 'updated_at', 'content_hash']))
+  }
+  parts.sort()
+  parts.unshift(aliFastVersion(data, ['share_id', 'name', 'expiration', 'updated_at', 'revision_id', 'version', 'file_count']))
+  return { file, version: JSON.stringify(parts) }
+}
+
 interface PublicReceipt {
   parent: string
   name: string
@@ -126,6 +208,8 @@ export class ShareSession {
   private panContent?: Pan115Content
   private lanContent?: LanzouContent
   private link: Link
+  private aliRoute?: AliyunShareRoute
+  private fastVersion: string = ''
   private token: string = ''
   private identity: string = ''
   loginRequired: boolean = false
@@ -156,6 +240,13 @@ export class ShareSession {
   private disposed: boolean = false
   constructor(link: Link) {
     this.link = link
+    if (link.platform === 'aliyun') {
+      const route = aliyunShareRoute(link.url)
+      if (route && !(route.fast && link.code) && !(route.code && link.code && route.code !== link.code)) {
+        this.aliRoute = route
+      }
+      this.link = { platform: link.platform, url: link.url, name: link.name, label: link.label, code: link.code || route?.code || '' }
+    }
     if (link.platform === 'xunlei') {
       this.xunlei = new XunleiShare(link)
       this.shareId = this.xunlei.shareId
@@ -164,6 +255,7 @@ export class ShareSession {
   // Directory scans must not change the parent used for a later save.
   fork(): ShareSession {
     const copy = new ShareSession(this.link)
+    copy.fastVersion = this.fastVersion
     if (this.xunlei) copy.xunlei = this.xunlei.fork()
     if (this.link.platform === 'baidu' && this.extra) copy.extra = this.extra.forkBaidu()
     copy.token = this.token
@@ -185,6 +277,7 @@ export class ShareSession {
     this.panContent?.cancel()
     this.lanContent?.cancel()
     this.disposed = true
+    this.fastVersion = ''
     this.receipts.clear()
     this.parents.clear()
     this.sessionCookies.clear()
@@ -266,6 +359,8 @@ export class ShareSession {
 
   async prepareDownload(parent: string, selected: DriveFile[], afterLogin: boolean, path: DriveFile[] = []): Promise<DriveFile[]> {
     if (this.disposed) throw new Error('已停止')
+    if (this.link.platform === 'aliyun' && !this.aliRoute) throw new Error(FAST_INVALID)
+    if (this.aliRoute?.fast) throw new Error(FAST_ONLY)
     if (this.xunlei) {
       try { return await this.xunlei.prepareDownload(parent, selected, afterLogin, path) }
       finally { this.loginRequired = this.xunlei.loginRequired }
@@ -373,6 +468,21 @@ export class ShareSession {
       this.disposed || !current()) throw new Error(changed)
     const verify = (): void => {
       if (this.disposed || !current()) throw new Error('账号已变更，请重新选择')
+    }
+    if (this.aliRoute?.fast) {
+      const id = this.aliRoute.id
+      const version = this.fastVersion
+      const item = selected[0]
+      const name = item.name
+      if (!version || this.shareId !== id || this.restoreDenied || this.token || this.link.code || this.parent ||
+        selected.length !== 1 || path.length || item.id !== 'aliyun-fast-transfer:' + id ||
+        item.folder !== false || item.bytes !== 0 || item.download !== '' || item.downloadBlocked !== true ||
+        item.grant || item.thumbnail || item.restoreBlocked || item.space || item.readOnly) throw new Error(FAST_ONLY)
+      const fresh = await this.fastPreview(id)
+      verify()
+      if (fresh.file.restoreBlocked) throw new Error('此分享不允许转存')
+      if (version !== this.fastVersion || fresh.version !== version || name !== fresh.file.name) throw new Error(changed)
+      return { platform, shareId: id, items: [fresh.file], parent: '', ancestors: [], code: '', token: '', aliyunFast: true }
     }
     const snapshot = (file: DriveFile): DriveFile => ({ id: file.id, name: file.name, bytes: file.bytes,
       folder: file.folder, modified: file.modified, grant: platform === 'baidu' ? file.grant : undefined,
@@ -512,6 +622,7 @@ export class ShareSession {
 
   publicDownload(file: DriveFile): ShareDownload {
     if (this.disposed) throw new Error('已停止')
+    if (this.aliRoute?.fast) throw new Error(FAST_ONLY)
     if (file.folder || !file.download || !file.download.startsWith('https://') || !hostOf(file.download)) {
       throw new Error('网盘没有返回可用的文件地址')
     }
@@ -532,6 +643,19 @@ export class ShareSession {
 
   async list(folder: string, path: DriveFile[] = []): Promise<DriveFile[]> {
     if (this.disposed) throw new Error('已停止')
+    if (this.link.platform === 'aliyun') {
+      const route = this.aliRoute
+      if (!route) throw new Error('请检查阿里云盘分享链接')
+      if (!route.fast) return this.register(folder, await this.ali(route.id, folder))
+      if (folder || path.length) throw new Error(FAST_ONLY)
+      this.fastVersion = ''
+      const preview = await this.fastPreview(route.id)
+      if (this.disposed) throw new Error('已停止')
+      this.shareId = route.id
+      this.fastVersion = preview.version
+      this.restoreDenied = !!preview.file.restoreBlocked
+      return [preview.file]
+    }
     if (this.xunlei) {
       try { return await this.xunlei.list(folder, path) }
       finally { this.loginRequired = this.xunlei.loginRequired }
@@ -565,7 +689,6 @@ export class ShareSession {
     if (this.link.platform === 'github') return this.github(folder)
     const share = /\/s\/([a-z0-9_-]+)/i.exec(this.link.url)
     if (!share) throw new Error('此地址需在网盘网页中打开')
-    if (this.link.platform === 'aliyun') return this.register(folder, await this.ali(share[1], folder))
     if (this.link.platform === 'quark' || this.link.platform === 'uc') return this.quark(share[1], folder)
     throw new Error('请使用网盘网页打开')
   }
@@ -619,6 +742,7 @@ export class ShareSession {
 
   async direct(file: DriveFile): Promise<ShareDownload> {
     if (this.disposed) throw new Error('已停止')
+    if (this.aliRoute?.fast) throw new Error(FAST_ONLY)
     if (this.xunlei) {
       try { return await this.xunlei.direct(file) }
       finally { this.loginRequired = this.xunlei.loginRequired }
@@ -779,6 +903,54 @@ export class ShareSession {
     }
     throw new Error('目录过大，请在网页中继续')
   }
+  // This endpoint is public even when a logged-in user confirms a save.
+  // Use a fresh client without any session cookies or redirect handling.
+  private async fastPreview(id: string): Promise<AliFastPreview> {
+    if (this.disposed || this.shareClient) throw new Error('请稍后重新打开阿里快传')
+    const request: AliRequest = { share_id: id }
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json', 'Referer': 'https://www.alipan.com/', 'Origin': 'https://www.alipan.com',
+      'X-Canary': 'client=web,app=adrive,version=v0.0.1', 'X-Request-Id': util.generateRandomUUID(true),
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+    }
+    const client = rcp.createSession({ requestConfiguration: {
+      transfer: { autoRedirect: false, timeout: { connectMs: 9000, transferMs: 18000 } }
+    } })
+    this.shareClient = client
+    let status = 0
+    let data: Record<string, Object> = {}
+    try {
+      const url = 'https://api.aliyundrive.com/adrive/v1/share/getByAnonymous'
+      const req = new rcp.Request(url, 'POST', headers, JSON.stringify(request))
+      const buffer = new Uint8Array(1024 * 1024)
+      let size = 0
+      let exceeded = false
+      req.destination = (chunk: ArrayBuffer) => {
+        if (exceeded || this.disposed) return
+        if (chunk.byteLength > buffer.length - size) {
+          exceeded = true
+          client.cancel()
+          return
+        }
+        buffer.set(new Uint8Array(chunk), size)
+        size += chunk.byteLength
+      }
+      status = (await client.fetch(req)).statusCode
+      if (!this.disposed && !exceeded && (status === 200 || (status >= 400 && status < 500 && status !== 429))) {
+        const raw = util.TextDecoder.create('utf-8').decodeToString(buffer.subarray(0, size))
+        data = JSON.parse(raw) as Record<string, Object>
+      }
+    } catch {
+      throw new Error(this.disposed ? '已停止' : FAST_INVALID)
+    } finally {
+      this.shareClient = undefined
+      client.close()
+    }
+    if (this.disposed) throw new Error('已停止')
+    if (status === 429) throw new Error('请求过于频繁，请稍后重试')
+    return aliFastPackage(id, status, data)
+  }
+
   private async ali(id: string, folder: string): Promise<DriveFile[]> {
     this.shareId = id
     const base = 'https://api.aliyundrive.com/'

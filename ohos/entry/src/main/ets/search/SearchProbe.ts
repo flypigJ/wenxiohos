@@ -1,6 +1,6 @@
 // Anonymous, read-only subset of z7786/wenxi a2d9f03
 // lib/data/resource_link_probe.dart. No user URL is ever used as a request.
-import { classify, hostOf, publicShareRoute } from '../core/Links'
+import { aliyunShareRoute, classify, hostOf, publicShareRoute } from '../core/Links'
 import { SearchHit } from './Lookup'
 
 export enum SearchHealth {
@@ -18,8 +18,10 @@ export const SEARCH_BATCH: number = 15
 export function nativeShare(url: string): boolean {
   if (!url.startsWith('https://') || url.length > 560) return false
   const host = hostOf(url)
-  if (!host || !url.startsWith('https://' + host + '/')) return false
+  if (!host) return false
   const platform = classify(host)
+  if (platform === 'aliyun') return !!aliyunShareRoute(url)
+  if (!url.startsWith('https://' + host + '/')) return false
   if ((platform === 'feijipan' || platform === 'c139') && publicShareRoute(url)) return true
   const path = url.slice(8 + host.length)
     .replace(/[?#](?:pwd|passcode|pass_code|password|pass|accessCode)=([a-z0-9]{1,12})$/i, '')
@@ -40,7 +42,6 @@ export function nativeShare(url: string): boolean {
     case 'uc': return host === 'drive.uc.cn' && /^\/s\/[\w-]+\/?$/.test(path)
     case 'xunlei': return /^(?:pan\.)?xunlei\.com$/.test(host) && /^\/s\/[\w-]{1,128}\/?$/.test(path)
     case 'guangya':
-    case 'aliyun':
     case 'pikpak': return /^\/s\/[\w-]+\/?$/.test(path)
     default: return false
   }

@@ -5,6 +5,7 @@ import { providers, Provider } from '../core/Providers'
 import { activeSession, loginUrl, needsPage } from './drives/Session'
 import { Library } from '../core/Library'
 import { Login } from './drives/Protocol'
+import { safeFastMessage } from './drives/Aliyun'
 import { AccountStore } from './AccountStore'
 import { DriveLogin } from './DriveLogin'
 import { ShareRestore } from './Restore'
@@ -36,7 +37,8 @@ import { webview } from '@kit.ArkWeb'
 import { picker } from '@kit.CoreFileKit'
 import { common } from '@kit.AbilityKit'
 import { displaySize } from '../transfers/TransferModel'
-import { Link, hostOf, leaf, kind, libraryLink, correctShareCode } from '../core/Links'
+import { driveIcon } from '../core/DriveIcons'
+import { Link, hostOf, leaf, kind, libraryLink, correctShareCode, aliyunShareRoute } from '../core/Links'
 import { DriveFile, filterFiles, FileOrder, fileType, fileDate, changeDirection } from './Files'
 import { ShareSession } from './ShareSession'
 
@@ -199,6 +201,10 @@ export struct CloudPanel {
 
   private canSaveShare(): boolean {
     return !this.drive && !this.personal && !this.accountPage && this.link.platform !== 'github' && !!libraryLink(this.link)
+  }
+
+  private fastShare(): boolean {
+    return !this.drive && !this.accountPage && this.link.platform === 'aliyun' && aliyunShareRoute(this.link.url)?.fast === true
   }
 
   private storedShare(): boolean {
@@ -1004,13 +1010,34 @@ export struct CloudPanel {
     }
     if (!owner) return
     this.targets = items.slice()
-    this.beginSelection(items)
+    if (this.fastShare()) touchFeedback()
+    else this.beginSelection(items)
     this.destinationOwner = owner
     this.destinationValid = current
     this.mode = '目标'
   }
 
-  private async submitDestination(parent: string, directory?: DriveFile): Promise<void> {
+  private openSavedPackage(owner: Personal, path: DriveFile[], rows: DriveFile[]): void {
+    // Keep the authenticated sheet owner and the exact listing used to
+    // confirm the save. A second request could observe a different account.
+    this.session?.cancel()
+    this.session = undefined
+    this.account = owner
+    this.accountPage = true
+    this.drive = true
+    this.driveRead++
+    this.folderDirection = 1
+    this.folderStamp++
+    this.scrollOffset = 0
+    this.stack = path
+    this.items = rows
+    this.info = this.accountInfo(owner)
+    this.bindFavorites()
+    this.onPresence(this.link.platform, Presence.Active)
+    this.capacity(owner)
+  }
+
+  private async submitDestination(parent: string, directory?: DriveFile, path: DriveFile[] = []): Promise<void> {
     const owner = this.destinationOwner
     const session = this.session
     const items = this.targets
@@ -1021,7 +1048,7 @@ export struct CloudPanel {
       await this.mutate(() => owner.move(items, parent, directory?.grant), '已移动')
     } else if (!this.drive && session) {
       const task = new ShareRestore()
-      const source = new ShareSession(this.link)
+      const source = this.fastShare() ? session.fork() : new ShareSession(this.link)
       const current = (): boolean => !this.disposed && this.session === session && this.destinationOwner === owner &&
         this.restoring === source && valid()
       this.restoring = source
@@ -1031,6 +1058,9 @@ export struct CloudPanel {
         await task.run(this.link.platform, source, owner, items, this.stack.slice(), parent, directory, current)
         if (!current()) return
         this.history.clear()
+        if (this.fastShare() && task.confirmedRows && (path.length ? path[path.length - 1].id === parent : parent === '0')) {
+          this.openSavedPackage(owner, path, task.confirmedRows)
+        }
         this.closeSheet()
         this.clearSelection()
         this.toast('已转存')
@@ -1041,7 +1071,7 @@ export struct CloudPanel {
         if (task.submitted || expired || !valid()) this.closeSheet()
         if (task.submitted) {
           this.clearSelection()
-          this.toast('转存结果未确认，请先刷新目标目录核对')
+          this.toast(this.fastShare() ? safeFastMessage(error.message ?? '') : '转存结果未确认，请先刷新目标目录核对')
         } else if (!expired) this.failure(error)
         if (expired && valid()) this.requestLogin([], undefined, true)
       } finally {
@@ -1190,7 +1220,8 @@ export struct CloudPanel {
         } })
     } else if (this.mode === '目标' && this.destinationOwner) {
       Destination({ platform: this.link.platform, owner: this.destinationOwner, selection: this.targets, source: this.drive ? this.parent() : '',
-        title: this.link.label, commit: (id: string, directory?: DriveFile) => this.submitDestination(id, directory),
+        title: this.link.label, wholePackage: this.fastShare(),
+        commit: (id: string, directory?: DriveFile, path?: DriveFile[]) => this.submitDestination(id, directory, path),
         close: () => { if (!this.pending) this.closeSheet() }, onError: (err: Error) => this.sheetError(err),
         onBackReady: (back: () => boolean) => { this.destinationBack = back } })
     } else if (this.target) {
@@ -1284,6 +1315,8 @@ export struct CloudPanel {
       } else if (this.picking) {
         FileAction({ title: this.chosen.length && this.chosen.length === this.visible.length ? '取消全选' : '全选',
           pill: true, action: () => this.selectAll() })
+      } else if (this.fastShare()) {
+        if (this.canSaveShare() && !this.error) { this.shareStar() }
       } else {
         if (this.selectable() && this.items.length && !this.error) {
           FileAction({ title: '多选', pill: true, active: !this.scanning && !this.pending,
@@ -1306,6 +1339,16 @@ export struct CloudPanel {
   }
 
   @Builder
+  private shareStar() {
+    Button({ type: ButtonType.Circle }) {
+      SymbolGlyph(this.storedShare() ? $r('sys.symbol.star_fill') : $r('sys.symbol.star')).fontSize(21)
+        .fontColor([this.storedShare() ? '#ED9913' : $r('app.color.ink')])
+    }.attributeModifier(pressLight).width(40).height(40).backgroundColor(Color.Transparent).enabled(!this.busy && !this.pending)
+      .accessibilityText(this.storedShare() ? '取消收藏分享' : this.shareStored ? '更新收藏提取码' : '收藏分享')
+      .onClick(() => this.onStarShare(this.link))
+  }
+
+  @Builder
   private pathBar() {
     Row() {
       Scroll(this.trail) {
@@ -1320,12 +1363,7 @@ export struct CloudPanel {
         })
       }.layoutWeight(1).align(Alignment.Start).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
       if (this.canSaveShare() && !this.picking && !this.error) {
-        Button({ type: ButtonType.Circle }) {
-          SymbolGlyph(this.storedShare() ? $r('sys.symbol.star_fill') : $r('sys.symbol.star')).fontSize(21)
-            .fontColor([this.storedShare() ? '#ED9913' : $r('app.color.ink')])
-        }.attributeModifier(pressLight).width(40).height(40).backgroundColor(Color.Transparent).enabled(!this.busy)
-          .accessibilityText(this.storedShare() ? '取消收藏分享' : this.shareStored ? '更新收藏提取码' : '收藏分享')
-          .onClick(() => this.onStarShare(this.link))
+        this.shareStar()
       }
       if (this.drive && this.info && !this.picking) {
         if (this.readOnly()) {
@@ -1483,8 +1521,29 @@ export struct CloudPanel {
   }
 
   @Builder
+  private fastPackage() {
+    Scroll() {
+      Column() {
+        Image(driveIcon('aliyun')).objectFit(ImageFit.Contain).width(72).height(72).borderRadius(18)
+          .accessibilityLevel('no')
+        Text(this.items[0].name).fontSize(22).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+          .textAlign(TextAlign.Center).maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+          .margin({ top: 20, bottom: 8 })
+        Text(this.items[0].restoreBlocked ? '此快传暂时无法转存' : '转存后可在网盘中下载或播放')
+          .fontSize(14).lineHeight(21).textAlign(TextAlign.Center).fontColor($r('app.color.muted'))
+        if (!this.items[0].restoreBlocked) {
+          Button('整包转存').attributeModifier(pressLight).height(44).width('100%').constraintSize({ maxWidth: 256 })
+            .margin({ top: 32 }).enabled(!this.pending).onClick(() => { this.destination(this.items) })
+        }
+      }.width('100%').constraintSize({ maxWidth: 400 }).padding({ left: 32, right: 32, top: 28, bottom: 64 })
+    }.width('100%').layoutWeight(1).align(Alignment.Center).scrollBar(BarState.Off)
+  }
+
+  @Builder
   private directory() {
-    Row() { this.pathBar() }.padding({ left: 16, right: 16, top: 8, bottom: 8 }).width('100%')
+    if (!this.fastShare()) {
+      Row() { this.pathBar() }.padding({ left: 16, right: 16, top: 8, bottom: 8 }).width('100%')
+    }
     if (this.link.platform === 'github' && !this.link.url.includes('/releases') && !this.link.url.includes('/blob/')) {
       RepoExport({ source: this.link.url, folder: this.stack.length > 0 ? this.parent() : '' })
     }
@@ -1502,7 +1561,7 @@ export struct CloudPanel {
     } else if (this.error) {
       Column({ space: 12 }) {
         EmptyList({ label: this.error, glyph: $r('sys.symbol.icloud') })
-        if (this.canSaveShare() && !this.stack.length) {
+        if (this.canSaveShare() && !this.stack.length && !this.fastShare()) {
           TextInput({ text: this.attemptCode, placeholder: this.link.code ? '重新输入分享提取码' : '分享提取码（如有）' })
             .maxLength(128).width('78%').constraintSize({ maxWidth: 360 }).height(44)
             .textAlign(TextAlign.Center).enterKeyType(EnterKeyType.Done).enableAutoFill(false)
@@ -1519,6 +1578,8 @@ export struct CloudPanel {
           })
         }
       }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
+    } else if (this.fastShare() && this.items.length === 1) {
+      this.fastPackage()
     } else {
       Stack({ alignContent: Alignment.Bottom }) {
         ForEach([this.folderStamp], (stamp: number) => {
