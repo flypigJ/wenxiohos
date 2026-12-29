@@ -257,7 +257,7 @@ export struct CloudPanel {
     this.session = current
     try {
       const parentId = path.length > 0 ? path[path.length - 1].id : ''
-      const files = afterLogin ? await current.listAfterLogin(parentId) : await current.list(parentId)
+      const files = afterLogin ? await current.listAfterLogin(parentId, path) : await current.list(parentId, path)
       if (this.session === current && !this.web) this.items = files
     } catch (err) {
       if (this.session === current && !this.web) {
@@ -766,6 +766,10 @@ export struct CloudPanel {
 
   private async downloadBatch(roots: DriveFile[], afterLogin: boolean = false): Promise<void> {
     if (this.disposed || this.scanning || this.web || !roots.length) return
+    if (roots.some((file: DriveFile) => file.downloadBlocked)) {
+      this.toast('所选项目中有文件不允许下载')
+      return
+    }
     const single = roots.length === 1 && !roots[0].folder
     const job = new FolderJob()
     const session = this.session?.fork() ?? new ShareSession(this.link)
@@ -923,7 +927,7 @@ export struct CloudPanel {
     this.pending = true
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext
-      const count = await UploadQueue.pick(context, this.link.platform, this.parent(), folder, owner.uploadSpace())
+      const count = await UploadQueue.pick(context, this.link.platform, this.parent(), folder, owner.uploadSpace(this.stack[this.stack.length - 1]))
       if (count && !this.disposed && this.account === owner) {
         this.toast('已加入 ' + count + ' 项上传任务')
         touchFeedback()
@@ -942,7 +946,7 @@ export struct CloudPanel {
         existing: this.items.map((entry: DriveFile) => entry.name),
         commit: (name: string) => {
           if (this.account === owner && parent === this.parent()) {
-            this.mutate(() => owner.writeName(parent, name, item), item ? '已重命名' : '已新建文件夹')
+            this.mutate(() => owner.writeName(parent, name, item, this.stack[this.stack.length - 1]?.grant), item ? '已重命名' : '已新建文件夹')
           }
         } }),
       alignment: DialogAlignment.Center
@@ -972,13 +976,13 @@ export struct CloudPanel {
     this.mode = '目标'
   }
 
-  private async submitDestination(parent: string): Promise<void> {
+  private async submitDestination(parent: string, directory?: DriveFile): Promise<void> {
     const owner = this.destinationOwner
     const session = this.session
     const items = this.targets
     if (!owner || this.mode !== '目标') return
     if (this.drive && owner === this.account) {
-      await this.mutate(() => owner.move(items, parent), '已移动')
+      await this.mutate(() => owner.move(items, parent, directory?.grant), '已移动')
     } else if (!this.drive && session) {
       await this.mutate(() => owner.saveBatch(items, session.grant(), session.shareId,
         session.parent, this.link.code, parent), '已转存')
@@ -1002,6 +1006,7 @@ export struct CloudPanel {
   }
 
   private async resolveFile(file: DriveFile, session: ShareSession, drive?: Personal): Promise<FileSource> {
+    if (file.downloadBlocked) throw new Error('网盘不允许下载此项目')
     if (drive) {
       const url = await drive.direct(file)
       return { url, headers: drive.downloadHeaders(url) }
@@ -1014,7 +1019,7 @@ export struct CloudPanel {
   }
 
   private async preview(file: DriveFile, afterLogin: boolean = false): Promise<void> {
-    if (this.pending || this.disposed || file.folder || this.web) return
+    if (this.pending || this.disposed || file.folder || file.downloadBlocked || this.web) return
     const session = this.session?.fork() ?? new ShareSession(this.link)
     const drive = this.account
     const active = this.link.platform === 'github' ? (): boolean => true : AccountStore.watching(this.link.platform)
@@ -1054,6 +1059,7 @@ export struct CloudPanel {
     if (name === '打开') {
       if (this.picking) this.toggleItem(fileKey(item))
       else if (item.folder) this.load(this.stack.concat([item]))
+      else if (item.downloadBlocked) this.toast('网盘不允许下载此文件')
       else if (this.downloadable() || item.download) {
         if (kind(item.name) !== 'file') this.preview(item)
         else this.downloadBatch([item])
@@ -1121,7 +1127,7 @@ export struct CloudPanel {
         } })
     } else if (this.mode === '目标' && this.destinationOwner) {
       Destination({ platform: this.link.platform, owner: this.destinationOwner, selection: this.targets, source: this.drive ? this.parent() : '',
-        title: this.link.label, commit: (id: string) => this.submitDestination(id),
+        title: this.link.label, commit: (id: string, directory?: DriveFile) => this.submitDestination(id, directory),
         close: () => { if (!this.pending) this.closeSheet() }, onError: (err: Error) => this.sheetError(err),
         onBackReady: (back: () => boolean) => { this.destinationBack = back } })
     } else if (this.target) {
@@ -1385,7 +1391,9 @@ export struct CloudPanel {
       if (this.canShare()) {
         this.multiButton(this.drive ? '分享' : '转存', this.drive ? $r('sys.symbol.share') : $r('sys.symbol.folder_badge_plus'))
       }
-      if (this.downloadable() || (!this.drive && (this.link.platform === 'github' || this.items.some((file: DriveFile) => !!file.download)))) {
+      if ((this.downloadable() || (!this.drive && (this.link.platform === 'github' ||
+        this.items.some((file: DriveFile) => !!file.download)))) &&
+        !this.selected().some((file: DriveFile) => file.downloadBlocked)) {
         this.multiButton('下载', $r('sys.symbol.arrow_down_circle'))
       }
       if (this.drive && !this.readOnly() && (this.link.platform !== 'lanzou' || this.chosen.length === 1)) {

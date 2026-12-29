@@ -8,7 +8,7 @@ import { http } from '@kit.NetworkKit'
 import { Link, hostOf } from '../core/Links'
 import { Pan115Content } from './Pan115Content'
 import { LanzouContent } from './LanzouContent'
-import { BaiduContent, baiduHeaders } from './BaiduContent'
+import { BaiduContent } from './BaiduContent'
 import { baiduMedia, publicContent, thumbnailUrl } from './ContentLinks'
 import { DriveFile, githubRoute, fileTime } from './Files'
 
@@ -136,7 +136,7 @@ export class ShareSession {
     return !!this.identity || !!this.xunlei?.usesAccount() || !!this.content?.usesAccount()
   }
 
-  async listAfterLogin(folder: string): Promise<DriveFile[]> {
+  async listAfterLogin(folder: string, path: DriveFile[] = []): Promise<DriveFile[]> {
     if (this.link.platform === 'quark' || this.link.platform === 'uc') {
       const login = await this.loginPair()
       this.identity = login
@@ -144,7 +144,7 @@ export class ShareSession {
       this.sessionCookies.set('__pus', parts[0])
       this.sessionCookies.set('__puus', parts[1])
     }
-    return this.list(folder)
+    return this.list(folder, path)
   }
   private home: string = ''
   private parents: Map<string, string> = new Map()
@@ -162,6 +162,7 @@ export class ShareSession {
   fork(): ShareSession {
     const copy = new ShareSession(this.link)
     if (this.xunlei) copy.xunlei = this.xunlei.fork()
+    if (this.link.platform === 'baidu' && this.extra) copy.extra = this.extra.forkBaidu()
     copy.token = this.token
     copy.identity = this.identity
     copy.parent = this.parent
@@ -242,10 +243,27 @@ export class ShareSession {
     return fresh
   }
 
+  private async baiduPath(parent: string, path: DriveFile[], selecting: boolean): Promise<DriveFile[]> {
+    if (path.length > 64 || (path.length ? path[path.length - 1].id : '') !== parent) {
+      throw new Error('分享内容已变化，请刷新目录后重新选择')
+    }
+    const seen = new Set<string>()
+    let rows = await this.list('')
+    for (const step of path) {
+      if (!step.folder || !step.id || seen.has(step.id)) throw new Error('分享目录已变化，请重新打开')
+      seen.add(step.id)
+      const current = this.reselect([step], rows)[0]
+      if (step.grant && step.grant !== current.grant) throw new Error('分享目录已变化，请重新打开')
+      if (selecting && current.downloadBlocked) throw new Error('该分享不允许下载')
+      rows = await this.list(current.id)
+    }
+    return rows
+  }
+
   async prepareDownload(parent: string, selected: DriveFile[], afterLogin: boolean, path: DriveFile[] = []): Promise<DriveFile[]> {
     if (this.disposed) throw new Error('已停止')
     if (this.xunlei) {
-      try { return await this.xunlei.prepareDownload(parent, selected, afterLogin) }
+      try { return await this.xunlei.prepareDownload(parent, selected, afterLogin, path) }
       finally { this.loginRequired = this.xunlei.loginRequired }
     }
     if (['ctfile', 'guangya', 'tianyi', 'wopan', 'feijipan'].includes(this.link.platform)) {
@@ -282,16 +300,29 @@ export class ShareSession {
       return selected
     }
     if (this.link.platform === 'baidu') {
+      this.loginRequired = false
+      if (!selected.length || selected.some((f: DriveFile) => !!f.downloadBlocked)) throw new Error('该分享不允许下载')
       const session = await accountCookie('https://pan.baidu.com/api/')
       if (this.disposed) throw new Error('已停止')
+      if (this.identity && session !== this.identity) throw new Error('登录状态已变更，请重新打开分享')
       if (/(?:^|;\s*)BDUSS=[^;\s]+/.test(session)) this.identity = session
-      else if (!afterLogin && !this.link.code && selected.every((f: DriveFile) => !f.folder && baiduMedia(f.download))) return selected
+      else if (!afterLogin && !parent && !path.length && !this.link.code &&
+        selected.every((f: DriveFile) => this.extra?.publicBaidu(f) === true)) return selected
       else if (selected.some((f: DriveFile) => !f.folder && !baiduMedia(f.download))) {
         this.loginRequired = !afterLogin
         throw new Error('请先登录百度网盘')
       }
       try {
-        return this.reselect(selected, await this.list(parent))
+        this.extra?.cancel()
+        this.extra = undefined
+        const rows = await this.baiduPath(parent, path, true)
+        const fresh = this.reselect(selected, rows)
+        if (fresh.some((file: DriveFile, index: number) =>
+          file.folder && !!selected[index].grant && selected[index].grant !== file.grant)) {
+          throw new Error('分享目录已变化，请重新打开')
+        }
+        if (fresh.some((f: DriveFile) => !!f.downloadBlocked)) throw new Error('该分享不允许下载')
+        return fresh
       } catch (error) {
         const message = (error as Error).message
         this.loginRequired = !afterLogin && message === '登录已过期，请重新登录'
@@ -435,22 +466,31 @@ export class ShareSession {
     return { url: receipt.url, headers }
   }
 
-  async list(folder: string): Promise<DriveFile[]> {
+  async list(folder: string, path: DriveFile[] = []): Promise<DriveFile[]> {
     if (this.disposed) throw new Error('已停止')
     if (this.xunlei) {
-      try { return await this.xunlei.list(folder) }
+      try { return await this.xunlei.list(folder, path) }
       finally { this.loginRequired = this.xunlei.loginRequired }
     }
     if (canList(this.link.platform)) {
       if (this.link.platform === 'pan115') {
         this.shareId = /\/s\/([a-z0-9]+)(?:[/?#]|$)/i.exec(this.link.url)?.[1] ?? ''
       }
-      if (this.link.platform === 'baidu') await this.checkLogin()
+      if (this.link.platform === 'baidu') {
+        await this.checkLogin()
+        if (this.disposed) throw new Error('已停止')
+        if (folder && path.length && !this.extra?.knowsBaidu(folder)) return this.baiduPath(folder, path, false)
+        if (!this.extra) this.extra = new ExtraShares(this.link, this.identity)
+        const rows = await this.extra.list(folder)
+        await this.checkLogin()
+        if (this.disposed) throw new Error('已停止')
+        return rows
+      }
       if (this.disposed) throw new Error('已停止')
       this.extra?.cancel()
       try {
         if (this.link.platform === 'wopan' && folder && !this.content) this.content = new ShareContent(this.link)
-        this.extra = new ExtraShares(this.link, this.link.platform === 'baidu' ? this.identity : '', this.content)
+        this.extra = new ExtraShares(this.link, '', this.content)
         return this.register(folder, await this.extra.list(folder))
       } catch (error) {
         const message = (error as Error).message
@@ -486,6 +526,9 @@ export class ShareSession {
   // Resolving a download never calls a save API.
   private async baiduDownload(file: DriveFile): Promise<ShareDownload> {
     if (file.folder || !/^\d{1,32}$/.test(file.id)) throw new Error('请选择百度分享的文件')
+    if (file.downloadBlocked) throw new Error('该分享不允许下载')
+    const extra = this.extra
+    if (!extra) throw new Error('分享内容已变化，请刷新目录后重新选择')
     if (!this.identity && !baiduMedia(file.download)) {
       this.loginRequired = true
       throw new Error('请先登录百度网盘')
@@ -495,9 +538,11 @@ export class ShareSession {
     try {
       await this.checkLogin()
       if (this.disposed) throw new Error('已停止')
-      const address = this.extra ? await this.extra.baiduDownload(file) : file.download
-      const headers = this.extra?.baiduTransferHeaders() ?? baiduHeaders('')
-      const url = await content.resolve(address, file.bytes, headers)
+      const address = await extra.baiduDownload(file)
+      await this.checkLogin()
+      if (this.disposed || this.extra !== extra) throw new Error('已停止')
+      const headers = extra.baiduTransferHeaders(file)
+      const url = await content.resolve(address, file.bytes, headers, file.name, () => this.checkLogin())
       await this.checkLogin()
       if (this.disposed) throw new Error('已停止')
       return { url, headers }

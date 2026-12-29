@@ -175,6 +175,11 @@ function fixture(platform,opts={}) {
         }
         if(method==='PUT'){
           const payload=Buffer.from(req.body)
+          if (opts.cut && !s.cut) {
+            s.cut=true
+            s.rows.push({...row,phase:'PHASE_TYPE_RUNNING'})
+            throw new Error('interrupted')
+          }
           s.parts.push(payload)
           if(opts.switch)s.active=false
           if(opts.late)s.rows.push({...row,id:'late',fileId:'late'})
@@ -198,7 +203,7 @@ function fixture(platform,opts={}) {
     })
   }
   const AccountStore={active:()=>s.active?login:undefined,valid:key=>s.active&&key===login,confirm:async key=>s.active&&key===login,
-    watching:()=>()=>s.active}
+    ownerId:()=>'fixture-owner',watching:()=>()=>s.active}
   const apiCode=loadDrive(['drives/Transport.ets','drives/DriveV1.ts','drives/Guangya.ts',
     ...['UploadFile','ObjectUpload','DriveUpload','UploadSession','PersonalUpload','UploadSelection','UploadTask','UploadQueue']
       .map(v=>'uploads/'+v+'.ets')],['UploadSession','UploadQueue'],
@@ -451,5 +456,28 @@ test('Drive v1 hashes binary pieces with upstream GCID boundaries',async()=>{
       await assert.rejects(source.gcid(platform),/first-block-observed/)
       assert.equal(proposed,kib*1024,platform+' '+size)
     }
+  }
+})
+
+test('retry of a reserved Drive v1 node checks for the unfinished item before sending data again',async()=>{
+  for(const platform of ['xunlei','pikpak']) {
+    const s=fixture(platform,{size:8*1024*1024+13,cut:true})
+    const first=await s.run()
+    assert.ok(first.retryable&&!first.finished&&!first.uncertain)
+    const retry=async()=>{
+      s.queue.start(first.id)
+      for(let i=0;i<45&&s.queue.rows()[0].active;i++)await new Promise(resolve=>setImmediate(resolve))
+      return s.queue.rows()[0]
+    }
+    const blocked=await retry()
+    assert.match(blocked.error,/上次上传/)
+    assert.ok(blocked.retryable&&!blocked.uncertain&&!blocked.finished)
+    assert.equal(s.begins,1)
+    assert.equal(s.fsClose,1)
+    s.rows.length=0
+    const done=await retry()
+    assert.ok(done.finished,done.error)
+    assert.equal(s.begins,2)
+    assert.equal(s.merges,1)
   }
 })

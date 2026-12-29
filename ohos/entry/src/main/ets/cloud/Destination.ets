@@ -21,7 +21,7 @@ export struct Destination {
   source: string = ''
   copying: boolean = false
   title: string = ''
-  commit?: (parent: string) => Promise<void>
+  commit?: (parent: string, directory?: DriveFile) => Promise<void>
   close: () => void = () => {}
   onError: (error: Error) => void = () => {}
   onBackReady: (handler: () => boolean) => void = () => {}
@@ -108,7 +108,7 @@ export struct Destination {
     this.saving = true
     try {
       touchFeedback()
-      await this.owner.writeName(this.parent(), name)
+      await this.owner.writeName(this.parent(), name, undefined, this.path[this.path.length - 1]?.grant)
     } catch (err) {
       if (!this.disposed) {
         this.onError(err as Error)
@@ -127,7 +127,7 @@ export struct Destination {
       return
     }
     this.saving = true
-    try { await this.commit(this.parent()) }
+    try { await this.commit(this.parent(), this.path[this.path.length - 1]) }
     finally { this.saving = false }
   }
 

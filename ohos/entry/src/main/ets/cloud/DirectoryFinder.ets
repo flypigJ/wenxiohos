@@ -129,7 +129,7 @@ export struct DirectoryFinder {
   private menu(hit: Hit) {
     Menu() {
       MenuItem({ content: '打开所在目录' }).onClick(() => this.open('定位', hit))
-      if (!hit.file.space && (this.downloadable || !!hit.file.download || this.platform === 'github')) {
+      if (!hit.file.space && !hit.file.downloadBlocked && (this.downloadable || !!hit.file.download || this.platform === 'github')) {
         MenuItem({ content: '下载' }).onClick(() => this.open('下载', hit))
       }
       if (!hit.file.space) {
@@ -155,7 +155,7 @@ export struct DirectoryFinder {
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       if (hit.file.folder) {
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(16).fontColor([$r('app.color.files_chevron')])
-      } else if (this.downloadable || hit.file.download) {
+      } else if (!hit.file.downloadBlocked && (this.downloadable || hit.file.download)) {
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.arrow_down_circle')).fontSize(22).fontColor([$r('app.color.link')])
         }.attributeModifier(pressLight).width(40).height(40).backgroundColor(Color.Transparent)

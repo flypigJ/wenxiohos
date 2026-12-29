@@ -61,9 +61,12 @@ export class UploadTask {
   private skipped: number = 0
   private verified: number = 0
   private binding: string
+  private readonly scope: string
   private workspace: string
   private blocked: Set<string>
   private activeTarget: string = ''
+  private reservationTarget: string = ''
+  private reservation: string = ''
   private owner: () => boolean
   private selection?: UploadSelection
   private source?: CopySource
@@ -71,7 +74,8 @@ export class UploadTask {
   private session?: UploadSession
 
   constructor(id: string, platform: string, parent: string, selection: UploadSelection | CopySource,
-    binding: string, owner: () => boolean, blocked: Set<string>, workspace: string = '') {
+    binding: string, owner: () => boolean, blocked: Set<string>, scope: string, workspace: string = '') {
+    this.scope = scope
     this.workspace = workspace
     this.id = id
     this.platform = platform
@@ -102,7 +106,7 @@ export class UploadTask {
 
   private targetKey(parent: string, name: string): string {
     const dir = this.platform === 'baidu' && parent === '/' ? '0' : parent
-    return uploadKey(this.binding + '\n' + this.workspace + '\n' + dir + '\n' + name.normalize('NFC').toLowerCase())
+    return uploadKey(this.scope + '\n' + this.workspace + '\n' + dir + '\n' + name.normalize('NFC').toLowerCase())
   }
 
   snapshot(): UploadRow {
@@ -132,6 +136,8 @@ export class UploadTask {
   }
 
   private forget(): void {
+    this.reservationTarget = ''
+    this.reservation = ''
     this.binding = ''
     this.workspace = ''
     this.selection = undefined
@@ -187,17 +193,19 @@ export class UploadTask {
   }
 
   private openSession(node: UploadNode, cookie: string): UploadSession {
-    return this.openTarget(node.parent?.remote ?? this.parent, node.name, cookie)
+    return this.openTarget(node.parent?.remote ?? this.parent, node.name, cookie,
+      this.platform === 'baidu' && node.parent ? node.parent.identity : this.workspace)
   }
 
-  private openTarget(parent: string, name: string, cookie: string): UploadSession {
+  private openTarget(parent: string, name: string, cookie: string, workspace: string = this.workspace): UploadSession {
     this.check()
     if (!parent) throw new Error('replaced')
     this.activeTarget = this.targetKey(parent, name)
     if (this.blocked.has(this.activeTarget)) throw new Error('pending')
     this.session?.close()
-    const session = new UploadSession(this.platform, parent, cookie, this.owner, this.workspace,
+    const session = new UploadSession(this.platform, parent, cookie, this.owner, workspace,
       this.source ? (): boolean => !this.networkInterrupted() : undefined)
+    if (this.reservationTarget === this.activeTarget) session.reservation = this.reservation
     this.session = session
     return session
   }
@@ -352,6 +360,12 @@ export class UploadTask {
       // Never resume a paused relay if the previous attempt's temporary
       // handle or cache could not be released.
       const reason = !this.owner() ? 'account' : failure === 'copy-cleanup' ? failure : this.stopped || failure
+      // Drive v1 can expose a pending node before the first part is sent.
+      // Do not store its upload grant or assume it is safe to overwrite.
+      if (this.session?.reservation) {
+        this.reservationTarget = this.activeTarget
+        this.reservation = this.session.reservation
+      }
       this.uncertain = this.session?.submitted === true || reason === 'pending'
       if (this.uncertain) {
         // Keep the specific child target blocked even after removing the row.
@@ -370,7 +384,7 @@ export class UploadTask {
         this.phase = this.copying ? '复制失败' : '上传失败'
         this.done = this.verified
         this.error = uploadError(reason, false)
-        if (!['network', 'list', 'checksum', 'refused', 'quota', 'reply', 'conflict',
+        if (!['network', 'list', 'checksum', 'refused', 'quota', 'reply', 'conflict', 'reserved',
           'copy-network', 'copy-space', 'copy-wifi'].includes(reason)) this.forget()
       }
     } finally {

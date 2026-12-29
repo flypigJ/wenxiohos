@@ -5,9 +5,12 @@ export interface DriveFile {
   bytes: number
   exactBytes?: boolean
   download: string
+  // An explicit denial is different from an absent or login-gated link.
+  downloadBlocked?: boolean
   modified?: number
   thumbnail?: string
   grant?: string
+  contentRevision?: string
   space?: boolean
   spaceId?: string
   readOnly?: boolean

@@ -100,6 +100,7 @@ class RecordConnection implements Transport {
       // Native networking errors can include the full authenticated URL.
       const message = (error as Error).message
       if (this.closed) throw new Error('cancel')
+      if (call.uploadCreate && message === 'upload-login') throw error as Error
       if (/登录已过期|请重新登录/.test(message)) throw new Error('login')
       if (/已变更|已切换/.test(message)) throw new Error('account')
       throw new Error('refused')
@@ -153,8 +154,16 @@ export class RecordUpload {
       // The token request itself can create the file by instant transfer.
       if (body) state.submitted = true
     }
-    return this.connection.send({ method, path: route, headers: { 'Accept-Language': 'zh-CN' },
-      body: body ? JSON.stringify(body) : undefined })
+    try {
+      return await this.connection.send({ method, path: route, headers: { 'Accept-Language': 'zh-CN' },
+        body: body ? JSON.stringify(body) : undefined, uploadCreate: !!body })
+    } catch (err) {
+      if (state && body && (err as Error).message === 'upload-login') {
+        state.submitted = false
+        throw new Error('login')
+      }
+      throw err as Error
+    }
   }
 
   private async owner(): Promise<RecordOwner> {

@@ -61,9 +61,7 @@ export class DriveUpload {
     }
     if (login.verification) headers['X-Captcha-Token'] = login.verification
     const result = await this.http.send({ path: id ? V1_ROUTE + '/' + objectId(id) : V1_ROUTE,
-      method: id ? 'GET' : 'POST', headers, body: id ? undefined : JSON.stringify(body) })
-    if (!id && !result['file'] && !result['id'] && !result['task'] &&
-      ['captcha_required', 'captcha_invalid'].includes(field(result, ['error']))) throw new Error('verification')
+      method: id ? 'GET' : 'POST', headers, body: id ? undefined : JSON.stringify(body), uploadCreate: !id })
     driveReceipt(result)
     if (Number(result['code'] ?? 0) !== 0) throw new Error('refused')
     if (result['task']) driveReceipt(record(result['task']))
@@ -79,7 +77,8 @@ export class DriveUpload {
       case 'folder': route = '/userres/v1/file/create_dir'; break
       default: throw new Error('unsupported')
     }
-    const response = await this.http.send({ method: 'POST', path: route, body: JSON.stringify(body), headers: {
+    const response = await this.http.send({ method: 'POST', path: route, body: JSON.stringify(body),
+      uploadCreate: operation !== 'result', headers: {
       'Authorization': 'Bearer ' + this.login.access, 'did': this.login.device, 'dt': '4' } })
     const code = field(response, ['code'])
     if (code === '401') throw new Error('login')
@@ -130,6 +129,21 @@ export class DriveUpload {
     return objectId(field(data, ['id']))
   }
 
+  private async create(body: Json, state: UploadState): Promise<Json> {
+    state.submitted = true
+    try {
+      if (this.login.platform === 'guangya') return await this.duck('file', body)
+      return await this.v1(body)
+    } catch (err) {
+      const reason = (err as Error).message
+      if (reason === 'upload-login' || reason === 'upload-verification') {
+        state.submitted = false
+        throw new Error(reason === 'upload-login' ? 'login' : 'verification')
+      }
+      throw err as Error
+    }
+  }
+
   private async uploadV1(file: UploadFile, state: UploadState, digest: string): Promise<string> {
     const thunder = this.login.platform === 'xunlei'
     const body: Json = { 'kind': 'drive#file', 'name': file.name, 'parent_id': this.parent,
@@ -139,12 +153,7 @@ export class DriveUpload {
       body['body'] = { 'duration': '', 'width': '', 'height': '' } as Json
       body['objProvider'] = { 'provider': 'UPLOAD_TYPE_UNKNOWN' } as Json
     }
-    state.submitted = true
-    let reply: Json
-    try { reply = await this.v1(body) } catch (err) {
-      if ((err as Error).message === 'verification') state.submitted = false
-      throw err as Error
-    }
+    const reply = await this.create(body, state)
     state.check()
     const row = reply['file'] ? record(reply['file']) : reply
     if (!reply['file'] && (reply['task'] || !thunder)) throw new Error('receipt')
@@ -153,6 +162,7 @@ export class DriveUpload {
     if (!complete && (reply['resumable'] || reply['upload_type'] === 'UPLOAD_TYPE_RESUMABLE')) {
       const grant = record(record(reply['resumable'])['params'])
       const upload = new ObjectUpload(this.login, grant, this.send)
+      state.reservation = id
       await upload.upload(file, state, id)
     } else if (!complete && !thunder) throw new Error('receipt')
     file.confirming()
@@ -169,10 +179,9 @@ export class DriveUpload {
 
   private async uploadGuangya(file: UploadFile, state: UploadState, md5: string): Promise<string> {
     const descriptor: Json = { 'fileSize': file.size, 'md5': md5 }
-    state.submitted = true
-    const first = await this.duck('file', {
+    const first = await this.create({
       'capacity': 2, 'name': file.name, 'parentId': this.parent, 'res': descriptor
-    })
+    }, state)
     state.check()
     const task = objectId(field(first, ['taskId']))
     driveEcho(first, 'fileName', file.name)

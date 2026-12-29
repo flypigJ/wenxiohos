@@ -242,12 +242,13 @@ test('Batch actions keep the full list and the destination for 115 and Baidu',as
   assert.equal(pan.calls[1].body.get('fid[1]'),'9')
   assert.equal(pan.calls[2].body.get('cid'),'13')
   const info=rows.map(f=>({path:'/source/'+f.name,server_filename:f.name,fs_id:f.id,isdir:f.folder?1:0,size:0}))
-  const baidu=fixture('baidu',[{errno:0,info},{errno:0},{errno:0,info},{errno:0}],'BDUSS=fixture')
+  const target={path:'/target',fs_id:'12345678901234567890',isdir:1,server_filename:'target'}
+  const baidu=fixture('baidu',[{errno:0,info},{errno:0,info:[target]},{errno:0},{errno:0,info},{errno:0}],'BDUSS=fixture')
   const paths=info.map(baiduItem)
-  await baidu.drive.move(paths,'/target')
+  await baidu.drive.move(paths,'/target',target.fs_id)
   await baidu.drive.remove(paths)
-  assert.deepEqual(JSON.parse(baidu.calls[1].body.get('filelist')),paths.map(f=>({path:f.id,newname:f.name,dest:'/target'})))
-  assert.deepEqual(JSON.parse(baidu.calls[3].body.get('filelist')),paths.map(f=>f.id))
+  assert.deepEqual(JSON.parse(baidu.calls[2].body.get('filelist')),paths.map(f=>({path:f.id,newname:f.name,dest:'/target'})))
+  assert.deepEqual(JSON.parse(baidu.calls[4].body.get('filelist')),paths.map(f=>f.id))
 })
 
 const diskFixture=Object.freeze({fs_id:'90071992547409937',path:'/photo.jpg',server_filename:'photo.jpg',isdir:0,size:41})
@@ -313,4 +314,18 @@ test('Baidu folder identity survives exact integer parsing for a resumed upload'
   assert.equal(folder.id,'/docs')
   assert.equal(folder.folder,true)
   assert.equal(folder.grant,'9876543210123456789')
+})
+
+test('Baidu checks the selected destination fs_id, path and directory type on create and move',async()=>{
+  const folder={path:'/target',fs_id:'315',isdir:1,server_filename:'target'}
+  const file={path:'/a',fs_id:'17',isdir:0,server_filename:'a',size:5}
+  for(const bad of [{fs_id:'319'},{path:'/other'},{isdir:0},{server_filename:'other'}]) {
+    for(const op of ['mkdir','move']){
+      const replies=op==='move'?[{errno:0,info:[file]}]:[]
+      const s=fixture('baidu',[...replies,{errno:0,info:[{...folder,...bad}]}],'BDUSS=fixture')
+      await assert.rejects(op==='move'?s.drive.move([baiduItem(file)],'/target','315'):
+        s.drive.writeName('/target','nested',undefined,'315'),/已变化/)
+      assert.ok(s.calls.every(c=>c.url.pathname.endsWith('/filemetas')))
+    }
+  }
 })

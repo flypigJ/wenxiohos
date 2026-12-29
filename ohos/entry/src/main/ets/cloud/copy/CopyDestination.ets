@@ -97,7 +97,7 @@ export struct CopyDestination {
     }
   }
 
-  private async submit(destination: string): Promise<void> {
+  private async submit(destination: string, directory?: DriveFile): Promise<void> {
     const owner = this.owner
     const target = this.target
     if (this.disposed || this.submitting || !owner || !target) return
@@ -113,7 +113,7 @@ export struct CopyDestination {
       const wifi = Queue.options().wifi
       const sources = this.selection.map((file: DriveFile) =>
         new DriveCopy(context, this.platform, this.parent, file, wifi, this.source))
-      const count = await UploadQueue.copy(context, target.platform, destination, sources, owner.uploadSpace())
+      const count = await UploadQueue.copy(context, target.platform, destination, sources, owner.uploadSpace(directory))
       if (count && !this.disposed) {
         touchFeedback()
         this.onQueued(count)
@@ -130,7 +130,7 @@ export struct CopyDestination {
     if (this.browsing && this.owner && this.target) {
       Destination({ owner: this.owner, platform: this.target.platform, copying: true, selection: this.selection,
         title: this.target.label + (this.target.name ? ' · ' + this.target.name : ''),
-        close: () => this.reset(), commit: (id: string) => this.submit(id),
+        close: () => this.reset(), commit: (id: string, directory?: DriveFile) => this.submit(id, directory),
         onError: (err: Error) => {
           if (DriveLogin.expired(err)) {
             this.notify('目标网盘登录已过期')

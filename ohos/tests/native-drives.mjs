@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { woHash } from './support/wopan-hash.mjs'
 import { test } from 'node:test'
 import { driveFixture, loadDrive } from './support/drive.mjs'
 
@@ -161,14 +162,18 @@ test('Mobile checks task detail failures, root ID, cursors and identity binding'
 
 test('Wopan keeps the server file ID and the content ID separate and never takes the first unrelated link',async()=>{
   const {Wopan}=loadDrive(['drives/Wopan.ets'],['Wopan'],{
-    woEnvelope:async raw=>raw,woHeader:async(key,channel)=>({key,channel})
+    rcp:{Request:class {},createSession:()=>({async fetch(req){
+      req.destination(new ArrayBuffer(1))
+      return {statusCode:206,headers:{'Content-Range':'bytes 0-0/32'}}
+    },close(){}})},deviceInfo:{sdkApiVersion:26},AccountStore:{valid:()=>true},
+    woHash,woEnvelope:async raw=>raw,woHeader:async(key,channel)=>({key,channel})
   })
   const good=data=>({STATUS:'200',RSP:{RSP_CODE:'0000',DATA:data}})
   const {drive,calls}=driveFixture(Wopan,'wopan',[
     good({files:[{type:'1',id:'1',fid:'external',name:'photo.png',size:32},{type:'0',id:'2',name:'archive'}]}),
     good({list:[{fid:'wrong',downloadUrl:'https://example.org/wrong'},{fid:'external',downloadUrl:'https://cdn.pan.wo.cn/photo'}]}),
     good({}),good({defaultHomeId:'home1'}),good({id:'22'}),good({fileTypes:{png:{type:'2'}}}),
-    good({}),good({list:[]}),{STATUS:200,RSP:{RSP_CODE:'failed'}}
+    good({}),{STATUS:200,RSP:{RSP_CODE:'failed'}}
   ])
   const [file,dir]=await drive.list('0')
   assert.equal(calls[0].payload.header.channel,'wohome')
@@ -183,6 +188,7 @@ test('Wopan keeps the server file ID and the content ID separate and never takes
   assert.equal(calls[5].payload.body.key,true)
   assert.equal(JSON.parse(calls[6].payload.body.param).fileType,'2')
   await assert.rejects(drive.direct(file),/对应文件/)
+  assert.equal(calls.length,7)
   await assert.rejects(drive.change([file]),/未完成/)
 })
 

@@ -4,7 +4,7 @@ import { rcp } from '@kit.RemoteCommunicationKit'
 import { util } from '@kit.ArkTS'
 import { Link } from '../../core/Links'
 import { AccountStore } from '../AccountStore'
-import { providerContent } from '../ContentLinks'
+import { publicAllowed, publicContent } from '../ContentLinks'
 import { DriveFile } from '../Files'
 import { dataRows, field, Fields, Json, Listing, Login, query, record, thumbnail } from '../drives/Protocol'
 import { DriveTransport } from '../drives/Transport'
@@ -23,10 +23,12 @@ export interface XunleiDownload {
 }
 
 interface OfferedFile {
+  parent: string
   name: string
   bytes: number
   folder: boolean
   url: string
+  blocked: boolean
 }
 
 function fileId(id: string): boolean {
@@ -42,15 +44,24 @@ function shareField(data: Json, key: string): string {
   return value
 }
 
+function originalAllowed(row: Json): boolean {
+  if (!publicAllowed(row)) return false
+  const links = row['links'] ? record(row['links']) : undefined
+  const binary = links?.['application/octet-stream']
+  return (!links || publicAllowed(links)) && (!binary || publicAllowed(record(binary)))
+}
+
 function offeredLink(row: Json): string {
   const links = row['links'] ? record(row['links']) : undefined
   const binary = links?.['application/octet-stream']
   const choices = [binary ? field(record(binary), ['url']) : '', field(row, ['web_content_link'])]
   for (const value of choices) {
-    if (!providerContent(value, ['xunlei.com'])) continue
+    if (!publicContent('xunlei', value)) continue
     try {
-      if (/[\x00-\x1f\x7f\\]|[?&](?:authorization|cookie|access_token|refresh_token|pass_code(?:_token)?|pwd)=/i
-        .test(decodeURIComponent(value))) continue
+      const decoded = decodeURIComponent(value).replace(/%[0-7][0-9a-f]/gi, (code: string) => decodeURIComponent(code))
+      if (/[\x00-\x1f\x7f\\]|[?&](?:authorization|cookie|access_token|refresh_token|pass_?code(?:_token)?|password|share_token|pwd|preview|thumbnail|captcha|resize)=/i.test(decoded) ||
+        /^https:\/\/(?:thumb(?:nail)?|preview|captcha)\./i.test(decoded) ||
+        /\/(?:s|share|preview|thumb(?:nail)?|captcha|verify|login)(?:[/?]|$)/i.test(decoded.split('?')[0])) continue
       return value
     } catch {}
   }
@@ -85,10 +96,19 @@ export class XunleiShare {
     copy.bound = this.bound
     copy.token = this.token
     copy.opened = this.opened
+    this.files.forEach((entry: OfferedFile, id: string) => {
+      if (entry.folder) copy.files.set(id, entry)
+    })
     return copy
   }
 
   usesAccount(): boolean { return !!this.login }
+
+  restoreToken(): string {
+    this.current()
+    if (!this.login || !this.opened || !this.token) throw new Error('请登录后重新打开迅雷分享')
+    return this.token
+  }
 
   cancel(): void {
     this.stopped = true
@@ -192,6 +212,7 @@ export class XunleiShare {
     if (!reply['data']) return reply
     const data = record(reply['data'])
     this.check(data)
+    if (!publicAllowed(reply)) data['can_download'] = false
     return data
   }
 
@@ -204,20 +225,39 @@ export class XunleiShare {
     if (error === 'unauthenticated') this.requireLogin()
     if (error === 'captcha_required' || error === 'captcha_invalid') throw new Error(VERIFY)
     if (status && status !== 'OK') throw new Error('迅雷分享已失效或暂不可用')
-    if (error || (code && code !== '0')) throw new Error('迅雷分享未授权访问')
+    if (error || (code && code !== '0') || data['success'] === false) throw new Error('迅雷分享未授权访问')
     if (data['share_id'] !== undefined && field(data, ['share_id']) !== this.shareId) throw new Error(MISMATCH)
   }
 
-  async list(folder: string): Promise<DriveFile[]> {
+  async list(folder: string, path: DriveFile[] = []): Promise<DriveFile[]> {
     this.current()
     if (!fileId(this.shareId) || !/^[A-Za-z0-9]{0,12}$/.test(this.code) || (folder && !fileId(folder))) {
       throw new Error('请核对迅雷分享地址和提取码')
     }
-    // A fresh panel may open directly at an existing breadcrumb. Recover the
-    // grant from the share root, never from a personal /files request.
-    if (folder && !this.opened) {
-      this.token = shareField(await this.page('', ''), 'pass_code_token')
-      this.opened = true
+    // A folder must be a current child of this share. The server also returns
+    // owner-only parent IDs, which do not authorize access to that directory.
+    if (folder && !this.files.get(folder)?.folder && path.length) {
+      if (path.length > 64 || path[path.length - 1].id !== folder) throw new Error(MISMATCH)
+      await this.verifyPath(path, false)
+    }
+    if (folder && !this.opened) await this.list('')
+    const parent = this.files.get(folder)
+    if (folder && !parent?.folder) throw new Error(MISMATCH)
+    let blocked = !!parent?.blocked
+    if (!folder) {
+      this.files.clear()
+      this.opened = false
+      this.token = ''
+    } else {
+      const stale: string[] = []
+      this.files.forEach((entry: OfferedFile, id: string) => {
+        let cursor = entry.parent
+        for (let depth = 0; cursor && depth < 65; depth++) {
+          if (cursor === folder) { stale.push(id); break }
+          cursor = this.files.get(cursor)?.parent ?? ''
+        }
+      })
+      stale.forEach((id: string) => { this.files.delete(id) })
     }
     const listing = new Listing()
     const pageFiles = new Map<string, OfferedFile>()
@@ -226,8 +266,8 @@ export class XunleiShare {
       const data = await this.page(folder, cursor)
       if (!folder && !cursor) {
         this.token = shareField(data, 'pass_code_token')
-        this.opened = true
       }
+      if (!publicAllowed(data)) blocked = true
       const rows = dataRows(data['files'])
       if (rows.length > 100) throw new Error('迅雷目录分页异常')
       for (const row of rows) {
@@ -244,17 +284,28 @@ export class XunleiShare {
         const bytes = directory ? 0 : Number(size) || 0
         if (previous) {
           if (previous.name !== name || previous.bytes !== bytes || previous.folder !== directory) throw new Error(MISMATCH)
+          if (!originalAllowed(row)) previous.blocked = true
           continue
         }
         listing.add(id, name, directory, size, field(row, ['modified_time']), thumbnail('xunlei', row))
         const url = directory ? '' : offeredLink(row)
-        listing.files[listing.files.length - 1].download = url
-        pageFiles.set(id, { name, bytes, folder: directory, url })
+        pageFiles.set(id, { parent: folder, name, bytes, folder: directory, url, blocked: !originalAllowed(row) })
       }
       cursor = shareField(data, 'next_page_token')
       if (!cursor) {
         this.current()
+        for (const file of listing.files) {
+          const entry = pageFiles.get(file.id)
+          if (!entry || this.files.has(file.id)) throw new Error(MISMATCH)
+          if (blocked || entry.blocked) {
+            entry.blocked = true
+            entry.url = ''
+            file.downloadBlocked = true
+          }
+          file.download = entry.url
+        }
         pageFiles.forEach((entry: OfferedFile, id: string) => { this.files.set(id, entry) })
+        this.opened = true
         return listing.files
       }
       listing.next(cursor)
@@ -262,8 +313,27 @@ export class XunleiShare {
     throw new Error('迅雷目录文件过多，请缩小范围后重试')
   }
 
-  async prepareDownload(parent: string, selected: DriveFile[], afterLogin: boolean): Promise<DriveFile[]> {
+  private async verifyPath(path: DriveFile[], selecting: boolean): Promise<void> {
+    const seen = new Set<string>()
+    let previous = ''
+    for (const step of path) {
+      if (!step.folder || !fileId(step.id) || seen.has(step.id)) throw new Error(MISMATCH)
+      seen.add(step.id)
+      const rows = await this.list(previous)
+      const folder = rows.find((row: DriveFile) => row.id === step.id && row.folder && row.name === step.name)
+      if (!folder) throw new Error(MISMATCH)
+      if (selecting && folder.downloadBlocked) throw new Error(DENIED)
+      previous = folder.id
+    }
+  }
+
+  async prepareDownload(parent: string, selected: DriveFile[], afterLogin: boolean, path: DriveFile[] = []): Promise<DriveFile[]> {
+    this.current()
+    if (!selected.length || path.length > 64 ||
+      (path.length && path[path.length - 1].id !== parent)) throw new Error(MISMATCH)
+    if (selected.some((f: DriveFile) => !!f.downloadBlocked)) throw new Error(DENIED)
     if (afterLogin) {
+      this.files.clear()
       this.port?.close()
       this.port = undefined
       this.bound = false
@@ -272,11 +342,12 @@ export class XunleiShare {
       this.token = ''
       this.loginRequired = false
     }
-    this.files.clear()
+    if (path.length) await this.verifyPath(path, true)
     const refreshed = await this.list(parent)
     return selected.map((old: DriveFile) => {
       const match = refreshed.find((f: DriveFile) => f.id === old.id)
       if (!match || match.name !== old.name || match.folder !== old.folder || match.bytes !== old.bytes) throw new Error(MISMATCH)
+      if (match.downloadBlocked) throw new Error(DENIED)
       return match
     })
   }
@@ -286,6 +357,7 @@ export class XunleiShare {
     const offered = this.files.get(file.id)
     if (!offered || offered.folder || file.folder || offered.name !== file.name ||
       offered.bytes !== file.bytes || offered.url !== file.download) throw new Error(MISMATCH)
+    if (offered.blocked) throw new Error(DENIED)
     if (!offered.url) {
       if (!this.login) this.requireLogin()
       throw new Error('迅雷未提供直链，请在原网页核对下载或转存权限')

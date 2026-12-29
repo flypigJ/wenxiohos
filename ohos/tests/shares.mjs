@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
 const source = ['core/Providers.ts','core/Links.ts','cloud/Files.ts','cloud/ShareCapabilities.ts','cloud/ContentLinks.ts','cloud/BaiduContent.ets','cloud/LanzouContent.ets',
-  'cloud/shares/WeiyunShare.ets','cloud/shares/ShareContent.ets','cloud/ExtraShares.ets','cloud/ShareSession.ets'].map(file =>
+  'cloud/shares/WeiyunShare.ets','cloud/shares/BaiduShare.ets','cloud/shares/ShareContent.ets','cloud/ExtraShares.ets','cloud/ShareSession.ets'].map(file =>
   readFileSync(new URL('../entry/src/main/ets/' + file, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
 const build = new Function('rcp', 'util', 'planeTime', 'packShare', 'unpackShare', 'woHeader', 'accountCookie', 'recordField', stripTypeScriptTypes(source, { mode: 'transform' }) +
@@ -27,7 +27,8 @@ function browse(address, fixtures, code = '', read = async()=>'') {
       return {
         async fetch(req) {
           calls.push(req)
-          const payload = fixtures.shift()
+          const fixture = fixtures.shift()
+          const payload = typeof fixture === 'function' ? fixture(req) : fixture
           assert.ok(payload, 'unexpected request')
           if (req.method === 'HEAD') return {statusCode:payload.http??200,headers:payload.headers??{}}
           req.destination(new TextEncoder().encode(typeof payload === 'string' ? payload : JSON.stringify(payload)).buffer)
@@ -378,6 +379,149 @@ test('Baidu rechecks a public link with the signed-in session and reports only e
   const expired=browse(link,[{errno:-6}],'code',async()=>'BDUSS=expired')
   await assert.rejects(expired.share.prepareDownload('',files,false),/登录已过期/)
   assert.equal(expired.share.loginRequired,true)
+})
+
+const baiduUrl='https://pan.baidu.com/s/1sample'
+const baiduBin={fs_id:123,server_filename:'sample.bin',isdir:0,size:5}
+const baiduFolder={fs_id:122,server_filename:'docs',isdir:1,path:'/docs'}
+const baiduOriginalRow={...baiduBin,dlink:'https://dl.baidupcs.com/original'}
+const baiduList=(...list)=>({errno:0,uk:'77',share_id:'88',sign:'issued',timestamp:'123456',list})
+const baiduAccount=async()=>'BDUSS=example'
+test('Baidu refuses disallowed page, row and later-page originals before account fallback',async()=>{
+  const page=Array.from({length:100},(_,i)=>({...baiduOriginalRow,fs_id:123+i}))
+  for(const replies of [
+    [{...baiduList(baiduOriginalRow),can_download:false}],
+    [baiduList({...baiduOriginalRow,disableDownload:true})],
+    [baiduList(...page),{...baiduList(),allow_download:0}]
+  ]) {
+    const {share,calls}=browse(baiduUrl,replies)
+    const [row]=await share.list('')
+    assert.equal(row.download,'')
+    assert.equal(row.downloadBlocked,true)
+    await assert.rejects(share.direct(row),/权限|不允许/)
+    assert.equal(share.loginRequired,false)
+    assert.ok(calls.every(req=>req.method==='GET'))
+  }
+  const q=browse(baiduUrl,[baiduList(baiduBin)])
+  assert.ok(!(await q.share.list(''))[0].downloadBlocked)
+})
+
+test('Baidu signed replies must belong to the same allowed file, share and owner',async()=>{
+  const initial={id:'123',name:'sample.bin',folder:false,bytes:5,download:''}
+  for (const receipt of [
+    {...baiduList(baiduOriginalRow),disable_download:1},
+    {...baiduList(baiduOriginalRow),uk:'other'},
+    {...baiduList(baiduOriginalRow),share_id:'other'},
+    baiduList({...baiduOriginalRow,allow_download:0}),
+    baiduList({...baiduOriginalRow,server_filename:'other.bin'}),
+    baiduList({...baiduOriginalRow,isdir:1}),
+    baiduList({...baiduOriginalRow,errno:401}),
+    baiduList({...baiduOriginalRow,dlink:'https://pan.baidu.com/share/verify'}),
+    baiduList({...baiduOriginalRow,dlink:'https://thumbnail.baidupcs.com/image'}),
+    baiduList({...baiduOriginalRow,dlink:'https://dl.baidupcs.com/file?method=preview'})
+  ]) {
+    const {share,calls}=browse(baiduUrl,[baiduList(baiduBin),receipt,{http:200}],'',baiduAccount)
+    const [row]=await share.prepareDownload('',[initial],true)
+    await assert.rejects(share.direct(row))
+    assert.equal(calls.length,2)
+    assert.equal(calls[1].url.pathname,'/api/sharedownload')
+  }
+})
+
+test('Baidu selections cannot mint a guest grant or substitute a file after approval',async()=>{
+  const q=browse(baiduUrl,[baiduList(baiduOriginalRow),{http:200}])
+  const [row]=await q.share.list('')
+  await assert.rejects(q.share.direct({...row,download:'https://dl.baidupcs.com/unrelated'}))
+  await assert.rejects(q.share.fork().direct({...row,id:'999'}))
+  assert.equal(q.calls.length,1)
+  const s=browse(baiduUrl,[baiduList(baiduOriginalRow),baiduList(baiduOriginalRow),{http:200}],'',baiduAccount)
+  const [fresh]=await s.share.prepareDownload('',[row],false)
+  fresh.id='999'
+  await assert.rejects(s.share.direct(fresh))
+  assert.equal(s.calls.length,1)
+})
+
+test('Baidu selection checks the parent chain and folder traversal retains valid sibling grants',async()=>{
+  const blocked={...baiduFolder,disable_download:1}
+  const q=browse(baiduUrl,[baiduList(blocked),baiduList(baiduOriginalRow)])
+  const [dir]=await q.session.list('')
+  assert.equal(dir.downloadBlocked,true)
+  const [leaf]=await q.session.list(dir.id)
+  assert.equal(leaf.downloadBlocked,true)
+  assert.equal(leaf.download,'')
+  const valid=browse(baiduUrl,[baiduList(baiduFolder,baiduOriginalRow),baiduList({...baiduOriginalRow,fs_id:125}),
+    {http:200},{http:200}],'',baiduAccount)
+  const [folder,sibling]=await valid.share.list('')
+  const [child]=await valid.share.list(folder.id)
+  assert.equal((await valid.share.direct(child)).url,baiduOriginalRow.dlink)
+  assert.equal((await valid.share.direct(sibling)).url,baiduOriginalRow.dlink)
+  for(const current of [blocked,{...baiduFolder,path:'/other',server_filename:'other'},{...baiduFolder,fs_id:999}]){
+    const changed=browse(baiduUrl,[baiduList(current),baiduList({...baiduOriginalRow,fs_id:125})],'',baiduAccount)
+    await assert.rejects(changed.share.prepareDownload(folder.id,[child],false,[folder]),/权限|不允许|变化/)
+    assert.equal(changed.calls.length,1)
+  }
+})
+
+test('Baidu never queues captcha or preview responses as files on a signed CDN origin',async()=>{
+  for(const head of [
+    {http:302,headers:{location:'https://pan.baidu.com/captcha/image'}},
+    {http:302,headers:{location:'https://dl.baidupcs.com/%2576erify'}},
+    {http:200,headers:{'Content-Type':'text/html; charset=UTF-8'}},
+    {http:200,headers:{'Content-Type':'application/json'}},
+    {http:200,headers:{'Content-Length':['5','7']}}
+  ]){
+    const {share,calls}=browse(baiduUrl,[baiduList(baiduOriginalRow),head,{http:200}])
+    const [row]=await share.list('')
+    await assert.rejects(share.direct(row))
+    assert.equal(calls.length,2)
+  }
+})
+
+test('Baidu checks identity between passcode verification, listing, ticket and each CDN redirect',async()=>{
+  const selected={id:'123',name:'sample.bin',folder:false,bytes:5,download:''}
+  for(const at of ['verify','ticket','redirect']){
+    let current='BDUSS=first'
+    const swap=(step,response)=>()=>{if(step===at)current='BDUSS=second';return response}
+    const q=browse(baiduUrl,[swap('verify',{errno:0,randsk:'synthetic'}),baiduList(baiduBin),
+      swap('ticket',baiduList(baiduOriginalRow)),swap('redirect',{http:302,headers:{Location:'https://dl.baidupcs.com/object'}}),
+      {http:200}],'ABcd',async()=>current)
+    await assert.rejects(async()=>{
+      const [row]=await q.share.prepareDownload('',[selected],false)
+      await q.share.direct(row)
+    },/登录状态已变更/)
+    assert.equal(q.calls.length,{verify:1,ticket:3,redirect:4}[at])
+  }
+})
+
+test('Baidu nested recursion uses the correct scoped ticket for each parent in one batch',async()=>{
+  const initial={id:'123',name:'sample.bin',folder:false,bytes:5,download:''}
+  const root={...baiduList(baiduFolder,baiduBin),sign:'parent-sign'}
+  const child={...baiduList({...baiduBin,fs_id:124}),sign:'child-sign'}
+  const q=browse(baiduUrl,[{errno:0,randsk:'parent'},root,{errno:0,randsk:'child'},child,
+    baiduList({...baiduOriginalRow,fs_id:124}),{http:200},baiduList(baiduOriginalRow),{http:200}],'ABcd',baiduAccount)
+  const [folder,other]=await q.share.prepareDownload('',[{id:'/docs',name:'docs',folder:true,bytes:0,download:''},initial],false)
+  const [leaf]=await q.share.list(folder.id)
+  await q.share.direct(leaf)
+  await q.share.direct(other)
+  for (const [i,key] of [[4,'child'],[6,'parent']]) {
+    assert.equal(q.calls[i].url.searchParams.get('sign'),key+'-sign')
+    assert.equal(q.calls[i].headers.Cookie,'BDUSS=example; BDCLND='+key)
+    assert.equal(q.calls[i+1].headers.Cookie,q.calls[i].headers.Cookie)
+  }
+})
+
+test('Baidu rejects contradictory file membership, propagates login expiry, and preserves escaped originals',async()=>{
+  for (const row of [{...baiduOriginalRow,share_id:99},{...baiduOriginalRow,path:'/other.txt'}]) {
+    const q=browse(baiduUrl,[baiduList(row)])
+    await assert.rejects(q.share.list(''),/变化/)
+  }
+  const account=browse(baiduUrl,[baiduList({...baiduBin,errno:-6})],'',baiduAccount)
+  await assert.rejects(account.share.prepareDownload('',[{id:'123',name:'sample.bin',folder:false,bytes:5}],false),/登录已过期/)
+  assert.equal(account.share.loginRequired,true)
+  const escaped=baiduOriginalRow.dlink+'?filename=100%25.bin'
+  const q=browse(baiduUrl,[baiduList({...baiduOriginalRow,dlink:escaped}),{http:200}])
+  const [file]=await q.share.list('')
+  assert.equal((await q.share.direct(file)).url,escaped)
 })
 
 const weiyunPage = (value, command='WeiyunShareView')=>({

@@ -18,6 +18,7 @@ export type ObjectSender = (method: rcp.HttpMethod, address: string, headers: Fi
 
 export interface UploadState {
   submitted: boolean
+  reservation?: string
   check(): void
   checkAccount(): Promise<void>
   vacant(file: UploadFile, reserved?: string): Promise<void>

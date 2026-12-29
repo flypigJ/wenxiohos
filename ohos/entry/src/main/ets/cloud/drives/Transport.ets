@@ -17,6 +17,39 @@ const sites: Record<string, string[]> = {
   'c139': ['https://personal-kd-njs.yun.139.com', 'https://yun.139.com']
 }
 
+// A create may also complete a rapid upload. Release its replay guard only
+// for a definite rejection, never for a task/grant mixed with an error.
+function onlyRejection(row: Json): boolean {
+  for (const key of Object.keys(row)) {
+    const value = row[key]
+    if (['data', 'map', 'list'].includes(key)) {
+      if (value !== null && (typeof value !== 'object' || Object.keys(value).length > 0)) return false
+      continue
+    }
+    if (typeof value === 'object') return false
+    if (key === 'success') {
+      if (!['false', '0'].includes(String(value))) return false
+    } else if (['code', 'error_code', 'errno', 'status'].includes(key)) {
+      if (!/^-?[1-9]\d*$/.test(String(value)) || /^2\d\d$/.test(String(value))) return false
+    } else if (!['error', 'error_description', 'message', 'msg', 'request_id', 'requestId', 'trace_id',
+      'timestamp'].includes(key) || (typeof value !== 'string' && typeof value !== 'number')) return false
+  }
+  return true
+}
+
+function createDenial(platform: string, row: Json, unauthorized: boolean): string {
+  const code = String(row['code'])
+  const error = String(row['error'])
+  const login = unauthorized || code === '401' || String(row['error_code']) === '401' ||
+    error === 'unauthenticated' || error === 'invalid_token' ||
+    (platform === 'ilanzou' && code === '-1') || (['ilanzou', 'feijipan'].includes(platform) && code === '-2')
+  const captcha = ['pikpak', 'xunlei'].includes(platform) &&
+    ['captcha_required', 'captcha_invalid', 'captcha_token_invalid'].includes(error)
+  if (!login && !captcha) return ''
+  if (!onlyRejection(row)) return 'receipt'
+  return login ? 'upload-login' : 'upload-verification'
+}
+
 export class DriveTransport implements Transport {
   private login: Login
   private family?: TianyiSpace
@@ -91,7 +124,18 @@ export class DriveTransport implements Transport {
         if (typeof address === 'string' && address.startsWith('https://')) return { 'url': address }
         throw new Error('网盘返回了无效下载地址')
       }
-      if (response.statusCode === 401) throw new Error('登录已过期，请重新登录')
+      const creating = call.uploadCreate === true && call.method === 'POST'
+      if (response.statusCode === 401) {
+        if (creating) {
+          const message = response.toString()?.trim() ?? ''
+          if (!message) throw new Error('upload-login')
+          let body: Json
+          if (message.length > 16384) throw new Error('receipt')
+          try { body = record(JSON.parse(message) as Object) } catch { throw new Error('receipt') }
+          throw new Error(createDenial(this.login.platform, body, true))
+        }
+        throw new Error('登录已过期，请重新登录')
+      }
       if (response.statusCode === 403) throw new Error('网盘拒绝访问，请确认文件权限或完成验证')
       if (response.statusCode === 429) throw new Error('请求过于频繁，请稍后再试')
       if (response.statusCode < 200 || response.statusCode >= 300) throw new Error('网盘拒绝操作，请核对文件状态')
@@ -99,8 +143,13 @@ export class DriveTransport implements Transport {
       if (!raw.trim() && (response.statusCode === 204 || this.login.platform === 'pikpak')) return {}
       if (raw.length > 8 * 1024 * 1024) throw new Error('网盘响应过大')
       // Do not round integer file identifiers returned as JSON numbers.
-      return record(JSON.parse(raw.replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
+      const data = record(JSON.parse(raw.replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
         (s: string) => /^\d{16,}$/.test(s) ? '"' + s + '"' : s)) as Object)
+      if (creating) {
+        const denial = createDenial(this.login.platform, data, false)
+        if (denial) throw new Error(denial)
+      }
+      return data
     } finally {
       if (this.client === client) this.client = undefined
       client.close()

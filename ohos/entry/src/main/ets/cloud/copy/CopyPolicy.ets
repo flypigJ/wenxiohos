@@ -30,7 +30,7 @@ export function checkCopyTarget(platform: string, url: string, headers: Record<s
 }
 
 export function copyable(file: DriveFile): boolean {
-  return !file.folder && !file.space && !file.readOnly && !!file.id && !file.id.startsWith('@') &&
+  return !file.folder && !file.space && !file.readOnly && !file.downloadBlocked && !!file.id && !file.id.startsWith('@') &&
     file.id.length <= 8192 && !/[\x00-\x1f\x7f]/.test(file.id) && validName(file.name) &&
     !/\.(?:m3u8|mpd)$/i.test(file.name) && file.exactBytes !== false &&
     Number.isSafeInteger(file.bytes) && file.bytes > 0

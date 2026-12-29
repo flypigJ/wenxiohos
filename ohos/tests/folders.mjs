@@ -37,3 +37,16 @@ test('Restored groups keep failures separate from completions and standalone tas
   assert.equal(list[0].failed,1)
   assert.equal(list[1].title,'')
 })
+
+test('a blocked subfolder is never opened and its siblings can still join the queue',async()=>{
+  const read=[], added=[]
+  const result=await new FolderJob().start('batch','root',[dir('root')],async row=>{
+    read.push(row.id)
+    return row.id==='root'?[{...dir('forbidden'),downloadBlocked:true},{...file(1),downloadBlocked:true},file(2)]:[]
+  },async row=>{added.push(row.id)},()=>{})
+  assert.deepEqual(read,['root'])
+  assert.deepEqual(added,[2])
+  assert.equal(result.failed,2)
+  assert.equal(result.added,1)
+  assert.match(result.reason,/下载/)
+})

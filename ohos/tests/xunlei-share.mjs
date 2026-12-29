@@ -205,3 +205,87 @@ test('closing an open listing cancels the request and prevents later use',async(
   assert.equal(q.cancelled,1)
   assert.equal(q.calls.length,1)
 })
+
+const binaryUrl='https://dl.xunlei.com/original?expires=1'
+const offeredRow=file('f',{web_content_link:binaryUrl})
+
+test('Xunlei explicit refusals at any layer take precedence over an offered direct link',async()=>{
+  for (const replies of [
+    [{can_download:false,data:{files:[offeredRow]}}],
+    [{data:{disable_download:true,files:[offeredRow]}}],
+    [{files:[{...offeredRow,allowDownload:false}]}],
+    [{files:[offeredRow],next_page_token:'more'},{downloadable:false,files:[]}],
+    [{files:[offeredRow],next_page_token:'more'},{files:[{...offeredRow,allow_download:0}]}]
+  ]) {
+    const q=fixture(replies,null)
+    const [row]=await q.session.list('')
+    assert.equal(row.download,'')
+    assert.equal(row.downloadBlocked,true)
+    await assert.rejects(q.session.direct(row),/权限|不允许/)
+    assert.equal(q.session.loginRequired,false)
+  }
+  const q=fixture([{files:[file('missing'),offeredRow]}])
+  const [missing,original]=await q.session.list('')
+  assert.ok(!missing.downloadBlocked && !original.downloadBlocked)
+  assert.equal((await q.session.direct(original)).url,binaryUrl)
+})
+
+test('Xunlei nested pages preserve ancestor refusals, revoke stale rows and never follow an owner parent',async()=>{
+  const locked={...dir('folder'),can_download:false}
+  const q=fixture([{files:[locked]},{files:[offeredRow]}],null)
+  const [rootRow]=await q.session.list('')
+  assert.equal(rootRow.downloadBlocked,true)
+  const copy=q.session.fork()
+  const [child]=await copy.list('folder')
+  assert.equal(child.downloadBlocked,true)
+  await assert.rejects(copy.direct(child),/权限|不允许/)
+  const original=fixture([{files:[dir('folder')]},{files:[offeredRow]},{files:[locked]}])
+  const [folder]=await original.session.list('')
+  const [old]=await original.session.list('folder')
+  await original.session.list('')
+  await assert.rejects(original.session.direct(old),/变化|权限|不允许/)
+  const changed=fixture([{files:[locked]},{files:[offeredRow]}])
+  await assert.rejects(changed.session.prepareDownload('folder',[old],false,[folder]),/权限|不允许/)
+  assert.equal(changed.calls.length,1)
+  const lost=fixture([{files:[dir('unrelated')]},{files:[offeredRow]}])
+  await assert.rejects(lost.session.prepareDownload('folder',[old],false,[folder]),/变化/)
+  assert.equal(lost.calls.length,1)
+})
+
+test('Xunlei ignores thumbnails, share links, verification pages and nested URL credentials',async()=>{
+  const bad=['/preview/x','/thumbnail/q','/s/link','/captcha','/verify','/login','/a?thumbnail=1',
+    '/a?%70assword=private','/%2576erify','/a?access_token=secret','/a?share_token=bad']
+  const rows=bad.map((part,i)=>file('id'+i,{web_content_link:'https://dl.xunlei.com'+part}))
+  const q=fixture([{files:rows}])
+  for (const row of await q.session.list('')) {
+    assert.equal(row.download,'')
+    assert.ok(!row.downloadBlocked)
+    await assert.rejects(q.session.direct(row),/未提供直链/)
+  }
+})
+
+test('Xunlei opens a deep breadcrumb from the real root and refuses stale restore authority',async()=>{
+  const q=fixture([{files:[dir('a')],pass_code_token:'short-lived'},{files:[dir('b')]},{files:[offeredRow]}])
+  const path=['a','b'].map(id=>({id,name:'folder',folder:true,bytes:0,download:''}))
+  assert.throws(()=>q.session.restoreToken())
+  const [file]=await q.session.list('b',path)
+  assert.equal((await q.session.direct(file)).url,binaryUrl)
+  assert.deepEqual(q.calls.map(r=>r.url.searchParams.get('parent_id')),[null,'a','b'])
+  assert.equal(q.session.restoreToken(),'short-lived')
+  q.account=fixtureUser()
+  assert.throws(()=>q.session.restoreToken(),/已变更/)
+  const guest=fixture([{files:[offeredRow],pass_code_token:'guest'}],null)
+  await guest.session.list('')
+  assert.throws(()=>guest.session.restoreToken())
+})
+
+test('Xunlei honors nested binary restrictions and preserves safe percent-escaped file names',async()=>{
+  const q=fixture([{files:[
+    file('denied',{links:{'application/octet-stream':{can_download:false,url:binaryUrl}}}),
+    file('allowed',{web_content_link:binaryUrl+'&name=100%25.bin'})
+  ]}])
+  const [denied,allowed]=await q.session.list('')
+  assert.equal(denied.download,'')
+  assert.equal(denied.downloadBlocked,true)
+  assert.equal((await q.session.direct(allowed)).url,binaryUrl+'&name=100%25.bin')
+})

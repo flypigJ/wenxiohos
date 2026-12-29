@@ -418,3 +418,25 @@ test('original size, identity coding, exact ranges and validator continuity are 
   const file=await prepare(copy)
   await f.cleanup(copy,file)
 })
+
+test('Wopan source is bound to one reader revision for the entire download',async()=>{
+  for(const changed of ['before','during','instance','none']){
+    const f=fixture()
+    f.state.url='https://storage.pan.wo.cn/example'
+    f.state.headers={}
+    f.state.row.grant='from-ui'
+    f.state.row.contentRevision='selected'
+    f.state.list=n=>[{...f.state.row,grant:n===2&&changed==='instance'?'different':'in-reader',
+      contentRevision:changed==='before'||n===2&&changed==='during'?'new':'selected'}]
+    const copy=f.source(false,f.state.row,'wopan')
+    if(changed!=='none') {
+      await reject(prepare(copy),'copy-changed')
+      await f.cleanup(copy)
+    } else {
+      const file=await prepare(copy)
+      await f.cleanup(copy,file)
+    }
+    assert.equal(f.state.lists,changed==='before'?1:2)
+    assert.equal(f.state.directs,changed==='before'?0:1)
+  }
+})

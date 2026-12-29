@@ -216,6 +216,7 @@ export class UploadSession implements UploadState {
   private storage: string = ''
   private verifiedFolder?: Map<string, DriveFile[]>
   private sent: boolean = false
+  reservation: string = ''
 
   get submitted(): boolean { return this.sent }
 
@@ -309,6 +310,22 @@ export class UploadSession implements UploadState {
     this.storage = origin
   }
 
+  async verifyDestination(): Promise<void> {
+    if (this.platform !== 'baidu' || this.parent === '0' || this.parent === '/') return
+    if (!(this.drive instanceof Personal)) throw new Error('replaced')
+    await this.checkAccount()
+    try {
+      await this.drive.verifyDestination(this.parent, this.workspace)
+    } catch (err) {
+      this.check()
+      const reason = (err as Error).message
+      if (/登录已过期|请重新登录网盘/.test(reason)) throw new Error('login')
+      if (/已变化/.test(reason)) throw new Error('replaced')
+      throw new Error('list')
+    }
+    this.check()
+  }
+
   private async list(): Promise<DriveFile[]> {
     await this.checkAccount()
     let entries: DriveFile[]
@@ -330,6 +347,7 @@ export class UploadSession implements UploadState {
       throw new Error('list')
     }
     this.check()
+    await this.verifyDestination()
     if (entries.some((row: DriveFile) => !row.id || !row.name || row.space || row.readOnly ||
       (this.platform === 'aliyun' && !row.id.startsWith(this.parent.split(':')[0] + ':')))) throw new Error('list')
     return entries
@@ -342,7 +360,10 @@ export class UploadSession implements UploadState {
   }
 
   async vacantName(name: string): Promise<void> {
-    if ((await this.matches(name)).length) throw new Error('duplicate')
+    const matches = await this.matches(name)
+    if (matches.length === 1 && this.reservation && matches[0].id === this.reservation &&
+      !matches[0].folder && matches[0].name === name) throw new Error('reserved')
+    if (matches.length) throw new Error('duplicate')
   }
 
   async vacant(file: UploadFile, reserved: string = ''): Promise<void> {
@@ -397,7 +418,9 @@ export class UploadSession implements UploadState {
         (row['ParentFileId'] !== undefined && replyValue(row, 'ParentFileId') !== this.parent)) throw new Error('receipt')
       return id
     }
-    await this.drive.writeName(this.parent, name)
+    if (this.platform === 'baidu' && this.drive instanceof Personal) {
+      await this.drive.writeName(this.parent, name, undefined, this.workspace)
+    } else await this.drive.writeName(this.parent, name)
     return ''
   }
 
@@ -407,7 +430,16 @@ export class UploadSession implements UploadState {
     if (!matches.length && !previous) {
       await this.checkAccount()
       this.submitted = true
-      created = await this.createFolder(name)
+      try {
+        created = await this.createFolder(name)
+      } catch (err) {
+        const reason = (err as Error).message
+        if (reason === 'upload-login' || reason === 'upload-verification') {
+          this.submitted = false
+          throw new Error(reason === 'upload-login' ? 'login' : 'verification')
+        }
+        throw new Error(reason)
+      }
       for (let trial = 0; trial < 4; trial++) {
         if (trial) await new Promise<void>((resolve) => setTimeout(resolve, 650))
         matches = await this.matches(name)
@@ -464,6 +496,7 @@ export class UploadSession implements UploadState {
       const remote = this.identity(entry)
       if (matches.length !== 1 || entry.folder || entry.name !== file.name || !this.sameSize(entry, file.size) ||
         !remote || (id && id !== remote)) throw new Error('receipt')
+      if (this.platform === 'wopan' && this.remote instanceof WopanUpload) this.remote.verifyReceipt(entry)
       await file.unchanged()
       await this.checkAccount()
       return remote
@@ -631,6 +664,13 @@ export class UploadSession implements UploadState {
       this.check()
       if (length > 1024 * 1024) throw new Error('reply')
       const status = response.statusCode
+      if (this.platform === 'wopan' && signed && method === 'HEAD') {
+        // An unsupported HEAD still proves reachability. Never reroute an
+        // explicit rate limit, redirect or authorization failure to another node.
+        if (status === 405 || (status >= 200 && status < 300)) return { raw: '', etag: '', date: '' }
+        if (status >= 500 && status < 600) throw new Error('network')
+        throw new Error(status >= 300 && status < 400 ? 'host' : 'refused')
+      }
       if (status === 401 && !object) throw new Error('login')
       if (status >= 300 && status < 400) throw new Error('host')
       if ([408, 429, 500, 502, 503, 504].includes(status)) throw new Error('network')

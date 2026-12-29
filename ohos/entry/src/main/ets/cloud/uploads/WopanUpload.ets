@@ -1,5 +1,6 @@
 // AGPL-3.0-only. Personal-space upload2C from lib/data/providers/wopan.dart.
 import { rcp } from '@kit.RemoteCommunicationKit'
+import { DriveFile } from '../Files'
 import { field, Json, Login, record } from '../drives/Protocol'
 import { DriveTransport } from '../drives/Transport'
 import { Wopan } from '../drives/Wopan'
@@ -12,9 +13,13 @@ const UPLOAD = '/openapi/client/upload2C'
 const PART = 8 * 1024 * 1024
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/132.0.0.0 Safari/537.36'
 
-function woReceipt(raw: string, parent: string, name: string, size: number, index: number, count: number): void {
+function woReceipt(raw: string, parent: string, name: string, size: number, index: number, count: number): string {
   let result: Json
-  try { result = JSON.parse(raw) as Json } catch { throw new Error('reply') }
+  try {
+    result = record(JSON.parse(raw.replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
+      (s: string) => /^\d{16,}$/.test(s) ? '"' + s + '"' : s)) as Object)
+  } catch { throw new Error('reply') }
+  let fid = ''
   if (!result || result['code'] !== '0000') throw new Error('refused')
   const rows: Json[] = [result]
   if (result['data'] !== undefined && result['data'] !== null) {
@@ -28,12 +33,19 @@ function woReceipt(raw: string, parent: string, name: string, size: number, inde
       (row['status'] !== undefined && !['0000', '200', '0', 'ok', 'success'].includes(String(row['status']).toLowerCase()))) {
       throw new Error('refused')
     }
+    if (row['fid'] !== undefined) {
+      const value = field(row, ['fid'])
+      if (!value || value === '0' || value.length > 512 || /[\x00-\x20\x7f]/.test(value) ||
+        (fid && value !== fid)) throw new Error('receipt')
+      fid = value
+    }
     if ((row['directoryId'] !== undefined && field(row, ['directoryId']) !== parent) ||
       (row['fileName'] !== undefined && row['fileName'] !== name) ||
       (row['fileSize'] !== undefined && field(row, ['fileSize']) !== String(size)) ||
       (row['partIndex'] !== undefined && field(row, ['partIndex']) !== String(index)) ||
       (row['totalPart'] !== undefined && field(row, ['totalPart']) !== String(count))) throw new Error('receipt')
   }
+  return fid
 }
 
 function batchNumber(now: Date): string {
@@ -46,6 +58,7 @@ export class WopanUpload {
   private readonly parent: string
   private readonly send: ObjectSender
   private readonly access: string
+  private expectedFid: string = ''
 
   constructor(login: Login, parent: string, send: ObjectSender) {
     if (login.platform !== 'wopan' || !login.access || /[\x00-\x20\x7f]/.test(login.access)) throw new Error('login')
@@ -54,6 +67,11 @@ export class WopanUpload {
     this.parent = parent
     this.send = send
     this.reader = new Wopan(login, new DriveTransport(login))
+  }
+
+  verifyReceipt(entry: DriveFile): void {
+    if (this.expectedFid && !this.reader.matchesUpload(entry, this.parent, this.expectedFid)) throw new Error('receipt')
+    this.expectedFid = ''
   }
 
   async folder(name: string): Promise<string> {
@@ -116,10 +134,11 @@ export class WopanUpload {
         'Referer': 'https://pan.wo.cn/', 'User-Agent': UA }, body,
         (ratio: number) => file.uploading(Math.min(file.size - 1, start + Math.floor(ratio * size))))
       await state.checkAccount()
-      woReceipt(reply.raw, this.parent, file.name, file.size, i + 1, count)
+      const fid = woReceipt(reply.raw, this.parent, file.name, file.size, i + 1, count)
+      if (last) this.expectedFid = fid
     }
-    // Storage fid and the directory's file id are different namespaces.
-    // The shared queue confirms a unique new listing with the exact size.
+    // The shared queue checks the fresh directory's file ID, name and size.
+    // Only verifyReceipt compares the private fid, never the directory ID.
     return ''
   }
 }

@@ -235,6 +235,10 @@ function fixture(platform, opts = {}) {
           assert.equal(requestConfiguration.transfer.autoRedirect, false)
           if (!req.destination) {
             const data = control(req)
+            if ((opts.denial && req.url.pathname.endsWith('/getUpToken')) ||
+              (opts.expiredResult && req.url.pathname.endsWith('/results'))) {
+              return { statusCode: opts.http ?? 200, headers: {}, toString: () => JSON.stringify(opts.denial ?? {code:-2}) }
+            }
             const redirect = opts.controlRedirect && state.pre || opts.deviceRedirect && req.url.pathname.endsWith('/getUuid')
             return { statusCode: redirect ? 302 : 200, headers: {}, toString: () => JSON.stringify(data) }
           }
@@ -246,7 +250,7 @@ function fixture(platform, opts = {}) {
     })
   }
   const AccountStore = { active: () => state.active ? login : undefined, valid: x => state.active && x === login,
-    confirm: async x => state.active && x === login, watching: () => () => state.active }
+    confirm: async x => state.active && x === login, ownerId: () => 'fixture-owner', watching: () => () => state.active }
   const api = loadDrive(['drives/Transport.ets', 'drives/RecordDisk.ets',
     ...['UploadFile', 'ObjectUpload', 'RecordUploadStorage', 'RecordUpload', 'UploadSession',
       'PersonalUpload', 'UploadSelection', 'UploadTask', 'UploadQueue'].map(s => 'uploads/' + s + '.ets')],
@@ -280,6 +284,25 @@ function fixture(platform, opts = {}) {
 
 for (const platform of ['ilanzou', 'feijipan']) {
   const chunk = (platform === 'feijipan' ? 4 : 8) * 1024 * 1024
+  test(platform + ' distinguishes a rejected initial grant from a possibly saved object', async () => {
+    for (const opts of [{denial:{code:-2}}, {denial:{code:401, success:false}},
+      {denial:{message:'expired'}, http:401}]) {
+      const s = fixture(platform, opts)
+      const row = await s.copy()
+      assert.equal(row.uncertain, false)
+      assert.match(row.error, /登录已过期/)
+      assert.equal(s.pre, 1)
+      assert.equal(s.objects.length, 0)
+    }
+    for (const opts of [{denial:{code:-2, upToken:'-1'}}, {denial:{code:401, map:{fileId:'123'}}},
+      {denial:{fileId:'123'}, http:401}, {expiredResult:true}]) {
+      const s = fixture(platform, opts)
+      const row = await s.copy()
+      assert.ok(row.uncertain && !row.finished && !row.retryable)
+      assert.equal(s.pre, 1)
+      assert.equal(s.commits, opts.expiredResult ? 1 : 0)
+    }
+  })
   test(platform + ' refreshes a missing browser UUID once per upload session, without account credentials', async () => {
     const s = fixture(platform, { noDevice: true })
     assert.equal(await s.run(), 'f:' + fileId)

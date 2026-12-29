@@ -44,6 +44,7 @@ export class FolderJob {
       const name = item.name.replace(/[\\/\x00-\x1f]/g, '_').slice(0, 128)
       const next = path ? path + '/' + name : name
       try {
+        if (item.downloadBlocked) throw new Error('网盘不允许下载此项目')
         if (item.folder) {
           if (depth >= 24 || !item.id || this.seen.has(item.id)) throw new Error('目录重复或过深')
           this.seen.add(item.id)

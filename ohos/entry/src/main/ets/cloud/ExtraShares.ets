@@ -2,10 +2,12 @@
 // lib/data/providers/{pan123,tianyi,guangya,pikpak,ctfile,baidu,lanzou,pan115,c139,wopan,feijipan}.dart.
 // Browsing is anonymous. Only explicit file selection can carry validated
 // account authorization to the provider's own download endpoints.
-import { baiduThumbnail, baiduMedia, pan123Thumbnail, publicAllowed, publicContent, thumbnailUrl } from './ContentLinks'
+import { baiduThumbnail, pan123Thumbnail, publicAllowed, publicContent, thumbnailUrl } from './ContentLinks'
+import { BaiduShare } from './shares/BaiduShare'
 import { WeiyunShare } from './shares/WeiyunShare'
 import { ShareContent, ShareTicket } from './shares/ShareContent'
-import { baiduHeaders } from './BaiduContent'
+import { baiduHeaders, baiduOriginal } from './BaiduContent'
+import { accountCookie } from './AccountStore'
 import { lanzouFile } from './LanzouContent'
 import { recordField, planeTime, packShare, unpackShare, woHeader } from './ShareCodec'
 import { rcp } from '@kit.RemoteCommunicationKit'
@@ -177,8 +179,10 @@ class Directory {
     if (!folder && row) {
       const thumb = shareThumbnail(platform, row)
       if (thumb) file.thumbnail = thumb
-      if (platform === 'baidu' && baiduMedia(field(row, ['dlink']))) file.download = field(row, ['dlink'])
-      else if (this.permitted && allowed) file.download = publicFileLink(platform, row)
+      if (platform === 'baidu') {
+        const direct = field(row, ['dlink'])
+        if (allowed && baiduOriginal(direct)) file.download = direct
+      } else if (this.permitted && allowed) file.download = publicFileLink(platform, row)
       if (platform === 'wopan' && row['fid']) file.grant = field(row, ['fid'])
     }
     this.files.push(file)
@@ -224,17 +228,16 @@ export class ExtraShares {
   private pass: string = ''
 
   private account: string = ''
-  private shareKey: string = ''
-  private sign: string = ''
-  private timestamp: string = ''
-  private owner: string = ''
-  private shareId: string = ''
+  private baiduState?: BaiduShare
   private referer: string = ''
 
   constructor(link: Link, account: string = '', content?: ShareContent) {
     this.link = link
     this.content = content
-    if (link.platform === 'baidu') this.account = account
+    if (link.platform === 'baidu') {
+      this.account = account
+      this.baiduState = new BaiduShare()
+    }
     this.pass = link.code || parameter(link.url, 'pass_code') || parameter(link.url, 'accessCode')
     if (link.platform === 'feijipan' || link.platform === 'ilanzou') {
       this.pass = parameter(link.url, 'code') || this.pass || (/#([A-Za-z0-9]{4})$/.exec(link.url)?.[1] ?? '')
@@ -248,13 +251,18 @@ export class ExtraShares {
   cancel(): void {
     this.stopped = true
     this.account = ''
-    this.shareKey = ''
+    this.baiduState = undefined
     try { this.client?.cancel() } catch (_) {}
   }
 
   private async read(address: string, headers: Fields, body: string, guest?: WeiyunShare): Promise<string> {
     if (this.stopped) throw new Error('已停止')
-    if (this.account && !address.startsWith('https://pan.baidu.com/')) throw new Error('网盘地址异常')
+    if (this.account) {
+      if (!address.startsWith('https://pan.baidu.com/')) throw new Error('网盘地址异常')
+      const current = await accountCookie('https://pan.baidu.com/api/')
+      if (this.stopped) throw new Error('已停止')
+      if (this.account !== current) throw new Error('登录状态已变更，请重新打开分享')
+    }
     const session = rcp.createSession({ requestConfiguration: {
       transfer: { autoRedirect: false, timeout: { connectMs: 9000, transferMs: 18000 } }
     } })
@@ -584,49 +592,74 @@ export class ExtraShares {
     throw new Error(BAD_LIST)
   }
 
-  private baiduCookie(): string {
+  forkBaidu(): ExtraShares {
+    if (this.stopped || !this.baiduState) throw new Error('已停止')
+    const copy = new ExtraShares(this.link, this.account)
+    copy.baiduState = this.baiduState.fork()
+    copy.referer = this.referer
+    return copy
+  }
+
+  knowsBaidu(folder: string): boolean { return this.baiduState?.knows(folder) === true }
+
+  publicBaidu(file: DriveFile): boolean {
+    if (!this.baiduState || this.stopped || this.account || this.pass || file.folder || !file.download) return false
+    return this.baiduState.require(file).folder === '/'
+  }
+
+  private baiduCookie(key: string = ''): string {
     const headers = baiduHeaders(this.account)
     const cookie = (headers['Cookie'] || '').split('; ').filter((part: string) => part && !part.startsWith('BDCLND='))
-    if (this.shareKey) cookie.push('BDCLND=' + encodeURIComponent(this.shareKey))
+    if (key) cookie.push('BDCLND=' + encodeURIComponent(key))
     return cookie.join('; ')
   }
 
-  baiduTransferHeaders(): Fields {
-    return baiduHeaders(this.baiduCookie())
+  baiduTransferHeaders(file: DriveFile): Fields {
+    if (!this.baiduState) throw new Error('已停止')
+    return baiduHeaders(this.baiduCookie(this.baiduState.require(file).key))
   }
 
   async baiduDownload(file: DriveFile): Promise<string> {
-    if (this.stopped || this.link.platform !== 'baidu' || file.folder || !/^\d{1,32}$/.test(file.id)) {
+    if (this.stopped || !this.baiduState || this.link.platform !== 'baidu' || file.folder || !/^\d{1,32}$/.test(file.id)) {
       throw new Error('请选择百度分享中的文件')
     }
-    if (baiduMedia(file.download)) return file.download
+    const grant = this.baiduState.require(file)
+    if (baiduOriginal(file.download)) return file.download
     // Only use a grant issued with the share listing. Do not synthesize
     // signatures, save a temporary copy or turn a share ID into a personal ID.
-    if (!this.account || !/^[a-zA-Z0-9_-]{1,256}$/.test(this.sign) || !/^\d{1,16}$/.test(this.timestamp) ||
-      !/^\d{1,32}$/.test(this.owner) || !/^\d{1,32}$/.test(this.shareId)) {
+    if (!this.account || !/^[a-zA-Z0-9_-]{1,256}$/.test(grant.sign) || !/^\d{1,16}$/.test(grant.timestamp) ||
+      !/^\d{1,32}$/.test(grant.owner) || !/^\d{1,32}$/.test(grant.shareId)) {
       throw new Error('该分享未提供直链，请在百度网盘查看下载权限')
     }
-    const params: Fields = { 'encrypt': '0', 'product': 'share', 'uk': this.owner, 'primaryid': this.shareId,
+    const params: Fields = { 'encrypt': '0', 'product': 'share', 'uk': grant.owner, 'primaryid': grant.shareId,
       'fid_list': '[' + file.id + ']' }
-    if (this.shareKey) params['extra'] = JSON.stringify({ 'sekey': this.shareKey } as Fields)
+    if (grant.key) params['extra'] = JSON.stringify({ 'sekey': grant.key } as Fields)
     const reply = await this.fetch(buildUrl('https://pan.baidu.com/api/sharedownload',
-      { 'sign': this.sign, 'timestamp': this.timestamp, 'app_id': '250528', 'clienttype': '0', 'web': '1' }),
-      { 'Referer': this.referer, 'Cookie': this.baiduCookie(), 'Content-Type': 'application/x-www-form-urlencoded' },
+      { 'sign': grant.sign, 'timestamp': grant.timestamp, 'app_id': '250528', 'clienttype': '0', 'web': '1' }),
+      { 'Referer': this.referer, 'Cookie': this.baiduCookie(grant.key), 'Content-Type': 'application/x-www-form-urlencoded' },
       encodeForm(params))
+    if (this.stopped || this.baiduState.require(file) !== grant) throw new Error('分享内容已变化，请刷新目录')
     if (Number(reply['errno']) === -6) throw new Error('登录已过期，请重新登录')
-    if (Number(reply['errno']) !== 0) throw new Error('百度未允许直接下载该分享文件')
+    if (String(reply['errno']) !== '0' || !BaiduShare.allowed(reply)) throw new Error('百度未允许直接下载该分享文件')
+    BaiduShare.identity(grant, reply)
     const entries = array(reply['list'])
-    if (entries.length !== 1 || field(entries[0], ['fs_id']) !== file.id ||
-      (entries[0]['size'] !== undefined && Number(entries[0]['size']) !== file.bytes) ||
-      !baiduMedia(field(entries[0], ['dlink']))) throw new Error('百度未返回匹配的下载地址')
-    return field(entries[0], ['dlink'])
+    if (entries.length !== 1) throw new Error('百度未返回匹配的下载地址')
+    const item = entries[0]
+    BaiduShare.identity(grant, item)
+    if (item['path'] !== undefined) BaiduShare.checkPath(grant.folder, field(item, ['path']), file.name)
+    if (!BaiduShare.allowed(item) || field(item, ['fs_id']) !== file.id || isSet(item['isdir']) ||
+      (item['server_filename'] !== undefined && field(item, ['server_filename']) !== file.name) ||
+      (item['size'] !== undefined && Number(item['size']) !== file.bytes) ||
+      !baiduOriginal(field(item, ['dlink']))) throw new Error('百度未返回匹配的下载地址')
+    return field(item, ['dlink'])
   }
 
   private async baidu(id: string, folder: string): Promise<DriveFile[]> {
+    if (!this.baiduState) throw new Error('已停止')
+    const grant = this.baiduState.start(folder)
     const origin = 'https://pan.baidu.com'
     const referer = origin + '/s/1' + id
     this.referer = referer
-    this.shareKey = ''
     const headers: Fields = { 'Referer': referer }
     if (this.account) headers['Cookie'] = this.baiduCookie()
     const args: Fields = { 'method': 'list', 'shorturl': id, 'num': '100', 'dlink': '1',
@@ -636,33 +669,45 @@ export class ExtraShares {
       if (this.account) verify['Cookie'] = this.baiduCookie()
       const verified = await this.fetch(origin + '/share/verify?surl=' + encodeURIComponent(id), verify, encodeForm({ 'pwd': this.pass, 'vcode': '', 'vcode_str': '' }))
       if (this.account && Number(verified['errno']) === -6) throw new Error('登录已过期，请重新登录')
-      if (Number(verified['errno']) !== 0) throw new Error(NOT_AVAILABLE)
+      if (String(verified['errno']) !== '0') throw new Error(NOT_AVAILABLE)
+      if (!BaiduShare.allowed(verified)) grant.blocked = true
       const key = decodeURIComponent(field(verified, ['randsk']))
       if (!key || /[\x00-\x1f\x7f]/.test(key)) throw new Error(NOT_AVAILABLE)
       args['sekey'] = key
-      this.shareKey = key
-      headers['Cookie'] = this.baiduCookie()
+      grant.key = key
+      headers['Cookie'] = this.baiduCookie(key)
     }
     const result = new Directory()
     for (let page = 1; page <= MAX_PAGES; page++) {
       args['page'] = page.toString()
       const response = await this.fetch(buildUrl(origin + '/rest/2.0/xpan/share', args), headers)
       if (this.account && Number(response['errno']) === -6) throw new Error('登录已过期，请重新登录')
-      if (Number(response['errno']) !== 0) throw new Error(NOT_AVAILABLE)
+      if (String(response['errno']) !== '0') throw new Error(NOT_AVAILABLE)
+      BaiduShare.identity(grant, response)
+      if (!BaiduShare.allowed(response)) grant.blocked = true
       if (page === 1) {
-        this.shareId = field(response, ['share_id', 'shareid'])
-        this.owner = field(response, ['uk'])
-        this.sign = field(response, ['sign'])
-        this.timestamp = field(response, ['timestamp'])
+        grant.sign = field(response, ['sign'])
+        grant.timestamp = field(response, ['timestamp'])
       }
       const batch = array(response['list'])
       for (const item of batch) {
         const isDir = isSet(item['isdir'])
         const token = field(item, [isDir ? 'path' : 'fs_id'])
-        if (isDir && !token.startsWith('/')) throw new Error(BAD_LIST)
-        result.add(token, field(item, ['server_filename']), isDir, field(item, ['size']), field(item, ['server_mtime']), 'baidu', item)
+        const name = field(item, ['server_filename'])
+        BaiduShare.identity(grant, item)
+        if (!isDir && !/^\d{1,32}$/.test(token)) throw new Error(BAD_LIST)
+        if (isDir || item['path'] !== undefined) BaiduShare.checkPath(folder, field(item, ['path']), name)
+        const allowed = BaiduShare.allowed(item)
+        result.add(token, name, isDir, field(item, ['size']), field(item, ['server_mtime']), 'baidu', item, allowed)
+        const row = result.files[result.files.length - 1]
+        if (!allowed) row.downloadBlocked = true
+        if (isDir && /^\d{1,32}$/.test(field(item, ['fs_id']))) row.grant = field(item, ['fs_id'])
       }
-      if (batch.length < 100) return result.files
+      if (batch.length < 100) {
+        if (this.stopped) throw new Error('已停止')
+        this.baiduState.finish(grant, result.files)
+        return result.files
+      }
     }
     throw new Error(BAD_LIST)
   }

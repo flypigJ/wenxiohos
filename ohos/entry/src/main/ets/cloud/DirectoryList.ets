@@ -48,7 +48,7 @@ export struct DirectoryList {
   }
 
   private direct(file: DriveFile): boolean {
-    return !file.space && (this.downloadable || !!file.download || (file.folder && this.platform === 'github'))
+    return !file.space && !file.downloadBlocked && (this.downloadable || !!file.download || (file.folder && this.platform === 'github'))
   }
 
   private movable(file: DriveFile): boolean {

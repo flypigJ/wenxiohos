@@ -1,6 +1,7 @@
 // Offline fixtures exercise actual adapters and authenticated routing, with no service traffic.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { woHash } from './support/wopan-hash.mjs'
 import { createHash } from 'node:crypto'
 import { driveFixture, loadDrive } from './support/drive.mjs'
 
@@ -67,7 +68,7 @@ test('Aliyun fetches the optional album only on demand, deduplicates IDs and res
 
 test('Wopan keeps equal personal/family file IDs separate, and a revoked household loses access',async()=>{
   const {Wopan}=loadDrive(['drives/Wopan.ets'],['Wopan'],{
-    woEnvelope:async raw=>raw,woHeader:async(key,channel)=>({key,channel})
+    woHash,woEnvelope:async raw=>raw,woHeader:async(key,channel)=>({key,channel})
   })
   const entry={id:'42',type:'1',name:'file.zip',size:12}
   const {drive,calls}=driveFixture(Wopan,'wopan',[

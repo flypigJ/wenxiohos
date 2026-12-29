@@ -336,8 +336,17 @@ export class CookieDrive {
     return targets
   }
 
-  private async manage(op: string, files: DriveFile[], dest?: string, name?: string): Promise<void> {
+  // Baidu writes by path. A directory may have been moved away and another
+  // directory created under that same path while the picker was open.
+  async verifyDestination(parent: string, id: string): Promise<void> {
+    if (!this.baidu || parent === '0' || parent === '/') return
+    await this.verifiedBaiduTargets([{ id: parent, name: parent.slice(parent.lastIndexOf('/') + 1),
+      grant: id, bytes: 0, folder: true, download: '' }])
+  }
+
+  private async manage(op: string, files: DriveFile[], dest?: string, name?: string, destinationId: string = ''): Promise<void> {
     const checked = await this.verifiedBaiduTargets(files)
+    if (dest) await this.verifyDestination(dest, destinationId)
     const targets = checked.map((file: BaiduTarget): FileOp => ({ path: file.path, newname: name ?? file.name, dest }))
     const list = op === 'delete' ? JSON.stringify(checked.map((file: BaiduTarget) => file.path)) : JSON.stringify(targets)
     const args: Params = { 'opera': op, 'async': '0', 'onnest': 'fail' }
@@ -356,7 +365,7 @@ export class CookieDrive {
     return id
   }
 
-  async writeName(parent: string, name: string, file?: DriveFile): Promise<void> {
+  async writeName(parent: string, name: string, file?: DriveFile, destinationId: string = ''): Promise<void> {
     if (!this.baidu) {
       if (file) {
         const fields: Params = {}
@@ -365,7 +374,8 @@ export class CookieDrive {
       } else await this.send('files/add', {}, { 'pid': parent, 'cname': name })
     } else if (file) await this.manage('rename', [file], undefined, name)
     else {
-      const path = (parent === '0' ? '' : parent) + '/' + name
+      await this.verifyDestination(parent, destinationId)
+      const path = (parent === '0' || parent === '/' ? '' : parent) + '/' + name
       const result = await this.send('create', { 'a': 'commit', 'norename': '' },
         { 'path': path, 'isdir': '1', 'size': '0', 'block_list': '[]' })
       if (value(result, 'path') !== path) throw new Error('创建结果未知，请刷新核对')
@@ -428,8 +438,8 @@ export class CookieDrive {
     return fields
   }
 
-  async move(items: DriveFile[], folder: string): Promise<void> {
-    if (this.baidu) await this.manage('move', items, folder === '0' ? '/' : folder)
+  async move(items: DriveFile[], folder: string, destinationId: string = ''): Promise<void> {
+    if (this.baidu) await this.manage('move', items, folder === '0' ? '/' : folder, undefined, destinationId)
     else {
       const fields = this.indexed(items)
       fields['pid'] = folder

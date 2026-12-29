@@ -8,6 +8,7 @@ import { uploadCT, uploadLanzou, upload115 } from './WebUpload'
 
 export function uploadError(reason: string, submitted: boolean): string {
   if (reason === 'login') return '登录已过期，请重新登录网盘'
+  if (reason === 'reserved') return '目录里仍有上次上传的项目，请核对并处理后重试'
   if (reason === 'duplicate' || reason === 'conflict') return '当前目录已有同名文件或文件夹，请重命名后重试'
   if (reason === 'verification') return '网盘要求验证，请在官网登录后重试'
   if (reason === 'quota') return '网盘剩余空间不足'
@@ -26,7 +27,7 @@ export function uploadError(reason: string, submitted: boolean): string {
   if (reason === 'space') return '请先进入有写入权限的网盘空间'
   if (reason === 'unsupported') return '此文件需要网盘其他上传方式，请在官网上传'
   if (reason === 'name') return '文件名无效，请重命名后重试'
-  if (reason === 'replaced') return '已上传的文件或目录已变化，请核对后重新选择'
+  if (reason === 'replaced') return '文件或目标目录已变化，请核对后重新选择'
   if (reason === 'tree') return '文件夹过大或层级过深，请分批选择'
   if (reason === 'grant') return '无法访问所选文件，请重新选择'
   if (reason === 'repeat') return '已加入上传队列，请勿重复添加'

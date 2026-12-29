@@ -114,8 +114,15 @@ export class Personal {
     try { this.client?.cancel() } catch {}
   }
 
-  uploadSpace(): string {
-    return this.closed ? '' : this.disk?.uploadSpace() ?? ''
+  uploadSpace(directory?: DriveFile): string {
+    if (this.closed) return ''
+    if (this.other && directory?.folder) return directory.grant ?? ''
+    return this.disk?.uploadSpace() ?? ''
+  }
+
+  async verifyDestination(parent: string, destinationId: string): Promise<void> {
+    if (this.closed || !this.other) throw new Error('请重新进入网盘')
+    await this.other.verifyDestination(parent, destinationId)
   }
 
   async capacity(): Promise<void> {
@@ -263,14 +270,14 @@ export class Personal {
     throw new Error('网盘仍在处理，请稍后刷新，勿重复提交')
   }
 
-  async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {
+  async writeName(parent: string, name: string, target?: DriveFile, destinationId: string = ''): Promise<void> {
     name = name.trim()
     if (!name || /[\/\\\x00-\x1f]/.test(name) || name === '.' || name === '..') throw new Error('文件名无效')
     if (target?.space) throw new Error('无法重命名网盘空间')
     if (target?.readOnly) throw new Error('此空间仅供浏览')
     if (this.extra) return this.extra.writeName(parent, name, target)
     if (this.disk) return this.disk.writeName(parent, name, target)
-    if (this.other) return this.other.writeName(parent, name, target)
+    if (this.other) return this.other.writeName(parent, name, target, destinationId)
     if (target) {
       await this.finish(await this.send('file/rename', '', { fid: target.id, file_name: name }))
     } else {
@@ -287,12 +294,12 @@ export class Personal {
     return ids
   }
 
-  async move(items: DriveFile[], folder: string): Promise<void> {
+  async move(items: DriveFile[], folder: string, destinationId: string = ''): Promise<void> {
     const ids = this.selection(items)
     if (!folder || ids.includes(folder)) throw new Error('目标目录无效')
     if (this.extra) return this.extra.change(items, folder)
     if (this.disk) return this.disk.move(items, folder)
-    if (this.other) return this.other.move(items, folder)
+    if (this.other) return this.other.move(items, folder, destinationId)
     await this.finish(await this.send('file/move', '', { action_type: 1, to_pdir_fid: folder,
       filelist: ids, exclude_fids: [] }))
   }

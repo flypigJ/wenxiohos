@@ -89,6 +89,7 @@ export async function uploadBaidu(session: UploadSession, file: UploadFile, sums
   const params = parameters(cookie)
   const blocks = JSON.stringify(sums.blocks)
   const headers: UploadFields = { 'User-Agent': netdiskAgent, 'Content-Type': 'application/x-www-form-urlencoded' }
+  await session.verifyDestination()
   // rtype=0 requests failure on conflict for both the rapid and regular paths.
   session.submitted = true
   const start = await session.send('POST', session.api + 'precreate?' + params, headers, form({

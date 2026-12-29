@@ -38,6 +38,7 @@ export class DriveCopy implements CopySource {
   private readonly modified?: number
   private readonly space?: string
   private readonly baiduId?: string
+  private readonly contentRevision?: string
   private readonly wifi: boolean
   private readonly selected: boolean
   private readonly owner: string
@@ -64,6 +65,7 @@ export class DriveCopy implements CopySource {
     this.modified = file.modified
     this.space = file.spaceId
     this.baiduId = platform === 'baidu' ? file.grant : undefined
+    this.contentRevision = platform === 'wopan' ? file.contentRevision : undefined
     this.wifi = wifi
     this.selected = personalDownload(platform) && copyable(file) && !!parent && parent.length <= 8192 &&
       !parent.startsWith('@') && !/[\x00-\x1f\x7f]/.test(parent)
@@ -135,6 +137,7 @@ export class DriveCopy implements CopySource {
     const file = matches[0]
     if (matches.length !== 1 || !copyable(file) || file.name !== this.name || file.bytes !== this.bytes ||
       file.modified !== this.modified || file.spaceId !== this.space ||
+      (this.platform === 'wopan' && (!this.contentRevision || this.contentRevision !== file.contentRevision)) ||
       (this.platform === 'baidu' && (!this.baiduId || file.grant !== this.baiduId))) throw new Error('copy-changed')
     return file
   }
@@ -208,7 +211,10 @@ export class DriveCopy implements CopySource {
       // A signed link may keep serving an old object after a delete or rename.
       // Recheck the selected parent and row before exposing any local bytes.
       fallback = 'copy-network'
-      await this.verify(drive, check)
+      const after = await this.verify(drive, check)
+      if (this.platform === 'wopan' && (!current.grant || after.grant !== current.grant)) {
+        throw new Error('copy-changed')
+      }
       fallback = 'copy-space'
       return await cache.readOnly(this.bytes)
     } catch (error) {

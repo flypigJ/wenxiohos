@@ -146,6 +146,9 @@ export class UploadQueue {
     folder: boolean, workspace: string, sources?: CopySource[]): Promise<number> {
     if (platform === 'ctfile' && !/^[1-9]\d{0,31}$/.test(workspace)) throw new Error(uploadError('space', false))
     if (!UploadQueue.supports(platform) || !validParent(platform, parent)) throw new Error('请重新进入个人网盘')
+    if (platform === 'baidu' && parent !== '0' && parent !== '/' && !/^[1-9]\d{0,31}$/.test(workspace)) {
+      throw new Error(uploadError('replaced', false))
+    }
     if (folder && !UploadQueue.supportsFolder(platform)) throw new Error(uploadError('capability', false))
     if (UploadQueue.picking) throw new Error('正在选择文件')
     const current = AccountStore.watching(platform)
@@ -162,12 +165,15 @@ export class UploadQueue {
       if (!secret) throw new Error('login')
       const destination = await uploadParent(platform, parent, secret)
       guard()
+      // A refreshed login must not unlock an uncertain write by the same
+      // person. The original web profile has no stable local account id.
+      const scope = uploadKey(platform + '\n' + (AccountStore.ownerId(platform) || 'web-profile'))
       const binding = uploadKey(platform + '\n' + secret)
       const pending: UploadTask[] = []
       const targets = new Set<string>()
       const add = (selection: UploadSelection | CopySource): void => {
         const id = 'upload-' + (++UploadQueue.serial)
-        const task = new UploadTask(id, platform, destination, selection, binding, current, UploadQueue.unconfirmed, workspace)
+        const task = new UploadTask(id, platform, destination, selection, binding, current, UploadQueue.unconfirmed, scope, workspace)
         if (UploadQueue.unconfirmed.has(task.target)) throw new Error('pending')
         if (targets.has(task.target) || UploadQueue.jobs.some((item: UploadTask) =>
           item.target === task.target && (item.pending() || item.running))) throw new Error('repeat')

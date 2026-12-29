@@ -24,6 +24,7 @@ export interface Call {
   headers: Fields
   body?: string
   location?: boolean
+  uploadCreate?: boolean
 }
 
 export interface Transport {

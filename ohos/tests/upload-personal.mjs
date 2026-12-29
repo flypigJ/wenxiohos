@@ -61,9 +61,14 @@ function fixture(platform = 'quark', bytes = src) {
     on(event, handle) { state.handle = handle },
     off(_event, handle) { if (state.handle === handle) state.handle = undefined }
   }
-  const accountStore = { watching: () => () => state.active }
+  const accountStore = { ownerId: () => state.accountId ?? 'account-1', watching: () => () => state.active }
   class Personal {
     constructor(id, login, pin) { state.owner = [id, login, pin] }
+    async verifyDestination(parent, id) {
+      state.probes=(state.probes||0)+1
+      const folder=state.remote?.get(parent.slice(0,parent.lastIndexOf('/'))||'0')?.find(e=>e.id===parent&&e.folder)
+      if (!id || id !== (folder?.grant ?? state.folderId)) throw new Error('目标文件夹已变化')
+    }
     async list(parent) {
       state.lists++
       state.listed = parent
@@ -130,7 +135,7 @@ function fixture(platform = 'quark', bytes = src) {
       state.onProgress?.(progress)
     })
     try {
-      if (!await queue.pick(state.context, platform, state.directory)) return ''
+      if (!await queue.pick(state.context, platform, state.directory, false, state.folderId)) return ''
       const [row] = await settled(state)
       if (!row.finished) throw new Error(row.error || row.phase)
       return row.name
@@ -295,6 +300,7 @@ test('Baidu hashes the whole file, slice and blocks, sends only the requested pa
   const bytes = Buffer.concat([Buffer.alloc(blockSize, 18), Buffer.from('tail')])
   const s = baidu(bytes)
   s.directory = '/中文 & images'
+  s.folderId = '9012894356337776001'
   s.needed = [1]
   assert.equal(await s.run(), 'abc.txt')
   const [pre, locate, send, create] = s.calls
@@ -642,7 +648,16 @@ test('A lost create response locks the selected folder and its child even after 
   await assert.rejects(s.pick(true), /未确认/)
   s.picker = [uri('Folder/a.txt')]
   await assert.rejects(s.queue.pick(s.context, 'quark', 'dir1'), /未确认/)
+  s.cookie = '__pus=renewed; __puus=rotated'
+  await assert.rejects(s.queue.pick(s.context, 'quark', 'dir1'), /未确认/)
   assert.equal(s.calls.length, calls)
+  // A distinct account can select the same folder id and name.
+  s.accountId = 'account-2'
+  s.cookie = '__pus=other; __puus=other2'
+  s.respond = normal
+  assert.equal(await s.queue.pick(s.context, 'quark', 'dir1'), 1)
+  const [other] = await settled(s)
+  assert.ok(other.finished)
   released(s)
 })
 
@@ -814,4 +829,35 @@ test('copying to each cookie drive uses the selected cloud name and type instead
     s.queue.remove(row.id)
     released(s)
   }
+})
+
+test('Baidu destination identity stays pinned from selection through staging and final commit',async()=>{
+  for (const stage of ['before','download','commit','ok']) {
+    const s=baidu()
+    const expected='900719925474099319'
+    s.folderId=stage==='before'?'9289':expected
+    const respond=s.respond
+    s.respond=req=>{
+      if(stage==='commit' && req.url.pathname.endsWith('/superfile2')) s.folderId='7779'
+      return respond(req)
+    }
+    let prepared=0
+    const source={name:'abc.txt',bytes:src.length,valid:()=>true,cancel(){},async dispose(){},
+      async prepare(){
+        prepared++
+        if(stage==='download') s.folderId='934584'
+        return s.fs.open('/cache/original',s.fs.OpenMode.READ_ONLY)
+      }}
+    await s.queue.copy(s.context,'baidu','/docs',[source],expected)
+    const [result]=await settled(s)
+    assert.equal(prepared,stage==='before'?0:1)
+    assert.equal(s.calls.filter(c=>c.url.pathname.endsWith('/create')).length,stage==='ok'?1:0)
+    assert.equal(s.calls.filter(c=>c.url.pathname.endsWith('/precreate')).length,['ok','commit'].includes(stage)?1:0)
+    assert.equal(result.finished,stage==='ok',result.error)
+    if(stage!=='ok') assert.match(result.error,/已变化/)
+    assert.equal(result.uncertain,false)
+  }
+  const s=baidu()
+  await assert.rejects(s.queue.pick(s.context,'baidu','/docs'),/已变化/)
+  assert.equal(s.opened,0)
 })

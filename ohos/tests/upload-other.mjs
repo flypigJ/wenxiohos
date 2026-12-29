@@ -19,7 +19,7 @@ const stateFor=(platform='aliyun',opts={})=>{
     active:()=>s.active?account:undefined,
     valid:v=>s.active && v===account,
     confirm:async v=>s.active && v===account,
-    watching:()=>()=>s.active
+    ownerId:()=>'fixture-owner',watching:()=>()=>s.active
   }
   const path=opts.folder?'desk/sub/report.txt':'report.txt'
   const tree=opts.folder?['desk','desk/sub','desk/empty',path]:[path]
