@@ -7,12 +7,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
-const source = ['TransferModel.ts', 'Parallel.ets', 'DriveRanges.ets', 'Queue.ets'].map(name =>
+const source = ['TransferModel.ts', 'Parallel.ets', 'WifiAccess.ets', 'RangePool.ets', 'DriveRanges.ets', 'Queue.ets'].map(name =>
   sys.readFileSync(new URL('../entry/src/main/ets/transfers/' + name, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
-const factory = new Function('request', 'http', 'fs', 'util', 'setTimeout', 'clearTimeout', 'picker',
+const factory = new Function('request', 'http', 'fs', 'util', 'setTimeout', 'clearTimeout', 'picker', 'rcp', 'connection', 'deviceInfo', 'setInterval', 'clearInterval',
   stripTypeScriptTypes(source, { mode: 'transform' }) +
-  '\nreturn { checkedUrl, safeName, sliceAt, validResponse, rangeTotal, Queue, Phase, Download, sample, Parallel, DriveRanges }')
+  '\nreturn { checkedUrl, safeName, sliceAt, validResponse, rangeTotal, Queue, Phase, Download, sample, Parallel, DriveRanges, WifiAccess, RangePool }')
 const fs = {
   ...sys,
   accessSync: sys.existsSync,
@@ -36,8 +36,13 @@ const fs = {
   close: sys.closeSync,
   unlink: sys.unlinkSync
 }
-function load(agent, http, picker) {
-  return factory({ agent }, http, fs, { generateRandomUUID: () => randomUUID() }, () => 1, () => {}, picker)
+function load(agent, http, picker, rcp, connection, timers = {}) {
+  const wait = (fn, ms) => {
+    if (rcp && ms >= 200 && ms < 1000) setImmediate(fn)
+    return 1
+  }
+  return factory({ agent }, http, fs, { generateRandomUUID: () => randomUUID() }, wait, () => {}, picker,
+    rcp, connection, {sdkApiVersion:26}, (fn) => { timers.check = fn; return 42 }, () => { timers.check = null })
 }
 const pure = load()
 
@@ -151,7 +156,7 @@ function singleTask() {
   }
   const agent = {
     Action: { DOWNLOAD: 0 }, Network: { ANY: 0, WIFI: 1 }, Mode: { BACKGROUND: 0 }, State,
-    create: async (ctx, cfg) => { task.path = cfg.saveas; return task },
+    create: async (ctx, cfg) => { task.path = cfg.saveas; task.config = cfg; return task },
     getTask: async () => task,
     show: async () => ({ progress: { state: task.status, processed: task.status === 3 ? 4 : 0, sizes: [4] } })
   }
@@ -315,6 +320,132 @@ test('drive ranges enforce Wi-Fi, no redirects, matching identity and byte offse
       assert.equal(task.started,1)
       assert.equal(Queue.all()[0].received,0)
       assert.equal(sys.existsSync(task.path+'.part'),false)
+    }
+  }
+})
+
+function wifiNetwork() {
+  const state = { id: 0, wifi: 9, metered: false, vpn: false, pins: [] }
+  return {state, NetBearType:{BEARER_VPN:3,BEARER_WIFI:1}, NetCap:{NET_CAPABILITY_NOT_METERED:11},
+    getDefaultNetSync:()=>({netId:state.wifi}), getAppNetSync:()=>({netId:state.id}),
+    getAllNetsSync:()=> (state.vpn ? [9,11] : [9]).map(netId=>({netId})),
+    getNetCapabilitiesSync:({netId})=>({bearerTypes:[netId===9?1:3],networkCap:state.metered?[]:[11]}),
+    async setAppNet(net){state.pins.push(net.netId);state.id=net.netId} }
+}
+
+test('Wi-Fi binding belongs to the pool, excludes metered links and VPNs, and restores only its own route', async () => {
+  const net=wifiNetwork()
+  const {WifiAccess}=load(null,null,null,{},net)
+  for (const flag of ['metered','vpn']) {
+    net.state[flag]=true
+    assert.equal(await WifiAccess.acquire(),false)
+    net.state[flag]=false
+  }
+  assert.deepEqual(await Promise.all([WifiAccess.acquire(), WifiAccess.acquire()]),[true,true])
+  await WifiAccess.release()
+  assert.equal(WifiAccess.valid(),true)
+  assert.deepEqual(net.state.pins,[9])
+  net.state.wifi=0
+  assert.equal(WifiAccess.valid(),false)
+  await WifiAccess.release()
+  assert.deepEqual(net.state.pins,[9,0])
+  net.state.wifi=9
+  net.state.id=9
+  assert.equal(await WifiAccess.acquire(),true)
+  await WifiAccess.release()
+  assert.deepEqual(net.state.pins,[9,0])
+})
+
+function rangeService(input,mode='') {
+  const trace={active:0, peak:0, seen:[], attempts:0}
+  return {trace,Request:class {constructor(url,method,headers){Object.assign(this,{url,method,headers})}},
+    createSession({connectionConfiguration, requestConfiguration:{transfer}}){
+      assert.equal(transfer.autoRedirect,false)
+      assert.equal(transfer.httpVersionSelectCallback(),'1.1')
+      trace.cap=connectionConfiguration.maxConnectionsPerHost
+      let closed=false
+      return {
+        cancel(){closed=true}, close(){closed=true},
+        async fetch(req){
+          const [start,end]=req.headers.Range.slice(6).split('-').map(Number)
+          trace.seen.push(start)
+          trace.peak=Math.max(++trace.active,trace.peak)
+          assert.equal(req.headers.Cookie,'fixture-only')
+          assert.equal(req.headers['Accept-Encoding'],'identity')
+          if(start) assert.equal(req.headers['If-Range'],'"first"')
+          try {
+            await new Promise(done=>setImmediate(done))
+            if(closed) throw new Error('closed')
+            if(mode==='retry' && start===65536 && !trace.attempts++) return {statusCode:503}
+            if(mode==='refused') return {statusCode:429}
+            if(mode==='denied') return {statusCode:403}
+            if(mode==='offline' && start>3*1024*1024) trace.disconnect?.()
+            const mid=Math.floor((end+start)/2)
+            for(const bytes of [input.subarray(start,mid),input.subarray(mid,end+1)]) {
+              req.destination(Uint8Array.from(bytes).buffer)
+            }
+            const headers={ETag:[mode==='changed'&&start?'"second"':'"first"'],
+              'Content-Range':'bytes '+start+'-'+end+'/'+input.length}
+            return {statusCode:206,headers}
+          }finally {trace.active--}
+        }
+      }
+    }}
+}
+
+test('native range pool streams out of order, retries only transient errors and never publishes a mixed file', async t=>{
+  const root=sys.mkdtempSync(join(tmpdir(),'wenxi-stream-'))
+  t.after(()=>sys.rmSync(root,{recursive:true,force:true}))
+  const input=Buffer.alloc(18*1024*1024+37)
+  for(let i=0;i<input.length;i++) input[i]=i%241
+  for(const mode of ['retry','refused','denied','changed','offline']){
+    const net=wifiNetwork(), rcp=rangeService(input,mode), timers={}
+    const {task,agent}=singleTask()
+    agent.remove=async()=>{}
+    const {Queue,Phase}=load(agent,null,null,rcp,net,timers)
+    const filesDir=join(root,mode)
+    sys.mkdirSync(filesDir)
+    const ctx={filesDir,cacheDir:filesDir}
+    await Queue.init(ctx)
+    Queue.configure(1,true,0,false,128)
+    rcp.trace.disconnect=()=>{net.state.wifi=0;timers.check()}
+    await Queue.add('https://cdn.quark.cn/fake?sig=fixture-only','fixture.bin',{Cookie:'fixture-only'},undefined,input.length,'quark')
+    const job=Queue.fast.get('one')
+    await job.work
+    await new Promise(done=>setImmediate(done))
+    const row=Queue.all()[0]
+    assert.deepEqual(net.state.pins,[9,0])
+    assert.equal(timers.check,null)
+    assert.equal(task.started,0)
+    assert.equal(rcp.trace.cap,128)
+    if(mode==='retry'){
+      assert.ok(rcp.trace.peak>16 && rcp.trace.peak<=128)
+      assert.equal(row.retries,1)
+      assert.equal(row.phase,Phase.Done)
+      assert.ok(sys.readFileSync(task.path).equals(input))
+      assert.equal(sys.existsSync(task.path+'.part.ranges'),false)
+    }else if(mode==='offline'){
+      assert.equal(row.phase,Phase.Paused)
+      const record=sys.readFileSync(task.path+'.part.ranges','utf8')
+      assert.doesNotMatch(record,/Cookie|https:|fixture-only/)
+      const completed=JSON.parse(record).pieces
+      assert.ok(completed.length>1 && completed.length<142)
+      net.state.wifi=9
+      const fresh=rangeService(input)
+      const {Queue:restart}=load(agent,null,null,fresh,net)
+      await restart.init(ctx)
+      await restart.resume(restart.all()[0])
+      await restart.fast.get('one').work
+      await new Promise(done=>setImmediate(done))
+      assert.equal(restart.all()[0].phase,Phase.Done)
+      assert.ok(sys.readFileSync(task.path).equals(input))
+      for(const p of completed) assert.ok(!fresh.trace.seen.includes(p<0?0:65536+p*131072))
+    }else{
+      if(mode!=='changed') assert.equal(rcp.trace.seen.length,1)
+      assert.equal(row.phase,Phase.Failed,mode)
+      assert.equal(sys.existsSync(task.path),false)
+      await Queue.remove(row)
+      assert.equal(sys.existsSync(task.path+'.part.ranges'),false)
     }
   }
 })

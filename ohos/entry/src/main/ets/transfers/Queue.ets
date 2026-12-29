@@ -44,9 +44,10 @@ export class Queue {
         if ([1, 2, 3, 4, 5, 6].includes(restored.options.concurrency)) {
           clean.options = restored.options
           clean.options.parallel = restored.options.parallel === true
-          if (![1, 4, 8, 16, 32, 64].includes(clean.options.driveConnections) ||
-            (clean.options.connectionPolicy !== 2 && clean.options.driveConnections === 8)) clean.options.driveConnections = 32
-          clean.options.connectionPolicy = 2
+          if (![1, 4, 8, 16, 32, 64, 128, 256].includes(clean.options.driveConnections) ||
+            (clean.options.connectionPolicy !== 2 && clean.options.connectionPolicy !== 3 && clean.options.driveConnections === 8) ||
+            (clean.options.connectionPolicy !== 3 && clean.options.driveConnections === 32)) clean.options.driveConnections = 256
+          clean.options.connectionPolicy = 3
         }
         for (let item of restored.items) {
           if (typeof item.file !== 'string' || typeof item.tid !== 'string' ||
@@ -54,6 +55,9 @@ export class Queue {
           item.busy = false
           item.rate = 0
           item.sampleTime = 0
+          item.retries = item.retries || 0
+          item.peakLanes = item.peakLanes || 0
+          if ((item.phase as string).startsWith('等待网络')) item.phase = Phase.Waiting
           if (item.phase === Phase.Done) Queue.checkFile(item)
           else if (item.tid.startsWith('hls-')) {
             item.phase = Phase.Lost
@@ -68,6 +72,9 @@ export class Queue {
       }
       for (const item of Queue.index.items) {
         const temp = Queue.path(item) + '.part'
+        if (item.rangeLanes && !terminal(item.phase) && await Queue.restoreRanges(item)) continue
+        item.rangeLanes = 0
+        Queue.clearMap(temp)
         if (fs.accessSync(temp)) {
           fs.unlinkSync(temp)
           if (item.phase === Phase.Paused) { item.received = 0; item.detail = '' }
@@ -76,6 +83,32 @@ export class Queue {
     }
     Queue.initialized = true
     await Queue.tick(true)
+  }
+
+  private static clearMap(temp: string): void {
+    for (const path of [temp + '.ranges', temp + '.ranges.tmp']) {
+      try { if (fs.accessSync(path)) fs.unlinkSync(path) } catch {}
+    }
+  }
+
+  private static async restoreRanges(item: Download): Promise<boolean> {
+    if (![4, 8, 16, 32, 64, 128, 256].includes(item.rangeLanes) || item.limit || !(item.expectedSize > 0)) return false
+    try {
+      const progress = (await request.agent.show(item.tid)).progress
+      if (progress.state !== request.agent.State.INITIALIZED) return false
+      const config = (await request.agent.getTask(Queue.ctx, item.tid)).config
+      if (!config || config.action !== request.agent.Action.DOWNLOAD || !config.url.startsWith('https://') ||
+        (item.wifi && config.network !== request.agent.Network.WIFI)) return false
+      Queue.fast.set(item.tid, new DriveRanges(Queue.ctx, config, item, item.rangeLanes))
+      if (active(item.phase)) item.phase = Phase.Paused
+      return true
+    } catch (err) {
+      // Keep verified pieces when the service is unavailable. Never restart the
+      // single connection in parallel with an unclaimed partial file.
+      item.phase = (err as BusinessError).code === 21900006 ? Phase.Lost : Phase.Paused
+      item.detail = item.phase === Phase.Paused ? '暂时无法恢复下载，请重试' : ''
+      return true
+    }
   }
 
   // A background request can complete, be paused or resume from a system
@@ -92,13 +125,13 @@ export class Queue {
     return Queue.index.options
   }
 
-  static configure(max: number, wifi: boolean, limit: number, parallel: boolean, lanes: number = 32): void {
+  static configure(max: number, wifi: boolean, limit: number, parallel: boolean, lanes: number = 256): void {
     if (!Queue.initialized) return
     const config = Queue.options()
     config.concurrency = Math.max(1, Math.min(6, Math.floor(max)))
     config.wifi = wifi
     config.parallel = parallel
-    config.driveConnections = [1, 4, 8, 16, 32, 64].includes(lanes) ? lanes : 32
+    config.driveConnections = [1, 4, 8, 16, 32, 64, 128, 256].includes(lanes) ? lanes : 256
     config.limit = limit > 0 ? Math.max(16, Math.floor(limit)) : 0
     Queue.save()
     Queue.schedule(0)
@@ -172,15 +205,18 @@ export class Queue {
     } catch (err) {
       throw new Error('系统无法创建下载任务，错误码 ' + (err as BusinessError).code)
     }
+    const lanes = Math.min(Queue.options().driveConnections, ['quark', 'uc'].includes(platform) ? 256 : 8)
+    if (lanes > 1 && item.limit === 0 && item.expectedSize >= 16 * 1024 * 1024 &&
+      ['quark', 'uc', 'aliyun', 'baidu', 'ctfile', 'github'].includes(platform) && source.startsWith('https://')) {
+      item.rangeLanes = lanes
+    }
     Queue.index.items.push(item)
     if (!Queue.save()) {
       Queue.index.items.pop()
       await request.agent.remove(item.tid)
       throw new Error(Queue.warning)
     }
-    const lanes = Math.min(Queue.options().driveConnections, ['quark', 'uc'].includes(platform) ? 64 : 8)
-    if (lanes > 1 && item.limit === 0 && item.expectedSize >= 16 * 1024 * 1024 &&
-      ['quark', 'uc', 'aliyun', 'ctfile', 'github'].includes(platform) && source.startsWith('https://')) {
+    if (item.rangeLanes) {
       Queue.fast.set(item.tid, new DriveRanges(Queue.ctx, config, item, lanes))
     } else if (Queue.options().parallel && !item.wifi && item.limit === 0 && Object.keys(headers).length === 0) {
       Queue.fast.set(item.tid, new Parallel(source, item))
@@ -219,7 +255,7 @@ export class Queue {
   }
 
   private static async refresh(item: Download): Promise<void> {
-    if (item.busy || terminal(item.phase) || Queue.hls.has(item.tid) || Queue.fast.has(item.tid)) return
+    if (item.busy || terminal(item.phase) || item.rangeLanes || Queue.hls.has(item.tid) || Queue.fast.has(item.tid)) return
     // Polling must never lock out a pause/delete gesture. If the user changed
     // state before show() returned, its snapshot no longer applies.
     const before = item.phase
@@ -297,7 +333,17 @@ export class Queue {
     const complete = await job.start(temp)
     if (job.paused()) return
     item.busy = true
+    if (!complete && job instanceof DriveRanges && job.preserve()) {
+      item.phase = job.disconnected() ? Phase.Paused : Phase.Failed
+      item.rate = 0
+      item.busy = false
+      Queue.save()
+      Queue.schedule(0)
+      return
+    }
     Queue.fast.delete(item.tid)
+    item.rangeLanes = 0
+    Queue.clearMap(temp)
     try {
       if (complete) {
         // The reserved agent task has never been started. Remove its placeholder
@@ -315,6 +361,7 @@ export class Queue {
         item.detail = ''
         item.total = 0
         item.rate = 0
+        item.transport = 'system'
         item.phase = Phase.Ready
       }
     } catch (_) {
@@ -458,6 +505,16 @@ export class Queue {
   static async resume(item: Download): Promise<void> {
     if (item.busy) await Queue.waitUntilIdle(item)
     if (!canResume(item.phase)) return
+    if (item.rangeLanes && !Queue.fast.has(item.tid)) {
+      item.busy = true
+      try {
+        if (!await Queue.restoreRanges(item)) item.rangeLanes = 0
+        else if (!Queue.fast.has(item.tid)) return
+      } finally {
+        item.busy = false
+        Queue.save()
+      }
+    }
     item.phase = Phase.Ready
     item.detail = ''
     Queue.save()
@@ -488,6 +545,7 @@ export class Queue {
       const path = Queue.path(item)
       if (fs.accessSync(path)) await fs.unlink(path)
       if (fs.accessSync(path + '.part')) await fs.unlink(path + '.part')
+      Queue.clearMap(path + '.part')
       Queue.index.items = Queue.index.items.filter((row: Download) => row.tid !== item.tid)
       item.phase = Phase.Lost
       Queue.save()

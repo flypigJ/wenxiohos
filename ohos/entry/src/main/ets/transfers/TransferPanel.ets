@@ -24,7 +24,7 @@ export struct TransferPanel {
   @State private tab: number = 0
   @State private concurrent: number = 3
   @State private limit: number = 0
-  @State private lanes: number = 32
+  @State private lanes: number = 256
   @State private parallel: boolean = false
   @State private wifi: boolean = false
   @State private throughput: number = 0
@@ -193,9 +193,10 @@ export struct TransferPanel {
       Text('网盘单文件并发上限').fontColor($r('app.color.ink'))
       Row() {
         Text('夸克、UC').layoutWeight(1).fontColor($r('app.color.muted')).fontSize(14)
-        Select([{ value: '单路' }, { value: '4 路' }, { value: '8 路' }, { value: '16 路' }, { value: '32 路' }, { value: '64 路' }])
-          .selected([1, 4, 8, 16, 32, 64].indexOf(this.lanes)).value(this.lanes === 1 ? '单路' : this.lanes + ' 路')
-          .onSelect((idx: number) => { this.lanes = [1, 4, 8, 16, 32, 64][idx]; this.update(this.concurrent, this.wifi, this.limit) })
+        Select([{ value: '单路' }, { value: '4 路' }, { value: '8 路' }, { value: '16 路' }, { value: '32 路' }, { value: '64 路' },
+          { value: '128 路' }, { value: '256 路' }])
+          .selected([1, 4, 8, 16, 32, 64, 128, 256].indexOf(this.lanes)).value(this.lanes === 1 ? '单路' : this.lanes + ' 路')
+          .onSelect((idx: number) => { this.lanes = [1, 4, 8, 16, 32, 64, 128, 256][idx]; this.update(this.concurrent, this.wifi, this.limit) })
       }.width('100%')
       Row() {
         Text('公开直链分片').fontColor($r('app.color.ink')).layoutWeight(1)

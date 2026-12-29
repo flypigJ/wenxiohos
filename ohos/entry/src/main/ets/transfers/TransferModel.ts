@@ -1,7 +1,7 @@
 export enum Phase {
   Ready = '等待中',
   Running = '下载中',
-  Waiting = '等待网络或系统调度',
+  Waiting = '排队中',
   Paused = '已暂停',
   Done = '已完成',
   Failed = '下载失败',
@@ -11,6 +11,10 @@ export enum Phase {
 
 export class Download {
   tid: string = ''
+  rangeLanes: number = 0
+  peakLanes: number = 0
+  retries: number = 0
+  transport: string = ''
   batchId: string = ''
   batchTitle: string = ''
   expectedSize: number = 0
@@ -30,8 +34,8 @@ export class Download {
 }
 
 export class Options {
-  driveConnections: number = 32
-  connectionPolicy: number = 2
+  driveConnections: number = 256
+  connectionPolicy: number = 3
   parallel: boolean = false
   concurrency: number = 3
   wifi: boolean = false

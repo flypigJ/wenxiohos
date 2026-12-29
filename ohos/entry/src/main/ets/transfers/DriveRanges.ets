@@ -1,3 +1,4 @@
+import { RangePool, RangeReply } from './RangePool'
 import { common } from '@kit.AbilityKit'
 import { request } from '@kit.BasicServicesKit'
 import { fileIo as fs } from '@kit.CoreFileKit'
@@ -12,6 +13,14 @@ function headerValue(response: request.agent.HttpResponse, key: string): string 
     if (name.toLowerCase() === key && values.length === 1) result = values[0].trim()
   })
   return result
+}
+
+class PartialRanges {
+  task: string = ''
+  version: string = ''
+  expected: number = 0
+  block: number = 0
+  pieces: number[] = []
 }
 
 // Range requests inherit the original Wi-Fi and redirect restrictions. Each response
@@ -32,37 +41,93 @@ export class DriveRanges {
   private stopped: boolean = false
   private failed: boolean = false
   private work?: Promise<boolean>
+  private pool?: RangePool
+  private checkpoint: string = ''
+  private saved: number = 0
+  private lastSave: number = 0
+  private lastUpdate: number = 0
+  private lastActive: number = 0
+  private retained: boolean = false
+  private restored: boolean = false
+  private networkLost: boolean = false
 
   constructor(ctx: common.UIAbilityContext, config: request.agent.Config, item: Download, lanes: number) {
     this.ctx = ctx
     this.config = config
     this.item = item
     this.lanes = lanes
-    this.block = lanes >= 16 ? 2 * 1024 * 1024 : BLOCK_SIZE
+    this.block = lanes >= 16 ? (item.expectedSize < 64 * 1024 * 1024 ? 128 : 256) * 1024 : BLOCK_SIZE
   }
 
   private accepts(res: request.agent.HttpResponse, piece: ByteSlice): boolean {
-    if (res.statusCode !== 206) return false
-    const encoding = headerValue(res, 'content-encoding').toLowerCase()
-    const tag = headerValue(res, 'etag')
-    const modified = headerValue(res, 'last-modified')
+    return this.check(res.statusCode, headerValue(res, 'content-encoding'), headerValue(res, 'content-range'),
+      headerValue(res, 'etag'), headerValue(res, 'last-modified'), piece)
+  }
+
+  private check(status: number, coding: string, range: string, tag: string, modified: string, piece: ByteSlice): boolean {
+    if (status !== 206) return false
+    const encoding = coding.toLowerCase()
     const version = /^"[^"\r\n]+"$/.test(tag) ? tag :
       (/^[A-Za-z]{3}, \d\d [A-Za-z]{3} \d{4} \d\d:\d\d:\d\d GMT$/.test(modified) ? modified : '')
     if (!version || (this.validator && this.validator !== version) ||
       (encoding && encoding !== 'identity') ||
-      !validResponse(headerValue(res, 'content-range'), piece.last - piece.first + 1, piece, this.item.total)) return false
+      !validResponse(range, piece.last - piece.first + 1, piece, this.item.total)) return false
     this.validator = version
     return true
   }
 
-  private update(): void {
+  private update(force: boolean = false): void {
+    const now = Date.now()
+    if (!force && now - this.lastUpdate < 160) return
+    this.lastUpdate = now
     let received = this.done
     this.progress.forEach((value: number) => { received += value })
-    const now = Date.now()
-    let writing = 0
-    this.lastProgress.forEach((stamp: number) => { if (now - stamp <= 2000) writing++ })
-    if (this.validator) this.item.detail = writing ? writing + ' 路接收' : ''
-    sample(this.item, received, now)
+    let active = 0
+    this.lastProgress.forEach((stamp: number) => { if (now - stamp <= 2000) active++ })
+    this.lastActive = Math.max(this.lastActive, active)
+    this.item.peakLanes = this.lastActive
+    sample(this.item, Math.min(this.done < this.item.total ? this.item.total - 1 : this.item.total, received), now)
+  }
+
+  private async pooled(fd: number, index: number, piece: ByteSlice, pool: RangePool): Promise<void> {
+    const key = String(index)
+    for (let attempt = 0; attempt <= 2; attempt++) {
+      try {
+        if (this.stopped || this.failed) return
+        const reply: RangeReply = await pool.get(piece, this.validator, (length: number) => {
+          if (this.stopped || this.failed || !this.validator) return
+          this.lastProgress.set(key, Date.now())
+          this.progress.set(key, length)
+          this.update()
+        })
+        if (this.stopped || this.failed) return
+        if (!this.check(reply.status, reply.encoding, reply.range, reply.tag, reply.modified, piece)) {
+          throw new Error('invalid')
+        }
+        if (await fs.write(fd, reply.bytes, { offset: piece.first }) !== reply.bytes.byteLength) {
+          throw new Error('storage')
+        }
+        this.complete.add(index)
+        this.done += reply.bytes.byteLength
+        return
+      } catch (error) {
+        const message = (error as Error).message
+        if (this.stopped || this.failed) return
+        if (pool.disconnected) {
+          this.networkLost = true
+          throw new Error('offline')
+        }
+        if (message !== 'transient' || attempt === 2) throw new Error(message)
+        this.progress.delete(key)
+        this.lastProgress.delete(key)
+        this.item.retries++
+        await new Promise<void>((resolve) => setTimeout(resolve, (attempt + 1) * 350 + Math.floor(Math.random() * 150)))
+      } finally {
+        this.progress.delete(key)
+        this.lastProgress.delete(key)
+        this.update()
+      }
+    }
   }
 
   private transfer(task: request.agent.Task, piece: ByteSlice): Promise<void> {
@@ -108,6 +173,7 @@ export class DriveRanges {
   }
 
   private async fetch(fd: number, index: number, piece: ByteSlice): Promise<void> {
+    if (this.pool) return this.pooled(fd, index, piece, this.pool)
     const path = this.ctx.cacheDir + '/wenxi-range-' + this.item.tid + '-' + index
     const headers: Record<string, string> = { 'Accept-Encoding': 'identity' }
     const original = this.config.headers as Record<string, string>
@@ -160,39 +226,150 @@ export class DriveRanges {
         if (start >= this.item.total) return
         if (!this.complete.has(index)) {
           await this.fetch(fd, index, new ByteSlice(start, Math.min(this.item.total, start + this.block) - 1))
+          if (!this.failed && !this.stopped) this.save(fd, false)
         }
       }
-    } catch {
+    } catch (error) {
+      if (this.stopped || this.failed) return
       this.failed = true
+      if (this.pool && this.done > 0) {
+        this.retained = true
+        const message = (error as Error).message
+        this.item.detail = message === 'denied' ? '下载地址已失效，请重新解析' : message === 'invalid' ? '文件已变化，请重新解析' : message === 'limited' ?
+          '网盘限制了并发请求，请稍后重试' : '传输中断，可继续下载'
+      }
+      this.pool?.cancel()
       this.abort.forEach((cancel: () => void) => cancel())
     }
   }
 
-  private async run(path: string): Promise<boolean> {
+  // The checkpoint stores only verified offsets and the server version. It
+  // never contains a URL or any session or request headers.
+  private save(fd: number, force: boolean): void {
+    if (!this.checkpoint || !this.done || this.done === this.saved || !this.complete.has(-1)) return
+    if (!force && (Date.now() - this.lastSave < 8000 || this.done - this.saved < 1024 * 1024)) return
+    if (this.complete.size > 131072 || this.validator.length > 256) return
+    this.lastSave = Date.now()
+    const state = new PartialRanges()
+    state.task = this.item.tid
+    state.version = this.validator
+    state.expected = this.item.total
+    state.block = this.block
+    this.complete.forEach((n: number) => { state.pieces.push(n) })
+    const temp = this.checkpoint + '.tmp'
     try {
+      fs.fsyncSync(fd)
+      const file = fs.openSync(temp, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC)
+      try {
+        fs.writeSync(file.fd, JSON.stringify(state))
+        fs.fsyncSync(file.fd)
+      } finally { fs.closeSync(file.fd) }
+      fs.renameSync(temp, this.checkpoint)
+      this.saved = this.done
+    } catch {
+      // A partial checkpoint is never accepted. The previous one remains valid.
+      try { if (fs.accessSync(temp)) fs.unlinkSync(temp) } catch {}
+    }
+  }
+
+  private restore(size: number): void {
+    if (this.restored || this.done || !size || size > this.item.total) return
+    this.restored = true
+    try {
+      if (!fs.accessSync(this.checkpoint) || fs.statSync(this.checkpoint).size > 2 * 1024 * 1024) return
+      const state = JSON.parse(fs.readTextSync(this.checkpoint)) as PartialRanges
+      if (state.task !== this.item.tid || state.expected !== this.item.total || state.block !== this.block ||
+        typeof state.version !== 'string' || !state.version || state.version.length > 256 || /[\r\n]/.test(state.version) ||
+        !Array.isArray(state.pieces) || !state.pieces.includes(-1) || state.pieces.length > 131072) return
+      const accepted = new Set<number>()
+      let verified = 0
+      for (const n of state.pieces) {
+        if (!Number.isSafeInteger(n) || n < -1 || accepted.has(n)) return
+        const start = n < 0 ? 0 : PROBE_SIZE + this.block * n
+        const end = n < 0 ? PROBE_SIZE : Math.min(this.item.total, start + this.block)
+        if (start >= end || end > size) return
+        accepted.add(n)
+        verified += end - start
+      }
+      this.complete = accepted
+      this.validator = state.version
+      this.saved = verified
+      this.done = verified
+      this.update(true)
+    } catch {}
+  }
+
+  private async run(path: string): Promise<boolean> {
+    this.checkpoint = path + '.ranges'
+    let pool: RangePool | undefined
+    try {
+      if (this.lanes >= 16) {
+        pool = new RangePool(this.config.url, (this.config.headers ?? {}) as Record<string, string>, this.item.wifi, this.lanes)
+        this.pool = pool
+        if (!await pool.open()) {
+          await pool.close()
+          this.pool = undefined
+          pool = undefined
+          if (this.stopped) return false
+        }
+      }
+      if (this.stopped) return false
+      this.item.transport = this.pool ? 'stream' : 'agent-ranges'
       const file = await fs.open(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE)
       try {
+        const length = (await fs.stat(file.fd)).size
+        if (length > this.item.total) throw new Error('storage')
+        this.restore(length)
         if (!this.complete.has(-1)) await this.fetch(file.fd, -1, new ByteSlice(0, PROBE_SIZE - 1))
         if (this.stopped) return false
-        const count = Math.min(this.lanes, Math.ceil((this.item.total - PROBE_SIZE) / this.block))
+        const count = Math.min(this.pool ? this.lanes : Math.min(this.lanes, 8),
+          Math.ceil((this.item.total - PROBE_SIZE) / this.block))
         this.item.detail = ''
         const workers: Promise<void>[] = []
-        for (let i = 0; i < count; i++) workers.push(this.worker(file.fd))
+        // Ramp up by waves. Tiny files finish without starting the full pool.
+        for (let i = 0; i < count; i++) {
+          if (this.failed || this.stopped || PROBE_SIZE + this.cursor * this.block >= this.item.total) break
+          if (i >= 16 && (i & (i - 1)) === 0) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 220))
+          }
+          workers.push(this.worker(file.fd))
+        }
         await Promise.all(workers)
+        this.update(true)
         if (this.failed || this.stopped || this.done !== this.item.total) return false
         await fs.fsync(file.fd)
         return (await fs.stat(file.fd)).size === this.item.expectedSize
-      } finally { await fs.close(file.fd) }
-    } catch { return false }
+      } finally {
+        if (this.stopped || this.retained) this.save(file.fd, true)
+        await fs.close(file.fd)
+      }
+    } catch (err) {
+      const reason = (err as Error).message
+      this.networkLost = !!pool?.disconnected
+      this.retained = this.networkLost || this.done > 0 || ['limited', 'denied', 'storage'].includes(reason)
+      if (reason === 'limited') this.item.detail = '网盘限制了并发请求，请稍后重试'
+      else if (reason === 'denied') this.item.detail = '下载地址已失效，请重新解析'
+      else if (reason === 'storage') this.item.detail = '写入失败，请检查存储空间'
+      return false
+    } finally {
+      if (pool) await pool.close()
+      this.pool = undefined
+      this.update(true)
+    }
   }
+
+  preserve(): boolean { return this.retained }
+  disconnected(): boolean { return this.networkLost }
 
   start(path: string): Promise<boolean> {
     this.stopped = false
     this.failed = false
+    this.retained = false
+    this.networkLost = false
     this.cursor = 0
     this.item.total = this.item.expectedSize
     this.item.phase = Phase.Running
-    this.item.detail = '检测分片支持'
+    this.item.detail = ''
     this.item.sampleTime = 0
     this.work = this.run(path)
     return this.work
@@ -202,6 +379,7 @@ export class DriveRanges {
 
   async pause(): Promise<void> {
     this.stopped = true
+    this.pool?.cancel()
     this.abort.forEach((cancel: () => void) => cancel())
     if (this.work) await this.work
   }
