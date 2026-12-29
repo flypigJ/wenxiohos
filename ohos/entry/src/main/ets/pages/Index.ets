@@ -87,7 +87,6 @@ struct Index {
   @State private adding: boolean = false
   private afterSheet?: () => void
   private loginState: DriveStatus = new DriveStatus()
-  private refreshingAccounts: boolean = false
   @State private pullingAccounts: boolean = false
   @StorageLink('sharedText') @Watch('receive') received: string = ''
   private cloudBack?: () => boolean
@@ -729,16 +728,18 @@ struct Index {
   }
 
   private async refreshAccounts(force: boolean = false): Promise<void> {
-    if (this.refreshingAccounts || this.page || this.tab !== 1) return
-    this.refreshingAccounts = true
-    try {
-      if (await this.loginState.refresh(arrangedDrives(providers, this.layout, this.managing), (p: Provider, last: Presence) => DriveLogin.presence(p.id, last,
-        (id: string, used: number, total: number) => this.setCapacity(id, used, total), force))) {
-        this.makeGroups()
-      }
-    } finally {
-      this.refreshingAccounts = false
-    }
+    if ((!force && this.loginState.refreshing) || this.page || this.tab !== 1) return
+    this.makeGroups()
+    const quotas = new Map<string, Capacity>()
+    await this.loginState.refresh(arrangedDrives(providers, this.layout, this.managing), (p: Provider, last: Presence) =>
+      DriveLogin.presence(p.id, last, (id: string, used: number, total: number) => {
+        if (id === p.id) quotas.set(id, { used, total })
+      }, force), (id: string, previous: Presence, next: Presence) => {
+        const quota = quotas.get(id)
+        if (next !== Presence.Active) this.quotas.delete(id)
+        else if (quota) this.setCapacity(id, quota.used, quota.total)
+        if (next !== previous) this.makeGroups()
+      })
   }
 
   private noteLogin(id: string, status: Presence): void {

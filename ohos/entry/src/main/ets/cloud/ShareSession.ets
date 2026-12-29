@@ -9,7 +9,9 @@ import { Link, hostOf } from '../core/Links'
 import { Pan115Content } from './Pan115Content'
 import { LanzouContent } from './LanzouContent'
 import { BaiduContent } from './BaiduContent'
-import { baiduMedia, publicContent, thumbnailUrl } from './ContentLinks'
+import { RestoreRequest } from './drives/Protocol'
+import { shareRestore } from './Capabilities'
+import { baiduMedia, publicContent, restoreAllowed, thumbnailUrl } from './ContentLinks'
 import { DriveFile, githubRoute, fileTime } from './Files'
 
 interface HubItem {
@@ -131,6 +133,7 @@ export class ShareSession {
   private sessionCookies: Map<string, string> = new Map<string, string>()
   shareId: string = ""
   parent: string = ""
+  private restoreDenied: boolean = false
   grant(): string { return this.token }
   usesAccount(): boolean {
     return !!this.identity || !!this.xunlei?.usesAccount() || !!this.content?.usesAccount()
@@ -164,6 +167,7 @@ export class ShareSession {
     if (this.xunlei) copy.xunlei = this.xunlei.fork()
     if (this.link.platform === 'baidu' && this.extra) copy.extra = this.extra.forkBaidu()
     copy.token = this.token
+    copy.restoreDenied = this.restoreDenied
     copy.identity = this.identity
     copy.parent = this.parent
     this.parents.forEach((value: string, key: string) => copy.parents.set(key, value))
@@ -357,6 +361,66 @@ export class ShareSession {
       }
       return found[0]
     })
+  }
+
+  // Called only from the destination sheet after explicit confirmation.
+  // Rebuild the path in a new session. Never authorize a write from a
+  // cached directory, download URL, preview or a shared folder's owner id.
+  async prepareRestore(selected: DriveFile[], path: DriveFile[], current: () => boolean): Promise<RestoreRequest> {
+    const platform = this.link.platform
+    const changed = '分享内容已变化，请刷新后重新选择'
+    if (!shareRestore(platform) || !selected.length || selected.length > 100 || path.length > 64 ||
+      this.disposed || !current()) throw new Error(changed)
+    const verify = (): void => {
+      if (this.disposed || !current()) throw new Error('账号已变更，请重新选择')
+    }
+    const snapshot = (file: DriveFile): DriveFile => ({ id: file.id, name: file.name, bytes: file.bytes,
+      folder: file.folder, modified: file.modified, grant: platform === 'baidu' ? file.grant : undefined,
+      restoreBlocked: file.restoreBlocked, download: '' })
+    const targets = selected.map(snapshot)
+    const route = path.map(snapshot)
+    const select = (items: DriveFile[], rows: DriveFile[]): DriveFile[] => {
+      const matches = this.reselect(items, rows)
+      for (let i = 0; i < matches.length; i++) {
+        const old = items[i]
+        const fresh = matches[i]
+        if (old.restoreBlocked || fresh.restoreBlocked) throw new Error('此分享不允许转存')
+        if (!old.id || (old.modified !== undefined && old.modified !== fresh.modified) ||
+          (old.grant && old.grant !== fresh.grant)) throw new Error(changed)
+      }
+      return matches
+    }
+    if (platform === 'baidu') {
+      this.identity = await accountCookie('https://pan.baidu.com/api/')
+      verify()
+      if (!/(?:^|;\s*)BDUSS=[^;\s]+/.test(this.identity)) throw new Error('请先登录百度网盘')
+    }
+    let rows = await this.listAfterLogin('')
+    verify()
+    const ancestors: string[] = []
+    const exactId = (id: string): string => platform === 'pikpak' ? id.slice(id.lastIndexOf('/') + 1) : id
+    for (const dir of route) {
+      const fresh = select([dir], rows)[0]
+      const id = exactId(fresh.id)
+      if (!fresh.folder || !id || ancestors.includes(id)) throw new Error(changed)
+      ancestors.push(id)
+      rows = await this.list(fresh.id)
+      verify()
+    }
+    const items = select(targets, rows)
+    if (items.some((item: DriveFile) => item.folder && ancestors.includes(exactId(item.id)))) throw new Error(changed)
+    const request: RestoreRequest = { platform, items, ancestors, code: this.link.code,
+      shareId: this.shareId, token: this.grant(), parent: ancestors.length ? ancestors[ancestors.length - 1] : '' }
+    if (this.extra) this.extra.restore(request)
+    else if (this.xunlei) request.token = this.xunlei.restoreToken()
+    else if (platform === 'quark' || platform === 'uc') request.parent = this.parent
+    if (platform === 'pikpak') {
+      request.items = items.map((file: DriveFile): DriveFile => ({ id: exactId(file.id), name: file.name,
+        folder: file.folder, bytes: file.bytes, modified: file.modified, download: '' }))
+    }
+    verify()
+    if (!request.shareId || this.restoreDenied) throw new Error('分享已失效或不允许转存')
+    return request
   }
 
   private async checkLogin(): Promise<void> {
@@ -672,6 +736,7 @@ export class ShareSession {
       this.checkReply(token)
       const auth = token.data
       if (!auth?.stoken) throw new Error('分享不可用或需要登录，请核对提取码')
+      if (!restoreAllowed(auth) || !restoreAllowed(token)) this.restoreDenied = true
       this.token = auth.stoken
       this.home = auth.first_fid || (q ? '' : '0')
     }
@@ -692,6 +757,8 @@ export class ShareSession {
       const reply = JSON.parse(await this.read(url + page, headers)) as QuarkResponse
       this.checkReply(reply)
       const data = reply.data
+      if (!restoreAllowed(reply) || (data && !restoreAllowed(data)) ||
+        (data?.detail_info && !restoreAllowed(data.detail_info))) this.restoreDenied = true
       const entries = data?.list ?? data?.detail_info?.list
       if (!Array.isArray(entries)) throw new Error('网盘未返回目录，请通过网页核对分享状态')
       const count = out.length
@@ -701,6 +768,7 @@ export class ShareSession {
         const folder = f.dir === true || f.dir === 1 || f.isdir === 1
         const file: DriveFile = { id: f.fid, name: f.file_name || f.fname, bytes: f.size || f.fsize || 0,
           modified: fileTime(f.updated_at ?? f.mtime), grant: f.share_fid_token, folder, download: '' }
+        if (this.restoreDenied || !restoreAllowed(f)) file.restoreBlocked = true
         if (!folder) {
           this.parents.set(file.id, this.parent)
           file.thumbnail = thumbnailUrl(this.link.platform, [f.thumbnail ?? '', f.thumb_url ?? '', f.thumbnail_url ?? ''])
@@ -712,12 +780,15 @@ export class ShareSession {
     throw new Error('目录过大，请在网页中继续')
   }
   private async ali(id: string, folder: string): Promise<DriveFile[]> {
+    this.shareId = id
     const base = 'https://api.aliyundrive.com/'
     const headers: Record<string, string> = { 'Content-Type': 'application/json', 'Referer': 'https://www.alipan.com/' }
     if (!this.token) {
       const req: AliRequest = { share_id: id, share_pwd: this.link.code }
       const raw = await this.read(base + 'v2/share_link/get_share_token', headers, JSON.stringify(req))
-      this.token = (JSON.parse(raw) as AliList).share_token
+      const grant = JSON.parse(raw) as AliList
+      if (!restoreAllowed(grant)) this.restoreDenied = true
+      this.token = grant.share_token
       if (!this.token) throw new Error('请核对分享链接和提取码')
     }
     headers['x-share-token'] = this.token
@@ -731,6 +802,7 @@ export class ShareSession {
         marker, fields: '*', url_expire_sec: 14400, order_by: 'name', order_direction: 'ASC' }
       const raw = await this.read(base + 'adrive/v2/file/list_by_share', headers, JSON.stringify(req))
       const result = JSON.parse(raw) as AliList
+      if (!restoreAllowed(result)) this.restoreDenied = true
       if (!Array.isArray(result.items)) throw new Error('目录不可用，请在网页中打开')
       if (permitted && !aliOriginal(result)) {
         permitted = false
@@ -747,6 +819,7 @@ export class ShareSession {
         out.push({ id: f.file_id, name: f.name, folder: f.type === 'folder', bytes: f.size || 0,
           thumbnail: f.type === 'folder' ? undefined : thumbnailUrl('aliyun', [f.thumbnail ?? '']),
           modified: fileTime(f.updated_at), download: url })
+        if (this.restoreDenied || !restoreAllowed(f)) out[out.length - 1].restoreBlocked = true
       }
       marker = result.next_marker
       if (!marker) return out

@@ -7,7 +7,8 @@ import { Library } from '../core/Library'
 import { Login } from './drives/Protocol'
 import { AccountStore } from './AccountStore'
 import { DriveLogin } from './DriveLogin'
-import { personalDownload, shareDownload, nativeManagement } from './Capabilities'
+import { ShareRestore } from './Restore'
+import { personalDownload, shareDownload, shareRestore, nativeManagement } from './Capabilities'
 import { ActionTile, FileAction, NameDialog, fileMaterial, fileSummary, selectionSize } from './FileControls'
 import { EmptyList, Sections } from '../core/Controls'
 import { cryptoFramework } from '@kit.CryptoArchitectureKit'
@@ -116,6 +117,9 @@ export struct CloudPanel {
   @State private text: string = ''
   @State private target?: DriveFile = undefined
   private destinationOwner?: Personal
+  private destinationValid?: () => boolean
+  private restoring?: ShareSession
+  private restoreAfterLogin: DriveFile[] = []
   private destinationBack?: () => boolean
   private targets: DriveFile[] = []
   private naming?: CustomDialogController
@@ -337,7 +341,7 @@ export struct CloudPanel {
   private readOnly(): boolean { return this.drive && this.stack.some((f: DriveFile) => f.readOnly === true) }
 
   private canShare(): boolean {
-    if (!this.drive) return ['quark', 'uc', 'pan115'].includes(this.link.platform)
+    if (!this.drive) return shareRestore(this.link.platform)
     return !this.readOnly() && canCreateShare(this.link.platform)
   }
 
@@ -605,9 +609,11 @@ export struct CloudPanel {
         this.history.clear()
         const files = this.pendingDownload
         const preview = this.pendingPreview
+        const save = this.restoreAfterLogin
         this.endLogin()
         if (preview) this.preview(preview, true)
         else if (files.length) this.downloadBatch(files, true)
+        else if (save.length) this.destination(save, true)
         else this.load(this.stack, true)
         return
       }
@@ -726,26 +732,27 @@ export struct CloudPanel {
     this.chosen = this.chosen.includes(id) ? this.chosen.filter((s: string) => s !== id) : this.chosen.concat([id])
   }
 
-  private requestLogin(roots: DriveFile[], preview?: DriveFile, expired: boolean = false): void {
+  private requestLogin(roots: DriveFile[], preview?: DriveFile, expired: boolean = false, save: DriveFile[] = []): void {
     if (this.disposed || this.web || this.preparing || !this.nativeDrive()) return
     this.batchMessage = ''
     if (expired || AccountStore.expired(this.link.platform)) {
-      this.beginLogin(roots, preview)
+      this.beginLogin(roots, preview, save)
       return
     }
     const current = this.session
-    const task = preview ? '预览文件' : roots.length ? '下载所选文件' : '打开此分享'
+    const task = preview ? '预览文件' : roots.length ? '下载所选文件' : save.length ? '选择转存目录' : '打开此分享'
     this.getUIContext().showAlertDialog({
       title: '登录' + this.link.label + '？', message: '登录后将继续' + task + '。',
       primaryButton: { value: '取消', action: () => {} },
       secondaryButton: { value: '确认', action: () => {
-        if (!this.disposed && !this.web && current === this.session) this.beginLogin(roots, preview)
+        if (!this.disposed && !this.web && current === this.session) this.beginLogin(roots, preview, save)
       } }
     })
   }
 
-  private async beginLogin(roots: DriveFile[], preview?: DriveFile): Promise<void> {
+  private async beginLogin(roots: DriveFile[], preview?: DriveFile, save: DriveFile[] = []): Promise<void> {
     if (!await this.loginContext(false) || this.disposed) return
+    this.restoreAfterLogin = save.slice()
     this.pendingDownload = roots.slice()
     this.pendingPreview = preview
     this.batchMessage = ''
@@ -755,6 +762,7 @@ export struct CloudPanel {
   }
 
   private endLogin(): void {
+    this.restoreAfterLogin = []
     this.pendingDownload = []
     this.pendingPreview = undefined
     this.stopLogin()
@@ -875,6 +883,9 @@ export struct CloudPanel {
   }
 
   private closeSheet(): void {
+    this.restoring?.cancel()
+    this.restoring = undefined
+    this.destinationValid = undefined
     if (this.destinationOwner !== this.account) this.destinationOwner?.close()
     this.destinationOwner = undefined
     this.destinationBack = undefined
@@ -967,12 +978,34 @@ export struct CloudPanel {
     })
   }
 
-  private destination(items: DriveFile[]): void {
-    if (this.pending || !items.length || (!this.account && !this.session)) return
+  private async destination(items: DriveFile[], afterLogin: boolean = false): Promise<void> {
+    if (this.pending || this.disposed || this.mode || this.web || !items.length || (!this.account && !this.session)) return
     if (items.length > 100) { this.toast('每次最多选择 100 项'); return }
-    this.targets = items
+    const current = AccountStore.watching(this.link.platform)
+    let owner = this.account
+    if (!this.drive) {
+      if (!this.canShare()) return
+      if (items.some((f: DriveFile) => f.restoreBlocked)) { this.toast('所选项目不允许转存'); return }
+      const session = this.session
+      this.pending = true
+      try {
+        owner = await DriveLogin.open(this.link.platform)
+        if (this.disposed || !current() || this.session !== session || this.web) { owner?.close(); return }
+        if (!owner) {
+          if (afterLogin) this.toast('未能确认登录状态，请重新打开分享')
+          else this.requestLogin([], undefined, false, items)
+          return
+        }
+      } catch (err) {
+        if (!this.disposed) this.failure(err as Error)
+        return
+      } finally { this.pending = false }
+    }
+    if (!owner) return
+    this.targets = items.slice()
     this.beginSelection(items)
-    this.destinationOwner = this.account ?? new Personal(this.link.platform)
+    this.destinationOwner = owner
+    this.destinationValid = current
     this.mode = '目标'
   }
 
@@ -980,12 +1013,41 @@ export struct CloudPanel {
     const owner = this.destinationOwner
     const session = this.session
     const items = this.targets
-    if (!owner || this.mode !== '目标') return
+    const valid = this.destinationValid
+    if (!owner || !valid || this.pending || this.mode !== '目标') return
+    if (!valid()) { this.closeSheet(); this.toast('账号已变更，请重新选择'); return }
     if (this.drive && owner === this.account) {
       await this.mutate(() => owner.move(items, parent, directory?.grant), '已移动')
     } else if (!this.drive && session) {
-      await this.mutate(() => owner.saveBatch(items, session.grant(), session.shareId,
-        session.parent, this.link.code, parent), '已转存')
+      const task = new ShareRestore()
+      const source = new ShareSession(this.link)
+      const current = (): boolean => !this.disposed && this.session === session && this.destinationOwner === owner &&
+        this.restoring === source && valid()
+      this.restoring = source
+      this.pending = true
+      touchFeedback()
+      try {
+        await task.run(this.link.platform, source, owner, items, this.stack.slice(), parent, directory, current)
+        if (!current()) return
+        this.history.clear()
+        this.closeSheet()
+        this.clearSelection()
+        this.toast('已转存')
+      } catch (err) {
+        if (this.disposed) return
+        const error = err as Error
+        const expired = DriveLogin.expired(error)
+        if (task.submitted || expired || !valid()) this.closeSheet()
+        if (task.submitted) {
+          this.clearSelection()
+          this.toast('转存结果未确认，请先刷新目标目录核对')
+        } else if (!expired) this.failure(error)
+        if (expired && valid()) this.requestLogin([], undefined, true)
+      } finally {
+        source.cancel()
+        if (this.restoring === source) this.restoring = undefined
+        this.pending = false
+      }
     }
   }
 
@@ -1388,7 +1450,7 @@ export struct CloudPanel {
   @Builder
   private multiTools() {
     Row() {
-      if (this.canShare()) {
+      if (this.canShare() && (this.drive || !this.selected().some((file: DriveFile) => file.restoreBlocked))) {
         this.multiButton(this.drive ? '分享' : '转存', this.drive ? $r('sys.symbol.share') : $r('sys.symbol.folder_badge_plus'))
       }
       if ((this.downloadable() || (!this.drive && (this.link.platform === 'github' ||

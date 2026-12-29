@@ -34,7 +34,7 @@ function fixture(replies=[],account=fixtureUser(),input=link()) {
   const {XunleiShare}=loadDrive(['drives/Transport.ets','shares/XunleiShare.ets'],['XunleiShare'],{rcp,AccountStore})
   state.session=new XunleiShare(input)
   state.share=raw=>{
-    const {ShareSession,parseLinks}=loadDrive(['../core/Providers.ts','../core/Links.ts','ShareSession.ets'],
+    const {ShareSession,parseLinks}=loadDrive(['../core/Providers.ts','../core/Links.ts','Capabilities.ts','ShareSession.ets'],
       ['ShareSession','parseLinks'],{XunleiShare})
     return new ShareSession(parseLinks(raw)[0])
   }
@@ -288,4 +288,21 @@ test('Xunlei honors nested binary restrictions and preserves safe percent-escape
   assert.equal(denied.download,'')
   assert.equal(denied.downloadBlocked,true)
   assert.equal((await q.session.direct(allowed)).url,binaryUrl+'&name=100%25.bin')
+})
+
+test('restoring Xunlei shares demands a current account and honors a denial on any ancestor',async()=>{
+  for(const denied of [false,true]){
+    const q=fixture([{files:[{...dir('parent'),can_restore:!denied}],pass_code_token:'one-save'},
+      {files:[file('a',{can_download:false})]}])
+    const session=q.share('https://pan.xunlei.com/s/Sample')
+    const request=session.prepareRestore([{id:'a',name:'example.bin',folder:false,bytes:5}],
+      [{id:'parent',name:'folder',folder:true,bytes:0}],()=>true)
+    if(denied) await assert.rejects(request,/不允许转存/)
+    else {
+      const result=await request
+      assert.equal(result.token,'one-save')
+      assert.equal(result.items[0].downloadBlocked,true)
+      assert.equal(result.parent,'parent')
+    }
+  }
 })

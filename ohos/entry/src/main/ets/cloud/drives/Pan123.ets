@@ -1,6 +1,8 @@
 import { util } from '@kit.ArkTS'
 import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { DriveFile } from '../Files'
+import { RestoreRequest, RestoreDetail } from './Protocol'
+import { checkRestoreSelection, RestoreTransport } from './RestoreTransport'
 import { shareReceipt, wrongExpiry } from '../ShareCapabilities'
 import { Adapter, Capacity, capacityOf, thumbnail, Json, Fields, Listing, checkLink, dataRows, field, idNumber, query, record } from './Protocol'
 
@@ -36,7 +38,132 @@ function unpack(wrapped: string): string {
 
 interface Location { name: string, etag: string, s3: string }
 
+// Personal share saves have their own official mshare host and task API.
+// No ordinary web checksum or cookie is sent to an mshare node.
+interface PanSelection {
+  fileList: Json[]
+  shareKey: string
+  sharePwd: string
+  currentLevel: number
+  superAdmin: null
+}
+
+interface PanSave {
+  id: string
+  node: string
+  name: string
+  content: string
+}
+
+function preparePanSave(input: RestoreRequest, target: string): PanSave[] {
+  checkRestoreSelection(input, 'pan123')
+  const details = input.details
+  if (!details || details.length !== input.items.length || !/^(?:0|[1-9]\d{0,15})$/.test(target)) {
+    throw new Error('请重新选择 123 分享文件和目标目录')
+  }
+  const parent = idNumber(target)
+  const grants = new Map<string, RestoreDetail>()
+  for (const detail of details) {
+    if (grants.has(detail.id)) throw new Error('123 分享文件重复')
+    grants.set(detail.id, detail)
+  }
+  // Validate and freeze the whole batch before issuing the first write.
+  return input.items.map((item: DriveFile): PanSave => {
+    const data = grants.get(item.id)
+    const s3 = data?.s3 ?? ''
+    const etag = data?.etag ?? ''
+    const storage = data?.storage ?? ''
+    if (!/^[1-9]\d{0,15}$/.test(item.id) || !/^[a-zA-Z0-9]{1,63}(?:-[a-zA-Z0-9_.-]{1,380})?$/.test(s3) ||
+      etag.length > 256 || storage.length > 256 || /[\x00-\x1f\x7f]/.test(etag + storage)) {
+      throw new Error('123 分享节点或文件信息无效，请重新打开分享')
+    }
+    const id = idNumber(item.id)
+    const file: Json = { 'fileID': id, 'fileId': id, 'size': item.bytes, 'etag': etag, 'type': item.folder ? 1 : 0,
+      'parentFileID': parent, 'parentFileId': parent, 'fileName': item.name, 'driveID': 0, 'driveId': 0,
+      's3keyFlag': s3, 'S3KeyFlag': s3, 'StorageNode': storage }
+    const payload: PanSelection = { fileList: [file], shareKey: input.shareId, sharePwd: input.code,
+      currentLevel: 1, superAdmin: null }
+    return { id: item.id, node: s3.split('-')[0], name: item.name, content: JSON.stringify(payload) }
+  })
+}
+
+function checkPanTask(data: Json, task: string, source: PanSave, target: string): void {
+  for (const key of ['taskID', 'taskId']) {
+    if (data[key] !== undefined && field(data, [key]) !== task) throw new Error('123 转存任务编号不匹配')
+  }
+  for (const key of ['parentFileID', 'parentFileId']) {
+    if (data[key] !== undefined && field(data, [key]) !== target) throw new Error('123 转存目标目录不匹配')
+  }
+  if ((data['srcId'] !== undefined && field(data, ['srcId']) !== source.id) ||
+    (data['fileName'] !== undefined && field(data, ['fileName']) !== source.name) ||
+    ['failed', 'error', 'cancelled', 'canceled'].includes(field(data, ['state']).toLowerCase()) ||
+    ['-1', '4', '5'].includes(field(data, ['status']))) throw new Error('123 转存任务失败，请刷新目标目录')
+}
+
 export class Pan123 extends Adapter {
+  private restoring?: RestoreTransport
+  private retired: boolean = false
+
+  close(): void {
+    this.retired = true
+    this.restoring?.close()
+    super.close()
+  }
+
+  async restore(request: RestoreRequest, destination: string): Promise<string[]> {
+    if (this.retired || this.restoring) throw new Error('请核对当前转存任务')
+    const jobs = preparePanSave(request, destination)
+    const port = new RestoreTransport(this.login)
+    this.restoring = port
+    const tasks = new Set<string>()
+    const saved: string[] = []
+    const uuid = this.uuid.replace(/-/g, '')
+    try {
+      for (const job of jobs) {
+        const created = await port.pan(job.node, uuid, job.content)
+        const task = field(created, ['taskID'])
+        if (!/^[a-zA-Z0-9_-]{1,256}$/.test(task) || task === '0' || tasks.has(task)) {
+          throw new Error('123 转存未返回有效的任务 ID，请先刷新目标目录')
+        }
+        tasks.add(task)
+        checkPanTask(created, task, job, destination)
+        const result = await this.pollSave(port, uuid, task, job, destination)
+        if (result && saved.includes(result)) throw new Error('123 转存结果编号重复，请核对目录')
+        saved.push(result)
+      }
+      return saved
+    } finally {
+      port.close()
+      this.restoring = undefined
+    }
+  }
+
+  private async pollSave(port: RestoreTransport, uuid: string, task: string, job: PanSave,
+    target: string): Promise<string> {
+    for (let attempt = 0; attempt < 15; attempt++) {
+      port.check()
+      await new Promise<void>((resolve) => setTimeout(resolve, 1000))
+      const data = await port.pan(job.node, uuid, '', task)
+      checkPanTask(data, task, job, target)
+      const status = field(data, ['status'])
+      const state = field(data, ['state']).toLowerCase()
+      if (['0', '1'].includes(status) || ['waiting', 'pending', 'running', 'processing'].includes(state)) continue
+      let id = ''
+      for (const key of ['newFileId', 'FileId', 'fileId']) {
+        if (data[key] === undefined) continue
+        const value = field(data, [key])
+        if (!/^[1-9]\d{0,15}$/.test(value) || !Number.isSafeInteger(Number(value)) || (id && id !== value)) {
+          throw new Error('123 转存返回的文件编号无效，请刷新目录')
+        }
+        id = value
+      }
+      if (data['finished'] !== undefined && !['1', 'true'].includes(String(data['finished']))) continue
+      if (data['finished'] !== undefined || ['2', '3'].includes(status) ||
+        ['success', 'done', '2'].includes(state) || id) return id
+    }
+    throw new Error('123 转存任务超时，请稍后刷新网盘确认')
+  }
+
   private metadata: Map<string, Location> = new Map()
   private uuid: string = util.generateRandomUUID(true)
 

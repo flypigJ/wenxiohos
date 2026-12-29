@@ -4,7 +4,7 @@ import { rcp } from '@kit.RemoteCommunicationKit'
 import { util } from '@kit.ArkTS'
 import { Link } from '../../core/Links'
 import { AccountStore } from '../AccountStore'
-import { publicAllowed, publicContent } from '../ContentLinks'
+import { publicAllowed, publicContent, restoreAllowed } from '../ContentLinks'
 import { DriveFile } from '../Files'
 import { dataRows, field, Fields, Json, Listing, Login, query, record, thumbnail } from '../drives/Protocol'
 import { DriveTransport } from '../drives/Transport'
@@ -29,6 +29,7 @@ interface OfferedFile {
   folder: boolean
   url: string
   blocked: boolean
+  restoreBlocked: boolean
 }
 
 function fileId(id: string): boolean {
@@ -106,7 +107,7 @@ export class XunleiShare {
 
   restoreToken(): string {
     this.current()
-    if (!this.login || !this.opened || !this.token) throw new Error('请登录后重新打开迅雷分享')
+    if (!this.login || !this.opened || (this.code && !this.token)) throw new Error('请登录后重新打开迅雷分享')
     return this.token
   }
 
@@ -213,6 +214,7 @@ export class XunleiShare {
     const data = record(reply['data'])
     this.check(data)
     if (!publicAllowed(reply)) data['can_download'] = false
+    if (!restoreAllowed(reply)) data['can_restore'] = false
     return data
   }
 
@@ -244,6 +246,7 @@ export class XunleiShare {
     const parent = this.files.get(folder)
     if (folder && !parent?.folder) throw new Error(MISMATCH)
     let blocked = !!parent?.blocked
+    let restoreBlocked = !!parent?.restoreBlocked
     if (!folder) {
       this.files.clear()
       this.opened = false
@@ -268,6 +271,7 @@ export class XunleiShare {
         this.token = shareField(data, 'pass_code_token')
       }
       if (!publicAllowed(data)) blocked = true
+      if (!restoreAllowed(data)) restoreBlocked = true
       const rows = dataRows(data['files'])
       if (rows.length > 100) throw new Error('迅雷目录分页异常')
       for (const row of rows) {
@@ -285,11 +289,12 @@ export class XunleiShare {
         if (previous) {
           if (previous.name !== name || previous.bytes !== bytes || previous.folder !== directory) throw new Error(MISMATCH)
           if (!originalAllowed(row)) previous.blocked = true
+          if (!restoreAllowed(row)) previous.restoreBlocked = true
           continue
         }
         listing.add(id, name, directory, size, field(row, ['modified_time']), thumbnail('xunlei', row))
         const url = directory ? '' : offeredLink(row)
-        pageFiles.set(id, { parent: folder, name, bytes, folder: directory, url, blocked: !originalAllowed(row) })
+        pageFiles.set(id, { parent: folder, name, bytes, folder: directory, url, blocked: !originalAllowed(row), restoreBlocked: !restoreAllowed(row) })
       }
       cursor = shareField(data, 'next_page_token')
       if (!cursor) {
@@ -297,6 +302,10 @@ export class XunleiShare {
         for (const file of listing.files) {
           const entry = pageFiles.get(file.id)
           if (!entry || this.files.has(file.id)) throw new Error(MISMATCH)
+          if (restoreBlocked || entry.restoreBlocked) {
+            entry.restoreBlocked = true
+            file.restoreBlocked = true
+          }
           if (blocked || entry.blocked) {
             entry.blocked = true
             entry.url = ''

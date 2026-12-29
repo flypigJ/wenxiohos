@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
-const source = ['core/Providers.ts','core/Links.ts','cloud/Files.ts','cloud/ShareCapabilities.ts','cloud/ContentLinks.ts','cloud/BaiduContent.ets','cloud/LanzouContent.ets',
+const source = ['core/Providers.ts','core/Links.ts','cloud/Files.ts','cloud/Capabilities.ts','cloud/ShareCapabilities.ts','cloud/ContentLinks.ts','cloud/BaiduContent.ets','cloud/LanzouContent.ets',
   'cloud/shares/WeiyunShare.ets','cloud/shares/BaiduShare.ets','cloud/shares/ShareContent.ets','cloud/ExtraShares.ets','cloud/ShareSession.ets'].map(file =>
   readFileSync(new URL('../entry/src/main/ets/' + file, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
@@ -641,4 +641,50 @@ test('PikPak retains nested ancestry, checks cursors and uses explicit file link
   const bad=browse(link,[])
   await assert.rejects(bad.share.list('root/root'),/路径/)
   assert.equal(bad.calls.length,0)
+})
+
+test('save permissions for seven providers are derived only from the fresh share response',async()=>{
+  const base={id:'9',folder:false,name:'demo',bytes:5,download:''}
+  const samples=[
+    ['https://115cdn.com/s/Test',[{state:true,data:{list:[{fid:'9',n:'demo',s:5}]}}],'Test'],
+    ['https://www.123pan.com/s/Test',[{code:0,data:{InfoList:[{FileId:'9',FileName:'demo',Type:0,Size:5,
+      S3KeyFlag:'bucket',Etag:'hash',StorageNode:'shard'}]}}],'Test'],
+    ['https://cloud.189.cn/t/Test',[{fileId:'10',isFolder:1,shareType:3},{shareId:'992'},
+      {fileListAO:{count:1,fileList:[{id:'9',name:'demo',size:'5'}]}}],'992'],
+    ['https://www.guangyapan.com/s/Test',[{data:{accessToken:'fresh'}},
+      {data:{files:[{fileId:9,fileName:'demo',resType:'1',fileSize:5}]}}],'Test','fresh'],
+    ['https://yun.139.com/w/i/Test',[{resultCode:0,data:{getOutLinkGeneralResp:{outLinkGeneral:[{}]}}},
+      {resultCode:0,data:{getOutLinkInfoResp:{caLst:[],coLst:[{coID:'9',coName:'demo',coSize:5}]}}}],'Test'],
+    ['https://www.feijipan.com/s/Test',[{code:200,uuid:'fixture-1234'},
+      {code:200,totalPage:1,list:[{fileType:1,fileId:9,fileName:'demo',fileSize:5/1024}]}],'Test'],
+    ['https://pan.baidu.com/s/1Test',[{errno:0,randsk:'page%2Btoken'},
+      {errno:0,uk:'123',share_id:'456',list:[{fs_id:'9',path:'/demo',server_filename:'demo',size:5,isdir:0}]}],'456','page+token']
+  ]
+  for(const [url,replies,id,token=''] of samples){
+    const {share}=browse(url,replies,'Ab12',async()=>'BDUSS=mock-only')
+    const request=await share.prepareRestore([base],[],()=>true)
+    assert.equal(request.shareId,id,url)
+    assert.equal(request.token,token,url)
+    assert.equal(request.code,'Ab12')
+    if(request.platform==='baidu'){
+      assert.equal(request.owner,'123')
+      assert.equal(request.details[0].fsId,'9')
+    }
+    if(request.platform==='pan123') assert.deepEqual(request.details,[{id:'9',s3:'bucket',etag:'hash',storage:'shard'}])
+    assert.deepEqual(request.ancestors,[])
+    share.cancel()
+    await assert.rejects(share.prepareRestore([base],[],()=>true))
+  }
+})
+
+test('PikPak reconstructs the entire path and removes UI-only path prefixes for a selected directory',async()=>{
+  const folder=id=>({kind:'drive#folder',id,name:id})
+  const replies=['a','b','c'].flatMap(id=>[{pass_code_token:'at-'+id},{files:[folder(id)]}])
+  const {share}=browse('https://mypikpak.com/s/Test',replies)
+  const item=(id,name)=>({id,name,folder:true,bytes:0})
+  const r=await share.prepareRestore([item('a/b/c','c')],[item('a','a'),item('a/b','b')],()=>true)
+  assert.deepEqual(r.ancestors,['a','b'])
+  assert.equal(r.parent,'b')
+  assert.equal(r.items[0].id,'c')
+  assert.equal(r.token,'at-c')
 })

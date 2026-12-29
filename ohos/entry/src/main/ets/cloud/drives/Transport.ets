@@ -42,6 +42,8 @@ function createDenial(platform: string, row: Json, unauthorized: boolean): strin
   const error = String(row['error'])
   const login = unauthorized || code === '401' || String(row['error_code']) === '401' ||
     error === 'unauthenticated' || error === 'invalid_token' ||
+    (platform === 'pikpak' && (String(row['error_code']) === '4126' ||
+      error === 'invalid_grant' || error === 'invalid_refresh_token')) ||
     (platform === 'ilanzou' && code === '-1') || (['ilanzou', 'feijipan'].includes(platform) && code === '-2')
   const captcha = ['pikpak', 'xunlei'].includes(platform) &&
     ['captcha_required', 'captcha_invalid', 'captcha_token_invalid'].includes(error)
@@ -71,6 +73,13 @@ export class DriveTransport implements Transport {
       Object.keys(call.headers).some((name: string) => name.toLowerCase() === 'cookie'))) {
       throw new Error('本人资料请求无效')
     }
+    if (call.tianyiCookie !== undefined && (this.login.platform !== 'tianyi' || !this.login.cookie ||
+      call.method !== 'POST' || route !== '/api/open/batch/createBatchTask.action' ||
+      !/^share_[1-9]\d{0,31}=[A-Za-z0-9_-]{1,32}$/.test(call.tianyiCookie) ||
+      !call.body || !call.body.split('&').includes('type=SHARE_SAVE') ||
+      !call.body.split('&').includes('shareId=' + call.tianyiCookie.slice(6).split('=')[0]))) {
+      throw new Error('天翼分享授权无效')
+    }
     const sky = route.startsWith('/open/family/')
     const mobile = route.startsWith('/orchestration/familyCloud-rebuild/')
     const outlink = route.startsWith('/orchestration/personalCloud-rebuild/')
@@ -95,7 +104,7 @@ export class DriveTransport implements Transport {
       if (!await AccountStore.confirm(this.login) || this.closed) throw new Error('登录状态已变更，请重新打开')
     } else if (this.login.cookie) {
       const current = this.login.access
-      if (site[0] === site[1]) headers['Cookie'] = current
+      if (site[0] === site[1]) headers['Cookie'] = current + (call.tianyiCookie ? '; ' + call.tianyiCookie : '')
     }
     headers['Origin'] = site[1]
     headers['Referer'] = headers['Referer'] || (site[1] + '/')

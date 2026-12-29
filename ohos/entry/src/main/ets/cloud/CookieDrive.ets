@@ -10,6 +10,7 @@ import { BaiduContent, baiduHeaders, netdiskAgent } from './BaiduContent'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { baiduMedia, baiduThumbnail, thumbnailUrl } from './ContentLinks'
 import { DriveFile, fileTime } from './Files'
+import { RestoreRequest } from './drives/Protocol'
 
 type Params = Record<string, string>
 type Result = Record<string, Object>
@@ -123,11 +124,20 @@ export class CookieDrive {
       const profile = this.baidu && endpoint === 'uinfo'
       const navigation = !this.baidu && endpoint === 'nav'
       const createShare = this.baidu && endpoint === 'pset'
-      const media = locate || profile || createShare || this.baidu && endpoint === 'filemetas'
+      const transfer = this.baidu && endpoint === 'transfer'
+      const media = locate || profile || createShare || transfer ||
+        this.baidu && (endpoint === 'filemetas' || endpoint === 'filemanager' && params['opera'] === 'copy')
       if (media) headers['User-Agent'] = netdiskAgent
+      if (transfer) {
+        headers['Origin'] = 'https://pan.baidu.com'
+        headers['Referer'] = 'https://pan.baidu.com/s/'
+        const pairs = baiduHeaders(session)['Cookie'].split('; ').filter((part: string) => !part.startsWith('BDCLND='))
+        if (params['sekey']) pairs.push('BDCLND=' + encodeURIComponent(params['sekey']))
+        headers['Cookie'] = pairs.join('; ')
+      }
       const path = locate ? 'https://d.pcs.baidu.com/rest/2.0/pcs/file' : profile ?
         'https://pan.baidu.com/rest/2.0/xpan/nas' : navigation ? 'https://my.115.com/' :
-        createShare ? 'https://pan.baidu.com/share/pset' : this.base + endpoint
+        createShare ? 'https://pan.baidu.com/share/pset' : transfer ? 'https://pan.baidu.com/share/transfer' : this.base + endpoint
       const url = path + '?' + (media ? form(this.mediaParams(session)) + '&' : this.query) + form(params)
       const response = await client.fetch(new rcp.Request(url, body ? 'POST' : 'GET', headers, body ? form(body) : undefined))
       if (response.statusCode === 401) throw new Error('登录已过期，请重新登录')
@@ -344,15 +354,107 @@ export class CookieDrive {
       grant: id, bytes: 0, folder: true, download: '' }])
   }
 
-  private async manage(op: string, files: DriveFile[], dest?: string, name?: string, destinationId: string = ''): Promise<void> {
+  private async manage(op: string, files: DriveFile[], dest?: string, name?: string, destinationId: string = ''): Promise<Result> {
     const checked = await this.verifiedBaiduTargets(files)
     if (dest) await this.verifyDestination(dest, destinationId)
     const targets = checked.map((file: BaiduTarget): FileOp => ({ path: file.path, newname: name ?? file.name, dest }))
     const list = op === 'delete' ? JSON.stringify(checked.map((file: BaiduTarget) => file.path)) : JSON.stringify(targets)
     const args: Params = { 'opera': op, 'async': '0', 'onnest': 'fail' }
     if (op === 'delete') args['newVerify'] = '1'
-    await this.send('filemanager', args, { 'filelist': list })
+    const reply = await this.send('filemanager', args, { 'filelist': list })
     await this.current()
+    return reply
+  }
+
+  private baiduSources(request: RestoreRequest): BaiduTarget[] {
+    const invalid = '分享文件已变化，请重新打开百度分享'
+    const rows = request.items
+    const details = request.details
+    const parent = request.parent || '/'
+    if (!this.baidu || request.platform !== 'baidu' || !details || !rows.length || rows.length > 100 ||
+      details.length !== rows.length || !/^[1-9]\d{0,31}$/.test(request.owner ?? '') ||
+      !/^[1-9]\d{0,31}$/.test(request.shareId) || (request.code && !request.token) ||
+      request.token.length > 4096 || /[\x00-\x1f\x7f]/.test(request.token)) throw new Error(invalid)
+    const ids = new Set<string>()
+    const names = new Set<string>()
+    return rows.map((file: DriveFile, i: number): BaiduTarget => {
+      const detail = details[i]
+      const fsid = detail.fsId ?? ''
+      const path = detail.path ?? ''
+      const key = file.name.normalize('NFC').toLowerCase()
+      if (file.space || file.readOnly || file.spaceId || !key.trim() || key === '.' || key === '..' ||
+        /[\/\\\x00-\x1f\x7f]/.test(key) || !Number.isSafeInteger(file.bytes) || file.bytes < 0 ||
+        detail.id !== file.id || !/^[1-9]\d{0,31}$/.test(fsid) || ids.has(fsid) || names.has(key) ||
+        (file.folder ? !path || path !== file.id || file.grant !== fsid : file.id !== fsid) ||
+        (path && (!path.startsWith('/') || !path.endsWith('/' + file.name) ||
+          /[\\\x00-\x1f\x7f]|\/(?:\.{1,2})?(?:\/|$)/.test(path) ||
+          (parent !== '/' && path !== parent + '/' + file.name)))) throw new Error(invalid)
+      ids.add(fsid)
+      names.add(key)
+      return { fsid, path, name: file.name, folder: file.folder, bytes: file.bytes, modified: file.modified }
+    })
+  }
+
+  private transferResult(reply: Result, source: BaiduTarget, destination: string): string {
+    const unknown = '百度未确认转存结果，请先核对目标目录'
+    const extra = reply['extra'] as Result
+    const entries = extra?.['list'] as Result[]
+    if (failedReceipt(reply) || !extra || failedReceipt(extra) || !Array.isArray(entries) ||
+      entries.length !== 1 || !entries[0]) throw new Error(unknown)
+    const row = entries[0]
+    const target = value(row, 'to_fs_id')
+    const expected = (destination === '/' ? '' : destination) + '/' + source.name
+    if (failedReceipt(row) || !/^[1-9]\d{0,31}$/.test(target) ||
+      (row['to'] !== undefined && value(row, 'to') !== expected) ||
+      (row['from'] !== undefined && source.path && value(row, 'from') !== source.path) ||
+      (row['from_fs_id'] !== undefined && value(row, 'from_fs_id') !== source.fsid) ||
+      (row['isdir'] !== undefined && value(row, 'isdir') !== (source.folder ? '1' : '0')) ||
+      (!source.folder && row['size'] !== undefined && value(row, 'size') !== String(source.bytes))) throw new Error(unknown)
+    return target
+  }
+
+  async restore(request: RestoreRequest, destination: string): Promise<string[]> {
+    const sources = this.baiduSources(request)
+    const folder = destination === '0' ? '/' : destination
+    const folderId = request.destinationId ?? ''
+    if (folder !== '/' && (!folder.startsWith('/') || /[\\\x00-\x1f\x7f]|\/(?:\.{1,2})?(?:\/|$)/.test(folder) ||
+      !/^[1-9]\d{0,31}$/.test(folderId))) throw new Error('请刷新并重新选择百度目标目录')
+    const owner = request.owner ?? ''
+    const params: Params = { 'shareid': request.shareId, 'from': owner, 'ondup': 'newcopy' }
+    if (request.token) params['sekey'] = request.token
+    const user = await this.identify()
+    if (!user) throw new Error('未能核对百度账号，请重新登录')
+    if (user === owner) {
+      // Baidu refuses to transfer one's own share. Revalidate each absolute
+      // path against its original fs_id before asking for a personal copy.
+      const files = sources.map((src: BaiduTarget): DriveFile => {
+        if (!src.path || (src.folder && (folder === src.path || folder.startsWith(src.path + '/')))) {
+          throw new Error('请核对原文件位置和目标目录')
+        }
+        return { id: src.path, grant: src.fsid, folder: src.folder, name: src.name, bytes: src.bytes,
+          modified: src.modified, download: '' }
+      })
+      const reply = await this.manage('copy', files, folder, undefined, folderId)
+      if (failedReceipt(reply) || (reply['info'] !== undefined &&
+        (!Array.isArray(reply['info']) || (reply['info'] as Result[]).length !== files.length ||
+          (reply['info'] as Result[]).some((item: Result) => failedReceipt(item))))) {
+        throw new Error('百度未确认复制结果，请先核对目标目录')
+      }
+      // filemanager may return only errno; the caller verifies the new names.
+      return []
+    }
+    const targets: string[] = []
+    for (const source of sources) {
+      await this.verifyDestination(folder, folderId)
+      const reply = await this.send('transfer', params, {
+        'fsidlist': JSON.stringify([source.fsid]), 'path': folder, 'force': '1'
+      })
+      await this.current()
+      const id = this.transferResult(reply, source, folder)
+      if (targets.includes(id)) throw new Error('百度转存结果重复，请先核对目标目录')
+      targets.push(id)
+    }
+    return targets
   }
 
   async createUploadFolder(parent: string, name: string): Promise<string> {

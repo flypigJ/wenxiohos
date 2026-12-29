@@ -71,3 +71,17 @@ test('Drive v1 distinguishes a rejected verification challenge from a created fi
     assert.equal(s.state.submitted,false)
   }
 })
+
+test('PikPak login expiry does not unlock another service or an ambiguous grant',async()=>{
+  for (const denial of [{error_code:4126},{error:'invalid_grant'},{error:'invalid_refresh_token'}]) {
+    const s=fixture('pikpak',[[200,denial]])
+    await assert.rejects(s.upload(),{message:'login'})
+    assert.equal(s.state.submitted,false)
+    const other=fixture('xunlei',[[200,denial]])
+    await assert.rejects(other.upload())
+    assert.equal(other.state.submitted,true)
+    const mixed=fixture('pikpak',[[200,{...denial,task:{id:'maybe'}}]])
+    await assert.rejects(mixed.upload())
+    assert.equal(mixed.state.submitted,true)
+  }
+})

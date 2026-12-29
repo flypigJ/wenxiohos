@@ -7,6 +7,7 @@ export interface DriveFile {
   download: string
   // An explicit denial is different from an absent or login-gated link.
   downloadBlocked?: boolean
+  restoreBlocked?: boolean
   modified?: number
   thumbnail?: string
   grant?: string

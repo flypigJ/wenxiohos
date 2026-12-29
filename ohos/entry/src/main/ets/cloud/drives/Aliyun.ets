@@ -2,7 +2,7 @@ import { util } from '@kit.ArkTS'
 import { DriveFile } from '../Files'
 import { shareReceipt, wrongExpiry, wrongShareItems } from '../ShareCapabilities'
 import { signDevice } from './AliDevice'
-import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, record } from './Protocol'
+import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, record, RestoreRequest } from './Protocol'
 
 interface Location {
   drive: string
@@ -14,6 +14,31 @@ interface DeviceSession {
   user: string
   signature: string
   until: number
+}
+
+interface CopyGrant {
+  token: string
+  targets: string[]
+}
+
+function copyFailed(data: Json): boolean {
+  return data['success'] === false || !!data['error'] || Number(data['failed_count'] ?? 0) !== 0 ||
+    Number(data['error_code'] ?? 0) !== 0 ||
+    ['failed', 'fail', 'cancelled', 'canceled', 'error'].includes(field(data, ['state']).toLowerCase())
+}
+
+function copyReceipt(data: Json, source: Json, task: string, known: string = ''): string {
+  const id = field(data, ['file_id'])
+  const pairs: Fields = { 'source_file_id': 'file_id', 'share_id': 'share_id', 'to_drive_id': 'to_drive_id',
+    'drive_id': 'to_drive_id', 'to_parent_file_id': 'to_parent_file_id', 'parent_file_id': 'to_parent_file_id' }
+  for (const key of Object.keys(pairs)) {
+    if (data[key] !== undefined && field(data, [key]) !== source[pairs[key]]) throw new Error('阿里云盘转存回执不匹配，请刷新核对')
+  }
+  if ((id && (!/^[a-zA-Z0-9_-]{1,160}$/.test(id) || id === 'root' || (known && id !== known))) ||
+    (data['async_task_id'] !== undefined && field(data, ['async_task_id']) !== task) ||
+    data['exist'] === true || copyFailed(data) || (task && !/^[!-~]{1,512}$/.test(task)) ||
+    (!id && !task)) throw new Error('阿里云盘未确认转存结果，请刷新核对')
+  return id || known
 }
 
 let currentDevice: DeviceSession | undefined
@@ -41,10 +66,11 @@ export class Aliyun extends Adapter {
   private revision: number = 0
   private lastPage: number = 0
 
-  private async post(path: string, body: Json, signature: string, canary: string = WEB): Promise<Json> {
+  private async post(path: string, body: Json, signature: string, canary: string = WEB, shareToken: string = ''): Promise<Json> {
     const headers: Fields = { 'Authorization': 'Bearer ' + this.login.access, 'X-Device-Id': this.login.device,
       'X-Canary': canary, 'X-Request-Id': util.generateRandomUUID(true) }
     if (signature) headers['X-Signature'] = signature
+    if (shareToken && path === '/adrive/v4/batch') headers['X-Share-Token'] = shareToken
     return check(await this.http.send({ path, headers, method: 'POST', body: JSON.stringify(body) }),
       path === '/adrive/v1/user/albums_info')
   }
@@ -252,34 +278,73 @@ export class Aliyun extends Adapter {
     })
   }
 
-  private async finish(body: Json): Promise<void> {
+  async restore(request: RestoreRequest, destination: string): Promise<string[]> {
+    const invalid = '阿里分享信息已变化，请重新打开分享'
+    const share = request.shareId
+    const token = request.token
+    const path = request.ancestors
+    if (this.login.platform !== 'aliyun' || this.login.cookie || !this.login.access || request.platform !== 'aliyun' ||
+      !share || !token || !/^[a-zA-Z0-9_-]{1,128}$/.test(share) || !/^[!-~]{1,8192}$/.test(token) ||
+      (destination !== '0' && !/^[A-Za-z0-9_-]{1,128}:[A-Za-z0-9_-]{1,160}$/.test(destination)) ||
+      !request.items.length || request.items.length > 100 || path.length > 64 ||
+      (path.length ? path[path.length - 1] : '') !== request.parent) throw new Error(invalid)
+    const seen = new Set<string>()
+    for (const folder of path) {
+      if (folder === 'root' || !/^[a-zA-Z0-9_-]{1,160}$/.test(folder) || seen.has(folder)) throw new Error(invalid)
+      seen.add(folder)
+    }
+    // Snapshot the checked selection before any account or device request.
+    const ids = request.items.map((item: DriveFile): string => {
+      if (!item.id || item.space || item.spaceId || item.id === 'root' || !/^[a-zA-Z0-9_-]{1,160}$/.test(item.id) ||
+        seen.has(item.id)) throw new Error(invalid)
+      seen.add(item.id)
+      return item.id
+    })
+    const target = this.location(await this.uploadTarget(destination), false, true)
+    const bodies = ids.map((id: string): Json => ({
+      'share_id': share, 'file_id': id, 'to_drive_id': target.drive, 'to_parent_file_id': target.file, 'auto_rename': true
+    }))
+    const grant: CopyGrant = { token, targets: [] }
+    await this.batch('/file/copy', bodies, grant)
+    return grant.targets.map((id: string) => id ? target.drive + ':' + id : '')
+  }
+
+  private async finish(body: Json, source?: Json): Promise<string> {
     const id = field(body, ['async_task_id'])
-    if (!id) return
+    const saved = source ? copyReceipt(body, source, id) : ''
+    if (!id) return saved
     for (let n = 0; n < 40; n++) {
       const reply = await this.api('/v2/async_task/get', { 'async_task_id': id })
       const state = field(reply, ['state']).toLowerCase()
-      if (['succeed', 'success'].includes(state)) return
+      const result = source ? copyReceipt(reply, source, id, saved) : ''
+      if (['succeed', 'success'].includes(state)) return result
       if (!['running', 'pending', 'waiting'].includes(state)) throw new Error('阿里云盘部分操作未完成，请刷新核对')
       await new Promise<void>((resolve) => setTimeout(resolve, 750))
     }
     throw new Error('阿里云盘仍在处理，请稍后刷新，勿重复提交')
   }
 
-  private async batch(path: string, bodies: Json[]): Promise<void> {
+  private async batch(path: string, bodies: Json[], copy?: CopyGrant): Promise<void> {
     const headers: Fields = { 'Content-Type': 'application/json' }
     const requests = bodies.map((value: Json, i: number): Json => {
       return { 'id': String(i), 'method': 'POST', 'url': path, 'headers': headers, 'body': value }
     })
-    const data = await this.api('/adrive/v4/batch', { 'resource': 'file', 'requests': requests })
+    const data = await this.post('/adrive/v4/batch', { 'resource': 'file', 'requests': requests },
+      await this.signature(), WEB, copy?.token ?? '')
+    if (copy && copyFailed(data)) throw new Error('阿里云盘未确认转存结果，请刷新核对')
     const replies = dataRows(data['responses'])
     const ids = new Set<string>()
     for (const reply of replies) {
       const key = field(reply, ['id'])
       const status = Number(reply['status'])
       if (!/^(0|[1-9]\d*)$/.test(key) || Number(key) >= requests.length || ids.has(key) ||
-        !(status >= 200 && status < 300)) throw new Error('阿里云盘未全部成功，请刷新核对')
+        !(status >= 200 && status < 300) || (copy && copyFailed(reply))) throw new Error('阿里云盘未全部成功，请刷新核对')
       ids.add(key)
-      await this.finish(check(record(reply['body'])))
+      const result = await this.finish(check(record(reply['body'])), copy ? bodies[Number(key)] : undefined)
+      if (copy) {
+        if (result && copy.targets.includes(result)) throw new Error('阿里云盘返回了重复的转存结果，请刷新核对')
+        copy.targets[Number(key)] = result
+      }
     }
     if (ids.size !== requests.length) throw new Error('阿里云盘未返回完整结果，请刷新核对')
   }

@@ -2,7 +2,8 @@
 // lib/data/providers/{pan123,tianyi,guangya,pikpak,ctfile,baidu,lanzou,pan115,c139,wopan,feijipan}.dart.
 // Browsing is anonymous. Only explicit file selection can carry validated
 // account authorization to the provider's own download endpoints.
-import { baiduThumbnail, pan123Thumbnail, publicAllowed, publicContent, thumbnailUrl } from './ContentLinks'
+import { RestoreDetail, RestoreRequest } from './drives/Protocol'
+import { baiduThumbnail, pan123Thumbnail, publicAllowed, publicContent, restoreAllowed, thumbnailUrl } from './ContentLinks'
 import { BaiduShare } from './shares/BaiduShare'
 import { WeiyunShare } from './shares/WeiyunShare'
 import { ShareContent, ShareTicket } from './shares/ShareContent'
@@ -174,6 +175,7 @@ class Directory {
     const bytes = Number(size)
     const file: DriveFile = { id, name, folder, modified: fileTime(time),
       bytes: !folder && Number.isSafeInteger(bytes) && bytes > 0 ? bytes : 0, download: '' }
+    if (row && !restoreAllowed(row)) file.restoreBlocked = true
     if (platform === 'feijipan' && allowed && row && publicAllowed(row)) this.permittedPlaneRows.add(file)
     if (!folder && (platform === 'lanzou' || platform === 'feijipan' || platform === 'ilanzou')) file.exactBytes = false
     if (!folder && row) {
@@ -230,6 +232,12 @@ export class ExtraShares {
   private account: string = ''
   private baiduState?: BaiduShare
   private referer: string = ''
+  private restoreId: string = ''
+  private restoreToken: string = ''
+  private restoreCode: string = ''
+  private restoreDenied: boolean = false
+  private restoreDetails: Map<string, RestoreDetail> = new Map()
+  private members: Set<DriveFile> = new Set()
 
   constructor(link: Link, account: string = '', content?: ShareContent) {
     this.link = link
@@ -252,6 +260,10 @@ export class ExtraShares {
     this.stopped = true
     this.account = ''
     this.baiduState = undefined
+    this.members.clear()
+    this.restoreDetails.clear()
+    this.restoreToken = ''
+    this.restoreCode = ''
     try { this.client?.cancel() } catch (_) {}
   }
 
@@ -331,7 +343,50 @@ export class ExtraShares {
       (url: string, headers: Fields, body: string) => this.fetch(url, headers, body))
   }
 
+  restore(request: RestoreRequest): void {
+    if (this.stopped || request.platform !== this.link.platform || this.restoreDenied ||
+      !request.items.length || request.items.some((row: DriveFile) => !this.members.has(row) || !!row.restoreBlocked)) {
+      throw new Error('分享已变化或不允许转存')
+    }
+    request.code = this.restoreCode
+    if (this.baiduState) {
+      if (!this.account) throw new Error('请先登录百度网盘')
+      this.baiduState.restore(request)
+      return
+    }
+    if (!this.restoreId) throw new Error('请刷新分享后重试')
+    request.shareId = this.restoreId
+    request.token = this.restoreToken
+    if (request.platform === 'pan123') {
+      request.details = request.items.map((row: DriveFile): RestoreDetail => {
+        const detail = this.restoreDetails.get(row.id)
+        if (!detail) throw new Error('未取得转存所需的文件信息')
+        return detail
+      })
+    }
+  }
+
+  private checkRestore(row: Json): void {
+    if (!restoreAllowed(row)) this.restoreDenied = true
+  }
+
   async list(folder: string): Promise<DriveFile[]> {
+    this.members.clear()
+    this.restoreDetails.clear()
+    this.restoreId = ''
+    this.restoreCode = this.pass
+    this.restoreToken = ''
+    this.restoreDenied = false
+    const rows = await this.readDirectory(folder)
+    if (this.stopped) throw new Error('已停止')
+    if (this.restoreDenied) {
+      for (const row of rows) row.restoreBlocked = true
+    }
+    this.members = new Set<DriveFile>(rows)
+    return rows
+  }
+
+  private async readDirectory(folder: string): Promise<DriveFile[]> {
     if (this.stopped) throw new Error('已停止')
     if (this.link.platform !== classify(hostOf(this.link.url)) || !canList(this.link.platform)) {
       throw new Error('网盘地址与来源不一致')
@@ -344,6 +399,7 @@ export class ExtraShares {
     if (this.link.platform === 'pan115') {
       const code = /^\/s\/([a-z0-9]+)\/?$/i.exec(route)?.[1]
       if (!code || !/^\d*$/.test(folder)) throw new Error('请核对 115 分享地址')
+      this.restoreId = code
       return this.pan115(code, folder || '0')
     }
     if (this.link.platform === 'c139') {
@@ -400,6 +456,8 @@ export class ExtraShares {
       const reply = await this.fetch(endpoint, { 'Referer': 'https://115cdn.com/' })
       if (!isSet(reply['state'])) throw new Error(NOT_AVAILABLE)
       const data = unpack(reply['data'])
+      this.checkRestore(reply)
+      this.checkRestore(data)
       const rows = array(data['list'])
       for (const row of rows) {
         const file = field(row, ['fid', 'file_id'])
@@ -435,15 +493,20 @@ export class ExtraShares {
   private async mobile(id: string, folder: string): Promise<DriveFile[]> {
     const result = new Directory()
     const general = await this.mobileCall('getOutLinkGeneral', { 'linkID': id, 'isPasswd': 1, 'account': '' })
+    this.restoreId = id
+    this.checkRestore(general)
     const first = array(general['outLinkGeneral'])[0]
+    if (first) this.checkRestore(first)
     const pass = this.pass || (first ? field(first, ['passwd', 'password']) : '')
+    this.restoreCode = pass
     for (let start = 1; start <= 19801; start += 200) {
       const data = await this.mobileCall('getOutLinkInfo', { 'account': '', 'linkID': id, 'passwd': pass,
         'caSrt': 1, 'coSrt': 1, 'srtDr': 0, 'bNum': start, 'pCaID': folder || 'root', 'eNum': start + 199 })
+      this.checkRestore(data)
       if (!Array.isArray(data['caLst']) && !Array.isArray(data['coLst'])) throw new Error(BAD_LIST)
       const dirs: Json[] = data['caLst'] ? array(data['caLst']) : []
       const files: Json[] = data['coLst'] ? array(data['coLst']) : []
-      for (const dir of dirs) result.add(field(dir, ['caID']), field(dir, ['caName']), true, '')
+      for (const dir of dirs) result.add(field(dir, ['caID']), field(dir, ['caName']), true, '', undefined, 'c139', dir)
       for (const file of files) {
         result.add(field(file, ['coID']), field(file, ['coName']),
           isSet(file['isdir']) || Number(file['coType']) === 2, field(file, ['coSize']), undefined, 'c139', file)
@@ -545,6 +608,7 @@ export class ExtraShares {
       args['devCode'] = uuid
     }
     args['shareId'] = id
+    if (!premium) this.restoreId = id
     if (!premium || this.pass) args['code'] = this.pass
     args['limit'] = '60'
     const result = new Directory()
@@ -557,6 +621,7 @@ export class ExtraShares {
       const data = await this.fetch(address, headers, '{}')
       if (Number(data['code']) !== 200 || [-1, 1, 2].includes(Number(data['status']))) throw new Error(NOT_AVAILABLE)
       result.restrict(publicAllowed(data))
+      this.checkRestore(data)
       if (page === 0) {
         if (!premium && this.content) {
           // A directory explicitly denied at the share root is not a grant.
@@ -579,6 +644,7 @@ export class ExtraShares {
           if (!/^\d{1,32}$/.test(key) || dir && folder === key) throw new Error(BAD_LIST)
           result.add(key, field(row, [dir ? 'folderName' : 'fileName']), dir,
             String(Math.round(Number(row['fileSize']) * 1024)), field(row, ['updTime', 'addTime']), this.link.platform, row, publicAllowed(top))
+          if (!restoreAllowed(top)) result.files[result.files.length - 1].restoreBlocked = true
         }
       }
       const count = result.files.length - start
@@ -670,6 +736,7 @@ export class ExtraShares {
       const verified = await this.fetch(origin + '/share/verify?surl=' + encodeURIComponent(id), verify, encodeForm({ 'pwd': this.pass, 'vcode': '', 'vcode_str': '' }))
       if (this.account && Number(verified['errno']) === -6) throw new Error('登录已过期，请重新登录')
       if (String(verified['errno']) !== '0') throw new Error(NOT_AVAILABLE)
+      BaiduShare.restrictRestore(grant, verified)
       if (!BaiduShare.allowed(verified)) grant.blocked = true
       const key = decodeURIComponent(field(verified, ['randsk']))
       if (!key || /[\x00-\x1f\x7f]/.test(key)) throw new Error(NOT_AVAILABLE)
@@ -684,6 +751,7 @@ export class ExtraShares {
       if (this.account && Number(response['errno']) === -6) throw new Error('登录已过期，请重新登录')
       if (String(response['errno']) !== '0') throw new Error(NOT_AVAILABLE)
       BaiduShare.identity(grant, response)
+      BaiduShare.restrictRestore(grant, response)
       if (!BaiduShare.allowed(response)) grant.blocked = true
       if (page === 1) {
         grant.sign = field(response, ['sign'])
@@ -700,6 +768,7 @@ export class ExtraShares {
         const allowed = BaiduShare.allowed(item)
         result.add(token, name, isDir, field(item, ['size']), field(item, ['server_mtime']), 'baidu', item, allowed)
         const row = result.files[result.files.length - 1]
+        this.baiduState.capture(grant, row, item)
         if (!allowed) row.downloadBlocked = true
         if (isDir && /^\d{1,32}$/.test(field(item, ['fs_id']))) row.grant = field(item, ['fs_id'])
       }
@@ -764,6 +833,7 @@ export class ExtraShares {
 
   private async pan123(key: string, folder: string): Promise<DriveFile[]> {
     const result = new Directory()
+    this.restoreId = key
     for (let page = 1; page <= MAX_PAGES; page++) {
       const args: Fields = { 'limit': '100', 'next': '0', 'orderBy': 'file_name', 'orderDirection': 'asc',
         'shareKey': key, 'ParentFileId': folder || '0', 'Page': page.toString() }
@@ -777,9 +847,15 @@ export class ExtraShares {
       const raw = data['InfoList'] ?? data['infoList']
       const items = array(Array.isArray(raw) ? raw : unpack(raw)['list'])
       result.restrict(publicAllowed(data) && publicAllowed(response))
+      this.checkRestore(response)
+      this.checkRestore(data)
       for (const item of items) {
         result.add(field(item, ['FileId']), field(item, ['FileName']), Number(item['Type']) === 1, field(item, ['Size']),
           field(item, ['UpdateAt']), 'pan123', item)
+        const id = field(item, ['FileId'])
+        if (this.restoreDetails.has(id)) throw new Error(BAD_LIST)
+        this.restoreDetails.set(id, { id, s3: field(item, ['S3KeyFlag', 's3KeyFlag']),
+          etag: field(item, ['Etag', 'ETag', 'etag']), storage: field(item, ['StorageNode', 'storageNode']) })
       }
       const next = field(data, ['Next'])
       if (!items.length || next === '-1' || (!next && items.length < 100)) return result.files
@@ -803,6 +879,8 @@ export class ExtraShares {
       shareId = field(access, ['shareId'])
     }
     if (!/^\d+$/.test(shareId)) throw new Error(NOT_AVAILABLE)
+    this.restoreId = shareId
+    this.checkRestore(info)
     if (this.pass) headers['Cookie'] = 'share_' + shareId + '=' + this.pass
     const isDir = isSet(info['isFolder'])
     const result = new Directory()
@@ -812,6 +890,7 @@ export class ExtraShares {
         'shareMode': field(info, ['shareMode']) || '1', 'accessCode': this.pass, 'noCache': Date.now().toString() }
       if (isDir) args['shareDirFileId'] = folder || home
       const data = unpack((await this.fetch(buildUrl(root + 'listShareDir.action', args), headers))['fileListAO'])
+      this.checkRestore(data)
       const before = result.files.length
       for (const kind of ['folderList', 'fileList']) {
         if (data[kind] === undefined || data[kind] === null) continue
@@ -844,11 +923,15 @@ export class ExtraShares {
     const access = await this.guangRequest('get_share_access_token', { 'shareId': id, 'code': this.pass })
     const token = field(access, ['accessToken', 'access_token'])
     if (!token) throw new Error(NOT_AVAILABLE)
+    this.restoreId = id
+    this.restoreToken = token
+    this.checkRestore(access)
     const args: Json = { 'parentId': folder, 'pageSize': 100, 'orderBy': 0, 'sortType': 0, 'accessToken': token }
     const cursors = new Set<string>()
     const result = new Directory()
     for (let page = 0; page < MAX_PAGES; page++) {
       const data = await this.guangRequest('get_share_page_files_list', args)
+      this.checkRestore(data)
       const items = array(data['list'] ?? data['files'] ?? data['items'] ?? data['records'] ?? data['content'])
       for (const item of items) {
         const name = field(item, ['fileName', 'name', 'filename', 'dirName', 'title'])
@@ -895,6 +978,9 @@ export class ExtraShares {
     this.checkPikPak(first)
     const grant = field(first, ['pass_code_token'])
     if (!grant || grant.length > 8192 || /[\x00-\x1f\x7f]/.test(grant)) throw new Error(NOT_AVAILABLE)
+    this.restoreId = id
+    this.restoreToken = grant
+    this.checkRestore(first)
     const params: Fields = { 'share_id': id, 'limit': '100', 'thumbnail_size': 'SIZE_SMALL', 'pass_code_token': grant }
     if (ancestors.length) params['parent_id'] = ancestors[ancestors.length - 1]
     const result = new Directory()
@@ -903,6 +989,7 @@ export class ExtraShares {
       const data = await this.fetch(buildUrl(base + '/detail', params), headers)
       this.checkPikPak(data)
       result.restrict(publicAllowed(first) && publicAllowed(data))
+      this.checkRestore(data)
       for (const item of array(data['files'])) {
         const key = field(item, ['id'])
         const dir = item['kind'] === 'drive#folder'

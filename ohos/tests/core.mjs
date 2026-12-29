@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 import { createHash } from 'node:crypto'
-const source = 'function canList(id) {return false}\n' + ['core/Providers.ts', 'core/Links.ts', 'cloud/Files.ts', 'cloud/ContentLinks.ts', 'cloud/ShareSession.ets','core/Library.ets']
+const source = 'function canList(id) {return false}\n' + ['core/Providers.ts', 'core/Links.ts', 'cloud/Files.ts', 'cloud/Capabilities.ts', 'cloud/ContentLinks.ts', 'cloud/ShareSession.ets','core/Library.ets']
   .map(f => readFileSync(new URL('../entry/src/main/ets/'+f,import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
 const load = new Function('http','fs','picker','preferences','hash','util','rcp','accountCookie','Secrets',
@@ -419,5 +419,39 @@ test('retrying a protected share replaces only the code, never a host, signed qu
   }
   for(const url of ['https://cdn.example/file?sig=one','https://github.com/z7786/wenxi','https://pan.baidu.com/s/a?secret=abc']){
     assert.equal(correctShareCode(parseLinks(url)[0],'B3tg'),undefined)
+  }
+})
+
+test('Quark and UC saves use the refreshed folder token, never the earlier guest grant or a download endpoint',async()=>{
+  const account={WebCookieManager:{fetchCookie:async()=>'__pus=a; __puus=b'}}
+  for(const host of ['pan.quark.cn','drive.uc.cn']){
+    const parent={id:'folder',name:'photos',folder:true,bytes:0}
+    const source={id:'file',name:'demo',folder:false,bytes:5,grant:'old'}
+    const data=[{data:{stoken:'new',first_fid:'home'}},
+      {data:{list:[{fid:parent.id,file_name:parent.name,dir:1}]}},
+      {data:{list:[{fid:source.id,file_name:source.name,dir:0,size:5,share_fid_token:'fresh'}]}}]
+    const {calls,ShareSession}=mock(data,account)
+    const s=new ShareSession(parseLinks('https://'+host+'/s/Ab3')[0])
+    const request=await s.prepareRestore([source],[parent],()=>true)
+    assert.equal(request.items[0].grant,'fresh')
+    assert.equal(request.token,'new')
+    assert.equal(request.parent,'folder')
+    assert.equal(source.grant,'old')
+    assert.equal(calls.length,3)
+    assert.ok(!calls.some(c=>/download|save/.test(c.url)))
+  }
+})
+
+test('Ali saves honor transfer permissions separately from download availability',async()=>{
+  for(const denied of [false,true]){
+    const s=mock([{share_token:'current'},{items:[{file_id:'id',name:'a',type:'file',size:5,can_download:false,can_save:!denied}]}])
+    const session=new s.ShareSession(parseLinks('https://www.alipan.com/s/Ab3')[0])
+    const task=session.prepareRestore([{id:'id',name:'a',bytes:5,folder:false}],[],()=>true)
+    if(denied) await assert.rejects(task,/不允许转存/)
+    else {
+      const result=await task
+      assert.equal(result.shareId,'Ab3')
+      assert.equal(result.token,'current')
+    }
   }
 })

@@ -1,5 +1,6 @@
 import { DriveFile } from '../Files'
-import { publicAllowed } from '../ContentLinks'
+import { publicAllowed, restoreAllowed } from '../ContentLinks'
+import { RestoreDetail, RestoreRequest } from '../drives/Protocol'
 
 type BaiduRow = Record<string, Object>
 const baiduChanged = '分享内容已变化，请刷新目录后重新选择'
@@ -12,6 +13,8 @@ export interface BaiduPage {
   timestamp: string
   key: string
   blocked: boolean
+  restoreBlocked: boolean
+  originals: Map<string, RestoreDetail>
 }
 
 interface BaiduEntry {
@@ -21,6 +24,7 @@ interface BaiduEntry {
   url: string
   folder: boolean
   blocked: boolean
+  fsId: string
 }
 
 // Keep listing authority private to this session. A later directory request
@@ -46,7 +50,60 @@ export class BaiduShare {
       })
     }
     return { folder, owner: parent?.page.owner ?? '', shareId: parent?.page.shareId ?? '',
-      sign: '', timestamp: '', key: '', blocked: !!parent?.blocked }
+      sign: '', timestamp: '', key: '', blocked: !!parent?.blocked,
+      restoreBlocked: !!parent && (parent.page.restoreBlocked || !parent.page.originals.has(folder)),
+      originals: new Map<string, RestoreDetail>() }
+  }
+
+  static restrictRestore(page: BaiduPage, row: BaiduRow): void {
+    if (!restoreAllowed(row)) page.restoreBlocked = true
+  }
+
+  // The numeric fs_id is used to save both files and folders. The owner's
+  // original path stays private and is only needed for copying one's own share.
+  capture(page: BaiduPage, file: DriveFile, raw: BaiduRow): void {
+    if (!restoreAllowed(raw)) return
+    const fsId = String(raw['fs_id'] ?? '')
+    const path = typeof raw['path'] === 'string' ? raw['path'] as string : ''
+    if (path) BaiduShare.checkPath(page.folder, path, file.name)
+    if (file.folder ? path !== file.id : fsId !== file.id) throw new Error(baiduChanged)
+    page.originals.set(file.id, { id: file.id, fsId, path })
+  }
+
+  restore(request: RestoreRequest): void {
+    const folder = request.parent || '/'
+    if (request.platform !== 'baidu' || !request.items.length || request.items.length > 100 ||
+      request.ancestors.length > 64 || (request.ancestors.length ?
+        request.ancestors[request.ancestors.length - 1] : '/') !== folder) throw new Error(baiduChanged)
+    let previous = '/'
+    for (const id of request.ancestors) {
+      const dir = this.entries.get(id)
+      if (!dir?.folder || dir.page.folder !== previous || dir.page.restoreBlocked ||
+        !dir.page.originals.has(id)) throw new Error(baiduChanged)
+      previous = id
+    }
+    const seen = new Set<string>()
+    const details: RestoreDetail[] = []
+    let grant: BaiduPage | undefined
+    for (const file of request.items) {
+      const entry = this.entries.get(file.id)
+      if (!entry || entry.page.folder !== folder || (grant && entry.page !== grant) ||
+        entry.name !== file.name || entry.bytes !== file.bytes || entry.folder !== file.folder ||
+        (file.folder && entry.fsId !== file.grant)) throw new Error(baiduChanged)
+      grant = entry.page
+      const detail = grant.originals.get(file.id)
+      if (grant.restoreBlocked || !detail) throw new Error('该分享不允许转存')
+      const fsId = detail.fsId ?? ''
+      if (!/^[1-9]\d{0,31}$/.test(fsId) || fsId !== entry.fsId || seen.has(fsId)) throw new Error(baiduChanged)
+      seen.add(fsId)
+      details.push({ id: file.id, fsId, path: detail.path })
+    }
+    if (!grant || !/^[1-9]\d{0,31}$/.test(grant.owner) || !/^[1-9]\d{0,31}$/.test(grant.shareId) ||
+      (request.code && !grant.key)) throw new Error(baiduChanged)
+    request.owner = grant.owner
+    request.shareId = grant.shareId
+    request.token = grant.key
+    request.details = details
   }
 
   static identity(page: BaiduPage, row: BaiduRow): void {
@@ -81,12 +138,14 @@ export class BaiduShare {
   finish(page: BaiduPage, files: DriveFile[]): void {
     if (files.some((f: DriveFile) => this.entries.has(f.id))) throw new Error(baiduChanged)
     for (const file of files) {
+      if (page.restoreBlocked || !page.originals.has(file.id)) file.restoreBlocked = true
       if (page.blocked || file.downloadBlocked) {
         file.download = ''
         file.downloadBlocked = true
       }
       this.entries.set(file.id, { page, folder: file.folder, name: file.name,
-        bytes: file.bytes, url: file.download, blocked: !!file.downloadBlocked })
+        bytes: file.bytes, url: file.download, blocked: !!file.downloadBlocked,
+        fsId: file.folder ? file.grant ?? '' : file.id })
     }
   }
 

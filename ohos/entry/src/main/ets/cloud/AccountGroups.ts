@@ -29,10 +29,16 @@ export function groupDrives(all: Provider[], status: DirectoryStatus, search: st
 export class DriveStatus {
   private entries: DirectoryStatus = {}
   private expires: Map<string, number> = new Map()
-  private sequence: number = 0
+  private scan: number = 0
+  private versions: Map<string, number> = new Map()
+  private running: boolean = false
+
+  get refreshing(): boolean { return this.running }
 
   reset(remembered: string[] = []): void {
-    this.sequence++
+    this.scan++
+    this.running = false
+    this.versions.clear()
     this.entries = {}
     this.expires.clear()
     for (const id of remembered) this.entries[id] = Presence.Check
@@ -51,7 +57,7 @@ export class DriveStatus {
   }
 
   update(id: string, next: Presence): void {
-    this.sequence++
+    this.versions.set(id, (this.versions.get(id) ?? 0) + 1)
     this.set(id, next)
   }
 
@@ -61,20 +67,31 @@ export class DriveStatus {
     else this.expires.delete(id)
   }
 
-  async refresh(all: Provider[], probe: (p: Provider, status: Presence) => Promise<Presence | undefined>): Promise<boolean> {
-    const revision = ++this.sequence
-    const checks = all.filter((p: Provider) => p.id !== 'github').map(async (p: Provider) => {
-      const previous = this.state(p.id)
-      try {
-        const next = await probe(p, previous)
-        // Only an actual, successful probe returns Active. It renews the TTL
-        // even when the displayed status hasn't changed.
-        if (revision === this.sequence && next !== undefined) this.set(p.id, next)
-      } catch {
-        if (revision === this.sequence && previous === Presence.Active) this.set(p.id, Presence.Check)
-      }
-    })
-    await Promise.all(checks)
-    return revision === this.sequence
+  async refresh(all: Provider[], probe: (p: Provider, status: Presence) => Promise<Presence | undefined>,
+    publish?: (id: string, previous: Presence, next: Presence) => void): Promise<boolean> {
+    const scan = ++this.scan
+    this.running = true
+    try {
+      const checks = all.filter((p: Provider) => p.id !== 'github').map(async (p: Provider): Promise<boolean> => {
+        const id = p.id
+        const version = this.versions.get(id)
+        const previous = this.state(id)
+        let next: Presence | undefined
+        try { next = await probe(p, previous) }
+        catch { if (previous === Presence.Active) next = Presence.Check }
+        // A reset or a later scan supersedes all probes. A sign-in, switch or
+        // logout supersedes only its provider, including any buffered quota.
+        if (scan !== this.scan || version !== this.versions.get(id)) return false
+        if (next !== undefined) {
+          this.set(id, next)
+          publish?.(id, previous, next)
+        }
+        return true
+      })
+      const valid = await Promise.all(checks)
+      return scan === this.scan && (!valid.length || valid.includes(true))
+    } finally {
+      if (scan === this.scan) this.running = false
+    }
   }
 }

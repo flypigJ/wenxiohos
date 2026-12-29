@@ -1,7 +1,7 @@
 import { DriveFile } from '../Files'
 import { shareReceipt, wrongShareItems } from '../ShareCapabilities'
 import { FamilyRoot, FamilySpaces } from './FamilySpaces'
-import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
+import { Adapter, RestoreRequest, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
 
 const ROOT = '-11'
 
@@ -30,13 +30,13 @@ export class Tianyi extends Adapter {
     return data
   }
 
-  private async api(path: string, params: Fields, post: boolean = false, jsonBody?: Json): Promise<Json> {
+  private async api(path: string, params: Fields, post: boolean = false, jsonBody?: Json, tianyiCookie?: string): Promise<Json> {
     const headers: Fields = { 'Sign-Type': '1', 'Referer': 'https://cloud.189.cn/web/' }
     if (post) headers['Content-Type'] = jsonBody ? 'application/json; charset=utf-8' :
       'application/x-www-form-urlencoded; charset=utf-8'
     const data = await this.http.send({ method: post ? 'POST' : 'GET',
       path: '/api/open/' + path + '.action?noCache=' + Date.now() + (post ? '' : '&' + query(params)),
-      body: jsonBody ? JSON.stringify(jsonBody) : post ? query(params) : undefined, headers })
+      tianyiCookie, body: jsonBody ? JSON.stringify(jsonBody) : post ? query(params) : undefined, headers })
     for (const key of ['errorCode', 'res_code', 'code']) {
       if (!['', '0', 'success'].includes(field(data, [key]).toLowerCase())) {
         throw new Error('天翼云盘请求失败，请核对账号权限和文件状态')
@@ -146,20 +146,45 @@ export class Tianyi extends Adapter {
   }
 
   async change(items: DriveFile[], destination?: string): Promise<void> {
+    await this.batch(items, destination)
+  }
+
+  async restore(request: RestoreRequest, destination: string): Promise<string[]> {
+    const items = request.items
+    if (this.login.platform !== 'tianyi' || request.platform !== 'tianyi' || !/^[1-9]\d{0,31}$/.test(request.shareId) ||
+      !/^[a-zA-Z0-9_-]{0,32}$/.test(request.code) || !/^(0|[1-9]\d{0,31})$/.test(destination) ||
+      !items.length || items.length > 100 || items.some((item: DriveFile) => !/^[1-9]\d{0,31}$/.test(item.id) ||
+        !item.name || item.restoreBlocked || item.space || item.readOnly) ||
+      new Set(items.map((item: DriveFile) => item.id)).size !== items.length) throw new Error('天翼转存信息无效')
+    await this.batch(items, destination, request)
+    return []
+  }
+
+  private async batch(items: DriveFile[], destination?: string, share?: RestoreRequest): Promise<void> {
     this.spaces.writable(items, destination)
     if (!items.every(mutable)) throw new Error('天翼系统目录无法修改')
-    const type = destination ? 'MOVE' : 'DELETE'
+    const type = share ? 'SHARE_SAVE' : destination ? 'MOVE' : 'DELETE'
     const files = items.map((item: DriveFile): Json => ({
       'fileId': item.id, 'fileName': item.name, 'isFolder': item.folder ? 1 : 0
     }))
     const args: Fields = { 'type': type, 'taskInfos': JSON.stringify(files) }
     if (destination) args['targetFolderId'] = destination === '0' ? ROOT : destination
-    const created = await this.api('batch/createBatchTask', args, true)
+    let shareCookie: string | undefined = undefined
+    if (share) {
+      args['shareId'] = share.shareId
+      args['copyType'] = '1'
+      if (share.code) shareCookie = 'share_' + share.shareId + '=' + share.code
+    }
+    const created = await this.api('batch/createBatchTask', args, true, undefined, shareCookie)
     const task = field(created, ['taskId'])
     if (!task) throw new Error('天翼未确认操作，请刷新后核对')
     for (let i = 0; i < 30; i++) {
       const data = await this.api('batch/checkBatchTask', { 'taskId': task, 'type': type }, true)
-      const status = Number(data['taskStatus'])
+      if ((data['taskId'] !== undefined && field(data, ['taskId']) !== task) ||
+        (data['failedCount'] !== undefined && !/^\d+$/.test(field(data, ['failedCount'])))) {
+        throw new Error('天翼任务结果无效，请刷新核对')
+      }
+      const status = Number(field(data, ['taskStatus']))
       if (status === 2) throw new Error('目标目录存在同名文件')
       if (![1, 3, 4].includes(status) || Number(data['failedCount'] ?? 0) !== 0) {
         throw new Error('天翼操作未全部成功，请刷新核对')
@@ -167,7 +192,8 @@ export class Tianyi extends Adapter {
       if (status === 4) {
         const count = Number(data['subTaskCount'] ?? items.length)
         const done = Number(data['successedCount'])
-        if (Number(data['failedCount']) === 0 && done >= items.length && count > 0 && done >= count) return
+        if (/^0+$/.test(field(data, ['failedCount'])) && Number.isSafeInteger(done) && Number.isSafeInteger(count) &&
+          done >= items.length && count > 0 && done >= count) return
         throw new Error('天翼未确认所有文件处理完成')
       }
       await new Promise<void>((resolve) => setTimeout(resolve, 800))

@@ -54,6 +54,21 @@ export function baiduMedia(url: string): boolean {
 }
 
 // A denied page must not turn into an actionable row through a nested field.
+// A share may permit saving while denying access to the original bytes,
+// or vice versa. Do not use download flags as save permissions.
+export function restoreAllowed(source: Object): boolean {
+  const row = source as Record<string, Object>
+  for (const key of ['can_save', 'canSave', 'allow_save', 'allowSave', 'can_transfer', 'canTransfer',
+    'allow_transfer', 'allowTransfer', 'can_restore', 'canRestore', 'CanSave', 'CanTransfer']) {
+    if (row[key] !== undefined && !['true', '1'].includes(String(row[key]).toLowerCase())) return false
+  }
+  for (const key of ['disable_save', 'disableSave', 'disable_transfer', 'disableTransfer',
+    'disable_restore', 'disableRestore', 'DisableSave', 'DisableTransfer', 'forbid_save', 'forbid_transfer']) {
+    if (row[key] !== undefined && !['false', '0'].includes(String(row[key]).toLowerCase())) return false
+  }
+  return true
+}
+
 export function publicAllowed(row: Record<string, Object>): boolean {
   for (const key of ['downloadable', 'allowDownload', 'allow_download', 'can_download', 'canDownload', 'AllowDownload', 'CanDownload']) {
     if (row[key] !== undefined && !['true', '1'].includes(String(row[key]).toLowerCase())) return false

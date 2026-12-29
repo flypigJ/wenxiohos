@@ -18,6 +18,30 @@ export interface Login {
   quotaUser?: string
 }
 
+// Issued only after a fresh listing, for one explicitly confirmed save.
+// Tokens and original share paths never enter history or the download queue.
+export interface RestoreDetail {
+  id: string
+  path?: string
+  fsId?: string
+  etag?: string
+  s3?: string
+  storage?: string
+}
+
+export interface RestoreRequest {
+  platform: string
+  shareId: string
+  parent: string
+  ancestors: string[]
+  items: DriveFile[]
+  code: string
+  token: string
+  owner?: string
+  destinationId?: string
+  details?: RestoreDetail[]
+}
+
 export interface Call {
   method: string
   path: string
@@ -25,6 +49,7 @@ export interface Call {
   body?: string
   location?: boolean
   uploadCreate?: boolean
+  tianyiCookie?: string
 }
 
 export interface Transport {
@@ -161,6 +186,11 @@ export abstract class Adapter {
   }
   async share(_items: DriveFile[], _pass: string, _days: number): Promise<string> {
     throw new Error('此网盘暂不支持创建限时分享')
+  }
+  // Ordered destination ids when the service supplies them. Even an
+  // acknowledged task must still be matched against the destination.
+  async restore(_request: RestoreRequest, _destination: string): Promise<string[]> {
+    throw new Error('此网盘不支持转存分享')
   }
   abstract capacity(): Promise<Capacity | undefined>
   abstract list(parent: string): Promise<DriveFile[]>

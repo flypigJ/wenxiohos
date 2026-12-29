@@ -1,9 +1,57 @@
 // The Xunlei and PikPak web clients share the drive/v1 file contract.
 import { DriveFile } from '../Files'
 import { shareReceipt, wrongShareItems } from '../ShareCapabilities'
-import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
+import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, RestoreRequest, checkLink, dataRows, field, query, record } from './Protocol'
 
 const FILES = '/drive/v1/files'
+
+function v1RestoreId(id: string): boolean {
+  return /^[A-Za-z0-9_-]{1,256}$/.test(id) && !['0', 'null', 'undefined'].includes(id)
+}
+
+function v1RestoreReply(response: Json): Json {
+  const data = response['data'] === undefined ? response : record(response['data'])
+  for (const row of data === response ? [data] : [response, data]) {
+    const status = field(row, ['share_status'])
+    if (status === 'PASS_CODE_ERROR' || status === 'PASS_CODE_EMPTY') throw new Error('请核对分享提取码')
+    if (status && status !== 'OK') throw new Error('分享已失效或暂不可访问')
+    if (row['error'] || ['error_code', 'errorCode', 'errno', 'code'].some((key: string) =>
+      row[key] !== undefined && field(row, [key]) !== '0') ||
+      (row['success'] !== undefined && !['true', '1'].includes(String(row['success']))) ||
+      ['restore_status', 'phase', 'status', 'state'].some((key: string) =>
+        /FAIL|ERROR|CANCEL|DENIED|^false$|^[45]\d\d$/i.test(String(row[key])))) {
+      throw new Error('网盘转存失败，请检查容量或分享状态')
+    }
+  }
+  return data
+}
+
+// Xunlei's trace is a JSON string keyed by the original share IDs. Do not
+// mistake a single receipt or a partial trace for a successful multi-select.
+function tracedFiles(result: Json, ids: string[]): string[] {
+  const message = '迅雷未确认全部转存结果，请刷新目标目录核对'
+  if (result['restore_status'] !== undefined && result['restore_status'] !== 'RESTORE_COMPLETE') throw new Error(message)
+  const single = field(result, ['file_id'])
+  const params = result['params'] === undefined ? undefined : record(result['params'])
+  const trace = params?.['trace_file_ids']
+  if (trace === undefined) {
+    if (ids.length === 1 && v1RestoreId(single)) return [single]
+    throw new Error(message)
+  }
+  if (typeof trace !== 'string' || trace.length > 1024 * 1024) throw new Error(message)
+  let mapping: Json
+  try { mapping = record(JSON.parse(trace) as Object) } catch { throw new Error(message) }
+  const saved = ids.map((id: string) => {
+    const value = mapping[id]
+    if (typeof value === 'number' && !Number.isSafeInteger(value)) throw new Error(message)
+    return field(mapping, [id])
+  })
+  if (Object.keys(mapping).length !== ids.length || new Set<string>(saved).size !== ids.length ||
+    saved.some((id: string) => !v1RestoreId(id)) || (ids.length === 1 && single && single !== saved[0])) {
+    throw new Error(message)
+  }
+  return saved
+}
 
 export class DriveV1 extends Adapter {
   private async call(method: string, path: string, body?: Json): Promise<Json> {
@@ -75,6 +123,56 @@ export class DriveV1 extends Adapter {
       period: result['expiration_days'], invalid: result['success'] === false || result['share_to'] === 'publiclink' ||
         result['pass_code_option'] === 'NOT_REQUIRED' || wrongShareItems(ids, result['file_ids'])
     })
+  }
+
+  private async waitForRestore(task: string): Promise<void> {
+    if (!v1RestoreId(task)) throw new Error('PikPak 未返回有效转存任务，请刷新目标目录核对')
+    for (let attempt = 0; attempt < 60; attempt++) {
+      if (attempt) await new Promise<void>((resolve) => setTimeout(resolve, 1000))
+      const result = v1RestoreReply(await this.call('GET', '/drive/v1/tasks/' + task))
+      for (const key of ['id', 'task_id', 'restore_task_id']) {
+        if (result[key] !== undefined && field(result, [key]) !== task) throw new Error('PikPak 转存任务不匹配')
+      }
+      const phase = field(result, ['phase'])
+      if (phase === 'PHASE_TYPE_COMPLETE') return
+      if (!['PHASE_TYPE_PENDING', 'PHASE_TYPE_RUNNING', 'PHASE_TYPE_WAITING', 'PHASE_TYPE_QUEUED'].includes(phase)) {
+        throw new Error('PikPak 未确认转存结果，请刷新目标目录核对')
+      }
+    }
+    throw new Error('PikPak 仍在处理转存，请稍后刷新，勿重复提交')
+  }
+
+  async restore(request: RestoreRequest, destination: string): Promise<string[]> {
+    const pikpak = this.login.platform === 'pikpak'
+    const share = request.shareId
+    const token = request.token
+    const ids = request.items.map((file: DriveFile) => file.id)
+    const ancestors = pikpak ? request.ancestors.slice() : []
+    const parent = destination === '0' ? '' : destination
+    if ((!pikpak && this.login.platform !== 'xunlei') || !this.login.access || this.login.cookie ||
+      request.platform !== this.login.platform || !v1RestoreId(share) || (!token && (pikpak || !!request.code)) ||
+      token === this.login.access || token.length > 8192 || /[\x00-\x20\x7f]/.test(token) ||
+      (destination !== '0' && !v1RestoreId(destination)) ||
+      request.items.some((file: DriveFile) => !!file.restoreBlocked || !!file.space || !!file.readOnly ||
+        !!file.spaceId && file.spaceId !== '0') ||
+      !ids.length || new Set<string>(ids).size !== ids.length || ids.some((id: string) => !v1RestoreId(id)) ||
+      ancestors.some((id: string) => !v1RestoreId(id) || ids.includes(id)) ||
+      new Set<string>(ancestors).size !== ancestors.length ||
+      (pikpak && (ancestors[ancestors.length - 1] ?? '0') !== (request.parent || '0'))) {
+      throw new Error('分享目录或登录状态已变化，请重新打开分享')
+    }
+    // The public layer re-lists a single directory. All items therefore
+    // share the same ancestry. Only PikPak needs batches and a task poll.
+    const size = pikpak ? 100 : ids.length
+    for (let start = 0; start < ids.length; start += size) {
+      const result = v1RestoreReply(await this.call('POST', '/drive/v1/share/restore', {
+        'share_id': share, 'pass_code_token': token, 'file_ids': ids.slice(start, start + size),
+        'ancestor_ids': ancestors, 'parent_id': parent, 'specify_parent_id': true
+      }))
+      if (!pikpak) return tracedFiles(result, ids)
+      await this.waitForRestore(field(result, ['restore_task_id']))
+    }
+    return []
   }
 
   async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {

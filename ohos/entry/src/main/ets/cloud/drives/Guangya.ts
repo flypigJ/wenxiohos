@@ -1,16 +1,34 @@
 import { DriveFile } from '../Files'
 import { shareReceipt, wrongShareItems } from '../ShareCapabilities'
-import { Adapter, Capacity, capacityOf, thumbnail, Json, Listing, checkLink, dataRows, field, record } from './Protocol'
+import { Adapter, Capacity, capacityOf, thumbnail, Json, Listing, RestoreRequest, checkLink, dataRows, field, record } from './Protocol'
+
+function duckResult(row: Json): void {
+  if (row['error'] || (row['success'] !== undefined && !['true', '1'].includes(String(row['success']))) ||
+    ['code', 'errorCode', 'error_code', 'errno'].some((key: string) => row[key] !== undefined && field(row, [key]) !== '0') ||
+    (row['status'] !== undefined && !['0', '1', '2'].includes(field(row, ['status'])))) {
+    throw new Error('光鸭未完成转存，请检查容量或分享状态')
+  }
+}
+
+function duckRestoreId(value: string): boolean {
+  return /^[a-zA-Z0-9_-]{1,256}$/.test(value) && !['0', 'null', 'undefined'].includes(value)
+}
 
 export class Guangya extends Adapter {
-  private async request(route: string, body: Json, assets: boolean = false): Promise<Json> {
+  private async request(route: string, body: Json, assets: boolean = false, restoring: boolean = false): Promise<Json> {
     const response = await this.http.send({ method: 'POST', path: (assets ? '/assets/v1/' : '/userres/v1/') + route,
       headers: { 'Authorization': 'Bearer ' + this.login.access, 'did': this.login.device, 'dt': '4' },
       body: JSON.stringify(body) })
     if (response['error'] || response['success'] === false || Number(response['code'] ?? 0) !== 0) {
       throw new Error('光鸭云盘拒绝请求，请检查授权和文件状态')
     }
-    return response['data'] ? record(response['data']) : response
+    const data = response['data'] ? record(response['data']) : response
+    if (restoring) {
+      duckResult(response)
+      if (data !== response) duckResult(data)
+      if (data['detail']) duckResult(record(data['detail']))
+    }
+    return data
   }
 
   async identify(): Promise<string> {
@@ -50,17 +68,47 @@ export class Guangya extends Adapter {
     throw new Error('光鸭云盘未返回完整目录')
   }
 
-  private async wait(data: Json): Promise<void> {
+  private async wait(data: Json, restoring: boolean = false): Promise<void> {
     const task = field(data, ['taskId'])
-    if (!task) return
-    for (let attempt = 0; attempt < 30; attempt++) {
-      await new Promise<void>((resolve) => setTimeout(resolve, 800))
-      const state = await this.request('get_task_status', { 'taskId': task })
+    if (!task) {
+      if (restoring && (data['taskId'] !== undefined || (data['status'] !== undefined &&
+        (field(data, ['status']) !== '2' || field(record(data['detail']), ['code']) !== '0')))) {
+        throw new Error('光鸭未确认转存结果，请刷新目标目录核对')
+      }
+      return
+    }
+    if (restoring && !duckRestoreId(task)) throw new Error('光鸭转存任务标识无效，请刷新目标目录核对')
+    for (let attempt = 0; attempt < (restoring ? 80 : 30); attempt++) {
+      await new Promise<void>((resolve) => setTimeout(resolve, restoring ? 750 : 800))
+      const state = await this.request('get_task_status', { 'taskId': task }, false, restoring)
+      if (restoring && (state['status'] === undefined || (state['taskId'] !== undefined &&
+        field(state, ['taskId']) !== task))) throw new Error('光鸭转存任务不匹配')
       const status = Number(state['status'])
-      if (status === 2 && Number(record(state['detail'])['code'] ?? 0) === 0) return
+      if (status === 2) {
+        const detail = record(state['detail'])
+        if (restoring ? field(detail, ['code']) === '0' : Number(detail['code'] ?? 0) === 0) return
+      }
       if (status !== 0 && status !== 1) throw new Error('光鸭云盘操作未成功，请刷新核对')
     }
     throw new Error('网盘仍在处理，请稍后刷新，勿重复提交')
+  }
+
+  async restore(request: RestoreRequest, destination: string): Promise<string[]> {
+    const ids = request.items.map((file: DriveFile) => file.id)
+    if (this.login.platform !== 'guangya' || request.platform !== 'guangya' || !this.login.access || this.login.cookie ||
+      !duckRestoreId(request.shareId) || !request.token || request.token === this.login.access || request.token.length > 8192 ||
+      /[\x00-\x20\x7f]/.test(request.token) || (destination !== '0' && !duckRestoreId(destination)) ||
+      request.items.some((file: DriveFile) => !!file.restoreBlocked || !!file.space || !!file.readOnly ||
+        !!file.spaceId && file.spaceId !== '0') ||
+      !ids.length || new Set<string>(ids).size !== ids.length || ids.some((id: string) => !duckRestoreId(id))) {
+      throw new Error('分享目录或登录状态已变化，请重新打开分享')
+    }
+    const result = await this.request('restore_share', { 'accessToken': request.token, 'fileIds': ids,
+      'parentId': destination === '0' ? '' : destination }, false, true)
+    await this.wait(result, true)
+    // This route can acknowledge a synchronous save without issuing IDs.
+    // The caller still verifies the selected items in the destination.
+    return []
   }
 
   async share(items: DriveFile[], pass: string, days: number): Promise<string> {

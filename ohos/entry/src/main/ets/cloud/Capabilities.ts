@@ -9,6 +9,13 @@ export function personalDownload(platform: string): boolean {
   return nativeManagement(platform)
 }
 
+// Only these upstream providers implement an explicit share save. Download
+// support and personal-drive management are independent capabilities.
+export function shareRestore(platform: string): boolean {
+  return ['quark', 'uc', 'pan115', 'baidu', 'aliyun', 'pan123', 'feijipan',
+    'tianyi', 'c139', 'xunlei', 'pikpak', 'guangya'].includes(platform)
+}
+
 export function shareDownload(platform: string): boolean {
   return ['quark', 'uc', 'baidu', 'pan115', 'lanzou', 'xunlei', 'ctfile', 'guangya', 'tianyi', 'wopan', 'feijipan'].includes(platform)
 }

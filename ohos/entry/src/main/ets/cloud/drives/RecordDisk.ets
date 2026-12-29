@@ -4,7 +4,7 @@ import { util } from '@kit.ArkTS'
 import { DriveFile } from '../Files'
 import { shareReceipt } from '../ShareCapabilities'
 import { recordField } from '../ShareCodec'
-import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
+import { Adapter, RestoreRequest, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
 
 function numericPart(id: string): string {
   if (!/^(?:0|[df]:[1-9]\d*)$/.test(id)) throw new Error('目录标识已变更，请重新打开')
@@ -101,6 +101,29 @@ export class RecordDisk extends Adapter {
     body[prefix + 'Id'] = numericPart(target.id)
     body[prefix + 'Name'] = name
     await this.call(target.folder ? '/file/folder/edit' : '/file/edit', {}, body)
+  }
+
+  async restore(request: RestoreRequest, destination: string): Promise<string[]> {
+    const items = request.items
+    if (request.platform !== 'feijipan' || this.login.platform !== 'feijipan' ||
+      !/^[a-zA-Z0-9]{4,64}$/.test(request.shareId) || !/^[A-Za-z0-9_-]{0,32}$/.test(request.code) ||
+      !/^(0|d:[1-9]\d{0,31})$/.test(destination) || !items.length || items.length > 100 ||
+      items.some((item: DriveFile) => !/^[1-9]\d{0,31}$/.test(item.id) || !item.name ||
+        item.restoreBlocked || item.readOnly || item.space) ||
+      new Set(items.map((item: DriveFile) => (item.folder ? 'd:' : 'f:') + item.id)).size !== items.length) {
+      throw new Error('小飞机转存信息无效')
+    }
+    const result = await this.call('/file/transfer', {}, {
+      'shareId': request.shareId, 'code': request.code, 'folderId': numericPart(destination),
+      'targetFileId': items.filter((f: DriveFile) => !f.folder).map((f: DriveFile) => f.id).join(','),
+      'targetFolderId': items.filter((f: DriveFile) => f.folder).map((f: DriveFile) => f.id).join(',')
+    })
+    if (result['success'] === false || result['error'] || Number(result['failedCount'] ?? 0) !== 0) {
+      throw new Error('小飞机未确认转存结果，请刷新网盘核对')
+    }
+    // This endpoint acknowledges the operation without returning file ids.
+    // A fresh destination listing must verify every selected item.
+    return []
   }
 
   async change(items: DriveFile[], destination?: string): Promise<void> {

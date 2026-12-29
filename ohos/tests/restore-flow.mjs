@@ -1,0 +1,163 @@
+// Real transfer state machine, synthetic listings only. No live file operations.
+import {test} from 'node:test'
+import assert from 'node:assert/strict'
+import {driveFixture,loadDrive} from './support/drive.mjs'
+
+const {ShareRestore,shareRestore,Tianyi,RecordDisk}=loadDrive(
+  ['Capabilities.ts','Restore.ts','drives/Tianyi.ts','drives/RecordDisk.ets'],
+  ['ShareRestore','shareRestore','Tianyi','RecordDisk'],{recordField:async()=> 'time'})
+const a={id:'12',name:'report.txt',folder:false,bytes:42,download:''}
+const b={id:'33',name:'photos',folder:true,bytes:0,download:''}
+const target={id:'d',folder:true,name:'destination',grant:'101'}
+const saved=[{...b,id:'new2',grant:'new2'},{...a,id:'new1',grant:'new1'}]
+const input=(platform,items=[a,b])=>({items,platform,code:'A1c2',shareId:'999',ancestors:[],parent:'',token:''})
+
+function fixture(platform='quark') {
+  const state={writes:0,reads:0,verifications:0,current:true,before:[],after:[saved],result:['new1','new2']}
+  const source={async prepareRestore(items){
+    state.refresh?.()
+    return input(platform,items)
+  }}
+  const drive={
+    async list(parent){
+      assert.equal(parent,target.id)
+      state.reads++
+      state.onRead?.()
+      return state.writes?state.after.shift()??[]:state.before
+    },
+    async verifyDestination(parent,id) {
+      state.verifications++
+      assert.equal(platform,'baidu')
+      assert.equal(parent,target.id)
+      assert.equal(id,target.grant)
+      if(state.replaced===state.verifications) throw new Error('目标已变化')
+    },
+    async restore(request,parent){
+      state.writes++
+      assert.equal(parent,target.id)
+      if(platform==='baidu') assert.equal(request.destinationId,target.grant)
+      state.onWrite?.()
+      return state.result
+    }
+  }
+  state.task=new ShareRestore()
+  state.run=(items=[a,b])=>state.task.run(platform,source,drive,items,[],target.id,target,()=>state.current)
+  return state
+}
+
+test('12 explicit save routes are independent of the share download matrix',async()=>{
+  for(const id of ['quark','uc','pan115','baidu','tianyi','c139','aliyun','pan123','feijipan','xunlei','pikpak','guangya']){
+    assert.equal(shareRestore(id),true)
+    const s=fixture(id)
+    s.after=[[],[saved[0]],saved]
+    await s.run()
+    assert.equal(s.writes,1)
+    assert.equal(s.reads,4)
+    await assert.rejects(s.run())
+    assert.equal(s.writes,1)
+  }
+  for(const id of ['lanzou','ilanzou','wopan','ctfile','weiyun','github','direct']){
+    const s=fixture(id)
+    await assert.rejects(s.run())
+    assert.equal(s.reads+s.writes,0)
+  }
+})
+
+test('changed accounts, explicit limits and normalized name conflicts are stopped before any write',async()=>{
+  for(const mode of ['blocked','account','late','same','repeated','folders','unicode']){
+    const s=fixture()
+    let items=[a,b]
+    if(mode==='blocked')items=[{...a,restoreBlocked:true}]
+    if(mode==='account')s.refresh=()=>{s.current=false}
+    if(mode==='late')s.onRead=()=>{s.current=false}
+    if(mode==='same')s.before=[{...a,name:'REPORT.TXT'}]
+    if(mode==='repeated')items=[a,a]
+    if(mode==='folders')s.before=[{...a,space:true,name:'choose'}]
+    if(mode==='unicode')items=[{...a,name:'caf\u00e9'},{...b,name:'cafe\u0301'}]
+    await assert.rejects(s.run(items))
+    assert.equal(s.writes,0)
+  }
+})
+
+test('unknown writes, partial tasks, duplicates, stale ids and type changes never replay or report success',async()=>{
+  for(const mode of ['throw','account','partial','duplicate','id','bytes','folder','receipt','stale']){
+    const s=fixture('baidu')
+    if(mode==='throw')s.onWrite=()=>{throw new Error('lost reply')}
+    if(mode==='account')s.onWrite=()=>{s.current=false}
+    if(mode==='partial')s.after=[[saved[0]]]
+    if(mode==='duplicate')s.after=[[...saved,saved[0]]]
+    if(mode==='id')s.after=[[saved[0],{...saved[1],grant:'wrong'}]]
+    if(mode==='bytes')s.after=[[saved[0],{...saved[1],bytes:43}]]
+    if(mode==='folder')s.after=[[{...saved[0],folder:false},saved[1]]]
+    if(mode==='receipt')s.result=['new1']
+    if(mode==='stale')s.replaced=2
+    await assert.rejects(s.run())
+    await assert.rejects(s.run())
+    assert.equal(s.writes,1)
+    assert.equal(s.task.submitted,true)
+  }
+  const s=fixture('baidu')
+  s.replaced=1
+  await assert.rejects(s.run())
+  assert.equal(s.writes,0)
+})
+
+test('Tianyi adds protected share cookies only to the explicit create, then checks the batch and every count',async()=>{
+  const ok={taskId:'task',taskStatus:4,failedCount:0,successedCount:2,subTaskCount:2}
+  const s=driveFixture(Tianyi,'tianyi',[{taskId:'task'},{taskStatus:1},ok],{cookie:true})
+  assert.deepEqual(await s.drive.restore(input('tianyi'),'0'),[])
+  const [first,...following]=s.calls
+  assert.equal(first.payload.get('type'),'SHARE_SAVE')
+  assert.equal(first.payload.get('targetFolderId'),'-11')
+  assert.equal(first.payload.get('copyType'),'1')
+  assert.equal(first.payload.get('shareId'),'999')
+  assert.equal(first.tianyiCookie,'share_999=A1c2')
+  assert.deepEqual(JSON.parse(first.payload.get('taskInfos')).map(f=>[f.fileId,f.isFolder]),[['12',0],['33',1]])
+  assert.ok(following.every(c=>c.tianyiCookie===undefined&&c.payload.get('taskId')==='task'))
+  for (const bad of [{failedCount:1},{taskId:'stale'},{successedCount:1},{taskStatus:2},{failedCount:null},{subTaskCount:5}]){
+    const r=driveFixture(Tianyi,'tianyi',[{taskId:'task'},{...ok,...bad}])
+    await assert.rejects(r.drive.restore(input('tianyi'),'87'))
+    assert.equal(r.calls.length,2)
+  }
+  const x=driveFixture(Tianyi,'tianyi',[])
+  await assert.rejects(x.drive.restore({...input('tianyi'),code:'bad;member=1'},'0'))
+  assert.equal(x.calls.length,0)
+})
+
+test('Tianyi access code is restricted to the matching share and endpoint on the authenticated origin',async()=>{
+  const calls=[]
+  const rcp={Request:class{constructor(url,method,headers,body){Object.assign(this,{url,method,headers,body})}},
+    createSession:()=>({close(){},async fetch(req){
+      calls.push(req)
+      return {statusCode:200,toString:()=>'{"taskId":"task"}'}
+    }})}
+  const {DriveTransport}=loadDrive(['drives/Transport.ets'],['DriveTransport'],
+    {rcp,AccountStore:{confirm:async()=>true,valid:()=>true}})
+  const call={method:'POST',path:'/api/open/batch/createBatchTask.action?noCache=1',
+    body:'type=SHARE_SAVE&shareId=999',tianyiCookie:'share_999=A1c2'}
+  const port=new DriveTransport({platform:'tianyi',cookie:true,access:'session=mock'})
+  await port.send({...call,headers:{}})
+  assert.equal(calls[0].headers.Cookie,'session=mock; share_999=A1c2')
+  assert.equal(new URL(calls[0].url).origin,'https://cloud.189.cn')
+  for(const bad of [{method:'GET'},{body:'type=MOVE&shareId=999'},{path:'/api/open/batch/checkBatchTask.action'},
+    {tianyiCookie:'share_990=abcd'},{tianyiCookie:'share_999=xyz;session=other'}]){
+    await assert.rejects(port.send({...call,...bad,headers:{}}))
+  }
+  assert.equal(calls.length,1)
+})
+
+test('Feijipan keeps file and folder ids separate and never uses the upload or download path',async()=>{
+  const r=driveFixture(RecordDisk,'feijipan',[{code:200}])
+  const req={...input('feijipan'),shareId:'AbcD'}
+  assert.deepEqual(await r.drive.restore(req,'d:34'),[])
+  assert.equal(r.calls[0].url.pathname,'/app/file/transfer')
+  assert.deepEqual(r.calls[0].payload,{shareId:'AbcD',code:'A1c2',folderId:'34',targetFileId:'12',targetFolderId:'33'})
+  await assert.rejects(r.drive.restore(req,'f:34'))
+  await assert.rejects(r.drive.restore({...req,items:[{...a,id:'1,2'}]},'0'))
+  assert.equal(r.calls.length,1)
+  const bad=driveFixture(RecordDisk,'feijipan',[{code:200,failedCount:1}])
+  await assert.rejects(bad.drive.restore(req,'0'))
+  const other=driveFixture(RecordDisk,'ilanzou',[])
+  await assert.rejects(other.drive.restore(req,'0'))
+  assert.equal(other.calls.length,0)
+})

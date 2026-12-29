@@ -1,6 +1,6 @@
 // AGPL-3.0-only. Personal-drive operations adapted from lib/data/providers/quark_uc.dart.
 // The current app's ArkWeb session stays bound to a single HTTPS API origin.
-import { Login, Adapter } from './drives/Protocol'
+import { Login, Adapter, RestoreRequest } from './drives/Protocol'
 import { createAdapter } from './drives/Factory'
 import { WebDisk } from './WebDisk'
 import { CookieDrive } from './CookieDrive'
@@ -76,6 +76,7 @@ interface Mutation {
 }
 
 export class Personal {
+  private readonly platform: string
   private readonly pinned?: string
   private readonly extra?: Adapter
   private readonly other?: CookieDrive
@@ -92,6 +93,7 @@ export class Personal {
   total: number = 0
 
   constructor(platform: string, login?: Login, cookie?: string) {
+    this.platform = platform
     this.pinned = cookie
     if (login) {
       if (!login.access || login.platform !== platform) throw new Error('登录信息不匹配')
@@ -310,6 +312,16 @@ export class Personal {
     if (this.disk) return this.disk.remove(items)
     if (this.other) return this.other.remove(items)
     await this.finish(await this.send('file/delete', '', { action_type: 2, filelist: ids, exclude_fids: [] }))
+  }
+
+  async restore(request: RestoreRequest, destination: string): Promise<string[]> {
+    if (this.closed || request.platform !== this.platform || !destination ||
+      request.items.some((file: DriveFile) => !!file.restoreBlocked)) throw new Error('请重新打开分享')
+    if (this.extra) return this.extra.restore(request, destination)
+    if (this.platform === 'baidu' && this.other) return this.other.restore(request, destination)
+    if (!['pan115', 'quark', 'uc'].includes(this.platform)) throw new Error('此网盘不支持转存分享')
+    await this.saveBatch(request.items, request.token, request.shareId, request.parent, request.code, destination)
+    return []
   }
 
   async saveBatch(items: DriveFile[], grant: string, share: string, parent: string, code: string = '',

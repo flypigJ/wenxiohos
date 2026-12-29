@@ -65,7 +65,7 @@ export struct DirectoryList {
     Row() {
       if (this.share && this.drive && !item.readOnly) { this.quick('分享', $r('sys.symbol.share'), item) }
       if (this.direct(item)) { this.quick('下载', $r('sys.symbol.arrow_down_circle'), item) }
-      if (!this.drive && this.share) { this.quick('转存', $r('sys.symbol.folder_badge_plus'), item) }
+      if (!this.drive && this.share && !item.restoreBlocked) { this.quick('转存', $r('sys.symbol.folder_badge_plus'), item) }
       if (this.movable(item)) { this.quick('移动', $r('sys.symbol.arrow_right_folder_circle'), item) }
       if (!this.share || !this.drive || item.readOnly) {
         this.quick('复制名称', $r('sys.symbol.doc_text_on_doc_text'), item)

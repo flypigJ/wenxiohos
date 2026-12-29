@@ -1,6 +1,9 @@
 import { util } from '@kit.ArkTS'
 import { cryptoFramework as crypto } from '@kit.CryptoArchitectureKit'
 import { DriveFile } from '../Files'
+import { packShare } from '../ShareCodec'
+import { RestoreRequest } from './Protocol'
+import { checkRestoreSelection, RestoreTransport, restoreFlags } from './RestoreTransport'
 import { shareReceipt } from '../ShareCapabilities'
 import { FamilyEntry, FamilyRoot, FamilySpaces } from './FamilySpaces'
 import { cookieValue } from './Session'
@@ -40,7 +43,116 @@ async function signature(body: string): Promise<string> {
   return time + ',' + random + ',' + value.toUpperCase()
 }
 
+function mobileSaveId(value: string): boolean {
+  return /^[a-zA-Z0-9_-]{1,256}$/.test(value) && !['0', 'root', 'undefined', 'null'].includes(value)
+}
+
+function mobileSaveData(data: Json): Json {
+  for (const key of ['getOutLinkInfoResp', 'getOutLinkGeneralResp', 'getOutLinkRes']) {
+    if (data[key] === undefined) continue
+    const reply = record(data[key])
+    restoreFlags(reply, true)
+    return reply
+  }
+  return data
+}
+
+function mobileSaveResult(data: Json, files: string[], folders: string[], order: string[]): string[] {
+  const results = new Map<string, string>()
+  const seen = new Set<string>()
+  for (const key of ['contentList', 'catalogList']) {
+    if (!data[key]) continue
+    const receipt = record(data[key])
+    restoreFlags(receipt, true)
+    for (const row of dataRows(receipt['idRspInfo'])) {
+      const source = field(row, ['srcId'])
+      const target = field(row, ['rstId'])
+      const expected = key === 'contentList' ? files : folders
+      restoreFlags(row, true)
+      if (!expected.includes(source) || results.has(source) || !mobileSaveId(target) || seen.has(target) ||
+        !['0', '0000'].includes(field(row, ['reason']))) {
+        throw new Error('移动云盘部分文件转存失败，请刷新目标目录确认')
+      }
+      results.set(source, target)
+      seen.add(target)
+    }
+  }
+  // Folder IDs may be omitted by this API. The caller must then confirm a
+  // unique new folder at the destination. Every file needs its own receipt.
+  if (files.some((id: string) => !results.has(id))) throw new Error('移动云盘未确认所选文件，请刷新目标目录')
+  return order.map((id: string) => results.get(id) ?? '')
+}
+
 export class Mobile extends Adapter {
+  private restoring?: RestoreTransport
+  private retired: boolean = false
+
+  close(): void {
+    this.retired = true
+    this.restoring?.close()
+    super.close()
+  }
+
+  async restore(request: RestoreRequest, destination: string): Promise<string[]> {
+    if (this.retired || this.restoring) throw new Error('请核对当前转存任务')
+    this.spaces.writable([], destination)
+    checkRestoreSelection(request, 'c139')
+    if (!mobileSaveId(request.shareId) || (destination !== '0' && !mobileSaveId(destination))) {
+      throw new Error('请使用移动云盘正式分享链接并选择个人盘目录')
+    }
+    const order = request.items.map((item: DriveFile) => item.id)
+    if (order.some((id: string) => !mobileSaveId(id))) throw new Error('移动云盘分享文件标识无效')
+    const files = request.items.filter((item: DriveFile) => !item.folder).map((item: DriveFile) => item.id)
+    const folders = request.items.filter((item: DriveFile) => item.folder).map((item: DriveFile) => item.id)
+    const account = this.familyIdentity(true)
+    const msisdn = field(account, ['account'])
+    const authorization = auth(this.login.access)
+    const info: Json = { 'contentInfoList': files.map((id: string) => '/' + id), 'catalogInfoList': folders,
+      'newCatalogID': destination === '0' ? 'root' : destination, 'linkID': request.shareId,
+      'newCatalogName': '文析助手转存', 'needPassword': true }
+    const create: Json = { 'msisdn': msisdn, 'ownerAccount': '', 'taskType': 1, 'taskInfo': info,
+      'linkID': request.shareId, 'needPassword': true }
+    const port = new RestoreTransport(this.login)
+    this.restoring = port
+    try {
+      const plain = JSON.stringify({ 'createOuterLinkBatchOprTaskReq': create, 'commonAccountInfo': account } as Json)
+      const created = await port.mobile(authorization, await signature(plain), await packShare(plain, true), true)
+      const nested = field(mobileSaveData(created), ['taskID'])
+      const outer = field(created, ['taskID'])
+      const task = nested || outer
+      if (!mobileSaveId(task) || (nested && outer && nested !== outer)) throw new Error('移动云盘未返回有效任务 ID，请刷新目标目录')
+      const lookup: Json = { 'taskID': task, 'msisdn': msisdn, 'commonAccountInfo': account }
+      const body = JSON.stringify({ 'queryBatchOprTaskDetailReq': lookup } as Json)
+      for (let attempt = 0; attempt < 40; attempt++) {
+        port.check()
+        if (attempt) await new Promise<void>((resolve) => setTimeout(resolve, 800))
+        const raw = await port.mobile(authorization, await signature(body), await packShare(body, true), false)
+        const data = mobileSaveData(raw)
+        const result = record(data['batchOprTask'])
+        restoreFlags(result, true)
+        for (const row of [raw, data, result]) {
+          if ((row['taskID'] !== undefined && field(row, ['taskID']) !== task) ||
+            (row['taskId'] !== undefined && field(row, ['taskId']) !== task)) throw new Error('移动云盘返回其他任务')
+        }
+        const status = field(result, ['taskStatus']).toLowerCase()
+        const hasProgress = result['progress'] !== undefined
+        const progress = Number(field(result, ['progress']))
+        if (!Number.isFinite(progress) || progress < 0 || progress > 100 ||
+          ['3', '4', '5', 'failed', 'error', 'cancelled', 'canceled'].includes(status)) {
+          throw new Error('移动云盘转存任务失败，请刷新目标目录')
+        }
+        if ((status === '2' && progress === 100) ||
+          (['succeed', 'success'].includes(status) && (!hasProgress || progress === 100))) {
+          return mobileSaveResult(data, files, folders, order)
+        }
+      }
+      throw new Error('移动云盘转存任务超时，请刷新目标目录确认')
+    } finally {
+      port.close()
+      this.restoring = undefined
+    }
+  }
+
   private spaces: FamilySpaces = new FamilySpaces('c139')
 
   private async api(action: string, params: Json, quota: boolean = false, family: boolean = false): Promise<Json> {
