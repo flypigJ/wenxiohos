@@ -1,4 +1,5 @@
 import { webview } from '@kit.ArkWeb'
+import { Login } from './drives/Protocol'
 import { Personal } from './Personal'
 import { DriveFile } from './Files'
 
@@ -26,6 +27,7 @@ export class DriveLogin {
   private stopped: boolean = false
   private running: boolean = false
   private nextCheck: number = 0
+  private readLogin?: () => Promise<Login | undefined>
 
   static async ready(platform: string): Promise<boolean> {
     const check = checkFor(platform)
@@ -36,8 +38,10 @@ export class DriveLogin {
       s.length > name.length + 1))
   }
 
-  start(platform: string, success: (account: Personal, files: DriveFile[]) => void): void {
-    if (this.stopped || this.timer !== -1 || !checkFor(platform)) return
+  start(platform: string, success: (account: Personal, files: DriveFile[]) => void,
+    readLogin?: () => Promise<Login | undefined>): void {
+    if (this.stopped || this.timer !== -1 || (!checkFor(platform) && !readLogin)) return
+    this.readLogin = readLogin
     this.timer = setInterval(() => { this.check(platform, success) }, 1600)
     this.check(platform, success)
   }
@@ -46,13 +50,22 @@ export class DriveLogin {
     if (this.running || this.stopped || Date.now() < this.nextCheck) return
     this.running = true
     try {
-      if (!await DriveLogin.ready(platform) || this.stopped) return
-      const account = new Personal(platform)
+      let login: Login | undefined
+      if (this.readLogin) {
+        login = await this.readLogin()
+        if (!login || this.stopped || login.platform !== platform) return
+      } else if (!await DriveLogin.ready(platform) || this.stopped) return
+      const account = new Personal(platform, login)
       this.pending = account
       await account.connect()
       if (this.stopped) return
       const files = await account.list('0')
       if (this.stopped || this.pending !== account) return
+      if (login && this.readLogin) {
+        const current = await this.readLogin()
+        if (this.stopped) return
+        if (current?.access !== login.access || current?.platform !== platform) throw new Error('登录状态已变更')
+      }
       this.pending = undefined
       this.stop()
       success(account, files)
@@ -67,6 +80,7 @@ export class DriveLogin {
 
   stop(): void {
     this.stopped = true
+    this.readLogin = undefined
     if (this.timer !== -1) clearInterval(this.timer)
     this.timer = -1
     this.pending?.close()

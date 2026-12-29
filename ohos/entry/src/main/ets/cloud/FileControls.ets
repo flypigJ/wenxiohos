@@ -2,6 +2,7 @@ import { DriveFile, fileDate } from './Files'
 import { displaySize } from '../transfers/TransferModel'
 
 export function fileSummary(item: DriveFile): string {
+  if (item.space) return '网盘空间'
   const date = fileDate(item.modified)
   const size = !item.folder && item.bytes > 0 ? displaySize(item.bytes) : ''
   if (date && size) return date + '  ' + size

@@ -26,11 +26,11 @@ export struct DirectoryList {
   private scroller: ListScroller = new ListScroller()
 
   private direct(file: DriveFile): boolean {
-    return this.downloadable || !!file.download
+    return !file.space && (this.downloadable || !!file.download || (file.folder && this.platform === 'github'))
   }
 
   private movable(file: DriveFile): boolean {
-    return this.drive && (!file.folder || this.platform !== 'lanzou')
+    return this.drive && !file.space && (!file.folder || this.platform !== 'lanzou')
   }
 
   @Builder
@@ -78,7 +78,7 @@ export struct DirectoryList {
         if (this.share && this.drive) {
           this.command('复制名称', $r('sys.symbol.doc_text_on_doc_text'), item)
         }
-        if (this.drive) {
+        if (this.drive && !item.space) {
           this.command('重命名', $r('sys.symbol.square_and_pencil'), item)
         } else {
           this.command('原网页', $r('sys.symbol.rectangle_on_rectangle'), item)
@@ -86,7 +86,7 @@ export struct DirectoryList {
       }
       MenuItemGroup() {
         this.command('详情', $r('sys.symbol.doc_text'), item)
-        if (this.drive) { this.command('删除', $r('sys.symbol.trash'), item) }
+        if (this.drive && !item.space) { this.command('删除', $r('sys.symbol.trash'), item) }
       }
     }.width(224)
   }

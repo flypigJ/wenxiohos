@@ -1,0 +1,122 @@
+import { util } from '@kit.ArkTS'
+import { cryptoFramework } from '@kit.CryptoArchitectureKit'
+import { DriveFile } from '../Files'
+import { Adapter, Json, Fields, Listing, checkLink, dataRows, field, idNumber, query, record } from './Protocol'
+
+// Compatibility with the upstream 123 web request checksum. All inputs are ASCII.
+function checksum(text: string): string {
+  let value = 0xffffffff
+  for (let i = 0; i < text.length; i++) {
+    value ^= text.charCodeAt(i)
+    for (let bit = 0; bit < 8; bit++) value = (value >>> 1) ^ ((value & 1) ? 0xedb88320 : 0)
+  }
+  return ((value ^ 0xffffffff) >>> 0).toString(16)
+}
+
+export function webChecksum(path: string, seconds: number, nonce: number): Fields {
+  const at = new Date((seconds + 57600) * 1000)
+  const stamp = at.toISOString().slice(0, 16).replace(/\D/g, '')
+  const table = 'adefghlmyijnopkqrstubcvwsz'
+  const key = checksum(stamp.split('').map((s: string) => table.charAt(Number(s))).join(''))
+  const tag = checksum(seconds + '|' + nonce + '|' + path + '|web|3|' + key)
+  return { 'auth-key': key, 'auth-value': seconds + '-' + nonce + '-' + tag }
+}
+
+function unpack(wrapped: string): string {
+  const params = /[?&]params=([^&#]+)/.exec(wrapped)
+  if (!params && wrapped.includes('://')) {
+    if (wrapped.includes('download-v2')) throw new Error('无法识别下载地址')
+    return checkLink(wrapped)
+  }
+  const value = decodeURIComponent(params ? params[1] : wrapped).replace(/-/g, '+').replace(/_/g, '/')
+  const bytes = new util.Base64Helper().decodeSync(value.padEnd(Math.ceil(value.length / 4) * 4, '='))
+  return checkLink(util.TextDecoder.create('utf-8').decodeToString(bytes))
+}
+
+interface Location { name: string, etag: string, s3: string }
+
+export class Pan123 extends Adapter {
+  private metadata: Map<string, Location> = new Map()
+  private uuid: string = util.generateRandomUUID(true)
+
+  private async call(route: string, body?: Json, params?: Fields): Promise<Json> {
+    const bytes = cryptoFramework.createRandom().generateRandomSync(4).data
+    const nonce = (bytes[0] * 16777216 + bytes[1] * 65536 + bytes[2] * 256 + bytes[3]) % 10000000
+    const headers = webChecksum(route, Math.floor(Date.now() / 1000), nonce)
+    headers['authorization'] = 'Bearer ' + this.login.access
+    headers['platform'] = 'web'
+    headers['app-version'] = '3'
+    headers['loginuuid'] = this.uuid
+    const response = await this.http.send({ method: body ? 'POST' : 'GET', path: route + (params ? '?' + query(params) : ''),
+      headers, body: body ? JSON.stringify(body) : undefined })
+    if (field(response, ['code']) !== '0') throw new Error('123 网盘拒绝请求，请检查登录和文件状态')
+    return response['data'] ? record(response['data']) : {}
+  }
+
+  async list(parent: string): Promise<DriveFile[]> {
+    const result = new Listing()
+    let cursor = '0'
+    do {
+      result.next(cursor)
+      const data = await this.call('/b/api/file/list/new', undefined, {
+        'driveId': '0', 'limit': '100', 'next': cursor, 'orderBy': 'update_time', 'orderDirection': 'desc',
+        'parentFileId': parent, 'trashed': 'false', 'SearchData': '', 'Page': '1', 'OnlyLookAbnormalFile': '0',
+        'event': 'homeListFile', 'operateType': '1', 'inDirectSpace': 'false'
+      })
+      const raw = data['InfoList'] ?? data['infoList']
+      const rows = dataRows(Array.isArray(raw) ? raw : record(raw)['list'])
+      for (const row of rows) {
+        const id = field(row, ['FileId'])
+        const name = field(row, ['FileName'])
+        const owner = field(row, ['ParentFileId'])
+        if (owner && owner !== parent) throw new Error('123 网盘返回了其他目录')
+        result.add(id, name, Number(row['Type']) === 1, field(row, ['Size']), field(row, ['UpdateAt']))
+        this.metadata.set(id, { name, etag: field(row, ['Etag']), s3: field(row, ['S3KeyFlag']) })
+      }
+      cursor = field(data, ['Next'])
+      if (!rows.length || !cursor || cursor === '-1') return result.files
+      await new Promise<void>((resolve) => setTimeout(resolve, 200))
+    } while (true)
+  }
+
+  async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {
+    if (target) await this.call('/b/api/file/rename', { 'driveId': 0, 'fileId': idNumber(target.id),
+      'fileName': name, 'duplicate': 1, 'event': 'fileRename', 'operatePlace': 'right' })
+    else {
+      const result = await this.call('/b/api/file/upload_request', { 'driveId': 0,
+        'parentFileId': idNumber(parent), 'fileName': name, 'size': 0, 'type': 1, 'etag': '',
+        'duplicate': 1, 'NotReuse': true })
+      const detail = result['Info'] ? record(result['Info']) : result
+      if (!field(detail, ['FileId', 'fileId'])) throw new Error('未确认新建文件夹，请刷新核对')
+    }
+  }
+
+  private location(item: DriveFile): Location {
+    const data = this.metadata.get(item.id)
+    if (!data || data.name !== item.name) throw new Error('文件已变更，请刷新目录')
+    return data
+  }
+
+  async change(items: DriveFile[], destination?: string): Promise<void> {
+    if (destination) {
+      const ids = items.map((f: DriveFile): Json => ({ 'FileId': idNumber(f.id) }))
+      await this.call('/b/api/file/mod_pid', { 'fileIdList': ids, 'parentFileId': idNumber(destination),
+        'event': 'fileMove', 'operatePlace': 1 })
+    } else {
+      const trash = items.map((f: DriveFile): Json => {
+        const meta = this.location(f)
+        return { 'FileId': idNumber(f.id), 'FileName': f.name, 'Type': f.folder ? 1 : 0, 'Size': f.bytes,
+          'S3KeyFlag': meta.s3, 'Etag': meta.etag }
+      })
+      await this.call('/b/api/file/trash', { 'driveId': 0, 'fileTrashInfoList': trash,
+        'operation': true, 'event': 'intoRecycle', 'operatePlace': 1, 'safeBox': false })
+    }
+  }
+
+  async direct(item: DriveFile): Promise<string> {
+    const meta = this.location(item)
+    const data = await this.call('/api/file/download_info', { 'driveId': 0, 'type': 0, 'etag': meta.etag,
+      'fileId': idNumber(item.id), 's3keyFlag': meta.s3, 'fileName': item.name, 'size': item.bytes })
+    return unpack(field(data, ['DownloadUrl']))
+  }
+}

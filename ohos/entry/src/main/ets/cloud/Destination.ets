@@ -24,6 +24,7 @@ export struct Destination {
   @State private busy: boolean = false
   @State private saving: boolean = false
   @State private error: string = ''
+  @State private spaces: boolean = false
   @State private issue: string = ''
   private levels: DriveFile[][] = []
   private current: DriveFile[] = []
@@ -76,6 +77,7 @@ export struct Destination {
       const entries = await this.owner.list(this.parent())
       if (this.disposed) return
       this.current = entries
+      this.spaces = entries.some((f: DriveFile) => f.space)
       this.issue = destinationIssue(this.selection, this.source, path, entries)
       const children = entries.filter((f: DriveFile) => f.folder)
       this.levels = this.levels.slice(0, path.length).concat([filterFiles(children, '', '名称', false)])
@@ -147,7 +149,7 @@ export struct Destination {
         Text(this.source ? '移动到' : '转存到').fontSize(20).fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.ink')).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         FileAction({ title: '新建文件夹', icon: $r('sys.symbol.folder_badge_plus'),
-          active: !this.busy && !this.saving && !this.error, action: () => { this.nameDialog.open() } })
+          active: !this.busy && !this.saving && !this.error && !this.spaces, action: () => { this.nameDialog.open() } })
         FileAction({ title: this.source ? '确认移动' : '确认转存', icon: $r('sys.symbol.checkmark'),
           active: !this.busy && !this.saving && !this.error, action: () => { this.accept() } })
       }.width('100%').height(68)

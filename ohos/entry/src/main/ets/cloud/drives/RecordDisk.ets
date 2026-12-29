@@ -1,0 +1,102 @@
+// The two official browser clients use matching resource and paging formats,
+// but distinct hosts, timestamp codecs and URL prefixes.
+import { util } from '@kit.ArkTS'
+import { DriveFile } from '../Files'
+import { recordField } from '../ShareCodec'
+import { Adapter, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
+
+function numericPart(id: string): string {
+  if (!/^(?:0|[df]:[1-9]\d*)$/.test(id)) throw new Error('目录标识已变更，请重新打开')
+  return id === '0' ? id : id.slice(2)
+}
+
+export class RecordDisk extends Adapter {
+  private fallback: string = util.generateRandomUUID(true)
+  private user: string = ''
+
+  private async call(path: string, extra: Fields, body?: Json, now: number = Date.now()): Promise<Json> {
+    const plane = this.login.platform === 'feijipan'
+    const download = path === '/file/redirect'
+    const prefix = download ? (plane ? '/ws' : '/unproved') : (plane ? '/app' : '/proved')
+    const uuid = this.login.device || this.fallback
+    const common: Fields = { 'uuid': uuid, 'devType': '6', 'devCode': uuid, 'devModel': 'chrome',
+      'devVersion': plane ? '132' : '125', 'appVersion': '', 'timestamp': await recordField(String(now), plane) }
+    if (!download) common['extra'] = '2'
+    const token = encodeURIComponent(this.login.access).replace(/%3A/gi, ':')
+    const route = prefix + path + '?' + query(common) + '&appToken=' + token +
+      (Object.keys(extra).length ? '&' + query(extra) : '')
+    const data = await this.http.send({ method: body ? 'POST' : 'GET', path: route,
+      headers: { 'Accept-Language': 'zh-CN' }, body: body ? JSON.stringify(body) : undefined, location: download })
+    if (download && !data['code'] && data['url']) return data
+    if (Number(data['code']) !== 200) throw new Error('网盘未接受操作，请核对登录状态和权限')
+    return data
+  }
+
+  async list(parent: string): Promise<DriveFile[]> {
+    const result = new Listing()
+    for (let page = 1; page <= 334; page++) {
+      const data = await this.call('/record/file/list', {
+        'offset': String(page), 'limit': '60', 'folderId': numericPart(parent), 'type': '0'
+      })
+      const rows = dataRows(data['list'])
+      for (const row of rows) {
+        const folder = Number(row['fileType']) === 2
+        const id = (folder ? 'd:' : 'f:') + field(row, [folder ? 'folderId' : 'fileId'])
+        numericPart(id)
+        result.add(id, field(row, [folder ? 'folderName' : 'fileName']), folder,
+          String(Math.round(Number(row['fileSize']) * 1024)), field(row, ['updTime', 'addTime']))
+      }
+      const count = Number(data['totalPage'])
+      if (count > 0 ? page >= count : rows.length < 60) return result.files
+      if (!rows.length) break
+    }
+    throw new Error('分页不完整，请重新打开目录')
+  }
+
+  async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {
+    if (!target) {
+      const data = await this.call('/file/folder/save', {}, {
+        'folderDesc': '', 'folderId': numericPart(parent), 'folderName': name })
+      const rows = dataRows(data['list'])
+      if (rows.length !== 1 || !field(rows[0], ['id'])) throw new Error('网盘未确认新目录')
+      return
+    }
+    const prefix = target.folder ? 'folder' : 'file'
+    const body: Json = {}
+    body[prefix + 'Id'] = numericPart(target.id)
+    body[prefix + 'Name'] = name
+    await this.call(target.folder ? '/file/folder/edit' : '/file/edit', {}, body)
+  }
+
+  async change(items: DriveFile[], destination?: string): Promise<void> {
+    const body: Json = {
+      'folderIds': items.filter((f: DriveFile) => f.folder).map((f: DriveFile) => numericPart(f.id)).join(','),
+      'fileIds': items.filter((f: DriveFile) => !f.folder).map((f: DriveFile) => numericPart(f.id)).join(',')
+    }
+    if (destination) body['targetId'] = numericPart(destination)
+    else body['status'] = 0
+    await this.call(destination ? '/file/folder/move' : '/file/delete', {}, body)
+  }
+
+  async direct(item: DriveFile): Promise<string> {
+    const plane = this.login.platform === 'feijipan'
+    if (!this.user) {
+      const data = await this.call('/user/account/map', {})
+      const user = field(record(data['map']), ['userId'])
+      if (!/^\d+$/.test(user)) throw new Error('无法确认账号状态')
+      if (plane) {
+        const info = await this.call('/user/info/map', {})
+        if (user !== field(record(info['map']), ['userId'])) throw new Error('账号已切换，请重新打开网盘')
+      }
+      this.user = user
+    }
+    const time = Date.now()
+    const id = numericPart(item.id)
+    const data = await this.call('/file/redirect', { 'enable': '1',
+      'downloadId': await recordField(id + '|' + this.user, plane), 'auth': await recordField(id + '|' + time, plane)
+    }, undefined, time)
+    const address = field(data, ['url']) || field(record(data['data']), ['url'])
+    if (address.includes('appToken=') || address.includes(this.login.access)) throw new Error('网盘未提供独立下载地址')
+    return checkLink(address)
+  }
+}

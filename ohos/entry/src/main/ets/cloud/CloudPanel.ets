@@ -1,4 +1,7 @@
 import { providers, Provider } from '../core/Providers'
+import { activeSession, loginUrl, needsPage } from './drives/Session'
+import { Library } from '../core/Library'
+import { Login } from './drives/Protocol'
 import { DriveLogin } from './DriveLogin'
 import { nativeManagement } from './Capabilities'
 import { ActionTile, FileAction, NameDialog, fileSummary, selectionSize } from './FileControls'
@@ -37,6 +40,7 @@ export struct CloudPanel {
   @State private chosen: string[] = []
   private pendingDownload: DriveFile[] = []
   @State private loginPage: boolean = false
+  @State private accountPage: boolean = false
   @State private batchMessage: string = ''
   @State private scanning: boolean = false
   private job?: FolderJob
@@ -78,6 +82,7 @@ export struct CloudPanel {
   aboutToAppear(): void {
     this.domain = hostOf(this.link.url)
     this.onBackReady(() => this.previous())
+    this.accountPage = this.personal
     if (this.personal && this.nativeDrive()) this.enterDrive()
     else if (!this.web) this.load([])
   }
@@ -150,9 +155,9 @@ export struct CloudPanel {
     }
   }
 
-  private showWeb(): void {
-    if (this.pending) return
-    if (this.scanning) return
+  private showWeb(signingIn: boolean = false): void {
+    if (this.pending || this.scanning) return
+    this.accountPage = signingIn
     this.picking = false
     this.chosen = []
     this.batchMessage = ''
@@ -187,10 +192,11 @@ export struct CloudPanel {
     this.searching = false
   }
 
-  private downloadable(): boolean { return this.canDownload() || (this.drive && this.link.platform === 'ctfile') }
+  private downloadable(): boolean { return this.canDownload() || (this.drive && (this.link.platform === 'ctfile' || needsPage(this.link.platform))) }
 
   private selectable(): boolean {
-    return this.drive || this.canShare() || this.items.some((file: DriveFile) => !!file.download)
+    if (this.items.some((f: DriveFile) => f.space)) return false
+    return this.drive || this.canShare() || this.link.platform === 'github' || this.items.some((file: DriveFile) => !!file.download)
   }
 
   private async enterDrive(): Promise<void> {
@@ -200,7 +206,7 @@ export struct CloudPanel {
     if (this.disposed || this.web) return
     this.busy = false
     if (present) this.openDrive()
-    else this.showWeb()
+    else this.showWeb(true)
   }
 
   private stopLogin(): void {
@@ -213,11 +219,21 @@ export struct CloudPanel {
       ' / ' + displaySize(account.total) : '')
   }
 
+  private async pageLogin(): Promise<Login | undefined> {
+    const login = await activeSession(this.link.platform, this.controller)
+    if (login?.platform === 'aliyun') {
+      const host = this.getUIContext().getHostContext() as common.UIAbilityContext
+      login.device = await new Library(host).driveDevice()
+    }
+    return login
+  }
+
   private watchLogin(): void {
     if (this.disposed || !this.web || this.login || !this.nativeDrive()) return
     const provider = providers.find((p: Provider) => p.id === this.link.platform)
-    if (!provider || (!this.loginPage && this.link.url !== provider.home)) return
-    if (!provider.hosts.some((h: string) => this.domain === h || this.domain.endsWith('.' + h))) return
+    if (!provider || (!this.loginPage && !this.accountPage)) return
+    const own = hostOf(loginUrl(this.link.platform, provider.home))
+    if (this.domain !== own && !provider.hosts.some((h: string) => this.domain === h || this.domain.endsWith('.' + h))) return
     const watch = new DriveLogin()
     this.login = watch
     watch.start(this.link.platform, (account: Personal, files: DriveFile[]) => {
@@ -240,11 +256,24 @@ export struct CloudPanel {
       this.busy = false
       this.drive = true
       this.web = false
-    })
+    }, needsPage(this.link.platform) ? () => this.pageLogin() : undefined)
+  }
+
+  private webAddress(): string {
+    const provider = providers.find((p: Provider) => p.id === this.link.platform)
+    if (provider && (this.accountPage || this.loginPage)) return loginUrl(provider.id, provider.home)
+    return this.link.url.replace(/^http:\/\//i, 'https://')
   }
 
   private openDrive(): void {
     if (this.scanning) return
+    if (needsPage(this.link.platform)) {
+      this.accountPage = true
+      this.stopLogin()
+      this.watchLogin()
+      return
+    }
+    this.accountPage = true
     this.stopLogin()
     this.account?.close()
     this.account = new Personal(this.link.platform)
@@ -323,8 +352,10 @@ export struct CloudPanel {
         async (row: DriveFile, batch: Batch) => {
           let url = row.download
           let headers: Record<string, string> = {}
-          if (drive) url = await drive.direct(row)
-          else if (this.canDownload()) {
+          if (drive) {
+            url = await drive.direct(row)
+            headers = drive.downloadHeaders(url)
+          } else if (this.canDownload()) {
             const spec = await session.direct(row)
             url = spec.url
             headers = spec.headers
@@ -415,7 +446,7 @@ export struct CloudPanel {
 
   private nameItem(item?: DriveFile): void {
     const owner = this.account
-    if (!owner || this.pending) return
+    if (!owner || this.pending || item?.space || this.items.some((f: DriveFile) => f.space)) return
     const parent = this.parent()
     this.naming = new CustomDialogController({
       builder: NameDialog({ original: item?.name ?? '', folder: item?.folder ?? true,
@@ -494,6 +525,7 @@ export struct CloudPanel {
   private action(name: string, items: DriveFile[]): void {
     if (!items.length || this.pending || this.scanning || this.disposed || this.mode) return
     const item = items[0]
+    if (item.space && !['打开', '详情', '复制名称', '原网页'].includes(name)) return
     if (name === '打开') {
       if (this.picking) this.toggleItem(fileKey(item))
       else if (item.folder) this.load(this.stack.concat([item]))
@@ -707,7 +739,7 @@ export struct CloudPanel {
   @Builder
   private fileToolbar() {
     Row() {
-      if (this.drive) {
+      if (this.drive && !this.items.some((f: DriveFile) => f.space)) {
         FileAction({ icon: $r('sys.symbol.folder_badge_plus'), title: '新建文件夹', action: () => this.nameItem() })
       } else {
         FileAction({ icon: $r('sys.symbol.rectangle_on_rectangle'), title: '原网页', action: () => this.showWeb() })
@@ -757,7 +789,7 @@ export struct CloudPanel {
       if (this.canShare()) {
         this.multiButton(this.drive ? '分享' : '转存', this.drive ? $r('sys.symbol.share') : $r('sys.symbol.folder_badge_plus'))
       }
-      if (this.downloadable() || (!this.drive && this.items.some((file: DriveFile) => !!file.download))) {
+      if (this.downloadable() || (!this.drive && (this.link.platform === 'github' || this.items.some((file: DriveFile) => !!file.download)))) {
         this.multiButton('下载', $r('sys.symbol.arrow_down_circle'))
       }
       if (this.drive && (this.link.platform !== 'lanzou' || this.chosen.length === 1)) {
@@ -805,7 +837,10 @@ export struct CloudPanel {
           DirectoryList({ rows: this.visible, grid: this.grid, picking: this.picking, chosen: this.chosen, drive: this.drive,
             platform: this.link.platform, downloadable: this.downloadable(), share: this.canShare(),
             searched: !!this.query, selectable: this.selectable(),
-            action: (name: string, item: DriveFile) => this.action(name, [item]) })
+            action: (name: string, item: DriveFile) => {
+              const current = this.items.find((row: DriveFile) => fileKey(row) === fileKey(item))
+              if (current && current.name === item.name && current.bytes === item.bytes) this.action(name, [current])
+            } })
         }.width('100%').height('100%').enabled(!this.pending && !this.scanning)
           .pullToRefresh(!this.picking && !this.searching)
           .onRefreshing(() => { this.load(this.stack).finally(() => { this.refreshing = false }) })
@@ -828,7 +863,7 @@ export struct CloudPanel {
             if (canIUse('SystemCapability.Multimedia.Scan.ScanBarcode')) {
               WebCode({ revision: this.webRevision })
             }
-            if (!this.loginPage && this.nativeDrive()) {
+            if (!this.loginPage && !this.accountPage && this.nativeDrive()) {
               Button('打开我的网盘').fontSize(14).backgroundColor('#0A59F7').onClick(() => this.openDrive())
             }
           }.width('100%')
@@ -836,8 +871,7 @@ export struct CloudPanel {
         if (this.percent < 100) {
           Progress({ value: this.percent, total: 100 }).color('#0A59F7').width('100%')
         }
-        Web({ src: this.loginPage ? (this.link.platform === 'quark' ? 'https://pan.quark.cn/' : 'https://drive.uc.cn/') :
-          this.link.url.replace(/^http:\/\//i, 'https://'), controller: this.controller })
+        Web({ src: this.webAddress(), controller: this.controller })
           .id('cloudWeb').onControllerAttached(() => {
             try { this.controller.setCustomUserAgent(DESKTOP_UA) }
             catch { this.getUIContext().getPromptAction().showToast({ message: '未能切换桌面版网页' }) }

@@ -67,6 +67,15 @@ export class Library {
     this.db.putSync(key, JSON.stringify(list))
     this.db.flush()
   }
+  // An app-local device name, independent of the phone ID and the browser's session.
+  async driveDevice(): Promise<string> {
+    let device = this.db.getSync('alipanDevice', '') as string
+    if (/^[a-f0-9-]{36}$/i.test(device)) return device
+    device = util.generateRandomUUID(true)
+    this.db.putSync('alipanDevice', device)
+    await this.db.flush()
+    return device
+  }
   option(key: string, fallback: boolean): boolean { return this.db.getSync(key, fallback) as boolean }
   appearance(): string {
     const value = this.db.getSync('appearance', '跟随系统') as string

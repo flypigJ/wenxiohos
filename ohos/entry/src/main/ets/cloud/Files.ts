@@ -6,6 +6,7 @@ export interface DriveFile {
   download: string
   modified?: number
   grant?: string
+  space?: boolean
 }
 // Compare digit runs as strings so long sequence numbers retain precision.
 function compareName(left: string, right: string): number {
@@ -100,6 +101,8 @@ export function sameFile(left: DriveFile, right: DriveFile): boolean {
 // Moving a folder into itself or into one of its descendants is never valid.
 export function destinationIssue(selection: DriveFile[], source: string, path: DriveFile[], entries: DriveFile[]): string {
   const target = path.length ? path[path.length - 1].id : '0'
+  if (entries.some((file: DriveFile) => file.space)) return '请选择要存放的网盘空间'
+  if (selection.some((file: DriveFile) => file.space)) return '无法移动网盘空间'
   if (!selection.length || !target) return '请选择文件'
   if (source && target === source) return '已在当前文件夹'
   if (source && path.some((dir: DriveFile) => selection.some((item: DriveFile) => sameFile(item, dir)))) {

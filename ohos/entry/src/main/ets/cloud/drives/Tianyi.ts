@@ -1,0 +1,104 @@
+import { DriveFile } from '../Files'
+import { Adapter, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
+
+const ROOT = '-11'
+
+function mutable(file: DriveFile): boolean {
+  return !!file.id && file.id !== ROOT &&
+    !(file.folder && ['0', '-10', '-12', '-13', '-14', '-15', '-16'].includes(file.id))
+}
+
+export class Tianyi extends Adapter {
+  private async api(path: string, params: Fields, post: boolean = false): Promise<Json> {
+    const headers: Fields = { 'Sign-Type': '1', 'Referer': 'https://cloud.189.cn/web/' }
+    if (post) headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=utf-8'
+    const data = await this.http.send({ method: post ? 'POST' : 'GET',
+      path: '/api/open/' + path + '.action?noCache=' + Date.now() + (post ? '' : '&' + query(params)),
+      body: post ? query(params) : undefined, headers })
+    for (const key of ['errorCode', 'res_code', 'code']) {
+      if (!['', '0', 'success'].includes(field(data, [key]).toLowerCase())) {
+        throw new Error('天翼云盘请求失败，请核对账号权限和文件状态')
+      }
+    }
+    return data
+  }
+
+  async list(parent: string): Promise<DriveFile[]> {
+    const listing = new Listing()
+    for (let i = 1; i <= 200; i++) {
+      const result = await this.api('file/listFiles', {
+        'folderId': parent === '0' ? ROOT : parent, 'pageNum': String(i), 'pageSize': '60',
+        'iconOption': '5', 'orderBy': 'lastOpTime', 'descending': 'true', 'mediaType': '0'
+      })
+      const data = record(result['fileListAO'])
+      const before = listing.files.length
+      const total = data['count'] === undefined ? undefined : Number(data['count'])
+      if (total !== undefined && (!Number.isInteger(total) || total < 0)) throw new Error('天翼目录数量无效')
+      for (const key of ['folderList', 'fileList']) {
+        for (const row of dataRows(data[key] ?? [])) {
+          const size = field(row, ['size', 'fileSize'])
+          if (key === 'fileList' && !/^\d+$/.test(size)) throw new Error('天翼未返回完整文件信息')
+          listing.add(field(row, ['id', 'fileId']), field(row, ['name', 'fileName']), key === 'folderList',
+            size, field(row, ['lastOpTime', 'createDate']))
+        }
+      }
+      const count = listing.files.length - before
+      if (!count && total !== listing.files.length) throw new Error('天翼文件列表不完整')
+      if (total === undefined ? count < 60 : listing.files.length >= total) return listing.files
+    }
+    throw new Error('目录过大，请分目录打开')
+  }
+
+  async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {
+    if (!target) {
+      const dest = parent === '0' ? ROOT : parent
+      const data = await this.api('file/createFolder', { 'parentFolderId': dest, 'folderName': name }, true)
+      const id = field(data, ['id', 'fileId'])
+      if (!id || id === dest || id === ROOT || field(data, ['name', 'fileName']) !== name) {
+        throw new Error('天翼未确认新建目录，请刷新核对')
+      }
+      return
+    }
+    if (!mutable(target)) throw new Error('天翼系统目录无法修改')
+    const result = target.folder ?
+      await this.api('file/renameFolder', { 'folderId': target.id, 'destFolderName': name }, true) :
+      await this.api('file/renameFile', { 'fileId': target.id, 'destFileName': name }, true)
+    if (field(result, ['res_code']) !== '0' &&
+      (field(result, ['id']) !== target.id || field(result, ['name']) !== name)) throw new Error('天翼未确认重命名')
+  }
+
+  async change(items: DriveFile[], destination?: string): Promise<void> {
+    if (!items.every(mutable)) throw new Error('天翼系统目录无法修改')
+    const type = destination ? 'MOVE' : 'DELETE'
+    const files = items.map((item: DriveFile): Json => ({
+      'fileId': item.id, 'fileName': item.name, 'isFolder': item.folder ? 1 : 0
+    }))
+    const args: Fields = { 'type': type, 'taskInfos': JSON.stringify(files) }
+    if (destination) args['targetFolderId'] = destination === '0' ? ROOT : destination
+    const created = await this.api('batch/createBatchTask', args, true)
+    const task = field(created, ['taskId'])
+    if (!task) throw new Error('天翼未确认操作，请刷新后核对')
+    for (let i = 0; i < 30; i++) {
+      const data = await this.api('batch/checkBatchTask', { 'taskId': task, 'type': type }, true)
+      const status = Number(data['taskStatus'])
+      if (status === 2) throw new Error('目标目录存在同名文件')
+      if (![1, 3, 4].includes(status) || Number(data['failedCount'] ?? 0) !== 0) {
+        throw new Error('天翼操作未全部成功，请刷新核对')
+      }
+      if (status === 4) {
+        const count = Number(data['subTaskCount'] ?? items.length)
+        const done = Number(data['successedCount'])
+        if (Number(data['failedCount']) === 0 && done >= items.length && count > 0 && done >= count) return
+        throw new Error('天翼未确认所有文件处理完成')
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 800))
+    }
+    throw new Error('天翼仍在处理，请稍后刷新，勿重复提交')
+  }
+
+  async direct(item: DriveFile): Promise<string> {
+    const result = await this.api('file/getFileDownloadUrl', { 'fileId': item.id })
+    return checkLink(field(result, ['fileDownloadUrl']).replace(/&amp;/g, '&')
+      .replace(/^http:\/\/download\.cloud\.189\.cn\//i, 'https://download.cloud.189.cn/'))
+  }
+}

@@ -1,0 +1,45 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { stripTypeScriptTypes } from 'node:module'
+import { randomUUID, randomBytes } from 'node:crypto'
+
+const common = ['Files.ts', 'drives/Protocol.ts']
+
+export function loadDrive(files, names, env={}) {
+  const source = [...common,...files].map(file =>
+    readFileSync(new URL('../../entry/src/main/ets/cloud/' + file, import.meta.url), 'utf8')
+      .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
+  const context = {
+    util: {
+      generateRandomUUID:()=>randomUUID(), TextDecoder:{create:encoding=>({decodeToString:bytes=>new TextDecoder(encoding).decode(bytes)})},
+      TextEncoder:class { encodeInto(text){return new TextEncoder().encode(text)} },
+      Base64Helper:class {
+        decodeSync(s){return Buffer.from(s,'base64')}
+        encodeToStringSync(data){return Buffer.from(data).toString('base64')}
+      }
+    },
+    cryptoFramework:{createRandom:()=>({generateRandomSync:n=>({data:randomBytes(n)})})},
+    setTimeout:fn=>fn(), ...env
+  }
+  const script=stripTypeScriptTypes(source,{mode:'transform'})+'\nreturn {'+names.join(',')+'}'
+  return new Function(...Object.keys(context),script)(...Object.values(context))
+}
+
+export function driveFixture(Type, platform, responses, details={}) {
+  const calls=[]
+  const login={platform,access:'sample',device:'device',subject:'person',client:'web',cookie:false,...details}
+  const http={
+    async send(req){
+      const path=new URL(req.path,'https://example.test')
+      calls.push({...req,url:path,params:path.searchParams,
+        payload:req.body && req.body[0]==='{' ? JSON.parse(req.body) : new URLSearchParams(req.body)})
+      const next=responses.shift()
+      assert.ok(next,'unexpected request '+path.pathname)
+      if (next instanceof Error) throw next
+      if (typeof next==='function') return next(calls.at(-1))
+      return next
+    },
+    close(){}
+  }
+  return {drive:new Type(login,http),calls,login}
+}

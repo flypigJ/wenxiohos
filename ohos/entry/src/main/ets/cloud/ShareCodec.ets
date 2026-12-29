@@ -21,8 +21,12 @@ async function crypt(data: Uint8Array, key: string, iv: Uint8Array | undefined, 
   return (await cipher.doFinal({ data })).data
 }
 
+export async function recordField(value: string, plane: boolean): Promise<string> {
+  return hex(await crypt(bytes(value), plane ? 'dingHao-disk-app' : 'lanZouY-disk-app', undefined, true))
+}
+
 export async function planeTime(): Promise<string> {
-  return hex(await crypt(bytes(Date.now().toString()), 'dingHao-disk-app', undefined, true))
+  return recordField(Date.now().toString(), true)
 }
 
 export async function packShare(text: string, mobile: boolean): Promise<string> {
@@ -41,11 +45,19 @@ export async function unpackShare(text: string, mobile: boolean): Promise<string
   return util.TextDecoder.create('utf-8').decodeToString(body)
 }
 
-export async function woHeader(): Promise<Record<string, Object>> {
+export async function woHeader(key: string = 'ShareFileDetail', channel: string = '100002'): Promise<Record<string, Object>> {
   const time = Date.now()
   const seq = 100000 + Math.floor(Math.random() * 89999)
   const md = crypto.createMd('MD5')
-  await md.update({ data: bytes('ShareFileDetail' + time + seq + '100002') })
-  return { 'key': 'ShareFileDetail', 'resTime': time, 'reqSeq': seq, 'channel': '100002',
+  await md.update({ data: bytes(key + time + seq + channel) })
+  return { 'key': key, 'resTime': time, 'reqSeq': seq, 'channel': channel,
     'sign': hex((await md.digest()).data), 'version': '' }
+}
+
+export async function woEnvelope(value: string, access: string, encode: boolean): Promise<string> {
+  if (access.length < 16) throw new Error('请重新登录联通云盘')
+  const base = new util.Base64Helper()
+  const raw = encode ? bytes(value) : base.decodeSync(value)
+  const result = await crypt(raw, access.slice(0, 16), bytes('wNSOYIB1k1DjY5lA'), encode)
+  return encode ? base.encodeToStringSync(result) : util.TextDecoder.create('utf-8').decodeToString(result)
 }

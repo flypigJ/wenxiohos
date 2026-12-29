@@ -1,5 +1,7 @@
 // AGPL-3.0-only. Personal-drive operations adapted from lib/data/providers/quark_uc.dart.
 // The current app's ArkWeb session stays bound to a single HTTPS API origin.
+import { Login, Adapter } from './drives/Protocol'
+import { createAdapter } from './drives/Factory'
 import { WebDisk } from './WebDisk'
 import { CookieDrive } from './CookieDrive'
 import { webview } from '@kit.ArkWeb'
@@ -64,6 +66,7 @@ interface Mutation {
 }
 
 export class Personal {
+  private readonly extra?: Adapter
   private readonly other?: CookieDrive
   private readonly disk?: WebDisk
   private readonly quark: boolean
@@ -77,8 +80,11 @@ export class Personal {
   used: number = 0
   total: number = 0
 
-  constructor(platform: string) {
-    if (platform === 'baidu' || platform === 'pan115') this.other = new CookieDrive(platform)
+  constructor(platform: string, login?: Login) {
+    if (login) {
+      if (!login.access || login.platform !== platform) throw new Error('登录信息不匹配')
+      this.extra = createAdapter(login)
+    } else if (platform === 'baidu' || platform === 'pan115') this.other = new CookieDrive(platform)
     else if (platform === 'lanzou' || platform === 'ctfile') this.disk = new WebDisk(platform)
     else if (platform !== 'quark' && platform !== 'uc') throw new Error('未接入该网盘')
     this.quark = platform === 'quark'
@@ -88,6 +94,7 @@ export class Personal {
   }
 
   close(): void {
+    this.extra?.close()
     this.other?.close()
     this.disk?.close()
     this.closed = true
@@ -97,7 +104,7 @@ export class Personal {
 
   private async send(path: string, more: string = '', body?: Mutation): Promise<Result> {
     if (this.closed) throw new Error('操作已取消')
-    if (this.other || this.disk) throw new Error('此网盘不支持该操作')
+    if (this.extra || this.other || this.disk) throw new Error('此网盘不支持该操作')
     const cookie = await webview.WebCookieManager.fetchCookie(this.base)
     if (!cookie || this.closed) throw new Error('请先在该网盘的官方网页登录')
     if (this.session && this.session !== cookie) throw new Error('登录状态已变更，请重新打开网盘')
@@ -128,6 +135,7 @@ export class Personal {
   }
 
   async connect(): Promise<void> {
+    if (this.extra) return
     const adapter = this.disk ?? this.other
     if (adapter) {
       await adapter.connect()
@@ -143,6 +151,7 @@ export class Personal {
   }
 
   async list(parent: string): Promise<DriveFile[]> {
+    if (this.extra) return this.extra.list(parent)
     if (this.disk) return this.disk.list(parent)
     if (this.other) return this.other.list(parent)
     const files: DriveFile[] = []
@@ -178,6 +187,8 @@ export class Personal {
   async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {
     name = name.trim()
     if (!name || /[\/\\\x00-\x1f]/.test(name) || name === '.' || name === '..') throw new Error('文件名无效')
+    if (target?.space) throw new Error('无法重命名网盘空间')
+    if (this.extra) return this.extra.writeName(parent, name, target)
     if (this.disk) return this.disk.writeName(parent, name, target)
     if (this.other) return this.other.writeName(parent, name, target)
     if (target) {
@@ -190,7 +201,7 @@ export class Personal {
 
   private selection(items: DriveFile[]): string[] {
     const ids = items.map((item: DriveFile) => item.id)
-    if (!ids.length || ids.length > 100 || new Set(ids).size !== ids.length ||
+    if (items.some((f: DriveFile) => f.space) || !ids.length || ids.length > 100 || new Set(ids).size !== ids.length ||
       ids.some((id: string) => !id || id === '0' || id === '/')) throw new Error('请选择 1 至 100 个不同的文件或目录')
     return ids
   }
@@ -198,6 +209,7 @@ export class Personal {
   async move(items: DriveFile[], folder: string): Promise<void> {
     const ids = this.selection(items)
     if (!folder || ids.includes(folder)) throw new Error('目标目录无效')
+    if (this.extra) return this.extra.change(items, folder)
     if (this.disk) return this.disk.move(items, folder)
     if (this.other) return this.other.move(items, folder)
     await this.finish(await this.send('file/move', '', { action_type: 1, to_pdir_fid: folder,
@@ -206,6 +218,7 @@ export class Personal {
 
   async remove(items: DriveFile[]): Promise<void> {
     const ids = this.selection(items)
+    if (this.extra) return this.extra.change(items)
     if (this.disk) return this.disk.remove(items)
     if (this.other) return this.other.remove(items)
     await this.finish(await this.send('file/delete', '', { action_type: 2, filelist: ids, exclude_fids: [] }))
@@ -227,7 +240,13 @@ export class Personal {
     await this.finish(result)
   }
 
+  downloadHeaders(url: string): Record<string, string> {
+    return this.extra?.downloadHeaders(url) ?? {}
+  }
+
   async direct(item: DriveFile): Promise<string> {
+    if (item.folder) throw new Error('请选择文件')
+    if (this.extra) return this.extra.direct(item)
     if (this.disk) return this.disk.direct(item)
     const data = await this.send('file/download', '&sys=win32&ve=' + (this.quark ? '3.23.2' : '1.6.1'), { fids: [item.id] })
     const rows = (Array.isArray(data) ? data : [data]) as CloudRow[]

@@ -1,0 +1,193 @@
+import { DriveFile } from '../Files'
+import { cookieValue } from './Session'
+import { Adapter, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
+
+function unpack(value: Object | undefined): Json {
+  return record(typeof value === 'string' ? JSON.parse(value) as Object : value)
+}
+
+function identity(cookie: string): Json {
+  const qq = cookieValue(cookie, 'weiyun_qq_openid')
+  const wx = cookieValue(cookie, 'weiyun_wx_openid')
+  if (qq || wx) {
+    const result: Json = { 'token_type': 3, 'login_key_type': 1540 }
+    if (qq) result['qq_openid'] = qq
+    if (wx) result['openid'] = wx
+    return result
+  }
+  const open = cookieValue(cookie, 'openid')
+  const token = cookieValue(cookie, 'access_token')
+  if (open && token) return { 'token_type': 1, 'openid': open, 'open_appid': cookieValue(cookie, 'wy_appid'),
+    'access_token': token, 'login_key_type': 192, 'login_key_value': token }
+  return { 'token_type': 0, 'login_key_type': 27, 'login_key_value': cookieValue(cookie, 'p_skey'), 'openid': '' }
+}
+
+export class Weiyun extends Adapter {
+  private root: string = ''
+  private parents: Map<string, string> = new Map()
+  private currentUrl: string = ''
+  private downloadCookie: string = ''
+
+  private async call(name: string, cmd: number, args: Json, protocol: string = 'weiyunQdiskClient'): Promise<Json> {
+    const info = identity(this.login.access)
+    const params: Fields = { 'g_tk': cookieValue(this.login.access, 'wyctoken'), 'cmd': String(cmd) }
+    const header: Json = { 'seq': Math.floor(Date.now() / 1000), 'cmd': cmd, 'wx_openid': info['openid'] ?? '',
+      'user_flag': info['token_type'], 'type': 1, 'appid': 30013, 'version': 3, 'major_version': 3,
+      'minor_version': 3, 'fix_version': 3 }
+    if (info['qq_openid']) header['qq_openid'] = info['qq_openid']
+    const lang: Json = { 'language_type': 2052 }
+    const ext: Json = { 'token_info': info, 'language_info': lang }
+    const req: Json = { 'ext_req_head': ext }
+    req['.weiyun.' + name + 'MsgReq_body'] = args
+    const body: Json = { 'ReqMsg_body': req }
+    const envelope: Json = { 'req_header': JSON.stringify(header), 'req_body': JSON.stringify(body) }
+    const reply = await this.http.send({ method: 'POST', path: '/webapp/json/' + protocol + '/' + name + '?' + query(params),
+      headers: { 'Referer': 'https://www.weiyun.com/disk' }, body: JSON.stringify(envelope) })
+    const data = unpack(reply['data'] ?? reply['result'])
+    const response = unpack(data['rsp_header'])
+    if (Number(reply['ret'] ?? 0) !== 0 || Number(response['retcode'] ?? 0) !== 0) {
+      throw new Error('微云拒绝操作，请检查文件权限和登录状态')
+    }
+    const result = unpack(unpack(data['rsp_body'])['RspMsg_body'])
+    const label = 'weiyun.' + name + 'MsgRsp_body'
+    return unpack(result['.' + label] ?? result[label] ?? result)
+  }
+
+  private folder(id: string): string {
+    if (id === '0' && !this.root) throw new Error('请先打开微云根目录')
+    return id === '0' ? this.root : id
+  }
+
+  private owner(item: DriveFile): string {
+    const parent = this.parents.get((item.folder ? 'd:' : 'f:') + item.id)
+    if (!parent || item.id === this.root) throw new Error('文件位置已变更，请刷新微云目录')
+    return parent
+  }
+
+  async list(parent: string): Promise<DriveFile[]> {
+    if (!this.root) {
+      const user = await this.call('DiskUserInfoGet', 2201, { 'is_get_upload_flow_flag': false,
+        'is_get_high_speed_flow_info': false, 'is_get_weiyun_flag': false, 'is_get_space_clean_info': false,
+        'is_get_user_reward_info': false })
+      const root = field(user, ['main_dir_key'])
+      if (!(Number(user['uin']) > 0) || !root) throw new Error('微云未确认当前用户')
+      this.root = root
+    }
+    const directory = this.folder(parent)
+    const listing = new Listing()
+    for (let page = 0; page < 100; page++) {
+      const before = listing.files.length
+      const data = await this.call('DiskDirList', 2208, { 'dir_key': directory, 'start': before,
+        'count': 500, 'sort_field': 1, 'reverse_order': false, 'get_type': 0, 'get_abstract_url': false,
+        'get_dir_detail_info': false }, 'weiyunQdisk')
+      let visible = 0
+      for (const kind of ['dir', 'file']) {
+        const folder = kind === 'dir'
+        for (const row of dataRows(data[kind + '_list'] ?? [])) {
+          const id = field(row, [folder ? 'dir_key' : 'file_id'])
+          listing.add(id, field(row, [folder ? 'dir_name' : 'filename']), folder, field(row, ['file_size']),
+            field(row, [kind + '_mtime']))
+          this.parents.set((folder ? 'd:' : 'f:') + id, directory)
+        }
+        const all = Number(data['total_' + kind + '_count'] ?? 0)
+        const hidden = Number(data['hide_' + kind + '_count'] ?? 0)
+        if (!(hidden >= 0 && hidden <= all)) throw new Error('微云目录计数无效')
+        visible += all - hidden
+      }
+      if (data['finish_flag'] === true || Number(data['finish_flag']) === 1) {
+        if (listing.files.length < visible) throw new Error('微云目录尚未完整返回')
+        return listing.files
+      }
+      if (listing.files.length === before) break
+    }
+    throw new Error('微云目录分页异常，请刷新')
+  }
+
+  private async ancestor(id: string, forbidden: string[] = []): Promise<string> {
+    const result = await this.call('LibDirPathGet', 26150, { 'dir_key': id }, 'weiyunFileLibClient')
+    const path = dataRows(result['items'])
+    const dir = path.find((row: Json) => field(row, ['dir_key']) === id)
+    if (!dir || path.some((row: Json) => forbidden.includes(field(row, ['dir_key'])))) throw new Error('目标目录无效')
+    return field(dir, ['pdir_key'])
+  }
+
+  async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {
+    const dir = this.folder(parent)
+    if (target && this.owner(target) !== dir) throw new Error('微云文件位置已变更')
+    const grand = await this.ancestor(dir)
+    const data: Json = { 'ppdir_key': grand, 'pdir_key': dir }
+    if (!target) {
+      data['dir_name'] = name
+      data['file_exist_option'] = 2
+      data['create_type'] = 1
+      const created = await this.call('DiskDirCreate', 2614, data)
+      if (!field(created, ['dir_key'])) throw new Error('新建文件夹未确认，请刷新列表')
+      return
+    }
+    data[target.folder ? 'dir_key' : 'file_id'] = target.id
+    data[target.folder ? 'src_dir_name' : 'src_filename'] = target.name
+    data[target.folder ? 'dst_dir_name' : 'filename'] = name
+    await this.call(target.folder ? 'DiskDirAttrModify' : 'DiskFileRename', target.folder ? 2615 : 2605, data)
+  }
+
+  async change(items: DriveFile[], destination?: string): Promise<void> {
+    const parent = this.owner(items[0])
+    if (!items.every((f: DriveFile) => this.owner(f) === parent)) throw new Error('请选择同一目录中的文件')
+    const ancestor = await this.ancestor(parent)
+    const files: Json[] = []
+    const dirs: Json[] = []
+    for (const f of items) {
+      const args: Json = { 'ppdir_key': ancestor, 'pdir_key': parent }
+      args[f.folder ? 'dir_key' : 'file_id'] = f.id
+      args[f.folder ? 'dir_name' : 'filename'] = f.name
+      if (f.folder) dirs.push(args)
+      else files.push(args)
+    }
+    const data: Json = {}
+    if (dirs.length) data['dir_list'] = dirs
+    if (files.length) data['file_list'] = files
+    if (!destination) {
+      await this.call('DiskDirFileBatchDeleteEx', 2509, data)
+      return
+    }
+    const dest = this.folder(destination)
+    data['src_ppdir_key'] = ancestor
+    data['src_pdir_key'] = parent
+    data['dst_ppdir_key'] = await this.ancestor(dest, items.filter((f: DriveFile) => f.folder).map((f: DriveFile) => f.id))
+    data['dst_pdir_key'] = dest
+    await this.call('DiskDirFileBatchMove', 2618, data)
+  }
+
+  async direct(item: DriveFile): Promise<string> {
+    this.downloadCookie = ''
+    this.currentUrl = ''
+    const args: Json = { 'pdir_key': this.owner(item), 'file_id': item.id }
+    const result = await this.call('DiskFileBatchDownload', 2402, { 'file_list': [args], 'download_type': 0 })
+    const rows = dataRows(result['file_list'])
+    if (rows.length !== 1 || Number(rows[0]['retcode']) !== 0) throw new Error('微云未确认文件下载权限')
+    const row = rows[0]
+    const name = field(row, ['cookie_name'])
+    const value = field(row, ['cookie_value'])
+    const url = checkLink(field(row, ['download_url']))
+    const returned = field(row, ['file_id'])
+    if (returned && returned !== item.id) throw new Error('微云下载文件不匹配，请刷新目录')
+    if (name || value) {
+      if (!/^https:\/\/(?:[a-z0-9-]+\.)*(?:weiyun\.com|weiyun\.cn|qq\.com|qq\.net|gtimg\.com)(?::443)?\//i.test(url)) {
+        throw new Error('微云下载授权不能发送到该地址')
+      }
+      if (!/^[a-zA-Z0-9_.-]+$/.test(name) || !value || /[;\x00-\x1f]/.test(value)) throw new Error('微云下载授权无效')
+      this.downloadCookie = name + '=' + value
+    }
+    this.currentUrl = url
+    return url
+  }
+
+  downloadHeaders(url: string): Fields {
+    if (url !== this.currentUrl) throw new Error('微云下载链接已更新')
+    const headers: Fields = { 'Referer': 'https://www.weiyun.com/' }
+    if (this.downloadCookie) headers['Cookie'] = this.downloadCookie
+    this.currentUrl = ''
+    this.downloadCookie = ''
+    return headers
+  }
+}
