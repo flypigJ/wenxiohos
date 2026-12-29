@@ -24,6 +24,13 @@ export interface AccountRow {
   expired: boolean
 }
 
+// Access is tied to one verified, isolated login. The account ID and database
+// handle stay inside this module; callers cannot supply an arbitrary owner.
+export interface FavoriteScope {
+  valid: () => boolean
+  records: (change?: (saved: string) => string) => Promise<string>
+}
+
 class Book {
   active: string = LEGACY
   webRemoved: boolean = false
@@ -75,6 +82,8 @@ export class AccountStore {
     }
     const db = await relationalStore.getRdbStore(context, config)
     await db.executeSql('CREATE TABLE IF NOT EXISTS sessions (provider TEXT PRIMARY KEY, state TEXT NOT NULL)')
+    await db.executeSql('CREATE TABLE IF NOT EXISTS file_favorites (provider TEXT NOT NULL, owner TEXT NOT NULL, ' +
+      'items TEXT NOT NULL, PRIMARY KEY(provider, owner))')
     const old = preferences.getPreferencesSync(context, { name: 'wenxi_library' })
     const books: Map<string, Book> = new Map()
     for (const p of providers) {
@@ -100,9 +109,52 @@ export class AccountStore {
     return value
   }
 
+  static favorites(platform: string): FavoriteScope | undefined {
+    const book = AccountStore.books.get(platform)
+    if (!book || !AccountStore.db || !book.active || book.active === LEGACY) return undefined
+    const owner = book.active
+    if (!book.entries.some((row: StoredAccount) => row.id === owner && !!row.login.access)) return undefined
+    const valid = AccountStore.watching(platform)
+    const records = (change?: (saved: string) => string): Promise<string> => {
+      const result = AccountStore.queue.then(async (): Promise<string> => {
+        const db = AccountStore.db
+        if (!db || !valid()) throw new Error('登录状态已变更，请重新打开网盘')
+        const rows = await db.querySql('SELECT items FROM file_favorites WHERE provider=? AND owner=?', [platform, owner])
+        let saved = '[]'
+        try { if (rows.goToNextRow()) saved = rows.getString(0) } finally { rows.close() }
+        if (!valid()) throw new Error('登录状态已变更，请重新打开网盘')
+        if (!change) return saved
+        const next = change(saved)
+        if (next.length > 240000) throw new Error('收藏过多，请移除部分项目')
+        await db.executeSql('INSERT OR REPLACE INTO file_favorites (provider,owner,items) VALUES (?,?,?)',
+          [platform, owner, next])
+        return next
+      })
+      AccountStore.queue = result.then(() => {}, () => {})
+      return result
+    }
+    return { valid, records }
+  }
+
+  // Forget credentials and their private file locations in one transaction.
+  private static async signOut(db: relationalStore.RdbStore, sql: string, values: string[],
+    platform: string = '', owner: string = ''): Promise<void> {
+    const tx = await db.createTransaction()
+    try {
+      await tx.execute(sql, values)
+      if (owner) await tx.execute('DELETE FROM file_favorites WHERE provider=? AND owner=?', [platform, owner])
+      else await tx.execute('DELETE FROM file_favorites')
+      await tx.commit()
+    } catch {
+      await tx.rollback()
+      throw new Error('未能安全退出账号，请重试')
+    }
+  }
+
   // One atomic encrypted row per provider. A cancelled login may not become
   // current just because a database write finished after the Web was dismissed.
-  private static async edit(id: string, change: (next: Book) => void, active: () => boolean = () => true): Promise<void> {
+  private static async edit(id: string, change: (next: Book) => void, active: () => boolean = () => true,
+    forget: string = ''): Promise<void> {
     const result = AccountStore.queue.then(async () => {
       const db = AccountStore.db
       if (!db || !active()) throw new Error('登录已取消')
@@ -113,7 +165,8 @@ export class AccountStore {
       const sql = 'INSERT OR REPLACE INTO sessions (provider,state) VALUES (?,?)'
       const encoded = JSON.stringify(next)
       if (encoded.length > 460000) throw new Error('本机账号过多，请移除不用的账号')
-      await db.executeSql(sql, [id, encoded])
+      if (forget) await AccountStore.signOut(db, sql, [id, encoded], id, forget)
+      else await db.executeSql(sql, [id, encoded])
       if (!active()) {
         await db.executeSql(sql, [id, saved])
         throw new Error('登录已取消')
@@ -314,7 +367,7 @@ export class AccountStore {
       } else next.entries = next.entries.filter((e: StoredAccount) => e.id !== id)
       // Do not silently switch a share operation to another signed-in account.
       if (next.active === id) next.active = ''
-    })
+    }, () => true, id === LEGACY ? '' : id)
     if (id === LEGACY) forgetWeb(platform, loginSites(platform))
   }
 
@@ -335,7 +388,7 @@ export class AccountStore {
         args.push(id, value)
         rows.push('(?,?)')
       })
-      await db.executeSql('INSERT OR REPLACE INTO sessions (provider,state) VALUES ' + rows.join(','), args)
+      await AccountStore.signOut(db, 'INSERT OR REPLACE INTO sessions (provider,state) VALUES ' + rows.join(','), args)
       AccountStore.books.forEach((_old: Book, id: string) => { AccountStore.books.set(id, decode(id, value)) })
     })
     AccountStore.queue = result.catch(() => {})

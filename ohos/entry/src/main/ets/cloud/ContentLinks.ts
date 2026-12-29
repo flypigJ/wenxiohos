@@ -1,6 +1,6 @@
 // Returned thumbnails are untrusted metadata. ArkUI's Image never receives
 // account headers or a fallback URL for the original file.
-const thumbnails: Record<string, string[]> = {
+const providerHosts: Record<string, string[]> = {
   'pan115': ['115.com', '115cdn.com', '115cdn.net', '115sha1.com'],
   'baidu': ['pan.baidu.com', 'pcs.baidu.com', 'baidupcs.com'],
   'quark': ['quark.cn', 'uc.cn'],
@@ -30,7 +30,7 @@ export function providerContent(url: string, roots: string[]): boolean {
 }
 
 export function thumbnailUrl(platform: string, candidates: string[]): string | undefined {
-  const roots = thumbnails[platform]
+  const roots = providerHosts[platform]
   if (!Array.isArray(roots)) return undefined
   for (const url of candidates) {
     if (!providerContent(url, roots)) continue
@@ -51,4 +51,36 @@ export function baiduThumbnail(row: Record<string, Object>): string | undefined 
 export function baiduMedia(url: string): boolean {
   // Do not send an account Cookie to public object-storage buckets.
   return providerContent(url, ['pan.baidu.com', 'pcs.baidu.com', 'baidupcs.com'])
+}
+
+// A denied page must not turn into an actionable row through a nested field.
+export function publicAllowed(row: Record<string, Object>): boolean {
+  for (const key of ['downloadable', 'allowDownload', 'allow_download', 'can_download', 'canDownload', 'AllowDownload', 'CanDownload']) {
+    if (row[key] !== undefined && !['true', '1'].includes(String(row[key]).toLowerCase())) return false
+  }
+  for (const key of ['DisableDownload', 'disableDownload', 'disable_download']) {
+    if (row[key] !== undefined && !['false', '0'].includes(String(row[key]).toLowerCase())) return false
+  }
+  return true
+}
+
+// 123's DownloadUrl can also be a thumbnail, even on a regular file.
+export function pan123Thumbnail(value: string): boolean {
+  return /_(?:24_24|70_70)$/.test(value.split('?')[0]) ||
+    /[?&]trade_key=123pan-thumbnail(?:&|$)/i.test(value)
+}
+
+export function publicContent(platform: string, value: string): string {
+  const roots = platform === 'weiyun' ? ['weiyun.com', 'weiyun.cn'] : providerHosts[platform]
+  if (!Array.isArray(roots) || !providerContent(value, roots)) return ''
+  try {
+    const decoded = decodeURIComponent(value)
+    if (/[\x00-\x1f\x7f\\]|[?&](?:authorization|appToken|cookie|access_token|refresh_token|pass_?code(?:_token)?|password|pwd|share_pwd|share_token|session|g_tk|wyctoken)=/i.test(decoded)) return ''
+    if (platform === 'pan123' || platform === 'aliyun') {
+      if (pan123Thumbnail(decoded) || /_\d{1,4}_\d{1,4}$/.test(decoded.split('?')[0]) ||
+        /\/(?:s|share|download-v2|preview|thumb(?:nail)?)(?:[/?]|$)/i.test(decoded) ||
+        /[?&](?:w|h|height|width|thumbnail|preview|x-oss-process|params|resize)=/i.test(decoded)) return ''
+    }
+    return value
+  } catch { return '' }
 }

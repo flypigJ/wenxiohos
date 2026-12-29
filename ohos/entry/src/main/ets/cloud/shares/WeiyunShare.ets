@@ -1,5 +1,7 @@
 // AGPL-3.0-only. The directory contract follows the web share RPC and
 // drives/Weiyun.ets. A share never imports a user's disk login or calls a save API.
+import { publicAllowed } from '../ContentLinks'
+
 type WeiObject = Record<string, Object>
 type WeiFields = Record<string, string>
 
@@ -13,6 +15,7 @@ export interface WeiyunSharePage {
   folders: WeiObject[]
   files: WeiObject[]
   more: boolean
+  permitted: boolean
 }
 
 const weiOrigin = 'https://share.weiyun.com'
@@ -113,6 +116,6 @@ export class WeiyunShare {
     const more = row['has_more'] !== undefined ? row['has_more'] === true || Number(row['has_more']) === 1 :
       Number.isSafeInteger(total) && total >= 0 ? start + count < total : count >= this.pageSize
     if (!view && !count && more) throw new Error(weiInvalid)
-    return { folders, files, more }
+    return { folders, files, more, permitted: publicAllowed(data) && publicAllowed(row) }
   }
 }

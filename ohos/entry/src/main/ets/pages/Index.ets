@@ -1,5 +1,5 @@
 import { pressLight } from '../core/TouchLight'
-import { IconAction, Sections, EmptyList } from '../core/Controls'
+import { IconAction, Sections, EmptyList, FavoriteNameDialog } from '../core/Controls'
 import { mobileCommand, ThunderCommand } from '../cloud/Commands'
 import { canList } from '../cloud/ExtraShares'
 import { SearchPanel } from '../search/SearchPanel'
@@ -55,6 +55,7 @@ struct Index {
   private mediaHeaders: Record<string, string> = {}
   private mediaSize: number = 0
   private mediaCloud: boolean = false
+  private mediaValid: () => boolean = () => true
   @State private mediaTitle: string = ''
   @State private preview: boolean = false
   @State private playlist: MediaItem[] = []
@@ -68,6 +69,8 @@ struct Index {
   @State private favorites: Link[] = []
   private savingFavorite: boolean = false
   private favoriteRevision: number = 0
+  private favoriteDialog?: CustomDialogController
+  private openingFavorite: boolean = false
   @State private history: Link[] = []
   @State @Watch('makeGroups') private filter: string = ''
   @State private driveGroups: DriveGroup[] = []
@@ -93,7 +96,7 @@ struct Index {
     this.resolving = false
   }
 
-  aboutToDisappear(): void { this.stopCommand() }
+  aboutToDisappear(): void { this.stopCommand(); this.favoriteDialog?.close() }
 
   private async resolveThunder(text: string): Promise<void> {
     if (this.raw !== text || this.resolving || this.tab !== 0) return
@@ -151,16 +154,21 @@ struct Index {
     } catch { this.toast('传输服务启动失败，其他页面仍可使用') }
   }
 
-  private reload(): void {
+  private reloadFavorites(): void {
     if (!this.library) return
-    this.favorites = this.library.read('favorites')
     const revision = ++this.favoriteRevision
+    this.favorites = this.library.read('favorites')
     this.library.favoriteCodes(this.favorites).then((items: Link[]) => {
       if (revision === this.favoriteRevision) {
         this.favoriteRevision++
         this.favorites = items
       }
-    })
+    }).catch(() => { if (revision === this.favoriteRevision) this.toast('未能读取收藏的提取码') })
+  }
+
+  private reload(): void {
+    if (!this.library) return
+    this.reloadFavorites()
     this.history = this.library.read('history')
     this.remember = this.library.option('remember', true)
     this.compact = this.library.option('compact', false)
@@ -219,6 +227,7 @@ struct Index {
       this.mediaHeaders = {}
       this.mediaSize = 0
       this.mediaCloud = false
+      this.mediaValid = () => true
       this.playlist = []
     }
     this.page = names.includes('cloud') ? 'cloud' : names.includes('search') ? 'search' : ''
@@ -292,8 +301,10 @@ struct Index {
     this.toast('已加入 ' + done + ' / ' + direct.length + ' 个下载任务')
   }
 
-  private play(url: string, title: string, preview: boolean, headers?: Record<string, string>, bytes: number = 0): void {
-    if (this.mediaUrl) return
+  private play(url: string, title: string, preview: boolean, headers?: Record<string, string>, bytes: number = 0,
+    valid: () => boolean = () => true): void {
+    if (this.mediaUrl || !valid()) return
+    this.mediaValid = valid
     this.mediaHeaders = headers ?? {}
     this.mediaSize = bytes
     this.mediaCloud = headers !== undefined
@@ -334,17 +345,42 @@ struct Index {
     const remove = this.starred(link)
     const other = this.favorites.filter((item: Link) => item.url !== entry.url)
     if (!remove && other.length >= 100) { this.toast('收藏已满，请先移除不再使用的链接'); return }
+    const alias = this.saved(link)?.alias
+    if (alias) entry.alias = alias
     this.savingFavorite = true
+    this.favoriteRevision++
     try {
       await this.library.favorite(entry, remove)
-      const next = remove ? other : [entry].concat(other)
-      this.library.persist('favorites', next)
-      this.favoriteRevision++
-      this.favorites = next
+      this.reloadFavorites()
       touchFeedback()
       this.toast(remove ? '已移除收藏' : entry.code ? '已收藏链接和提取码' : '已收藏链接')
     } catch {
       this.toast('未能更新收藏，请解锁设备后重试')
+    } finally { this.savingFavorite = false }
+  }
+
+  private nameFavorite(item: Link): void {
+    if (this.savingFavorite || !this.saved(item)) return
+    this.favoriteDialog = new CustomDialogController({
+      builder: FavoriteNameDialog({ original: item.alias ?? '', fallback: item.label,
+        commit: (alias: string) => { this.renameFavorite(item, alias) } }),
+      alignment: DialogAlignment.Center
+    })
+    this.favoriteDialog.open()
+  }
+
+  private async renameFavorite(item: Link, alias: string): Promise<void> {
+    const library = this.library
+    if (!library || this.savingFavorite) return
+    this.savingFavorite = true
+    this.favoriteRevision++
+    try {
+      const next = await library.renameFavorite(this.favorites, item, alias)
+      this.favoriteRevision++
+      this.favorites = next
+      touchFeedback()
+    } catch {
+      this.toast('未能修改收藏名称，请检查内容后重试')
     } finally { this.savingFavorite = false }
   }
 
@@ -373,12 +409,22 @@ struct Index {
       return
     }
     const entry = libraryLink(link)
+    let target = link.code ? link : this.saved(link) ?? link
+    if (!target.code && this.library && this.saved(link)) {
+      if (this.openingFavorite) return
+      this.openingFavorite = true
+      const previous = this.tab
+      try { target = (await this.library.favoriteCodes([target]))[0] ?? target }
+      catch { this.toast('未能读取收藏的提取码'); return }
+      finally { this.openingFavorite = false }
+      if (this.tab !== previous || this.page || this.mediaUrl || !this.saved(link)) return
+    }
     if (this.remember && entry) {
       const recent: Link = { url: entry.url, name: entry.name, platform: entry.platform, label: entry.label, code: '' }
       this.history = [recent].concat(this.history.filter((item: Link) => item.url !== recent.url)).slice(0, 30)
       this.library?.persist('history', this.history)
     }
-    this.selected = link.code ? link : this.saved(link) ?? link
+    this.selected = target
     this.personal = false
     this.adding = false
     this.web = !canList(link.platform) && !['aliyun', 'quark', 'uc', 'github', 'xunlei'].includes(link.platform)
@@ -436,7 +482,8 @@ struct Index {
   }
 
   private async backup(save: boolean): Promise<void> {
-    if (!this.library) return
+    if (!this.library || this.savingFavorite) return
+    this.savingFavorite = true
     try {
       if (save) {
         if (await this.library.save()) this.toast('已导出收藏与外观偏好')
@@ -448,11 +495,12 @@ struct Index {
         }
       }
     } catch { this.toast(save ? '未能写入文件' : '无法读取备份，请检查文件格式') }
+    finally { this.savingFavorite = false }
   }
 
   private clearAccounts(): void {
     this.getUIContext().showAlertDialog({
-      title: '退出所有网盘账号？', message: '将从本机移除所有网盘账号和网页登录数据，保留收藏和已下载的文件。',
+      title: '退出所有网盘账号？', message: '将移除本机网盘账号、网页登录数据和账号内的文件收藏。收藏的分享链接和已下载文件会保留。',
       primaryButton: { value: '取消', action: () => {} },
       secondaryButton: { value: '全部退出', fontColor: $r('app.color.danger'), action: async () => {
         try {
@@ -492,6 +540,18 @@ struct Index {
   }
 
   @Builder
+  private favoriteMenu(item: Link) {
+    Menu() {
+      MenuItem({ content: '修改收藏名称' }).onClick(() => this.nameFavorite(item))
+      MenuItem({ content: '复制链接' }).onClick(() => this.copy(item.url))
+      if (item.code) {
+        MenuItem({ content: '复制提取码' }).onClick(() => this.copy(item.code))
+      }
+      MenuItem({ content: '取消收藏' }).contentFontColor($r('app.color.danger')).onClick(() => { this.star(item) })
+    }.width(208)
+  }
+
+  @Builder
   private linkCard(item: Link) {
     Row({ space: 10 }) {
       if (nativeManagement(item.platform) || item.platform === 'github') {
@@ -502,7 +562,7 @@ struct Index {
       }
       Column({ space: 3 }) {
         Row({ space: 8 }) {
-          Text(item.label).fontWeight(FontWeight.Medium).fontColor(ink).fontSize(16)
+          Text(item.alias || item.label).fontWeight(FontWeight.Medium).fontColor(ink).fontSize(16)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
           if (item.code) {
             Text('提取码 ' + item.code).fontColor(sub).fontSize(12).maxLines(1)
@@ -579,11 +639,15 @@ struct Index {
           ForEach(this.links, (item: Link) => { this.linkCard(item) },
             (_item: Link, i: number) => 'parse:' + this.parseRevision + ':' + i)
         } else if (this.raw.trim().length > 0) {
-          Text('未识别到链接').fontColor(sub).fontSize(14)
           if (this.resolving) {
             this.action('取消解析', () => this.stopCommand())
           } else {
-            this.action('解析口令', () => this.chooseCommand())
+            Row({ space: 8 }) {
+              if (this.raw.trim().length <= 80 && !/[\r\n]/.test(this.raw.trim())) {
+                this.shortcut($r('sys.symbol.magnifyingglass'), '资源搜索', () => this.go('search'))
+              }
+              this.shortcut($r('sys.symbol.doc_text_badge_magnifyingglass'), '解析口令', () => this.chooseCommand())
+            }.width('100%').backgroundColor($r('app.color.surface')).borderRadius(20)
           }
         } else {
           Row() {
@@ -791,8 +855,11 @@ struct Index {
         if (this.favorites.length === 0) {
           EmptyList({ glyph: $r('sys.symbol.star'), label: '暂无收藏' })
         }
-        ForEach(this.favorites, (item: Link) => { this.linkCard(item) },
-          (_item: Link, i: number) => 'favorite:' + this.favoriteRevision + ':' + i)
+        ForEach(this.favorites, (item: Link) => {
+          Column() { this.linkCard(item) }.width('100%').borderRadius(18)
+            .bindContextMenu(this.favoriteMenu(item), ResponseType.LongPress, { preview: MenuPreviewMode.IMAGE,
+              onAppear: () => touchFeedback() })
+        }, (_item: Link, i: number) => 'favorite:' + this.favoriteRevision + ':' + i)
       }.alignItems(HorizontalAlign.Start).width('100%')
         .padding({ top: 16, left: 16, right: 16, bottom: this.floating() ? 92 + this.edgeBottom : 16 }).constraintSize({ maxWidth: 850 })
     }.width('100%').height('100%').align(Alignment.Top)
@@ -871,14 +938,14 @@ struct Index {
             onBackReady: (handler: (() => boolean) | undefined) => { this.cloudBack = handler },
             onCopy: (value: string) => { this.copy(value) },
             onDownload: (url: string, title: string) => { this.add(url, title) },
-            onMedia: (url: string, title: string, preview: boolean, headers: Record<string, string>, bytes: number) =>
-              this.play(url, title, preview, headers, bytes) })
+            onMedia: (url: string, title: string, preview: boolean, headers: Record<string, string>, bytes: number,
+              valid: () => boolean) => this.play(url, title, preview, headers, bytes, valid) })
         } else if (name === 'search') {
-          SearchPanel({ onClose: () => this.routeBack('search'), onLink: (value: string) => this.searchResult(value),
+          SearchPanel({ initialTerm: this.raw.trim().slice(0, 80), onClose: () => this.routeBack('search'), onLink: (value: string) => this.searchResult(value),
             onBackReady: (handler: (() => boolean) | undefined) => { this.searchBack = handler } })
         } else if (name === 'media') {
           MediaPanel({ url: this.mediaUrl, title: this.mediaTitle, preview: this.preview, playlist: this.playlist,
-            headers: this.mediaHeaders, bytes: this.mediaSize, cloud: this.mediaCloud,
+            headers: this.mediaHeaders, bytes: this.mediaSize, cloud: this.mediaCloud, valid: this.mediaValid,
             onClose: () => this.routeBack('media') })
         }
       }.width('100%').height('100%')

@@ -1,20 +1,18 @@
-import { DriveFile } from './Files'
-
 // Only visible list/grid cells are built. A server refresh can change a
 // thumbnail or a file grant without changing the id, name or size.
-export class DirectoryRows implements IDataSource {
+export class DirectoryRows<T> implements IDataSource {
   private listeners: DataChangeListener[] = []
-  private files: DriveFile[] = []
+  private files: T[] = []
   private generation: number = 0
 
-  replace(rows: DriveFile[]): void {
+  replace(rows: T[], appendOnly: boolean = false): void {
     this.files = rows
-    this.generation++
+    if (!appendOnly) this.generation++
     for (const listener of this.listeners) listener.onDataReloaded()
   }
 
   totalCount(): number { return this.files.length }
-  getData(index: number): DriveFile { return this.files[index] }
+  getData(index: number): T { return this.files[index] }
   key(index: number): string { return this.generation + ':' + index }
 
   registerDataChangeListener(listener: DataChangeListener): void {

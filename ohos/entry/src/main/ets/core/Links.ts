@@ -2,6 +2,7 @@
 import { providers } from './Providers'
 
 export interface Link {
+  alias?: string
   url: string
   label: string
   platform: string

@@ -34,6 +34,7 @@ const fs = {
   fsync: sys.fsyncSync,
   stat: sys.fstatSync,
   close: sys.closeSync,
+  rename: sys.renameSync,
   unlink: sys.unlinkSync
 }
 function load(agent, http, picker, rcp, connection, timers = {}) {
@@ -265,7 +266,7 @@ test('drive ranges enforce Wi-Fi, no redirects, matching identity and byte offse
   t.after(()=>sys.rmSync(root,{recursive:true,force:true}))
   const input=Buffer.alloc(18*1024*1024+53)
   for(let i=0;i<input.length;i++) input[i]=(i*17)%193
-  for(const mode of ['ranges','wrongTag','ignored','noVersion']){
+  for(const mode of ['ranges','noPool','wrongTag','ignored','noVersion']){
     const {task,agent}=singleTask()
     agent.Mode.FOREGROUND=1
     const initial=agent.create
@@ -282,7 +283,7 @@ test('drive ranges enforce Wi-Fi, no redirects, matching identity and byte offse
           peak=Math.max(++active,peak)
           const {begins,ends}=config
           const data=input.subarray(begins,ends+1)
-          await new Promise(done=>setTimeout(done,begins===65536?12:4))
+          await new Promise(done=>setTimeout(done,begins===8192?12:4))
           if(removed.has(this.tid)){active--;return}
           const etag=mode==='wrongTag' && begins>0 ? '"new"' : '"stable"'
           const headers=new Map([['Content-Range',['bytes '+begins+'-'+ends+'/'+input.length]]])
@@ -298,7 +299,7 @@ test('drive ranges enforce Wi-Fi, no redirects, matching identity and byte offse
     const filesDir=join(root,mode)
     sys.mkdirSync(filesDir)
     await Queue.init({filesDir,cacheDir:filesDir})
-    Queue.configure(1,true,0,false,4)
+    Queue.configure(1,true,0,false,mode==='noPool'?256:4)
     await Queue.add('https://cdn.quark.cn/example','example.bin',{Cookie:'demo'},undefined,input.length,'quark')
     const job=Queue.fast.get('one')
     assert.ok(job)
@@ -308,9 +309,9 @@ test('drive ranges enforce Wi-Fi, no redirects, matching identity and byte offse
     assert.ok(requests.every(c=>c.network===1 && !c.metered && !c.redirect && c.headers.Cookie==='demo'))
     assert.doesNotMatch(sys.readFileSync(join(filesDir,'transfers/queue.json'),'utf8'),/https:|demo|Cookie/)
     assert.deepEqual(sys.readdirSync(filesDir),['transfers'])
-    if(mode==='ranges'){
+    if(mode==='ranges'||mode==='noPool'){
+      assert.equal(requests.length,4,mode+' must not use a system task per streaming buffer')
       assert.equal(peak,3)
-      assert.equal(requests.length,4)
       assert.ok(requests.slice(1).every(c=>c.headers['If-Range']==='"stable"'))
       assert.equal(Queue.all()[0].phase,Phase.Done)
       assert.ok(sys.readFileSync(task.path).equals(input))
@@ -376,7 +377,7 @@ function rangeService(input,mode='') {
           try {
             await new Promise(done=>setImmediate(done))
             if(closed) throw new Error('closed')
-            if(mode==='retry' && start===65536 && !trace.attempts++) return {statusCode:503}
+            if(mode==='retry' && start===8192 && !trace.attempts++) return {statusCode:503}
             if(mode==='refused') return {statusCode:429}
             if(mode==='denied') return {statusCode:403}
             if(mode==='offline' && start>3*1024*1024) trace.disconnect?.()
@@ -428,7 +429,8 @@ test('native range pool streams out of order, retries only transient errors and 
       assert.equal(row.phase,Phase.Paused)
       const record=sys.readFileSync(task.path+'.part.ranges','utf8')
       assert.doesNotMatch(record,/Cookie|https:|fixture-only/)
-      const completed=JSON.parse(record).pieces
+      const {pieces:completed,probe}=JSON.parse(record)
+      assert.equal(probe,8192)
       assert.ok(completed.length>1 && completed.length<142)
       net.state.wifi=9
       const fresh=rangeService(input)
@@ -439,7 +441,7 @@ test('native range pool streams out of order, retries only transient errors and 
       await new Promise(done=>setImmediate(done))
       assert.equal(restart.all()[0].phase,Phase.Done)
       assert.ok(sys.readFileSync(task.path).equals(input))
-      for(const p of completed) assert.ok(!fresh.trace.seen.includes(p<0?0:65536+p*131072))
+      for(const p of completed) assert.ok(!fresh.trace.seen.includes(p<0?0:probe+p*131072))
     }else{
       if(mode!=='changed') assert.equal(rcp.trace.seen.length,1)
       assert.equal(row.phase,Phase.Failed,mode)
@@ -447,5 +449,99 @@ test('native range pool streams out of order, retries only transient errors and 
       await Queue.remove(row)
       assert.equal(sys.existsSync(task.path+'.part.ranges'),false)
     }
+  }
+})
+
+test('restoring an agent checkpoint skips verified bytes when streaming becomes available again', async t => {
+  const root=sys.mkdtempSync(join(tmpdir(),'wenxi-block-'))
+  t.after(()=>sys.rmSync(root,{recursive:true,force:true}))
+  const input=Buffer.alloc(18*1024*1024+17)
+  for(let i=0;i<input.length;i++) input[i]=i%211
+  const target=join(root,'agent.part')
+  const block=8*1024*1024
+  const start=65536
+  const partial=Buffer.from(input)
+  partial.fill(0,start+block,start+2*block)
+  sys.writeFileSync(target,partial)
+  sys.writeFileSync(target+'.ranges',JSON.stringify({task:'job',version:'"first"',expected:input.length,block,pieces:[-1,0,2]}))
+  const service=rangeService(input)
+  const {DriveRanges,Download}=load(null,null,null,service,wifiNetwork())
+  const item=new Download()
+  item.tid='job'
+  item.expectedSize=input.length
+  const ranges=new DriveRanges({cacheDir:root},{url:'https://cdn.quark.cn/sample',headers:{Cookie:'fixture-only'}},item,256)
+  assert.equal(await ranges.start(target),true)
+  assert.equal(service.trace.seen.length,64)
+  assert.ok(service.trace.seen.every(p => p>=start+block && p<start+2*block))
+  assert.equal(item.received,input.length)
+  assert.ok(sys.readFileSync(target).equals(input))
+})
+
+test('restoring a sparse streaming checkpoint coalesces only adjacent missing system ranges', async t => {
+  const root=sys.mkdtempSync(join(tmpdir(),'wenxi-fallback-'))
+  t.after(()=>sys.rmSync(root,{recursive:true,force:true}))
+  const input=Buffer.alloc(18*1024*1024+17)
+  for(let i=0;i<input.length;i++) input[i]=i%199
+  const target=join(root,'stream.part')
+  const block=128*1024
+  const start=65536
+  const pieces=[-1,0,6,71,143]
+  const partial=Buffer.alloc(input.length)
+  input.copy(partial,0,0,start)
+  for(const n of pieces.slice(1)) input.copy(partial,start+n*block,start+n*block,start+(n+1)*block)
+  sys.writeFileSync(target,partial)
+  sys.writeFileSync(target+'.ranges',JSON.stringify({task:'job',version:'"first"',expected:input.length,block,pieces}))
+  const {agent}=singleTask()
+  const requests=[]
+  agent.Mode.FOREGROUND=1
+  agent.remove=async()=>{}
+  agent.create=async(_ctx,config)=>{
+    const {begins,ends}=config
+    requests.push([begins,ends])
+    const handlers={}
+    return {tid:'piece-'+requests.length,on:(k,fn)=>{handlers[k]=fn},async start(){
+      const headers=new Map([['Content-Range',['bytes '+begins+'-'+ends+'/'+input.length]],['ETag',['"first"']]])
+      sys.writeFileSync(config.saveas,input.subarray(begins,ends+1))
+      handlers.response({statusCode:206,headers})
+      handlers.completed({processed:ends-begins+1})
+    }}
+  }
+  const {DriveRanges,Download}=load(agent)
+  const item=new Download()
+  item.tid='job'
+  item.expectedSize=input.length
+  const ranges=new DriveRanges({cacheDir:root},{url:'https://cdn.quark.cn/sample',headers:{}},item,256)
+  assert.equal(await ranges.start(target),true)
+  assert.equal(item.received,input.length)
+  assert.ok(sys.readFileSync(target).equals(input))
+  assert.equal(requests.length,4)
+  assert.deepEqual(requests,[[1,6],[7,71],[72,136],[136,143]].map(([a,b])=>[start+a*block,start+b*block-1]))
+})
+
+test('new Quark jobs use a small serialized probe and a bounded desktop-size Wi-Fi pool', async t => {
+  const root=sys.mkdtempSync(join(tmpdir(),'wenxi-policy-'))
+  t.after(()=>sys.rmSync(root,{recursive:true,force:true}))
+  const input=Buffer.alloc(16*1024*1024+73,0x4d)
+  for (const [platform,wifi,configured,policy,expected] of [
+    ['quark',true,32,2,512],['quark',false,0,4,256],['uc',true,512,4,256],['quark',true,32,3,32]
+  ]) {
+    const folder=join(root,platform+'-'+policy+'-'+wifi)
+    sys.mkdirSync(join(folder,'transfers'),{recursive:true})
+    sys.writeFileSync(join(folder,'transfers','queue.json'),JSON.stringify({items:[],options:{
+      driveConnections:configured,connectionPolicy:policy,wifi,limit:0,concurrency:1
+    }}))
+    const {task,agent}=singleTask(),service=rangeService(input)
+    agent.remove=async()=>{}
+    const {Queue,Phase}=load(agent,null,null,service,wifiNetwork())
+    await Queue.init({filesDir:folder,cacheDir:folder})
+    await Queue.add('https://cdn.test/file','sample.bin',{Cookie:'fixture-only'},undefined,input.length,platform)
+    const job=Queue.fast.get('one')
+    await job.work
+    await new Promise(done=>setImmediate(done))
+    assert.equal(service.trace.cap,expected)
+    assert.equal(service.trace.seen[0],0)
+    assert.equal(service.trace.seen[1],8192)
+    assert.equal(Queue.all()[0].phase,Phase.Done)
+    assert.ok(sys.readFileSync(task.path).equals(input))
   }
 })

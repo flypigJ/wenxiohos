@@ -10,5 +10,5 @@ export function personalDownload(platform: string): boolean {
 }
 
 export function shareDownload(platform: string): boolean {
-  return ['quark', 'uc', 'baidu', 'pan115', 'lanzou', 'xunlei'].includes(platform)
+  return ['quark', 'uc', 'baidu', 'pan115', 'lanzou', 'xunlei', 'ctfile', 'guangya', 'tianyi', 'wopan'].includes(platform)
 }

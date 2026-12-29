@@ -153,8 +153,11 @@ export class CookieDrive {
         seen.add(id)
         const entry: DriveFile = { id, name, folder, bytes: Number(row['size'] ?? row['s'] ?? row['file_size']) || 0,
           download: '', modified: fileTime(this.baidu ? value(row, 'server_mtime') : value(row, 'te') || value(row, 't')) }
+        // A Baidu path can be reused after deletion. Folder uploads also pin
+        // the provider's stable identifier before continuing a previous batch.
+        if (this.baidu && value(row, 'fs_id')) entry.grant = value(row, 'fs_id')
         if (!folder) {
-          entry.grant = this.baidu ? value(row, 'fs_id') : value(row, 'pc') || value(row, 'pick_code')
+          if (!this.baidu) entry.grant = value(row, 'pc') || value(row, 'pick_code')
           entry.thumbnail = this.baidu ? baiduThumbnail(row) :
             thumbnailUrl('pan115', [value(row, 'u'), value(row, 'thumb'), value(row, 'thumbnail')])
         }

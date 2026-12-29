@@ -132,3 +132,11 @@ test('Baidu ignores unsupported transfer locations and rejects stale IDs, change
     await assert.rejects(fixture(platform,[{errno:code}]).drive.connect(),/已过期/)
   }
 })
+
+test('Baidu folder identity survives exact integer parsing for a resumed upload',async()=>{
+  const s=fixture('baidu',['{"errno":0,"list":[{"path":"/docs","fs_id":9876543210123456789,"server_filename":"docs","isdir":1}]}'])
+  const [folder]=await s.drive.list('0')
+  assert.equal(folder.id,'/docs')
+  assert.equal(folder.folder,true)
+  assert.equal(folder.grant,'9876543210123456789')
+})

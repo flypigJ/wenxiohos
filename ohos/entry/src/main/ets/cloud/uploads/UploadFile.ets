@@ -24,6 +24,17 @@ export const MAX_PART = 16 * 1024 * 1024
 // LOCAL bit is also set when a synced file is present on both ends.
 const LOCATION_LOCAL = 1 << 0
 
+export function checkLocal(stat: fs.Stat): void {
+  if (!stat.isFile() || (stat.location & LOCATION_LOCAL) === 0) throw new Error('local')
+  if (!Number.isSafeInteger(stat.size) || stat.size <= 0) throw new Error('empty')
+  if (stat.size > MAX_PART * 10000) throw new Error('large')
+}
+
+export function sameStat(initial: fs.Stat, stat: fs.Stat): boolean {
+  return stat.size === initial.size && stat.ino === initial.ino && stat.mtime === initial.mtime &&
+    stat.mtimeNs === initial.mtimeNs && stat.ctimeNs === initial.ctimeNs
+}
+
 export function validName(name: string): boolean {
   return !!name && name.length <= 255 && name.trim() === name && name !== '.' && name !== '..' &&
     !/[\\/:*?"<>|\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(name) &&
@@ -59,9 +70,7 @@ export class UploadFile {
 
   constructor(file: fs.File, initial: fs.Stat, guard: () => void, progress: (value: UploadProgress) => void) {
     if (!validName(file.name)) throw new Error('name')
-    if (!initial.isFile() || (initial.location & LOCATION_LOCAL) === 0) throw new Error('local')
-    if (!Number.isSafeInteger(initial.size) || initial.size <= 0) throw new Error('empty')
-    if (initial.size > MAX_PART * 10000) throw new Error('large')
+    checkLocal(initial)
     this.file = file
     this.initial = initial
     this.size = initial.size
@@ -100,9 +109,7 @@ export class UploadFile {
     this.guard()
     const stat = await fs.stat(this.file.fd)
     this.guard()
-    if (!stat.isFile() || stat.size !== this.size || stat.ino !== this.initial.ino ||
-      stat.mtime !== this.initial.mtime || stat.mtimeNs !== this.initial.mtimeNs ||
-      stat.ctimeNs !== this.initial.ctimeNs) throw new Error('changed')
+    if (!stat.isFile() || !sameStat(this.initial, stat)) throw new Error('changed')
   }
 
   async read(offset: number, length: number): Promise<ArrayBuffer> {

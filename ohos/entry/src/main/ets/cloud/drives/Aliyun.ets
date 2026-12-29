@@ -19,14 +19,14 @@ let currentDevice: DeviceSession | undefined
 let pendingDevice: Promise<DeviceSession> | undefined
 let retryAfter: number = 0
 
-function check(data: Json): Json {
+function check(data: Json, album: boolean = false): Json {
   const code = field(data, ['code'])
   if (['DeviceSessionSignatureInvalid', 'UserDeviceOffline', 'DeviceSessionNotFound',
     'SignatureInvalid', 'InvalidDeviceSession'].includes(code)) {
     currentDevice = undefined
     throw new Error('阿里云盘设备会话已过期，请重新打开网盘')
   }
-  if ((code && code !== '0') || data['success'] === false) throw new Error('阿里云盘未完成操作，请核对文件和登录状态')
+  if ((code && code !== '0' && !(album && code === '200')) || data['success'] === false) throw new Error('阿里云盘未完成操作，请核对文件和登录状态')
   return data
 }
 
@@ -36,13 +36,16 @@ const DIRECT = 'client=Android,app=adrive,version=v4.1.0'
 export class Aliyun extends Adapter {
   private user: string = ''
   private spaces: DriveFile[] = []
+  private album?: DriveFile
+  private revision: number = 0
   private lastPage: number = 0
 
   private async post(path: string, body: Json, signature: string, canary: string = WEB): Promise<Json> {
     const headers: Fields = { 'Authorization': 'Bearer ' + this.login.access, 'X-Device-Id': this.login.device,
       'X-Canary': canary, 'X-Request-Id': util.generateRandomUUID(true) }
     if (signature) headers['X-Signature'] = signature
-    return check(await this.http.send({ path, headers, method: 'POST', body: JSON.stringify(body) }))
+    return check(await this.http.send({ path, headers, method: 'POST', body: JSON.stringify(body) }),
+      path === '/adrive/v1/user/albums_info')
   }
 
   private async register(): Promise<DeviceSession> {
@@ -81,13 +84,13 @@ export class Aliyun extends Adapter {
     const user = field(info, ['user_id'])
     if (!user || (this.login.subject && user !== this.login.subject)) throw new Error('阿里云盘账号已变更，请重新登录')
     const resource = field(info, ['resource_drive_id'])
-    const backup = field(info, ['backup_drive_id'])
     const fallback = field(info, ['default_drive_id'])
+    const backup = field(info, ['backup_drive_id']) || fallback
     const spaces: DriveFile[] = []
     for (const id of [resource, backup, fallback]) {
       if (!id || spaces.some((f: DriveFile) => f.id === id + ':root')) continue
       if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error('阿里云盘空间编号无效')
-      spaces.push({ id: id + ':root', name: id === resource ? '资源库' : id === backup ? '备份盘' : '默认空间',
+      spaces.push({ id: id + ':root', spaceId: id + ':root', name: id === resource ? '资源库' : id === backup ? '备份盘' : '个人盘',
         folder: true, bytes: 0, download: '', space: true })
     }
     if (!spaces.length) throw new Error('阿里云盘未返回可用空间')
@@ -95,12 +98,56 @@ export class Aliyun extends Adapter {
     this.user = user
   }
 
-  private location(key: string, writable: boolean = false): Location {
-    if (key === '0' && this.spaces.length === 1) key = this.spaces[0].id
+  // The optional photo-library service is queried only from the switcher.
+  // A failed album request cannot prevent ordinary account login or browsing.
+  private async spaceList(): Promise<DriveFile[]> {
+    const revision = ++this.revision
+    this.album = undefined
+    try {
+      const reply = await this.api('/adrive/v1/user/albums_info', {})
+      const data = record(reply['data'])
+      const id = field(data, ['driveId'])
+      const owner = field(data, ['userId', 'user_id'])
+      if (revision !== this.revision) throw new Error('请重新选择空间')
+      if (id && /^[a-zA-Z0-9_-]{1,128}$/.test(id) && !this.spaces.some((s: DriveFile) => s.id === id + ':root') &&
+        (!owner || owner === this.user) && data['canRead'] !== false && data['can_read'] !== false) {
+        const root = id + ':root'
+        this.album = { id: root, spaceId: root, space: true, name: '相册', folder: true, bytes: 0, download: '',
+          readOnly: data['readOnly'] === true || data['canWrite'] === false || data['can_write'] === false }
+      }
+    } catch (error) {
+      const message = (error as Error).message || ''
+      if (/已变更|已过期|已失效|已关闭|请重新登录|请重新选择/.test(message)) throw new Error(message)
+    }
+    return this.roots()
+  }
+
+  private roots(): DriveFile[] {
+    const values = this.album ? this.spaces.concat([this.album]) : this.spaces
+    // A mutable UI row must never be able to change the authorized drive set.
+    return values.map((f: DriveFile): DriveFile => ({
+      id: f.id, spaceId: f.id, name: f.name, folder: true, space: true, bytes: 0, download: '', readOnly: f.readOnly
+    }))
+  }
+
+  private location(key: string, item: boolean = false, write: boolean = false): Location {
+    const roots = this.roots()
+    if (key === '0' && roots.length === 1) key = roots[0].id
     const parts = key.split(':')
-    if (parts.length !== 2 || !parts[1] || !this.spaces.some((f: DriveFile) => f.id === parts[0] + ':root') ||
-      (writable && parts[1] === 'root')) throw new Error('请先选择阿里云盘中的具体目录')
+    const root = roots.find((f: DriveFile) => f.id === parts[0] + ':root')
+    if (parts.length !== 2 || !parts[1] || !root || (item && parts[1] === 'root')) {
+      throw new Error('请先选择阿里云盘中的具体目录')
+    }
+    if (write && root.readOnly) throw new Error('此空间仅支持浏览和下载')
     return { drive: parts[0], file: parts[1] }
+  }
+
+  private fileLocation(file: DriveFile, write: boolean): Location {
+    const location = this.location(file.id, true, write)
+    if (file.space || write && file.readOnly || file.spaceId && file.spaceId !== location.drive + ':root') {
+      throw new Error('文件所属空间不匹配，请刷新核对')
+    }
+    return location
   }
 
   async capacity(): Promise<Capacity | undefined> {
@@ -112,7 +159,8 @@ export class Aliyun extends Adapter {
 
   async list(parent: string): Promise<DriveFile[]> {
     await this.connect()
-    if (parent === '0' && this.spaces.length > 1) return this.spaces.slice()
+    if (parent === '@spaces') return this.spaceList()
+    if (parent === '0' && this.roots().length > 1) return this.roots()
     const location = this.location(parent)
     const listing = new Listing()
     let marker = ''
@@ -136,6 +184,10 @@ export class Aliyun extends Adapter {
       marker = field(data, ['next_marker'])
       if (marker) listing.next(marker)
     } while (marker)
+    for (const file of listing.files) {
+      file.spaceId = location.drive + ':root'
+      if (this.album?.id === file.spaceId && this.album?.readOnly) file.readOnly = true
+    }
     return listing.files
   }
 
@@ -172,10 +224,10 @@ export class Aliyun extends Adapter {
   }
 
   async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {
-    const dir = this.location(parent)
+    const dir = this.location(parent, false, true)
     const params: Json = { 'drive_id': dir.drive, 'check_name_mode': 'refuse', 'name': name }
     if (target) {
-      const f = this.location(target.id, true)
+      const f = this.fileLocation(target, true)
       if (f.drive !== dir.drive) throw new Error('文件位置已变，请刷新核对')
       params['file_id'] = f.file
       return this.batch('/file/update', [params])
@@ -187,9 +239,9 @@ export class Aliyun extends Adapter {
   }
 
   async change(items: DriveFile[], destination?: string): Promise<void> {
-    const files = items.map((item: DriveFile) => this.location(item.id, true))
+    const files = items.map((item: DriveFile) => this.fileLocation(item, true))
     if (destination) {
-      const dir = this.location(destination)
+      const dir = this.location(destination, false, true)
       return this.batch('/file/move', files.map((f: Location): Json => {
         return { 'drive_id': f.drive, 'file_id': f.file, 'to_drive_id': dir.drive, 'to_parent_file_id': dir.file,
           'check_name_mode': 'refuse' }
@@ -201,7 +253,8 @@ export class Aliyun extends Adapter {
   }
 
   async direct(item: DriveFile): Promise<string> {
-    const file = this.location(item.id, true)
+    if (item.folder) throw new Error('请选择文件')
+    const file = this.fileLocation(item, false)
     const data = await this.api('/v2/file/get_download_url', { 'drive_id': file.drive,
       'file_id': file.file, 'expire_sec': 14400 }, DIRECT)
     const id = field(data, ['file_id'])

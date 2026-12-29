@@ -23,6 +23,11 @@ const login=(platform,access,subject='')=>({platform,access,subject,device:'test
 async function setup(storage=new Map()) {
   const state={reads:[],clears:[],writes:[],legacy:new Map(),isolated:new Map(),calls:[],status:200,root:[],connects:0}
   const db={
+    async createTransaction(){
+      return {execute:async(sql,args)=>{
+        if(!sql.startsWith('DELETE FROM file_favorites')) await db.executeSql(sql,args)
+      },commit:async()=>{},rollback:async()=>{}}
+    },
     async executeSql(sql,args){
       if(sql.startsWith('DELETE')) storage.clear()
       if(!args) return

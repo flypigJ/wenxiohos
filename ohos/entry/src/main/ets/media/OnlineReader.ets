@@ -1,7 +1,7 @@
 import { rcp } from '@kit.RemoteCommunicationKit'
 
 export function privateSource(url: string, headers: Record<string, string>, cloud: boolean): boolean {
-  return cloud || Object.keys(headers).length > 0 || /^https?:\/\/.*[?#]/i.test(url)
+  return cloud || Object.keys(headers).length > 0 || /^https?:\/\/(?:[^\/?#]*@|.*[?#])/i.test(url)
 }
 
 export function previewError(reason: string): string {

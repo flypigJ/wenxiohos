@@ -4,7 +4,8 @@ import { request } from '@kit.BasicServicesKit'
 import { fileIo as fs } from '@kit.CoreFileKit'
 import { ByteSlice, Download, Phase, sample, validResponse } from './TransferModel'
 
-const PROBE_SIZE = 64 * 1024
+const PROBE_SIZE = 8 * 1024
+const LEGACY_PROBE_SIZE = 64 * 1024
 const BLOCK_SIZE = 8 * 1024 * 1024
 
 function headerValue(response: request.agent.HttpResponse, key: string): string {
@@ -19,6 +20,7 @@ class PartialRanges {
   task: string = ''
   version: string = ''
   expected: number = 0
+  probe?: number
   block: number = 0
   pieces: number[] = []
 }
@@ -30,6 +32,7 @@ export class DriveRanges {
   private config: request.agent.Config
   private item: Download
   private lanes: number
+  private probe: number = PROBE_SIZE
   private block: number
   private lastProgress: Map<string, number> = new Map<string, number>()
   private validator: string = ''
@@ -44,6 +47,7 @@ export class DriveRanges {
   private pool?: RangePool
   private checkpoint: string = ''
   private saved: number = 0
+  private flushing: boolean = false
   private lastSave: number = 0
   private lastUpdate: number = 0
   private lastActive: number = 0
@@ -56,7 +60,33 @@ export class DriveRanges {
     this.config = config
     this.item = item
     this.lanes = lanes
-    this.block = lanes >= 16 ? (item.expectedSize < 64 * 1024 * 1024 ? 128 : 256) * 1024 : BLOCK_SIZE
+    this.block = this.streamingBlock()
+  }
+
+  private streamingBlock(): number {
+    return (this.lanes > 256 || this.item.expectedSize < 64 * 1024 * 1024 ? 128 : 256) * 1024
+  }
+
+  private chooseBlock(): void {
+    const preferred = this.pool ? this.streamingBlock() : BLOCK_SIZE
+    if (!this.done) {
+      this.block = preferred
+      return
+    }
+    if (this.block <= preferred) return
+    // A resumed system download may now have a streaming pool. Split only
+    // verified ranges, so no 8 MiB buffers are multiplied by the stream count.
+    const verified = new Set<number>()
+    const factor = this.block / preferred
+    const count = Math.ceil((this.item.total - this.probe) / preferred)
+    this.complete.forEach((n: number) => {
+      if (n < 0) verified.add(n)
+      else {
+        for (let p = n * factor; p < Math.min(count, (n + 1) * factor); p++) verified.add(p)
+      }
+    })
+    this.complete = verified
+    this.block = preferred
   }
 
   private accepts(res: request.agent.HttpResponse, piece: ByteSlice): boolean {
@@ -94,21 +124,22 @@ export class DriveRanges {
     for (let attempt = 0; attempt <= 2; attempt++) {
       try {
         if (this.stopped || this.failed) return
-        const reply: RangeReply = await pool.get(piece, this.validator, (length: number) => {
+        await pool.get(piece, this.validator, (length: number) => {
           if (this.stopped || this.failed || !this.validator) return
           this.lastProgress.set(key, Date.now())
           this.progress.set(key, length)
           this.update()
+        }, async (reply: RangeReply) => {
+          if (this.stopped || this.failed) return
+          if (!this.check(reply.status, reply.encoding, reply.range, reply.tag, reply.modified, piece)) {
+            throw new Error('invalid')
+          }
+          if (await fs.write(fd, reply.bytes, { offset: piece.first }) !== reply.bytes.byteLength) {
+            throw new Error('storage')
+          }
+          this.complete.add(index)
+          this.done += reply.bytes.byteLength
         })
-        if (this.stopped || this.failed) return
-        if (!this.check(reply.status, reply.encoding, reply.range, reply.tag, reply.modified, piece)) {
-          throw new Error('invalid')
-        }
-        if (await fs.write(fd, reply.bytes, { offset: piece.first }) !== reply.bytes.byteLength) {
-          throw new Error('storage')
-        }
-        this.complete.add(index)
-        this.done += reply.bytes.byteLength
         return
       } catch (error) {
         const message = (error as Error).message
@@ -204,7 +235,8 @@ export class DriveRanges {
           }
         }
       } finally { await fs.close(file.fd) }
-      this.complete.add(index)
+      const blocks = Math.ceil(size / this.block)
+      for (let n = index; n < index + blocks; n++) this.complete.add(n)
       this.done += size
     } finally {
       if (task) {
@@ -222,11 +254,18 @@ export class DriveRanges {
     try {
       while (!this.stopped && !this.failed) {
         const index = this.cursor++
-        const start = PROBE_SIZE + index * this.block
+        const start = this.probe + index * this.block
         if (start >= this.item.total) return
         if (!this.complete.has(index)) {
-          await this.fetch(fd, index, new ByteSlice(start, Math.min(this.item.total, start + this.block) - 1))
-          if (!this.failed && !this.stopped) this.save(fd, false)
+          // Keep the checkpoint's fine-grained bitmap. Reserve the entire run
+          // before awaiting so a second worker cannot request the same bytes.
+          if (!this.pool) {
+            const end = Math.min(this.item.total, start + BLOCK_SIZE)
+            while (this.probe + this.cursor * this.block < end && !this.complete.has(this.cursor)) this.cursor++
+          }
+          const end = Math.min(this.item.total, this.probe + this.cursor * this.block)
+          await this.fetch(fd, index, new ByteSlice(start, end - 1))
+          if (!this.failed && !this.stopped) await this.save(fd, false)
         }
       }
     } catch (error) {
@@ -245,31 +284,35 @@ export class DriveRanges {
 
   // The checkpoint stores only verified offsets and the server version. It
   // never contains a URL or any session or request headers.
-  private save(fd: number, force: boolean): void {
-    if (!this.checkpoint || !this.done || this.done === this.saved || !this.complete.has(-1)) return
+  private async save(fd: number, force: boolean): Promise<void> {
+    if (this.flushing || !this.checkpoint || !this.done || this.done === this.saved || !this.complete.has(-1)) return
     if (!force && (Date.now() - this.lastSave < 8000 || this.done - this.saved < 1024 * 1024)) return
     if (this.complete.size > 131072 || this.validator.length > 256) return
     this.lastSave = Date.now()
+    const bytes = this.done
     const state = new PartialRanges()
     state.task = this.item.tid
     state.version = this.validator
     state.expected = this.item.total
     state.block = this.block
+    state.probe = this.probe
     this.complete.forEach((n: number) => { state.pieces.push(n) })
     const temp = this.checkpoint + '.tmp'
+    this.flushing = true
     try {
-      fs.fsyncSync(fd)
-      const file = fs.openSync(temp, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC)
+      await fs.fsync(fd)
+      const file = await fs.open(temp, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC)
       try {
-        fs.writeSync(file.fd, JSON.stringify(state))
-        fs.fsyncSync(file.fd)
-      } finally { fs.closeSync(file.fd) }
-      fs.renameSync(temp, this.checkpoint)
-      this.saved = this.done
+        const text = JSON.stringify(state)
+        if (fs.writeSync(file.fd, text) < text.length) throw new Error('checkpoint')
+        await fs.fsync(file.fd)
+      } finally { await fs.close(file.fd) }
+      await fs.rename(temp, this.checkpoint)
+      this.saved = bytes
     } catch {
       // A partial checkpoint is never accepted. The previous one remains valid.
       try { if (fs.accessSync(temp)) fs.unlinkSync(temp) } catch {}
-    }
+    } finally { this.flushing = false }
   }
 
   private restore(size: number): void {
@@ -278,19 +321,23 @@ export class DriveRanges {
     try {
       if (!fs.accessSync(this.checkpoint) || fs.statSync(this.checkpoint).size > 2 * 1024 * 1024) return
       const state = JSON.parse(fs.readTextSync(this.checkpoint)) as PartialRanges
-      if (state.task !== this.item.tid || state.expected !== this.item.total || state.block !== this.block ||
+      const probe = state.probe ?? LEGACY_PROBE_SIZE
+      if ((probe !== PROBE_SIZE && probe !== LEGACY_PROBE_SIZE) || state.task !== this.item.tid || state.expected !== this.item.total ||
+        (state.block !== this.streamingBlock() && state.block !== BLOCK_SIZE) ||
         typeof state.version !== 'string' || !state.version || state.version.length > 256 || /[\r\n]/.test(state.version) ||
         !Array.isArray(state.pieces) || !state.pieces.includes(-1) || state.pieces.length > 131072) return
       const accepted = new Set<number>()
       let verified = 0
       for (const n of state.pieces) {
         if (!Number.isSafeInteger(n) || n < -1 || accepted.has(n)) return
-        const start = n < 0 ? 0 : PROBE_SIZE + this.block * n
-        const end = n < 0 ? PROBE_SIZE : Math.min(this.item.total, start + this.block)
+        const start = n < 0 ? 0 : probe + state.block * n
+        const end = n < 0 ? probe : Math.min(this.item.total, start + state.block)
         if (start >= end || end > size) return
         accepted.add(n)
         verified += end - start
       }
+      this.probe = probe
+      this.block = state.block
       this.complete = accepted
       this.validator = state.version
       this.saved = verified
@@ -320,15 +367,16 @@ export class DriveRanges {
         const length = (await fs.stat(file.fd)).size
         if (length > this.item.total) throw new Error('storage')
         this.restore(length)
-        if (!this.complete.has(-1)) await this.fetch(file.fd, -1, new ByteSlice(0, PROBE_SIZE - 1))
+        this.chooseBlock()
+        if (!this.complete.has(-1)) await this.fetch(file.fd, -1, new ByteSlice(0, this.probe - 1))
         if (this.stopped) return false
         const count = Math.min(this.pool ? this.lanes : Math.min(this.lanes, 8),
-          Math.ceil((this.item.total - PROBE_SIZE) / this.block))
+          Math.ceil((this.item.total - this.probe) / this.block))
         this.item.detail = ''
         const workers: Promise<void>[] = []
         // Ramp up by waves. Tiny files finish without starting the full pool.
         for (let i = 0; i < count; i++) {
-          if (this.failed || this.stopped || PROBE_SIZE + this.cursor * this.block >= this.item.total) break
+          if (this.failed || this.stopped || this.probe + this.cursor * this.block >= this.item.total) break
           if (i >= 16 && (i & (i - 1)) === 0) {
             await new Promise<void>((resolve) => setTimeout(resolve, 220))
           }
@@ -340,7 +388,7 @@ export class DriveRanges {
         await fs.fsync(file.fd)
         return (await fs.stat(file.fd)).size === this.item.expectedSize
       } finally {
-        if (this.stopped || this.retained) this.save(file.fd, true)
+        if (this.stopped || this.retained) await this.save(file.fd, true)
         await fs.close(file.fd)
       }
     } catch (err) {

@@ -1,5 +1,6 @@
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { util } from '@kit.ArkTS'
+import { SearchJob } from './SearchFlow'
 import { hits, Query, queryFor, SearchHit, Source } from './Lookup'
 
 const RULE_GROUP = 'https://raw.githubusercontent.com/gudianxingkongmeng/wenxi-OH/main/rules/search-rules.json'
@@ -68,27 +69,30 @@ export class SearchClient {
     return hits(rule, response)
   }
 
-  async run(sources: Source[], term: string, page: number,
-    onRow: (source: Source, rows: SearchHit[], success: boolean) => void): Promise<void> {
-    const queue = sources.slice()
+  async run(jobs: SearchJob[], term: string,
+    onRow: (job: SearchJob, rows: SearchHit[], success: boolean) => void): Promise<void> {
+    const queue = jobs.slice()
     const workers: Promise<void>[] = []
     const worker = async (): Promise<void> => {
       while (queue.length > 0 && !this.stopped) {
-        const row = queue.shift()
-        if (!row) return
+        const job = queue.shift()
+        if (!job) return
+        const row = job.source
+        const page = job.page
+        let rows: SearchHit[] = []
+        let success = false
         try {
-          let rows = await this.one(row, term, page)
+          rows = await this.one(row, term, page)
           if (!this.stopped && rows.length === 0 && row.search.retryOnEmpty) {
             await new Promise<void>((resolve: () => void) => { setTimeout(() => resolve(), 900) })
             if (!this.stopped) rows = await this.one(row, term, page)
           }
-          if (!this.stopped) onRow(row, rows, true)
-        } catch (_) {
-          if (!this.stopped) onRow(row, [], false)
-        }
+          success = true
+        } catch {}
+        if (!this.stopped) onRow(job, rows, success)
       }
     }
-    for (let i = 0; i < Math.min(sources.length, 4); i++) workers.push(worker())
+    for (let i = 0; i < Math.min(jobs.length, 4); i++) workers.push(worker())
     await Promise.all(workers)
   }
 }

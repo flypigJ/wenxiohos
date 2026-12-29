@@ -7,12 +7,13 @@ import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
 const modules = ['media/MediaFormat.ts', 'cloud/AccountCookies.ets',
-  ...['UploadFile', 'UploadSession', 'BaiduUpload', 'QuarkUpload', 'PersonalUpload']
+  ...['UploadFile', 'UploadSession', 'BaiduUpload', 'QuarkUpload', 'PersonalUpload', 'UploadSelection', 'UploadTask', 'UploadQueue']
     .map(name => 'cloud/uploads/' + name + '.ets')]
 const code = modules.map(path => readFileSync(new URL('../entry/src/main/ets/' + path, import.meta.url), 'utf8'))
   .join('\n').replace(/^(?:import .+|export \{.+\})$/gm, '').replace(/^export /gm, '')
 const load = new Function('fs', 'hash', 'util', 'picker', 'AccountStore', 'accountCookie', 'Personal', 'rcp', 'netdiskAgent',
-  stripTypeScriptTypes(code, { mode: 'transform' }) + '\nreturn { PersonalUpload, pcsOrigin, ossOrigin }')
+  'deviceInfo', 'canIUse', 'fileUri',
+  stripTypeScriptTypes(code, { mode: 'transform' }) + '\nreturn { pcsOrigin, ossOrigin, UploadQueue }')
 const md5 = data => createHash('md5').update(data).digest('hex')
 const quarkCookie = '__pus=fixture; __puus=fixture2'
 const baiduCookie = 'BDUSS=fixture; STOKEN=fixture2'
@@ -24,12 +25,13 @@ function fixture(platform = 'quark', bytes = src) {
   const state = {
     picker: ['file://docs/storage/Users/currentUser/abc.txt'], opened: 0, closed: 0, reads: 0, active: true,
     cookie, calls: [], uploads: [], lists: 0, progress: [], saved: false, name: 'abc.txt', content: bytes,
-    stat: { isFile: () => true, location: 1, size: bytes.length, mtime: 1700000000, mtimeNs: 2n, ino: 3n },
+    stat: { isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false,
+      location: 1, size: bytes.length, mtime: 1700000000, mtimeNs: 2n, ino: 3n },
     before: [], after: [{ id: 'id1', name: 'abc.txt', bytes: bytes.length, folder: false, grant: '9223372036854775807' }],
     directory: '0', sessionCloses: 0, cancels: 0, handle: undefined
   }
   const fs = {
-    OpenMode: { READ_ONLY: 0 },
+    OpenMode: { READ_ONLY: 0, NOFOLLOW: 1, NONBLOCK: 2, DIR: 4 },
     async open(path, mode) {
       state.opened++
       state.openedAs = [path, mode]
@@ -45,6 +47,7 @@ function fixture(platform = 'quark', bytes = src) {
     }
   }
   const picker = {
+    DocumentSelectMode: { FOLDER: 1 },
     DocumentSelectOptions: class {},
     DocumentViewPicker: class {
       async select(options) {
@@ -64,8 +67,10 @@ function fixture(platform = 'quark', bytes = src) {
     async list(parent) {
       state.lists++
       state.listed = parent
+      if (state.remote) return state.remote.get(parent) || []
       return state.saved ? state.after : state.before
     }
+    async writeName(parent, name) { state.createFolder(parent, name) }
     close() { state.ownerClosed = true }
   }
   const util = {
@@ -109,14 +114,31 @@ function fixture(platform = 'quark', bytes = src) {
       }
     }
   }
-  state.api = load(fs, hash, util, picker, accountStore, async () => state.cookie, Personal, rcp, 'app')
+  state.fs = fs
+  state.device = { sdkApiVersion: 26 }
+  state.api = load(fs, hash, util, picker, accountStore, async () => state.cookie, Personal, rcp, 'app',
+    state.device, () => true, { FileUri: class { isRemoteUri() { return false } } })
   state.context = { getApplicationContext: () => app }
-  state.run = () => {
-    state.job = new state.api.PersonalUpload(platform, state.directory)
-    return state.job.pickAndUpload(state.context, p => {
-      state.progress.push(p)
-      state.onProgress?.(p)
+  const queue = state.api.UploadQueue
+  state.queue = queue
+  state.pause = () => queue.pause(queue.rows()[0].id)
+  state.run = async () => {
+    const detach = queue.watch(([row]) => {
+      if (!row?.active || !/^(检查文件|正在上传|正在确认)/.test(row.phase)) return
+      const progress = { ...row, phase: row.phase.split(' ')[0] }
+      state.progress.push(progress)
+      state.onProgress?.(progress)
     })
+    try {
+      if (!await queue.pick(state.context, platform, state.directory)) return ''
+      const [row] = await settled(state)
+      if (!row.finished) throw new Error(row.error || row.phase)
+      return row.name
+    } finally {
+      detach()
+      for (const row of queue.rows()) queue.remove(row.id)
+      state.handle?.onApplicationForeground()
+    }
   }
   return state
 }
@@ -186,7 +208,7 @@ test('An empty picker, stale login, unsafe URI or unsupported parent never opens
   const empty = fixture()
   empty.picker = []
   assert.equal(await empty.run(), '')
-  assert.equal(empty.options.maxSelectNumber, 1)
+  assert.equal(empty.options.maxSelectNumber, 500)
   assert.equal(empty.opened, 0)
   assert.equal(empty.lists, 0)
   released(empty)
@@ -240,7 +262,7 @@ for (const platform of ['quark', 'uc']) {
     assert.equal(await s.run(), 'abc.txt')
     assert.equal(s.listed, s.directory)
     assert.deepEqual(s.owner, [platform, undefined, quarkCookie])
-    assert.deepEqual(s.openedAs, [s.picker[0], 0])
+    assert.deepEqual(s.openedAs, [s.picker[0], s.fs.OpenMode.NOFOLLOW | s.fs.OpenMode.NONBLOCK])
     const first = JSON.parse(s.calls[0].body)
     assert.equal(first.pdir_fid, s.directory)
     assert.equal(first.same_path_reuse, false)
@@ -367,8 +389,8 @@ test('No merge on corrupt parts, invalid or repeated indexes, changed local file
 
 test('Cancelling before final commit, failed storage acknowledgement and oversized responses prevent completion', async () => {
   for (const s of [baidu(), quark()]) {
-    s.onProgress = p => { if (p.phase === '正在确认') s.job.cancel() }
-    await assert.rejects(s.run(), /取消/)
+    s.onProgress = p => { if (p.phase === '正在确认') s.pause() }
+    await assert.rejects(s.run(), /已暂停/)
     assert.equal(s.saved, false)
     assert.ok(s.calls.every(c => !c.url.pathname.endsWith('/create') && !c.url.pathname.endsWith('/upload/finish')))
     released(s)
@@ -388,10 +410,10 @@ test('Cancelling before final commit, failed storage acknowledgement and oversiz
 })
 
 test('Cancellation, backgrounding and account switches stop all further reads and requests', async () => {
-  for (const stop of [s => s.job.cancel(), s => s.handle.onApplicationBackground(), s => { s.active = false }]) {
+  for (const stop of [s => s.pause(), s => s.handle.onApplicationBackground(), s => { s.active = false }]) {
     const s = quark()
     s.onProgress = () => stop(s)
-    await assert.rejects(s.run(), /取消|后台|登录状态/)
+    await assert.rejects(s.run(), /已暂停|登录状态/)
     assert.equal(s.reads, 0)
     assert.equal(s.calls.length, 0)
     released(s)
@@ -405,7 +427,7 @@ test('Cancellation, backgrounding and account switches stop all further reads an
       active.handle.onApplicationBackground()
     })
   }
-  await assert.rejects(active.run(), /后台/)
+  await assert.rejects(active.run(), /已暂停/)
   assert.equal(active.uploads.length, 1)
   assert.equal(active.cancels, 1)
   assert.equal(active.saved, false)
@@ -426,4 +448,268 @@ test('Lost final acknowledgement is never replayed and raw server errors do not 
   expired.respond = () => ({ body: { errno: -6, msg: 'raw text' } })
   await assert.rejects(expired.run(), /登录已过期/)
   assert.equal(expired.calls.length, 1)
+})
+
+const root = '/storage/Users/currentUser/'
+const uri = name => 'file://docs' + root + name
+function queueFixture(tree, selected, platform = 'quark') {
+  const s = fixture(platform)
+  const queue = s.api.UploadQueue
+  s.picker = selected.map(uri)
+  s.local = new Map()
+  s.remote = new Map([['0', []]])
+  s.history = []
+  s.events = []
+  const opened = new Map()
+  for (const [name, type] of Object.entries(tree)) {
+    const dir = type === 'dir'
+    s.local.set(root + name, { ...s.stat, ino: BigInt(s.local.size + 1), isFile: () => type === 'file',
+      isSymbolicLink: () => type === 'link', isDirectory: () => dir, size: dir ? 0 : src.length })
+  }
+  s.fs.open = async (input, mode) => {
+    const path = input.replace(/^file:\/\/docs/, '')
+    if (!s.local.has(path) || !(mode & s.fs.OpenMode.NOFOLLOW)) throw new Error('not authorized')
+    const file = { name: path.split('/').at(-1), path, fd: ++s.opened }
+    opened.set(file.fd, path)
+    return file
+  }
+  s.fs.stat = async fd => ({ ...s.local.get(opened.get(fd)) })
+  s.fs.close = async file => {
+    if (!opened.delete(file.fd)) throw new Error('double close')
+    s.closed++
+  }
+  s.fs.lstat = async path => {
+    if (!s.local.has(path)) throw new Error('outside selected tree')
+    return { ...s.local.get(path) }
+  }
+  s.fs.listFile = async (path, { listNum }) => Array.from(s.local.keys())
+    .filter(child => child.startsWith(path + '/') && !child.slice(path.length + 1).includes('/'))
+    .slice(0, listNum).map(child => child.slice(path.length + 1))
+  let serial = 0
+  s.createFolder = (parent, name) => {
+    const id = platform === 'baidu' ? (parent === '0' ? '' : parent) + '/' + name : 'dir' + ++serial
+    const grant = platform === 'baidu' ? '92233720368547' + ++serial : ''
+    s.remote.get(parent).push({ id, grant, folder: true, name })
+    s.remote.set(id, [])
+    s.history.push('mkdir ' + name)
+  }
+  s.respond = req => {
+    if (req.url.pathname.endsWith('/upload/pre')) {
+      s.prepare = JSON.parse(req.body)
+      return { body: { status: 200, data: { task_id: 'task' } } }
+    }
+    if (req.url.pathname.endsWith('/update/hash')) {
+      const { pdir_fid: parent, file_name: name, size: bytes } = s.prepare
+      const id = 'obj' + ++serial
+      s.remote.get(parent).push({ id, name, folder: false, bytes })
+      s.history.push('save ' + name)
+      return { body: { status: 200, data: { finish: true, fid: id } } }
+    }
+    throw new Error('unexpected request')
+  }
+  s.queue = queue
+  s.pick = (folder = false) => queue.pick(s.context, platform, '0', folder)
+  queue.onSaved((where, parent) => s.events.push([where, parent]))
+  return s
+}
+
+async function settled(s) {
+  for (let check = 0; check < 100; check++) {
+    await new Promise(resolve => setImmediate(resolve))
+    if (!s.queue.rows().some(row => row.active)) return s.queue.rows()
+  }
+  throw new Error('queue did not settle')
+}
+
+test('Multi-select survives page detach, deduplicates picker results and exposes snapshots without credentials or local URIs', async () => {
+  const s = queueFixture({ 'a.txt': 'file', 'b.txt': 'file' }, ['a.txt', 'a.txt', 'b.txt'])
+  const changes = []
+  const detach = s.queue.watch(rows => { changes.push(rows) })
+  assert.equal(await s.pick(), 2)
+  detach()
+  const count = changes.length
+  const rows = await settled(s)
+  assert.equal(s.options.maxSelectNumber, 500)
+  assert.equal(changes.length, count)
+  assert.equal(rows.length, 2)
+  assert.ok(rows.every(r => r.finished && !r.active && !r.retryable && r.done === src.length && r.completed === 1))
+  assert.deepEqual(s.history, ['save a.txt', 'save b.txt'])
+  assert.deepEqual(s.events, [['quark', '0'], ['quark', '0']])
+  assert.doesNotMatch(JSON.stringify([rows, changes]), /__pus|__puus|file:\/\/|currentUser|task_id/)
+  rows[0].name = 'changed'
+  assert.notEqual(s.queue.rows()[0].name, 'changed')
+  released(s)
+})
+
+test('Folder selection respects the native capability, empty directories, nested paths and symbolic-link boundaries', async () => {
+  const s = queueFixture({ Docs: 'dir', 'Docs/Empty': 'dir', 'Docs/child': 'dir',
+    'Docs/child/a.txt': 'file', 'Docs/elsewhere': 'link' }, ['Docs'])
+  s.device.sdkApiVersion = 18
+  assert.equal(s.queue.supportsFolder('quark'), false)
+  await assert.rejects(s.pick(true), /不支持选择文件夹/)
+  assert.equal(s.opened, 0)
+  s.device.sdkApiVersion = 26
+  assert.equal(await s.pick(true), 1)
+  const [row] = await settled(s)
+  assert.equal(s.options.maxSelectNumber, 1)
+  assert.equal(s.options.selectMode, 1)
+  assert.equal(row.skipped, 1)
+  assert.equal(row.files, 1)
+  assert.ok(row.folder && row.finished)
+  assert.deepEqual(s.history, ['mkdir Docs', 'mkdir Empty', 'mkdir child', 'save a.txt'])
+  assert.equal(s.remote.get('dir2').length, 0)
+  assert.equal(s.remote.get('dir3')[0].name, 'a.txt')
+  assert.deepEqual(s.events[0], ['quark', '0'])
+  released(s)
+})
+
+test('Paused folders resume only remaining files and recheck all completed identities before continuing', async () => {
+  for (const scenario of ['resume', 'file-replaced', 'directory-replaced']) {
+    const s = queueFixture({ Docs: 'dir', 'Docs/a.txt': 'file', 'Docs/b.txt': 'file' }, ['Docs'])
+    const off = s.queue.onSaved(() => {
+      if (s.history.at(-1) === 'save a.txt') s.queue.pause(s.queue.rows()[0].id)
+    })
+    assert.equal(await s.pick(true), 1)
+    const [paused] = await settled(s)
+    off()
+    assert.ok(paused.retryable && paused.completed === 1 && paused.done === src.length)
+    if (scenario === 'file-replaced') s.remote.get('dir1')[0].id = 'replaced'
+    if (scenario === 'directory-replaced') s.remote.get('0')[0].id = 'replaced'
+    s.queue.start(paused.id)
+    const [result] = await settled(s)
+    assert.equal(result.finished, scenario === 'resume')
+    assert.equal(result.retryable, false)
+    if (scenario === 'resume') {
+      assert.deepEqual(s.history, ['mkdir Docs', 'save a.txt', 'save b.txt'])
+      assert.equal(result.completed, 2)
+    } else {
+      assert.match(result.error, /已变化/)
+      assert.deepEqual(s.history, ['mkdir Docs', 'save a.txt'])
+    }
+    released(s)
+  }
+})
+
+test('Resuming checks completed siblings in one listing and performs fresh checks for the pending file', async () => {
+  const s = queueFixture({ Root: 'dir', 'Root/a': 'file', 'Root/b': 'file', 'Root/c': 'file' }, ['Root'])
+  const off = s.queue.onSaved(() => {
+    if (s.history.at(-1) === 'save b') s.queue.pause(s.queue.rows()[0].id)
+  })
+  await s.pick(true)
+  const [paused] = await settled(s)
+  off()
+  assert.equal(paused.completed, 2)
+  const before = s.lists
+  s.queue.start(paused.id)
+  assert.ok((await settled(s))[0].finished)
+  // Root identity, completed siblings, new file vacancy, new file receipt.
+  assert.equal(s.lists - before, 4)
+  assert.deepEqual(s.history, ['mkdir Root', 'save a', 'save b', 'save c'])
+  released(s)
+})
+
+test('Baidu rejects a replaced directory even when its path and file names match', async () => {
+  const s = queueFixture({ Folder: 'dir', 'Folder/sub': 'dir' }, ['Folder'], 'baidu')
+  const off = s.queue.onSaved(() => s.queue.pause(s.queue.rows()[0].id))
+  await s.pick(true)
+  const [paused] = await settled(s)
+  off()
+  assert.ok(paused.retryable)
+  const folder = s.remote.get('0')[0]
+  assert.equal(folder.id, '/Folder')
+  folder.grant = '92233720368547999'
+  s.queue.start(paused.id)
+  const [result] = await settled(s)
+  assert.match(result.error, /已变化/)
+  assert.deepEqual(s.history, ['mkdir Folder'])
+  released(s)
+})
+
+test('A lost create response locks the selected folder and its child even after removing the row', async () => {
+  const s = queueFixture({ Folder: 'dir', 'Folder/a.txt': 'file' }, ['Folder'])
+  const normal = s.respond
+  s.respond = req => {
+    if (req.url.pathname.endsWith('/update/hash')) throw new Error('lost response')
+    return normal(req)
+  }
+  await s.pick(true)
+  const [row] = await settled(s)
+  assert.ok(row.uncertain && !row.active && !row.finished && !row.retryable)
+  const calls = s.calls.length
+  s.queue.start(row.id)
+  s.queue.remove(row.id)
+  assert.deepEqual(s.queue.rows(), [])
+  await assert.rejects(s.pick(true), /未确认/)
+  s.picker = [uri('Folder/a.txt')]
+  await assert.rejects(s.queue.pick(s.context, 'quark', 'dir1'), /未确认/)
+  assert.equal(s.calls.length, calls)
+  released(s)
+})
+
+test('Queue restart is explicit after failure, rejects changed sources and cannot use a different account', async () => {
+  for (const mode of ['retry', 'changed', 'switched', 'revoked']) {
+    const s = queueFixture({ 'a.txt': 'file' }, ['a.txt'])
+    const normal = s.respond
+    s.respond = () => { throw new Error('socket failure') }
+    await s.pick()
+    const [first] = await settled(s)
+    assert.ok(first.retryable && !first.uncertain)
+    await assert.rejects(s.pick(), /重复/)
+    if (mode === 'changed') s.local.get(root + 'a.txt').ino++
+    if (mode === 'switched') s.cookie = '__pus=other; __puus=other2'
+    if (mode === 'revoked') s.active = false
+    s.respond = normal
+    s.queue.start(first.id)
+    const [second] = await settled(s)
+    assert.equal(second.finished, mode === 'retry')
+    assert.equal(second.retryable, false)
+    if (mode !== 'retry') {
+      assert.equal(s.calls.length, 1)
+      assert.equal(s.history.length, 0)
+      assert.match(second.error, /登录状态|已变化/)
+    } else assert.deepEqual(s.history, ['save a.txt'])
+    released(s)
+  }
+})
+
+test('Backgrounding blocks file reads until visible again and never restarts a manually paused task', async () => {
+  for (const manual of [true, false]) {
+    const s = queueFixture({ 'a.txt': 'file' }, ['a.txt'])
+    const off = s.queue.watch(([row]) => {
+      if (row?.phase !== '检查文件') return
+      if (manual) s.queue.pause(row.id)
+      s.handle.onApplicationBackground()
+    })
+    await s.pick()
+    const [paused] = await settled(s)
+    off()
+    assert.ok(paused.retryable && !paused.active)
+    assert.equal(s.reads, 0)
+    s.handle.onApplicationForeground()
+    if (manual) {
+      assert.equal(s.queue.rows()[0].active, false)
+      s.queue.start(paused.id)
+    }
+    assert.equal((await settled(s))[0].finished, true)
+    assert.deepEqual(s.history, ['save a.txt'])
+    released(s)
+  }
+})
+
+test('Folder preflight rejects duplicate, escaping and excessively deep paths before making any cloud change', async () => {
+  for (const shape of ['duplicate', 'escape', 'depth']) {
+    const tree = { Folder: 'dir' }
+    if (shape === 'duplicate') Object.assign(tree, { 'Folder/a': 'file', 'Folder/A': 'file' })
+    if (shape === 'depth') for (let i = 1; i <= 64; i++) tree['Folder' + '/x'.repeat(i)] = 'dir'
+    const s = queueFixture(tree, ['Folder'])
+    if (shape === 'escape') s.fs.listFile = async () => ['../other']
+    await s.pick(true)
+    const [row] = await settled(s)
+    assert.equal(row.finished, false)
+    assert.equal(row.retryable, false)
+    assert.equal(s.lists, 0)
+    assert.deepEqual(s.history, [])
+    assert.equal(s.reads, 0)
+    released(s)
+  }
 })

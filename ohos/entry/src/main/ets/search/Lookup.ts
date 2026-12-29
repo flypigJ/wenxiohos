@@ -87,7 +87,7 @@ export function originOK(base: string): boolean {
 }
 
 function allowed(row: Source): boolean {
-  if (!row || typeof row.name !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(row.key) ||
+  if (!row || typeof row.name !== 'string' || typeof row.key !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(row.key) ||
     row.key === 'github' || !originOK(row.baseUrl) || !['disk', 'magnet'].includes(row.kind)) return false
   const step = row.search
   const request = step.request
@@ -97,6 +97,7 @@ function allowed(row: Source): boolean {
     !['json', 'html'].includes(step.response?.type || 'html') ||
     !['', 'base64Decode'].includes(step.response?.transform || '')) return false
   if (request.method === 'POST' && (!request.body?.data || (request.body.type || 'json') !== 'json')) return false
+  if (/[?&](?:access_token|refresh_token|token|authorization|password|cookie|api[_-]?key)=/i.test(request.path)) return false
   if (request.body && /"(?:token|password|authorization|cookie|api[_-]?key)"\s*:/i.test(JSON.stringify(request.body))) return false
   const fields: (Field | undefined)[] = [step.map.title, step.map.detailUrl, step.map.otherInfo, step.map.pass]
   for (const field of fields) {
@@ -110,7 +111,7 @@ function allowed(row: Source): boolean {
 export function readSources(text: string): Source[] {
   if (text.length > 512 * 1024) throw new Error('规则过大')
   const raw = JSON.parse(text) as Group
-  const list: Source[] = Array.isArray(raw.rules) ? raw.rules : [JSON.parse(text) as Source]
+  const list: Source[] = Array.isArray(raw) ? raw as Source[] : Array.isArray(raw.rules) ? raw.rules : [JSON.parse(text) as Source]
   const sources: Source[] = []
   for (const row of list.slice(0, 64)) {
     try {
@@ -119,7 +120,7 @@ export function readSources(text: string): Source[] {
       const req = step.request
       // Only persist the search step and omit server-supplied headers and detail executors.
       const filtered: Source = {
-        key: row.key, name: row.name.replace(/[\u0000-\u001f\u202a-\u202e]/g, '').slice(0, 38),
+        key: row.key, name: row.name.replace(/[\u0000-\u001f\u202a-\u202e]/g, '').trim().slice(0, 38),
         baseUrl: row.baseUrl, kind: row.kind,
         search: {
           request: { path: req.path, method: req.method || 'GET', body: req.body },
@@ -310,7 +311,7 @@ export function hits(rule: Source, text: string): SearchHit[] {
       if (Array.isArray(list)) break
       list = at(body, fallback)
     }
-    if (!Array.isArray(list)) return []
+    if (!Array.isArray(list)) throw new Error('来源没有返回结果列表')
     for (const row of (list as object[]).slice(0, 120)) {
       addHit(out, rule, extract(row, m.title, base), extract(row, m.detailUrl, base),
         extract(row, m.pass, base), extract(row, m.otherInfo, base))
@@ -329,10 +330,10 @@ export function hits(rule: Source, text: string): SearchHit[] {
   return out
 }
 
-export function filterHits(items: SearchHit[], include: string, exclude: string, domain: string): SearchHit[] {
+export function filterHits<T extends SearchHit>(items: T[], include: string, exclude: string, domain: string): T[] {
   const added = include.toLowerCase().split(/\s+/).filter((s: string) => s !== '')
   const blocked = exclude.toLowerCase().split(/\s+/).filter((s: string) => s !== '')
-  return items.filter((item: SearchHit) => {
+  return items.filter((item: T) => {
     const value = (item.title + ' ' + item.info).toLowerCase()
     return (!domain || item.link.split('/')[2] === domain) && added.every((word: string) => value.includes(word)) &&
       !blocked.some((word: string) => value.includes(word))

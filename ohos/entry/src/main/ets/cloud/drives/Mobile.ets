@@ -1,6 +1,7 @@
 import { util } from '@kit.ArkTS'
 import { cryptoFramework as crypto } from '@kit.CryptoArchitectureKit'
 import { DriveFile } from '../Files'
+import { FamilyEntry, FamilyRoot, FamilySpaces } from './FamilySpaces'
 import { cookieValue } from './Session'
 import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, record } from './Protocol'
 
@@ -39,7 +40,9 @@ async function signature(body: string): Promise<string> {
 }
 
 export class Mobile extends Adapter {
-  private async api(action: string, params: Json, quota: boolean = false): Promise<Json> {
+  private spaces: FamilySpaces = new FamilySpaces('c139')
+
+  private async api(action: string, params: Json, quota: boolean = false, family: boolean = false): Promise<Json> {
     const body = JSON.stringify(params)
     const headers: Fields = { 'Authorization': auth(this.login.access), 'mcloud-sign': await signature(body),
       'x-yun-channel-source': '10000034', 'x-yun-app-channel': '10000034', 'x-huawei-channelSrc': '10000034',
@@ -47,12 +50,19 @@ export class Mobile extends Adapter {
       'x-yun-module-type': '100', 'x-yun-api-version': 'v1', 'x-yun-svc-type': '1', 'x-SvcType': '1',
       'caller': 'web', 'x-inner-ntwk': '2', 'CMS-DEVICE': 'default', 'x-m4c-src': '10002', 'x-m4c-caller': 'PC',
       'INNER-HCY-ROUTER-HTTPS': '1' }
-    if (quota) {
+    if (family) {
+      headers['x-huawei-channelSrc'] = '10230043'
+      headers['x-yun-svc-type'] = '2'
+      headers['x-SvcType'] = '2'
+      if (record(params['commonAccountInfo'])['userDomainId']) headers['mcloud-userid-flag'] = '1'
+    }
+    if (quota || family) {
       headers['Cookie'] = this.login.access
       const key = cookieValue(this.login.access, 'skey')
       if (key) headers['mcloud-skey'] = key
     }
-    const reply = await this.http.send({ method: 'POST', path: (quota ? '/user/disk/' : '/hcy/') + action, body, headers })
+    const base = family ? '/orchestration/familyCloud-rebuild/' : quota ? '/user/disk/' : '/hcy/'
+    const reply = await this.http.send({ method: 'POST', path: base + action, body, headers })
     const code = field(reply, ['resultCode', 'code'])
     if (reply['success'] === false || !['', '0', '0000', '200'].includes(code)) throw new Error('移动云盘拒绝操作')
     return record(reply['data'])
@@ -86,7 +96,119 @@ export class Mobile extends Adapter {
     return capacityOf(used, total, 1024 * 1024)
   }
 
+  private familyIdentity(download: boolean): Json {
+    const domain = cookieValue(this.login.access, 'ud_id')
+    if (!download && domain && /^[A-Za-z0-9_-]{1,128}$/.test(domain)) {
+      return { 'userDomainId': domain, 'accountType': 1 }
+    }
+    // The official download route uses the account form. Do not derive
+    // account IDs from paths, filenames or a manually supplied family ID.
+    try {
+      const header = auth(this.login.access)
+      if (/^Basic\s+/.test(header)) {
+        const raw = new util.Base64Helper().decodeSync(header.replace(/^Basic\s+/, ''))
+        const account = util.TextDecoder.create('utf-8').decodeToString(raw).split(':')[1]
+        if (account && /^[+a-zA-Z0-9_.@-]{1,128}$/.test(account)) return { 'account': account, 'accountType': 1 }
+      }
+    } catch {}
+    throw new Error('移动家庭云缺少必要的账号信息，请在官网确认授权')
+  }
+
+  private async familyApi(action: string, args: Json): Promise<Json> {
+    args['commonAccountInfo'] = this.familyIdentity(action === 'content/v1.0/getFileDownLoadURL')
+    const data = await this.api(action, args, false, true)
+    if (data['result'] !== undefined && data['result'] !== null) {
+      const inner = record(data['result'])
+      const code = field(inner, ['resultCode', 'code'])
+      if (inner['success'] === false || !['', '0', '0000', '200'].includes(code)) {
+        throw new Error('移动家庭云暂不可用，请重新选择空间')
+      }
+    }
+    if (data['cloudID'] && args['cloudID'] && field(data, ['cloudID']) !== args['cloudID']) {
+      throw new Error('移动家庭空间已变化，请重新选择')
+    }
+    return data
+  }
+
+  private total(data: Json): number | undefined {
+    if (data['totalCount'] === undefined) return undefined
+    const count = Number(data['totalCount'])
+    if (!Number.isSafeInteger(count) || count < 0 || !/^\d+$/.test(field(data, ['totalCount']))) {
+      throw new Error('移动家庭云数量无效')
+    }
+    return count
+  }
+
+  private async familySpaces(): Promise<DriveFile[]> {
+    const version = this.spaces.begin()
+    const roots: FamilyRoot[] = []
+    for (let page = 1; page <= 20; page++) {
+      const info: Json = { 'pageNum': page, 'pageSize': 100 }
+      const data = await this.familyApi('cloudManage/v1.0/queryFamilyCloud', { 'pageInfo': info })
+      const total = this.total(data)
+      const groups = dataRows(data['familyCloudList'] ?? (total === 0 ? [] : undefined))
+      for (const group of groups) {
+        roots.push({ id: field(group, ['cloudID']), name: field(group, ['cloudName']) || '家庭云' })
+      }
+      if (total !== undefined && roots.length > total) throw new Error('移动家庭云列表已变化')
+      if (total === undefined ? groups.length < 100 : roots.length === total) return this.spaces.publish(version, roots)
+      if (!groups.length) throw new Error('移动家庭云列表不完整')
+    }
+    throw new Error('移动家庭云数量过多，请在官网查看')
+  }
+
+  private checkedPath(scope: FamilyEntry, value: string): string {
+    const path = value.trim().replace(/^root:\/*/, 'root:/').replace(/\/+$/, '')
+    const parts = path.slice(6).split('/')
+    if (!path.startsWith('root:/') || path.length > 8192 || /[\x00-\x1f\x7f\\]/.test(path) ||
+      parts.some((part: string) => !part || part === '.' || part === '..') ||
+      (scope.id && path !== scope.path + '/' + scope.id)) {
+      throw new Error('移动家庭目录已变化，请刷新列表')
+    }
+    return path
+  }
+
+  private async familyFiles(scope: FamilyEntry): Promise<DriveFile[]> {
+    const listing = new Listing()
+    let current = ''
+    for (let page = 1; page <= 100; page++) {
+      const info: Json = { 'pageNum': page, 'pageSize': 100 }
+      const data = await this.familyApi('content/v1.2/queryContentList', { 'catalogType': 3,
+        'cloudID': scope.family, 'cloudType': 1, 'catalogID': scope.id, 'pageInfo': info,
+        'contentSortType': 0, 'sortDirection': 1 })
+      const path = this.checkedPath(scope, field(data, ['path']))
+      if (current && current !== path) throw new Error('移动家庭目录已变化，请刷新列表')
+      current = path
+      const total = this.total(data)
+      const start = listing.files.length
+      if (total !== 0 && !Array.isArray(data['cloudCatalogList']) && !Array.isArray(data['cloudContentList'])) {
+        throw new Error('移动家庭云目录不完整')
+      }
+      for (const key of ['cloudCatalogList', 'cloudContentList']) {
+        const dir = key === 'cloudCatalogList'
+        for (const row of dataRows(data[key] ?? [])) {
+          if (row['cloudID'] && field(row, ['cloudID']) !== scope.family) throw new Error('移动家庭空间已变化')
+          const id = field(row, [dir ? 'catalogID' : 'contentID'])
+          const size = dir ? '0' : field(row, ['contentSize'])
+          if (!/^\d+$/.test(size) || !Number.isSafeInteger(Number(size))) throw new Error('移动家庭云文件大小无效')
+          listing.add(id, field(row, [dir ? 'catalogName' : 'contentName']), dir, size,
+            field(row, ['lastUpdateTime', 'createTime']), thumbnail(this.login.platform, row))
+        }
+      }
+      const count = listing.files.length - start
+      if (total !== undefined && listing.files.length > total) throw new Error('移动家庭云文件数量不一致')
+      if (total === undefined ? count < 100 : listing.files.length === total) {
+        return this.spaces.children(listing.files, scope, path)
+      }
+      if (!count) throw new Error('移动家庭云目录不完整')
+    }
+    throw new Error('移动家庭云目录过大，请分目录打开')
+  }
+
   async list(parent: string): Promise<DriveFile[]> {
+    if (parent === '@spaces') return this.familySpaces()
+    const scope = this.spaces.locate(parent, true)
+    if (scope) return this.familyFiles(scope)
     const listing = new Listing()
     let cursor = ''
     do {
@@ -102,10 +224,11 @@ export class Mobile extends Adapter {
       if (cursor.toLowerCase() === 'null') cursor = ''
       if (cursor) listing.next(cursor)
     } while (cursor)
-    return listing.files
+    return this.spaces.children(listing.files)
   }
 
   async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {
+    this.spaces.writable(target ? [target] : [], parent)
     if (target) await this.api('file/update', { 'fileId': target.id, 'name': name })
     else {
       const dest = parent === '0' ? 'root' : parent
@@ -116,6 +239,7 @@ export class Mobile extends Adapter {
   }
 
   async change(items: DriveFile[], destination?: string): Promise<void> {
+    this.spaces.writable(items, destination)
     const body: Json = { 'fileIds': items.map((row: DriveFile) => row.id) }
     if (destination) body['toParentFileId'] = destination === '0' ? 'root' : destination
     const data = await this.api(destination ? 'file/batchMove' : 'recyclebin/batchTrash', body)
@@ -136,6 +260,15 @@ export class Mobile extends Adapter {
   }
 
   async direct(item: DriveFile): Promise<string> {
+    const scope = this.spaces.locate(item.id, false, item)
+    if (scope) {
+      const data = await this.familyApi('content/v1.0/getFileDownLoadURL', { 'catalogType': 3,
+        'cloudID': scope.family, 'cloudType': 1, 'contentID': scope.id, 'path': scope.path })
+      if (data['contentID'] && field(data, ['contentID']) !== scope.id) throw new Error('移动家庭云文件已变化')
+      return checkLink(field(data, ['downloadURL', 'url']))
+    }
     return checkLink(field(await this.api('file/getDownloadUrl', { 'fileId': item.id }), ['downloadUrl', 'url']))
   }
+
+  downloadHeaders(_url: string): Fields { return { 'Referer': 'https://yun.139.com/' } }
 }

@@ -7,7 +7,7 @@ import { request } from '@kit.BasicServicesKit'
 import { util } from '@kit.ArkTS'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { fileIo as fs, picker } from '@kit.CoreFileKit'
-import { active, canPause, canResume, checkedUrl, Download, Options, Phase, safeName, sample, terminal } from './TransferModel'
+import { connectionChoices, lanesFor, active, canPause, canResume, checkedUrl, Download, Options, Phase, safeName, sample, terminal } from './TransferModel'
 
 class Index {
   options: Options = new Options()
@@ -44,10 +44,11 @@ export class Queue {
         if ([1, 2, 3, 4, 5, 6].includes(restored.options.concurrency)) {
           clean.options = restored.options
           clean.options.parallel = restored.options.parallel === true
-          if (![1, 4, 8, 16, 32, 64, 128, 256].includes(clean.options.driveConnections) ||
-            (clean.options.connectionPolicy !== 2 && clean.options.connectionPolicy !== 3 && clean.options.driveConnections === 8) ||
-            (clean.options.connectionPolicy !== 3 && clean.options.driveConnections === 32)) clean.options.driveConnections = 256
-          clean.options.connectionPolicy = 3
+          const previous = clean.options.connectionPolicy || 0
+          const lanes = clean.options.driveConnections
+          if (!connectionChoices.includes(lanes) || (previous < 2 && lanes === 8) ||
+            (previous < 3 && lanes === 32)) clean.options.driveConnections = 0
+          clean.options.connectionPolicy = 4
         }
         for (let item of restored.items) {
           if (typeof item.file !== 'string' || typeof item.tid !== 'string' ||
@@ -92,7 +93,7 @@ export class Queue {
   }
 
   private static async restoreRanges(item: Download): Promise<boolean> {
-    if (![4, 8, 16, 32, 64, 128, 256].includes(item.rangeLanes) || item.limit || !(item.expectedSize > 0)) return false
+    if (item.rangeLanes <= 1 || !connectionChoices.includes(item.rangeLanes) || item.limit || !(item.expectedSize > 0)) return false
     try {
       const progress = (await request.agent.show(item.tid)).progress
       if (progress.state !== request.agent.State.INITIALIZED) return false
@@ -125,13 +126,13 @@ export class Queue {
     return Queue.index.options
   }
 
-  static configure(max: number, wifi: boolean, limit: number, parallel: boolean, lanes: number = 256): void {
+  static configure(max: number, wifi: boolean, limit: number, parallel: boolean, lanes: number = 0): void {
     if (!Queue.initialized) return
     const config = Queue.options()
     config.concurrency = Math.max(1, Math.min(6, Math.floor(max)))
     config.wifi = wifi
     config.parallel = parallel
-    config.driveConnections = [1, 4, 8, 16, 32, 64, 128, 256].includes(lanes) ? lanes : 256
+    config.driveConnections = connectionChoices.includes(lanes) ? lanes : 0
     config.limit = limit > 0 ? Math.max(16, Math.floor(limit)) : 0
     Queue.save()
     Queue.schedule(0)
@@ -205,7 +206,7 @@ export class Queue {
     } catch (err) {
       throw new Error('系统无法创建下载任务，错误码 ' + (err as BusinessError).code)
     }
-    const lanes = Math.min(Queue.options().driveConnections, ['quark', 'uc'].includes(platform) ? 256 : 8)
+    const lanes = lanesFor(platform, Queue.options().driveConnections, item.wifi)
     if (lanes > 1 && item.limit === 0 && item.expectedSize >= 16 * 1024 * 1024 &&
       ['quark', 'uc', 'aliyun', 'baidu', 'ctfile', 'github'].includes(platform) && source.startsWith('https://')) {
       item.rangeLanes = lanes

@@ -1,4 +1,5 @@
 import { AccountStore } from '../AccountStore'
+import { TianyiSpace } from './TianyiSpace'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { Call, Json, Login, Transport, record } from './Protocol'
 
@@ -18,6 +19,7 @@ const sites: Record<string, string[]> = {
 
 export class DriveTransport implements Transport {
   private login: Login
+  private family?: TianyiSpace
   private closed: boolean = false
   private client?: rcp.Session
 
@@ -28,8 +30,26 @@ export class DriveTransport implements Transport {
     if (!site || !/^\/[a-zA-Z0-9_-]/.test(call.path) || /[\r\n\\#]/.test(call.path) ||
       /(^|\/)\.\.(\/|$)/.test(call.path.split('?')[0]) || this.closed) throw new Error('操作已失效')
     if (!await AccountStore.confirm(this.login) || this.closed) throw new Error('登录状态已变更，请重新打开')
-    const headers = call.headers
-    if (this.login.cookie) {
+    const route = call.path.split('?')[0]
+    const sky = route.startsWith('/open/family/')
+    const mobile = route.startsWith('/orchestration/familyCloud-rebuild/')
+    if (sky && (this.login.platform !== 'tianyi' || !this.login.cookie || call.method !== 'GET' || call.body ||
+      !['/open/family/manage/getFamilyList.action', '/open/family/file/listFiles.action',
+        '/open/family/file/getFileDownloadUrl.action'].includes(route))) throw new Error('家庭空间请求无效')
+    if (mobile && (this.login.platform !== 'c139' || call.method !== 'POST' ||
+      !['/orchestration/familyCloud-rebuild/cloudManage/v1.0/queryFamilyCloud',
+        '/orchestration/familyCloud-rebuild/content/v1.2/queryContentList',
+        '/orchestration/familyCloud-rebuild/content/v1.0/getFileDownLoadURL'].includes(call.path))) {
+      throw new Error('家庭空间请求无效')
+    }
+    let headers = call.headers
+    if (sky) {
+      // Only the token exchange runs at the web origin. No caller headers or
+      // login cookies are sent to the separate open-family API.
+      if (!this.family) this.family = new TianyiSpace()
+      headers = await this.family.headers(call.path, this)
+      if (!await AccountStore.confirm(this.login) || this.closed) throw new Error('登录状态已变更，请重新打开')
+    } else if (this.login.cookie) {
       const current = this.login.access
       if (site[0] === site[1]) headers['Cookie'] = current
     }
@@ -45,7 +65,7 @@ export class DriveTransport implements Transport {
     } })
     this.client = client
     try {
-      let origin = site[0]
+      let origin = sky ? 'https://api.cloud.189.cn' : mobile ? 'https://yun.139.com' : site[0]
       if (this.login.platform === 'aliyun' && call.path === '/v2/user/get') origin = 'https://user.aliyundrive.com'
       if (this.login.platform === 'c139' &&
         ['/user/disk/quota/detail', '/user/disk/getPersonalDiskInfo'].includes(call.path)) {
@@ -77,6 +97,7 @@ export class DriveTransport implements Transport {
 
   close(): void {
     this.closed = true
+    this.family = undefined
     try { this.client?.cancel() } catch {}
   }
 }

@@ -1,5 +1,6 @@
 // Browse anonymously. A download tap can use the provider's current ArkWeb session.
 import { XunleiShare } from './shares/XunleiShare'
+import { ShareContent } from './shares/ShareContent'
 import { ExtraShares, canList } from './ExtraShares'
 import { accountCookie } from './AccountStore'
 import { rcp } from '@kit.RemoteCommunicationKit'
@@ -8,7 +9,7 @@ import { Link, hostOf } from '../core/Links'
 import { Pan115Content } from './Pan115Content'
 import { LanzouContent } from './LanzouContent'
 import { BaiduContent, baiduHeaders } from './BaiduContent'
-import { baiduMedia, thumbnailUrl } from './ContentLinks'
+import { baiduMedia, publicContent, thumbnailUrl } from './ContentLinks'
 import { DriveFile, githubRoute, fileTime } from './Files'
 
 interface HubItem {
@@ -46,16 +47,24 @@ interface QuarkData {
   detail_info?: QuarkList
 }
 interface QuarkResponse { data: QuarkData }
-interface AliFile {
+interface AliPermissions {
+  can_download?: boolean
+  downloadable?: boolean
+  disable_download?: boolean
+}
+function aliOriginal(permissions: AliPermissions): boolean {
+  return (permissions.can_download ?? true) === true && (permissions.downloadable ?? true) === true && !permissions.disable_download
+}
+interface AliFile extends AliPermissions {
   thumbnail?: string
   updated_at?: string
   file_id: string
   name: string
   size: number
   type: string
-  url?: string
+  download_url?: string
 }
-interface AliList {
+interface AliList extends AliPermissions {
   items: AliFile[]
   next_marker: string
   share_token: string
@@ -69,6 +78,13 @@ interface AliRequest {
   order_direction?: string
   marker?: string
   fields?: string
+  url_expire_sec?: number
+}
+interface PublicReceipt {
+  parent: string
+  name: string
+  size: number
+  url: string
 }
 interface ShareDownload {
   url: string
@@ -94,6 +110,7 @@ interface QuarkRequest {
 
 export class ShareSession {
   private xunlei?: XunleiShare
+  private content?: ShareContent
   private extra?: ExtraShares
   private baiduContent?: BaiduContent
   private panContent?: Pan115Content
@@ -108,6 +125,7 @@ export class ShareSession {
   parent: string = ""
   grant(): string { return this.token }
   private home: string = ''
+  private receipts: Map<string, PublicReceipt> = new Map<string, PublicReceipt>()
   private request?: http.HttpRequest
   private disposed: boolean = false
   constructor(link: Link) {
@@ -123,17 +141,20 @@ export class ShareSession {
     if (this.xunlei) copy.xunlei = this.xunlei.fork()
     copy.token = this.token
     this.sessionCookies.forEach((v: string, k: string) => copy.sessionCookies.set(k, v))
+    this.receipts.forEach((value: PublicReceipt, key: string) => copy.receipts.set(key, value))
     copy.shareId = this.shareId
     copy.home = this.home
     return copy
   }
   cancel(): void {
     this.xunlei?.cancel()
+    this.content?.cancel()
     this.extra?.cancel()
     this.baiduContent?.cancel()
     this.panContent?.cancel()
     this.lanContent?.cancel()
     this.disposed = true
+    this.receipts.clear()
     this.sessionCookies.clear()
     this.identity = ''
     try { this.shareClient?.cancel() } catch {}
@@ -160,11 +181,30 @@ export class ShareSession {
     return pus + ';' + puus
   }
 
+  private contentError(message: string, afterLogin: boolean = false): Error {
+    if (!afterLogin && (message === '请先登录网盘' || message === '登录已过期，请重新登录')) this.loginRequired = true
+    return new Error(message)
+  }
+
   async prepareDownload(parent: string, selected: DriveFile[], afterLogin: boolean): Promise<DriveFile[]> {
     if (this.disposed) throw new Error('已停止')
     if (this.xunlei) {
       try { return await this.xunlei.prepareDownload(parent, selected, afterLogin) }
       finally { this.loginRequired = this.xunlei.loginRequired }
+    }
+    if (['ctfile', 'guangya', 'tianyi', 'wopan'].includes(this.link.platform)) {
+      this.loginRequired = false
+      this.content?.cancel()
+      try {
+        this.content = new ShareContent(this.link)
+        if (this.link.platform === 'ctfile' || this.link.platform === 'guangya') {
+          // These services issue a fresh per-file grant when resolving the file itself.
+          this.extra?.cancel()
+          this.extra = new ExtraShares(this.link, '', this.content)
+          return selected
+        }
+        return this.reselect(selected, await this.list(parent))
+      } catch (error) { throw this.contentError((error as Error).message, afterLogin) }
     }
     if (this.link.platform === 'pan115') {
       const cookie = await accountCookie('https://webapi.115.com/')
@@ -290,6 +330,41 @@ export class ShareSession {
       }
     }
   }
+  private register(parent: string, files: DriveFile[]): DriveFile[] {
+    if (this.disposed) throw new Error('已停止')
+    if (!['aliyun', 'pan123', 'pikpak', 'weiyun', 'ilanzou', 'feijipan'].includes(this.link.platform)) return files
+    // A recursive scan may visit children before enqueueing their siblings.
+    // Refreshing one folder revokes only that folder's previous grants.
+    this.receipts.forEach((value: PublicReceipt, key: string) => {
+      if (value.parent === parent) this.receipts.delete(key)
+    })
+    for (const file of files) {
+      if (file.folder || !file.download) continue
+      this.receipts.set(file.id, { parent, name: file.name, size: file.bytes, url: file.download })
+    }
+    return files
+  }
+
+  publicDownload(file: DriveFile): ShareDownload {
+    if (this.disposed) throw new Error('已停止')
+    if (file.folder || !file.download || !file.download.startsWith('https://') || !hostOf(file.download)) {
+      throw new Error('网盘没有返回可用的文件地址')
+    }
+    const headers: Record<string, string> = {}
+    if (this.link.platform === 'github') return { url: file.download, headers }
+    const receipt = this.receipts.get(file.id)
+    if (!receipt || receipt.name !== file.name || receipt.size !== file.bytes || receipt.url !== file.download) {
+      throw new Error('分享内容已变化，请刷新目录后重新选择')
+    }
+    if (this.link.platform === 'aliyun' || this.link.platform === 'pan123') {
+      const ali = this.link.platform === 'aliyun'
+      headers['Referer'] = ali ? 'https://www.aliyundrive.com/' : 'https://yun.123pan.cn/'
+      headers['User-Agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+        '(KHTML, like Gecko) Chrome/' + (ali ? '131' : '127') + '.0.0.0 Safari/537.36'
+    }
+    return { url: receipt.url, headers }
+  }
+
   async list(folder: string): Promise<DriveFile[]> {
     if (this.disposed) throw new Error('已停止')
     if (this.xunlei) {
@@ -303,13 +378,20 @@ export class ShareSession {
       if (this.link.platform === 'baidu') await this.checkLogin()
       if (this.disposed) throw new Error('已停止')
       this.extra?.cancel()
-      this.extra = new ExtraShares(this.link, this.link.platform === 'baidu' ? this.identity : '')
-      return this.extra.list(folder)
+      try {
+        if (this.link.platform === 'wopan' && folder && !this.content) this.content = new ShareContent(this.link)
+        this.extra = new ExtraShares(this.link, this.link.platform === 'baidu' ? this.identity : '', this.content)
+        return this.register(folder, await this.extra.list(folder))
+      } catch (error) {
+        const message = (error as Error).message
+        if (this.link.platform === 'wopan') throw this.contentError(message)
+        throw new Error(message)
+      }
     }
     if (this.link.platform === 'github') return this.github(folder)
     const share = /\/s\/([a-z0-9_-]+)/i.exec(this.link.url)
     if (!share) throw new Error('此地址需在网盘网页中打开')
-    if (this.link.platform === 'aliyun') return this.ali(share[1], folder)
+    if (this.link.platform === 'aliyun') return this.register(folder, await this.ali(share[1], folder))
     if (this.link.platform === 'quark' || this.link.platform === 'uc') return this.quark(share[1], folder)
     throw new Error('请使用网盘网页打开')
   }
@@ -361,6 +443,13 @@ export class ShareSession {
     if (this.xunlei) {
       try { return await this.xunlei.direct(file) }
       finally { this.loginRequired = this.xunlei.loginRequired }
+    }
+    if (this.content && this.extra) {
+      try {
+        const ticket = await this.extra.direct(file)
+        if (this.disposed) throw new Error('已停止')
+        return ticket
+      } catch (error) { throw this.contentError((error as Error).message) }
     }
     if (this.link.platform === 'lanzou') {
       if (file.folder || !/^[a-zA-Z0-9_-]{2,128}$/.test(file.id)) throw new Error('请选择蓝奏分享中的文件')
@@ -484,19 +573,31 @@ export class ShareSession {
     }
     headers['x-share-token'] = this.token
     const out: DriveFile[] = []
+    const ids = new Set<string>()
+    let permitted = true
     const seen = new Set<string>()
     let marker = ''
     for (let page = 0; page < 100; page++) {
       const req: AliRequest = { share_id: id, parent_file_id: folder || 'root', limit: 200,
-        marker, fields: '*', order_by: 'name', order_direction: 'ASC' }
+        marker, fields: '*', url_expire_sec: 14400, order_by: 'name', order_direction: 'ASC' }
       const raw = await this.read(base + 'adrive/v2/file/list_by_share', headers, JSON.stringify(req))
       const result = JSON.parse(raw) as AliList
       if (!Array.isArray(result.items)) throw new Error('目录不可用，请在网页中打开')
+      if (permitted && !aliOriginal(result)) {
+        permitted = false
+        for (const file of out) file.download = ''
+      }
       for (const f of result.items) {
-        const url = f.url ?? ''
+        if (!f.file_id || !f.name || ids.has(f.file_id) || !['file', 'folder'].includes(f.type)) {
+          throw new Error('分享目录数据无效，请刷新后重试')
+        }
+        ids.add(f.file_id)
+        // The generic url on a listing can point to a preview instead of the original.
+        const url = f.type === 'file' && permitted && aliOriginal(f) ?
+          publicContent('aliyun', f.download_url ?? '') : ''
         out.push({ id: f.file_id, name: f.name, folder: f.type === 'folder', bytes: f.size || 0,
           thumbnail: f.type === 'folder' ? undefined : thumbnailUrl('aliyun', [f.thumbnail ?? '']),
-          modified: fileTime(f.updated_at), download: hostOf(url) && url.startsWith('https://') ? url : '' })
+          modified: fileTime(f.updated_at), download: url })
       }
       marker = result.next_marker
       if (!marker) return out

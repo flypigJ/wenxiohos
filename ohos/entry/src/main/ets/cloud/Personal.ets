@@ -216,6 +216,7 @@ export class Personal {
     name = name.trim()
     if (!name || /[\/\\\x00-\x1f]/.test(name) || name === '.' || name === '..') throw new Error('文件名无效')
     if (target?.space) throw new Error('无法重命名网盘空间')
+    if (target?.readOnly) throw new Error('此空间仅供浏览')
     if (this.extra) return this.extra.writeName(parent, name, target)
     if (this.disk) return this.disk.writeName(parent, name, target)
     if (this.other) return this.other.writeName(parent, name, target)
@@ -228,6 +229,7 @@ export class Personal {
   }
 
   private selection(items: DriveFile[]): string[] {
+    if (items.some((f: DriveFile) => f.readOnly)) throw new Error('此空间仅供浏览')
     const ids = items.map((item: DriveFile) => item.id)
     if (items.some((f: DriveFile) => f.space) || !ids.length || ids.length > 100 || new Set(ids).size !== ids.length ||
       ids.some((id: string) => !id || id === '0' || id === '/')) throw new Error('请选择 1 至 100 个不同的文件或目录')
@@ -300,6 +302,7 @@ export class Personal {
   }
 
   async shareBatch(items: DriveFile[], pass: string, days: number = 7): Promise<string> {
+    if (items.some((f: DriveFile) => f.readOnly || f.space)) throw new Error('不能分享此空间')
     if (items.length < 1 || items.length > 100) throw new Error('请选择 1 至 100 项')
     if (!/^[a-z0-9]{4}$/i.test(pass)) throw new Error('提取码需为四位字母或数字')
     if (![1, 7, 30].includes(days)) throw new Error('请选择分享期限')

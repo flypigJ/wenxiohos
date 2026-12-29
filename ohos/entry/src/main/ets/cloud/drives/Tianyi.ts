@@ -1,4 +1,5 @@
 import { DriveFile } from '../Files'
+import { FamilyRoot, FamilySpaces } from './FamilySpaces'
 import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
 
 const ROOT = '-11'
@@ -9,6 +10,25 @@ function mutable(file: DriveFile): boolean {
 }
 
 export class Tianyi extends Adapter {
+  private spaces: FamilySpaces = new FamilySpaces('tianyi')
+
+  private async family(path: string, params: Fields): Promise<Json> {
+    const args = query(params)
+    const data = await this.http.send({ method: 'GET', headers: {},
+      path: '/open/family/' + path + '.action' + (args ? '?' + args : '') })
+    for (const key of ['errorCode', 'res_code', 'code']) {
+      const code = field(data, [key])
+      if (['401', 'UserNotLogin', 'InvalidSessionKey', 'CommonInvalidSessionKey', 'SafeAccessLoginTimeout',
+        'InvalidAccessToken', 'AccessTokenHasExpired', 'AccessTokenHasExired'].includes(code)) {
+        throw new Error('登录已过期，请重新登录')
+      }
+      if (!['', '0', 'success'].includes(code.toLowerCase())) throw new Error('天翼家庭云暂不可用，请重新选择空间')
+    }
+    if (data['success'] === false || data['familyId'] && params['familyId'] &&
+      field(data, ['familyId']) !== params['familyId']) throw new Error('天翼家庭空间已变化，请重新选择')
+    return data
+  }
+
   private async api(path: string, params: Fields, post: boolean = false): Promise<Json> {
     const headers: Fields = { 'Sign-Type': '1', 'Referer': 'https://cloud.189.cn/web/' }
     if (post) headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=utf-8'
@@ -30,18 +50,32 @@ export class Tianyi extends Adapter {
   }
 
   async list(parent: string): Promise<DriveFile[]> {
+    if (parent === '@spaces') {
+      const version = this.spaces.begin()
+      const info = await this.family('manage/getFamilyList', {})
+      const roots = dataRows(info['familyInfoResp']).map((row: Json): FamilyRoot => {
+        const id = field(row, ['familyId'])
+        if (!/^[1-9]\d{0,31}$/.test(id)) throw new Error('天翼家庭云编号无效')
+        return { id, name: field(row, ['remarkName', 'familyName']) || '家庭云' }
+      })
+      return this.spaces.publish(version, roots)
+    }
+    const scope = this.spaces.locate(parent, true)
     const listing = new Listing()
     for (let i = 1; i <= 200; i++) {
-      const result = await this.api('file/listFiles', {
-        'folderId': parent === '0' ? ROOT : parent, 'pageNum': String(i), 'pageSize': '60',
+      const params: Fields = {
+        'folderId': scope ? scope.id : parent === '0' ? ROOT : parent, 'pageNum': String(i), 'pageSize': '60',
         'iconOption': '5', 'orderBy': 'lastOpTime', 'descending': 'true', 'mediaType': '0'
-      })
+      }
+      if (scope) params['familyId'] = scope.family
+      const result = scope ? await this.family('file/listFiles', params) : await this.api('file/listFiles', params)
       const data = record(result['fileListAO'])
       const before = listing.files.length
       const total = data['count'] === undefined ? undefined : Number(data['count'])
       if (total !== undefined && (!Number.isInteger(total) || total < 0)) throw new Error('天翼目录数量无效')
       for (const key of ['folderList', 'fileList']) {
         for (const row of dataRows(data[key] ?? [])) {
+          if (scope && row['familyId'] && field(row, ['familyId']) !== scope.family) throw new Error('天翼家庭空间已变化')
           const size = field(row, ['size', 'fileSize'])
           if (key === 'fileList' && !/^\d+$/.test(size)) throw new Error('天翼未返回完整文件信息')
           listing.add(field(row, ['id', 'fileId']), field(row, ['name', 'fileName']), key === 'folderList',
@@ -50,12 +84,14 @@ export class Tianyi extends Adapter {
       }
       const count = listing.files.length - before
       if (!count && total !== listing.files.length) throw new Error('天翼文件列表不完整')
-      if (total === undefined ? count < 60 : listing.files.length >= total) return listing.files
+      if (total !== undefined && listing.files.length > total) throw new Error('天翼云盘目录数量不一致')
+      if (total === undefined ? count < 60 : listing.files.length >= total) return this.spaces.children(listing.files, scope)
     }
     throw new Error('目录过大，请分目录打开')
   }
 
   async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {
+    this.spaces.writable(target ? [target] : [], parent)
     if (!target) {
       const dest = parent === '0' ? ROOT : parent
       const data = await this.api('file/createFolder', { 'parentFolderId': dest, 'folderName': name }, true)
@@ -74,6 +110,7 @@ export class Tianyi extends Adapter {
   }
 
   async change(items: DriveFile[], destination?: string): Promise<void> {
+    this.spaces.writable(items, destination)
     if (!items.every(mutable)) throw new Error('天翼系统目录无法修改')
     const type = destination ? 'MOVE' : 'DELETE'
     const files = items.map((item: DriveFile): Json => ({
@@ -103,7 +140,11 @@ export class Tianyi extends Adapter {
   }
 
   async direct(item: DriveFile): Promise<string> {
-    const result = await this.api('file/getFileDownloadUrl', { 'fileId': item.id })
+    const scope = this.spaces.locate(item.id, false, item)
+    const result = scope ? await this.family('file/getFileDownloadUrl', {
+      'fileId': scope.id, 'familyId': scope.family, 'type': '1'
+    }) : await this.api('file/getFileDownloadUrl', { 'fileId': item.id })
+    if (result['fileId'] && field(result, ['fileId']) !== (scope?.id ?? item.id)) throw new Error('天翼云盘文件信息已变化')
     return checkLink(field(result, ['fileDownloadUrl']).replace(/&amp;/g, '&')
       .replace(/^http:\/\/download\.cloud\.189\.cn\//i, 'https://download.cloud.189.cn/'))
   }

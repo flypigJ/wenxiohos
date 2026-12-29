@@ -100,7 +100,7 @@ test('imports only share URLs from classified v2 backups, rejects a bad checksum
     OpenMode:{READ_ONLY:0},openSync:()=>({fd:1}),closeSync(){},stat:async()=>({size:Buffer.byteLength(body)}),
     read:async(_,a)=>Buffer.from(body).copy(Buffer.from(a))
   },{DocumentViewPicker:class {async select(){return ['sample']}},DocumentSelectOptions:class {}},
-  {getPreferencesSync:()=>({getSync:(k,v)=>db.get(k)??v,putSync:(k,v)=>db.set(k,v),flush(){}})},
+  {getPreferencesSync:()=>({getSync:(k,v)=>db.get(k)??v,hasSync:k=>db.has(k),putSync:(k,v)=>db.set(k,v),deleteSync:k=>db.delete(k),flushSync(){},flush(){}})},
   {createHash:a=>{const h=createHash(a);return{update:b=>h.update(Buffer.from(b)),digest:()=>h.digest('hex')}}},
   {TextEncoder:class {encodeInto(s){return new TextEncoder().encode(s)}},TextDecoder:{create:()=>({decodeToString:b=>new TextDecoder().decode(b)})}})
   const library=new Library({})
@@ -263,7 +263,8 @@ test('移动目录与来源独立，拒绝自身、后代、原地和冲突名�
 test('favorites keep explicit extraction codes in protected storage only; copying a URL to history never copies a code',async()=>{
   const secrets=new Map(), records=new Map()
   const {libraryLink,Library}=load(null,null,null,{getPreferencesSync:()=>({
-    getSync:(key,fallback)=>records.get(key)??fallback, putSync:(key,value)=>records.set(key,value), flush(){}
+    getSync:(key,fallback)=>records.get(key)??fallback, hasSync:key=>records.has(key), putSync:(key,value)=>records.set(key,value),
+    deleteSync:key=>records.delete(key),flushSync(){},flush(){}
   })},{createHash:algorithm=>{const h=createHash(algorithm);return{
     update:v=>h.update(Buffer.from(v)),digest:()=>h.digest('hex')}}},
     {TextEncoder:class{encodeInto(v){return new TextEncoder().encode(v)}}},null,null,
@@ -277,7 +278,6 @@ test('favorites keep explicit extraction codes in protected storage only; copyin
   const lib=new Library({})
   await lib.favorite(saved,false)
   lib.persist('history',[saved])
-  lib.persist('favorites',[saved])
   for(const data of records.values()) assert.doesNotMatch(data,/q3xy|pwd=/)
   assert.equal(lib.read('history')[0].code,'')
   assert.equal((await lib.favoriteCodes(lib.read('favorites')))[0].code,'q3xy')

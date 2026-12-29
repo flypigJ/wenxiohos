@@ -1,0 +1,207 @@
+// Run the real SQL against an in-memory SQLite DB. No real credentials,
+// HarmonyOS files, device storage or network requests are used here.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { DatabaseSync } from 'node:sqlite'
+import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { stripTypeScriptTypes } from 'node:module'
+
+const code=['core/Providers.ts','cloud/AccountCookies.ets','cloud/AccountStore.ets','cloud/FileFavorites.ets'].map(file=>
+  readFileSync(new URL('../entry/src/main/ets/'+file,import.meta.url),'utf8')
+    .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
+const load=new Function('relationalStore','preferences','webview','util','cookieSignal','loginSites',
+  stripTypeScriptTypes(code,{mode:'transform'})+'\nreturn {AccountStore,FileFavorites}')
+
+async function setup(database=new DatabaseSync(':memory:')){
+  const db={
+    async executeSql(sql,args=[]){database.prepare(sql).run(...args)},
+    async querySql(sql,args=[]){
+      const rows=database.prepare(sql).all(...args)
+      let i=-1
+      return {goToNextRow:()=>++i<rows.length,getString:n=>Object.values(rows[i])[n],close(){}}
+    },
+    async createTransaction(){
+      database.exec('BEGIN')
+      return {execute:db.executeSql,commit:async()=>database.exec('COMMIT'),rollback:async()=>database.exec('ROLLBACK')}
+    }
+  }
+  const relationalStore={SecurityLevel:{S4:4},async getRdbStore(ctx,config){
+    assert.equal(config.name,'wenxi_accounts.db')
+    assert.equal(config.encrypt,true)
+    assert.equal(config.securityLevel,4)
+    assert.equal(config.allowRebuild,false)
+    return db
+  }}
+  const preferences={getPreferencesSync:()=>({getSync:()=>false})}
+  const web={WebCookieManager:{fetchCookie:async()=>'',clearAllCookiesSync(){}},WebStorage:{deleteAllData(){}}}
+  const {AccountStore:store,FileFavorites}=load(relationalStore,preferences,web,{generateRandomUUID:()=>randomUUID()},async()=>false,()=>[])
+  await store.init({})
+  const login=async(subject,platform='quark',suffix='one')=>{
+    await store.prepareLogin()
+    const auth={platform,subject,access:'__pus=synthetic-'+subject+'; __puus='+suffix,cookie:platform!=='aliyun',device:'',client:''}
+    await store.accept(store.begin(auth),auth,subject)
+    store.finishLogin()
+    return FileFavorites.bind(platform)
+  }
+  const stored=()=>database.prepare('SELECT * FROM file_favorites').all()
+  return {store,login,FileFavorites,stored,database}
+}
+
+const file=(id='file',name='Study.pdf')=>({id,name,folder:false,bytes:123,modified:10000,
+  grant:'private-grant',download:'https://dl.example.org/signed',thumbnail:'https://img.example.org/preview',
+  cookie:'secret-cookie'})
+const folder=(id='parent')=>({...file(id,'Folder'),folder:true,bytes:0})
+
+test('only an active isolated login may bind; favorite storage is separate and never invalidates a transport',async()=>{
+  const {store,login,FileFavorites,stored,database}=await setup()
+  assert.equal(FileFavorites.bind('quark'),undefined)
+  assert.equal(FileFavorites.bind('github'),undefined)
+  await store.prepareLogin()
+  const request=store.begin({platform:'quark',access:'__pus=synthetic; __puus=temp',cookie:true})
+  assert.equal(FileFavorites.bind('quark'),undefined)
+  store.end(request)
+  const shelf=await login('first')
+  const session=store.active('quark')
+  const before=database.prepare('SELECT state FROM sessions').get().state
+  const [entry]=await shelf.save([folder()],file(),'class')
+  assert.equal(entry.parent,'parent')
+  assert.equal(entry.file.download,'')
+  assert.equal(entry.file.grant,undefined)
+  assert.equal(entry.path[0].thumbnail,undefined)
+  assert.equal(shelf.find([entry],[folder()],file()).id,entry.id)
+  assert.equal(store.valid(session),true)
+  assert.equal(database.prepare('SELECT state FROM sessions').get().state,before)
+  assert.equal(stored()[0].owner,(await store.list('quark'))[0].id)
+  assert.doesNotMatch(JSON.stringify(stored()),/https?:|cookie|grant|__pus|private-|synthetic-|thumbnail|download|first/)
+  const restored=await setup(database)
+  assert.deepEqual(await restored.FileFavorites.bind('quark').list(),[entry])
+})
+
+test('rename, deduplication, fresh location checks and stale deletions protect the live directory',async()=>{
+  const {login,FileFavorites}=await setup()
+  const shelf=await login('first')
+  const target=file()
+  const [first]=await shelf.save([],target)
+  assert.equal(first.parent,'0')
+  const [again]=await shelf.save([],target,'note')
+  assert.equal(first.id,again.id)
+  assert.equal(shelf.locate(first,[target]),undefined)
+  assert.equal(shelf.locate(again,[target]),target)
+  for(const change of [{name:'new'},{folder:true},{bytes:122},{modified:9999},{id:'other'},{readOnly:true},{spaceId:'0'}]){
+    assert.equal(shelf.locate(again,[{...target,...change}]),undefined)
+  }
+  assert.equal(shelf.locate(again,[target,target]),undefined)
+  assert.equal(shelf.locate({...again,parent:'different'},[target]),undefined)
+  const old=FileFavorites.bind('quark')
+  await old.list()
+  const [renamed]=await shelf.rename(again.id,'new name')
+  assert.equal(renamed.note,'new name')
+  await assert.rejects(old.rename(again.id,'lost update'))
+  await assert.rejects(old.remove(again.id))
+  const [savedFolder]=await shelf.save([folder('home')],folder())
+  assert.equal(savedFolder.file.folder,true)
+  assert.equal(savedFolder.parent,'home')
+  assert.equal((await shelf.remove(renamed.id)).length,1)
+  assert.deepEqual(await shelf.remove(savedFolder.id),[])
+  await assert.rejects(shelf.rename(renamed.id,'late'))
+})
+
+test('switching, expiry, scoped logout and global sign-out never leak, revive or orphan stored locations',async()=>{
+  const {store,login,FileFavorites,stored,database}=await setup()
+  const first=await login('A')
+  const [a]=await first.save([],file(),'personal A')
+  const second=await login('B')
+  assert.equal(first.valid(),false)
+  assert.deepEqual(await second.list(),[])
+  assert.equal(second.locate(a,[file()]),undefined)
+  assert.equal(second.find([a],[],file()),undefined)
+  await assert.rejects(first.list())
+  await assert.rejects(second.remove(a.id))
+  const [b]=await second.save([],file(),'personal B')
+  const [one,two]=await store.list('quark')
+  const selected=store.select('quark',one.id)
+  const late=second.rename(b.id,'stale')
+  await selected
+  await assert.rejects(late)
+  assert.equal(second.valid(),false)
+  assert.equal(first.valid(),false)
+  assert.deepEqual(await FileFavorites.bind('quark').list(),[a])
+  await store.expire('quark')
+  assert.equal(FileFavorites.bind('quark'),undefined)
+  const reauthenticated=await login('A','quark','fresh')
+  assert.deepEqual(await reauthenticated.list(),[a])
+  await store.forget('quark',one.id)
+  assert.deepEqual(stored().map(row=>row.owner),[two.id])
+  await store.select('quark',two.id)
+  assert.deepEqual(await FileFavorites.bind('quark').list(),[b])
+  const other=await login('B','uc')
+  assert.deepEqual(await other.list(),[])
+  await other.save([],file(),'uc')
+  assert.equal(stored().length,2)
+  await store.clear()
+  assert.equal(other.valid(),false)
+  assert.deepEqual(stored(),[])
+  assert.equal((await setup(database)).FileFavorites.bind('quark'),undefined)
+})
+
+test('read-only spaces, forged locations, secret-bearing fields and oversized notes are rejected; private roots stay distinct',async()=>{
+  const {login,stored}=await setup()
+  const shelf=await login('sample')
+  for(const item of [{...folder(),space:true},{...file(),spaceId:'@family:1'},{...file(),readOnly:true},
+    file('https://example.org/x'),file('../malformed'),file('@family:1:f:abc'),file('a','cookie=private')]){
+    await assert.rejects(shelf.save([],item))
+  }
+  for(const path of [[file('other')],[folder('file')],[folder(),folder()],[{...folder(),readOnly:true}]]){
+    await assert.rejects(shelf.save(path,file()))
+  }
+  for(const value of ['a'.repeat(81),'https://example.org/x?token=private','Bearer credentials']){
+    await assert.rejects(shelf.save([],file(),value))
+  }
+  assert.deepEqual(stored(),[])
+})
+
+test('Aliyun resource, backup and writable album IDs must agree with every breadcrumb',async()=>{
+  const {login,stored}=await setup()
+  const shelf=await login('sample','aliyun')
+  const space=id=>({...folder(id+':root'),space:true,spaceId:id+':root'})
+  const dir=id=>({...folder(id+':folder'),spaceId:id+':root'})
+  const item=id=>({...file(id+':file'),spaceId:id+':root'})
+  await Promise.all(['one','two','album'].map(id=>shelf.save([space(id),dir(id)],item(id))))
+  const entries=await shelf.list()
+  assert.equal(entries.length,3)
+  for(const id of ['one','two','album']){
+    const row=shelf.find(entries,[space(id),dir(id)],item(id))
+    assert.equal(row.parent,id+':folder')
+    assert.equal(row.path[0].space,true)
+    assert.equal(row.file.spaceId,id+':root')
+    assert.equal(shelf.locate(row,[item(id)]).id,id+':file')
+    assert.equal(shelf.locate(row,[{...item(id),spaceId:'unknown:root'}]),undefined)
+    assert.equal(shelf.locate(row,[{...item(id),readOnly:true}]),undefined)
+  }
+  assert.equal(shelf.find(entries,[space('two'),dir('one')],item('one')),undefined)
+  for(const [path,target] of [[[space('two')],item('one')],[[space('one'),dir('two')],item('one')],
+    [[space('album')],{...item('album'),readOnly:true}],[[{...space('album'),readOnly:true}],item('album')],
+    [[space('one')],space('one')],[[],{...space('one'),space:false}],[[dir('one'),space('one')],item('one')],
+    [[],{...item('one'),spaceId:'other:root'}],[[],{...item('one'),spaceId:'@family:root'}]]){
+    await assert.rejects(shelf.save(path,target))
+  }
+  // A one-drive account also has a valid flat view, without a space tile.
+  const [flat]=await shelf.save([],item('one'))
+  assert.equal(flat.parent,'0')
+  assert.equal(stored().length,1)
+})
+
+test('failed purge rolls back the complete sign-out so account and favorites remain consistent after restart',async()=>{
+  const {store,login,stored,database}=await setup()
+  const shelf=await login('A')
+  const [entry]=await shelf.save([],file())
+  const [account]=await store.list('quark')
+  database.exec("CREATE TRIGGER fail_delete BEFORE DELETE ON file_favorites BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+  await assert.rejects(store.forget('quark',account.id))
+  await assert.rejects(store.clear())
+  assert.equal(shelf.valid(),true)
+  assert.equal(stored().length,1)
+  const restored=await setup(database)
+  assert.deepEqual(await restored.FileFavorites.bind('quark').list(),[entry])
+})

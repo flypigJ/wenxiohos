@@ -14,22 +14,40 @@ export interface RangeReply {
 
 // Bound memory and live connections globally, including concurrent folder jobs.
 // Waiters from other files take turns as connections are released.
+interface WaitingRange {
+  size: number
+  ready: () => void
+}
+
 class Slots {
   private static used: number = 0
-  private static queue: Array<() => void> = []
+  private static bytes: number = 0
+  private static queue: WaitingRange[] = []
 
-  static async take(): Promise<void> {
-    if (Slots.used < 256) {
-      Slots.used++
-      return
-    }
-    await new Promise<void>((resolve) => { Slots.queue.push(resolve) })
+  static async take(size: number): Promise<void> {
+    if (!Number.isSafeInteger(size) || size < 1 || size > 256 * 1024) throw new Error('invalid')
+    await new Promise<void>((resolve) => {
+      Slots.queue.push({ size, ready: resolve })
+      Slots.admit()
+    })
   }
 
-  static release(): void {
-    const next = Slots.queue.shift()
-    if (next) next()
-    else Slots.used--
+  private static admit(): void {
+    // A 512-lane Quark task uses 128 KiB blocks. Concurrent 256 KiB
+    // workers count twice, including buffers still being written to disk.
+    while (Slots.queue.length && Slots.used < 512 && Slots.bytes + Slots.queue[0].size <= 64 * 1024 * 1024) {
+      const next = Slots.queue.shift()
+      if (!next) return
+      Slots.bytes += next.size
+      Slots.used++
+      next.ready()
+    }
+  }
+
+  static release(size: number): void {
+    Slots.bytes -= size
+    Slots.used--
+    Slots.admit()
   }
 }
 
@@ -88,8 +106,10 @@ export class RangePool {
     } catch { return false }
   }
 
-  async get(piece: ByteSlice, validator: string, progress: (count: number) => void): Promise<RangeReply> {
-    await Slots.take()
+  async get(piece: ByteSlice, validator: string, progress: (count: number) => void,
+    consume: (reply: RangeReply) => Promise<void>): Promise<void> {
+    const size = piece.last - piece.first + 1
+    await Slots.take(size)
     try {
       const session = this.session
       if (!session || this.stopped || this.rateLimited) throw new Error('cancelled')
@@ -99,7 +119,6 @@ export class RangePool {
       headers['Range'] = 'bytes=' + piece.first + '-' + piece.last
       if (validator) headers['If-Range'] = validator
       const request = new rcp.Request(this.source, 'GET', headers)
-      const size = piece.last - piece.first + 1
       const buffer = new ArrayBuffer(size)
       const bytes = new Uint8Array(buffer)
       let length = 0
@@ -133,9 +152,9 @@ export class RangePool {
       if (code !== 206 || overflow) throw new Error('invalid')
       if (length !== size) throw new Error('transient')
       const h = response.headers
-      return { bytes: buffer, status: code, range: readField(h, 'content-range'), tag: readField(h, 'etag'),
-        encoding: readField(h, 'content-encoding'), modified: readField(h, 'last-modified') }
-    } finally { Slots.release() }
+      await consume({ bytes: buffer, status: code, range: readField(h, 'content-range'), tag: readField(h, 'etag'),
+        encoding: readField(h, 'content-encoding'), modified: readField(h, 'last-modified') })
+    } finally { Slots.release(size) }
   }
 
   cancel(): void {

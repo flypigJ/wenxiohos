@@ -57,6 +57,7 @@ export struct DocumentPreview {
   headers: Record<string, string> = {}
   bytes: number = 0
   cloud: boolean = false
+  valid: () => boolean = () => true
   onClose: () => void = () => {}
   @State private mime: string = ''
   @State private text: string = ''
@@ -203,7 +204,7 @@ export struct DocumentPreview {
   }
 
   private async load(): Promise<void> {
-    if (this.loading || this.disposed || this.officeOpen) return
+    if (this.loading || this.disposed || this.officeOpen || !this.valid()) return
     const asText = this.mime === 'text/plain'
     const asPdf = this.mime === 'application/pdf'
     const asImage = this.mime.startsWith('image/')
@@ -223,7 +224,7 @@ export struct DocumentPreview {
         const reader = new OnlineReader(this.url, this.headers, this.cloud)
         this.reader = reader
         const block = await reader.read(limit, this.bytes, asText ? 0 : -1)
-        if (this.disposed) return
+        if (this.disposed || !this.valid()) return
         if (block.type === 'text/html' && extension(this.title, this.url) !== 'html') throw new Error('denied')
         if (asText) {
           this.text = decodeBytes(new Uint8Array(block.data)) +
@@ -238,7 +239,7 @@ export struct DocumentPreview {
           (bytes.byteLength > limit ? '\n\n仅显示前 1 MiB' : '')
         return
       } else if (!asImage && path.startsWith('file://')) path = await this.temporary()
-      if (this.disposed) return
+      if (this.disposed || !this.valid()) return
       if (asImage) this.imagePath = displayUri(path)
       else if (asPdf) await this.loadPdf(path)
       else if (this.office) await this.openOffice(path)

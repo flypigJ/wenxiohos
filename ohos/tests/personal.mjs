@@ -185,3 +185,13 @@ test('Personal media gets only the provider-specific headers and sanitized thumb
     assert.deepEqual(account.downloadHeaders(cdn),{})
   }
 })
+
+test('read-only space selections fail before any mutation is sent',async()=>{
+  const {account,calls}=fixture('quark',[])
+  const locked={...file,readOnly:true,spaceId:'@sample:home'}
+  await assert.rejects(account.writeName('0','new.txt',locked),/浏览/)
+  await assert.rejects(account.remove([locked]),/浏览/)
+  await assert.rejects(account.move([file,locked],'99'),/浏览/)
+  await assert.rejects(account.shareBatch([locked],'xY10'),/空间/)
+  assert.deepEqual(calls,[])
+})

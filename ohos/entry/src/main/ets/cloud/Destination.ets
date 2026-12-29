@@ -22,6 +22,7 @@ export struct Destination {
   title: string = ''
   commit?: (parent: string) => Promise<void>
   close: () => void = () => {}
+  onError: (error: Error) => void = () => {}
   onBackReady: (handler: () => boolean) => void = () => {}
   @State private path: DriveFile[] = []
   @State private rows: Line[] = []
@@ -63,7 +64,7 @@ export struct Destination {
     const selected = this.path[level]
     for (const item of this.levels[level] ?? []) {
       const expanded = !!selected && sameFile(item, selected)
-      const disabled = !!this.source && this.selection.some((f: DriveFile) => sameFile(f, item))
+      const disabled = item.readOnly === true || (!!this.source && this.selection.some((f: DriveFile) => sameFile(f, item)))
       result.push({ item, depth: level + 1, expanded, disabled })
       if (expanded) this.flatten(level + 1, result)
     }
@@ -81,7 +82,7 @@ export struct Destination {
       const entries = await this.owner.list(this.parent())
       if (this.disposed) return
       this.current = entries
-      this.spaces = entries.some((f: DriveFile) => f.space)
+      this.spaces = path.some((f: DriveFile) => f.readOnly) || entries.some((f: DriveFile) => f.space)
       this.issue = destinationIssue(this.selection, this.source, path, entries)
       const children = entries.filter((f: DriveFile) => f.folder)
       this.levels = this.levels.slice(0, path.length).concat([filterFiles(children, '', '名称', false)])
@@ -92,8 +93,11 @@ export struct Destination {
         const index = result.findIndex((line: Line) => line.item.id === this.parent())
         if (index >= 0) this.scroller.scrollToIndex(index, true, ScrollAlign.AUTO)
       } else this.scroller.scrollEdge(Edge.Top)
-    } catch {
-      if (!this.disposed) this.error = '无法读取目标目录，请检查网络和网盘登录状态'
+    } catch (err) {
+      if (!this.disposed) {
+        this.error = '无法读取目标目录，请检查网络和网盘登录状态'
+        this.onError(err as Error)
+      }
     } finally { this.busy = false }
   }
 
@@ -103,8 +107,11 @@ export struct Destination {
     try {
       touchFeedback()
       await this.owner.writeName(this.parent(), name)
-    } catch {
-      this.getUIContext().getPromptAction().showToast({ message: '未确认创建结果，请刷新后核对' })
+    } catch (err) {
+      if (!this.disposed) {
+        this.onError(err as Error)
+        this.getUIContext().getPromptAction().showToast({ message: '未确认创建结果，请刷新后核对' })
+      }
     } finally {
       this.saving = false
       this.open(this.path)

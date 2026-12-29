@@ -33,9 +33,19 @@ export class Download {
   busy: boolean = false
 }
 
+// 0 selects a provider preset for new tasks only. Restored jobs keep their
+// saved lane count, block size and verified offsets.
+export const connectionChoices: number[] = [0, 1, 4, 8, 16, 32, 64, 128, 256, 512]
+
+export function lanesFor(platform: string, configured: number, wifi: boolean): number {
+  const maximum = platform === 'quark' ? 512 : platform === 'uc' ? 256 : 8
+  if (configured && connectionChoices.includes(configured)) return Math.min(maximum, configured)
+  return Math.min(maximum, wifi ? 512 : 256)
+}
+
 export class Options {
-  driveConnections: number = 256
-  connectionPolicy: number = 3
+  driveConnections: number = 0
+  connectionPolicy: number = 4
   parallel: boolean = false
   concurrency: number = 3
   wifi: boolean = false

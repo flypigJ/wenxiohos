@@ -24,6 +24,7 @@ class StreamHandle {
 // reads itself and cannot be used to fetch a different object or forward login
 // headers to a redirect target or a playlist's nested URLs.
 export class CloudPlayback {
+  private readonly valid: () => boolean
   private readonly local: string
   private readonly mime: string
   private readonly report: (message: string) => void
@@ -37,11 +38,13 @@ export class CloudPlayback {
   private suspended: boolean = false
 
   constructor(url: string, headers: Record<string, string>, total: number, extension: string,
-    report: (message: string) => void) {
+    report: (message: string) => void, valid: () => boolean = () => true) {
+    this.valid = valid
     this.local = 'https://media.invalid/object.' + (/^[a-z0-9]{1,8}$/.test(extension) ? extension : 'bin')
     this.mime = mimeOf(extension)
     this.url = url
-    this.headers = headers
+    this.headers = {}
+    for (const key of Object.keys(headers)) this.headers[key] = headers[key]
     this.total = total
     this.report = report
   }
@@ -61,6 +64,7 @@ export class CloudPlayback {
   private open(request: media.MediaSourceLoadingRequest): number {
     if (this.closed || request.url !== this.local || this.handles.size >= 4) return -1
     try {
+      if (!this.valid()) throw new Error('denied')
       const reader = new OnlineReader(this.url, this.headers, true)
       const id = ++this.serial
       this.handles.set(id, new StreamHandle(request, reader))
@@ -141,11 +145,13 @@ export class CloudPlayback {
     const limit = size === -1 ? Number.MAX_SAFE_INTEGER : start + size
     if (!Number.isSafeInteger(limit)) throw new Error('range')
     while (offset < limit && (!this.total || offset < this.total)) {
+      if (!this.valid()) throw new Error('denied')
       let block = handle.cached
       if (!block || offset < handle.cacheStart || offset >= handle.cacheStart + block.data.byteLength) {
         const target = offset === 0 ? 256 * 1024 : 1024 * 1024
         block = await handle.reader.read(target, this.total, offset, this.version)
         if (handle.generation !== generation) return
+        if (!this.valid()) throw new Error('denied')
         if ((this.total && block.total !== this.total) || (this.version && block.version !== this.version)) {
           throw new Error('changed')
         }

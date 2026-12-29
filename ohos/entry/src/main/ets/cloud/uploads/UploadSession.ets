@@ -7,7 +7,7 @@ import { accountCookie } from '../AccountStore'
 import { accountFields, checkFor } from '../AccountCookies'
 import { Personal } from '../Personal'
 import { DriveFile } from '../Files'
-import { UploadFile } from './UploadFile'
+import { UploadFile, validParent } from './UploadFile'
 
 export type UploadFields = Record<string, string>
 export type UploadReply = Record<string, Object>
@@ -67,6 +67,7 @@ export class UploadSession {
   private stopped: boolean = false
   private changed: boolean = false
   private storage: string = ''
+  private verifiedFolder?: Map<string, DriveFile[]>
   submitted: boolean = false
 
   constructor(platform: string, parent: string, cookie: string, current: () => boolean) {
@@ -99,6 +100,7 @@ export class UploadSession {
     this.changed = changed
     this.cookie = ''
     this.storage = ''
+    this.verifiedFolder = undefined
     this.drive.close()
     try { this.client?.cancel() } catch {}
   }
@@ -111,7 +113,7 @@ export class UploadSession {
     this.storage = origin
   }
 
-  private async matches(file: UploadFile): Promise<DriveFile[]> {
+  private async list(): Promise<DriveFile[]> {
     await this.checkAccount()
     let entries: DriveFile[]
     try { entries = await this.drive.list(this.parent) } catch (err) {
@@ -120,28 +122,79 @@ export class UploadSession {
       throw new Error('list')
     }
     this.check()
-    const name = file.name.normalize('NFC').toLowerCase()
     if (entries.some((row: DriveFile) => !row.id || !row.name)) throw new Error('list')
+    return entries
+  }
+
+  private async matches(target: string): Promise<DriveFile[]> {
+    const entries = await this.list()
+    const name = target.normalize('NFC').toLowerCase()
     return entries.filter((row: DriveFile) => row.name.normalize('NFC').toLowerCase() === name)
   }
 
   async vacant(file: UploadFile): Promise<void> {
-    if ((await this.matches(file)).length) throw new Error('duplicate')
+    if ((await this.matches(file.name)).length) throw new Error('duplicate')
     await file.unchanged()
   }
 
-  async confirm(file: UploadFile, id: string): Promise<void> {
+  private identity(row: DriveFile): string {
+    return this.platform === 'baidu' ? row.grant ?? '' : row.id
+  }
+
+  async directory(name: string, previous: string): Promise<DriveFile> {
+    let matches = await this.matches(name)
+    if (!matches.length && !previous) {
+      this.check()
+      this.submitted = true
+      await this.drive.writeName(this.parent, name)
+      for (let trial = 0; trial < 4; trial++) {
+        if (trial) await new Promise<void>((resolve) => setTimeout(resolve, 650))
+        matches = await this.matches(name)
+        if (matches.length) break
+      }
+    }
+    if (matches.length !== 1 || !matches[0].folder || matches[0].name !== name) {
+      throw new Error(previous ? 'replaced' : this.submitted ? 'receipt' : 'duplicate')
+    }
+    const item = matches[0]
+    const key = this.identity(item)
+    if (!key || !validParent(this.platform, item.id) || item.id === this.parent ||
+      item.id === '0' || item.id === '/' || (previous && key !== previous)) throw new Error('replaced')
+    await this.checkAccount()
+    return item
+  }
+
+  async verifyCompleted(name: string, size: number, key: string): Promise<void> {
+    this.check()
+    // Only prior receipts share this snapshot. Preflight, commit and final
+    // confirmation always obtain fresh listings from the selected account.
+    if (!this.verifiedFolder) {
+      const index = new Map<string, DriveFile[]>()
+      for (const entry of await this.list()) {
+        const folded = entry.name.normalize('NFC').toLowerCase()
+        const existing = index.get(folded)
+        if (existing) existing.push(entry)
+        else index.set(folded, [entry])
+      }
+      this.verifiedFolder = index
+    }
+    const rows = this.verifiedFolder.get(name.normalize('NFC').toLowerCase()) ?? []
+    if (rows.length !== 1 || rows[0].folder || rows[0].name !== name ||
+      Number(rows[0].bytes) !== size || this.identity(rows[0]) !== key) throw new Error('replaced')
+  }
+
+  async confirm(file: UploadFile, id: string): Promise<string> {
     file.confirming()
     for (let trial = 0; trial < 4; trial++) {
       if (trial > 0) await new Promise<void>((resolve) => setTimeout(resolve, 650))
-      const matches = await this.matches(file)
+      const matches = await this.matches(file.name)
       if (!matches.length) continue
       const entry = matches[0]
-      const remote = this.platform === 'baidu' ? entry.grant : entry.id
+      const remote = this.identity(entry)
       if (matches.length !== 1 || entry.folder || entry.name !== file.name || Number(entry.bytes) !== file.size ||
-        (id && id !== remote)) throw new Error('receipt')
+        !remote || (id && id !== remote)) throw new Error('receipt')
       await this.checkAccount()
-      return
+      return remote
     }
     throw new Error('pending')
   }

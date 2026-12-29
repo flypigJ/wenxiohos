@@ -2,8 +2,9 @@
 // lib/data/providers/{pan123,tianyi,guangya,pikpak,ctfile,baidu,lanzou,pan115,c139,wopan,feijipan}.dart.
 // Browsing is anonymous. Only explicit file selection can carry validated
 // account authorization to the provider's own download endpoints.
-import { baiduThumbnail, baiduMedia, providerContent, thumbnailUrl } from './ContentLinks'
+import { baiduThumbnail, baiduMedia, pan123Thumbnail, publicAllowed, publicContent, thumbnailUrl } from './ContentLinks'
 import { WeiyunShare } from './shares/WeiyunShare'
+import { ShareContent, ShareTicket } from './shares/ShareContent'
 import { baiduHeaders } from './BaiduContent'
 import { lanzouFile } from './LanzouContent'
 import { recordField, planeTime, packShare, unpackShare, woHeader } from './ShareCodec'
@@ -111,7 +112,7 @@ function shareThumbnail(platform: string, row: Json): string | undefined {
     links.push(field(icon, ['largeUrl']), field(icon, ['smallUrl']))
   } else if (platform === 'pan123') {
     const source = field(row, ['DownloadUrl'])
-    if (/_\d{2,3}_\d{2,3}$/.test(source.split('?')[0])) links.push(source)
+    if (pan123Thumbnail(source)) links.push(source)
   } else if (platform === 'c139' && Array.isArray(row['thumbnailUrls'])) {
     for (const thumb of (row['thumbnailUrls'] as Json[]).slice(0, 16)) {
       if (thumb) links.push(field(thumb, ['url']))
@@ -129,33 +130,35 @@ function shareThumbnail(platform: string, row: Json): string | undefined {
 // Only consume an explicit content link on a file. Never reinterpret a
 // preview, share page, file ID or personal-drive link as a download grant.
 function publicFileLink(platform: string, row: Json): string {
-  let url = ''
-  let origins: string[] = []
+  if (!publicAllowed(row)) return ''
   if (platform === 'pikpak') {
     const links = (row['links'] as Json) ?? {}
     const binary = (links['application/octet-stream'] as Json) ?? {}
-    url = field(binary, ['url']) || field(row, ['web_content_link'])
-    origins = ['mypikpak.net', 'mypikpak.com']
-  } else if (platform === 'ilanzou') {
-    url = field(row, ['downloadUrl'])
-    origins = ['ilanzou.com']
-  } else if (platform === 'weiyun') {
-    if (row['cookie_name'] || row['cookie_value']) return ''
-    url = field(row, ['download_url'])
-    origins = ['weiyun.com', 'weiyun.cn']
+    return publicContent(platform, field(binary, ['url'])) || publicContent(platform, field(row, ['web_content_link']))
   }
-  if (!url || !providerContent(url, origins)) return ''
-  try {
-    const decoded = decodeURIComponent(url)
-    if (/[\x00-\x1f\x7f\\]|[?&](?:authorization|appToken|cookie|access_token|refresh_token|pass_code(?:_token)?|password|pwd|share_pwd|session|g_tk|wyctoken)=/i.test(decoded)) return ''
-    return url
-  } catch { return '' }
+  if (platform === 'ilanzou' || platform === 'feijipan') return publicContent(platform, field(row, ['downloadUrl']))
+  if (platform === 'weiyun' && !row['cookie_name'] && !row['cookie_value']) {
+    return publicContent(platform, field(row, ['download_url']))
+  }
+  if (platform === 'pan123' && field(row, ['Type']) === '0' && Number(row['Size']) > 0) {
+    return publicContent(platform, field(row, ['DownloadUrl']))
+  }
+  return ''
 }
 
 class Directory {
   files: DriveFile[] = []
   private seen: Set<string> = new Set<string>()
-  add(id: string, name: string, folder: boolean, size: string, time?: string, platform: string = '', row?: Json): void {
+  private permitted: boolean = true
+
+  restrict(allowed: boolean): void {
+    if (allowed || !this.permitted) return
+    this.permitted = false
+    for (const file of this.files) file.download = ''
+  }
+
+  add(id: string, name: string, folder: boolean, size: string, time?: string, platform: string = '',
+    row?: Json, allowed: boolean = true): void {
     if (!id || !name.trim() || id.length > 512 || name.length > 4096) throw new Error(BAD_LIST)
     const key = (folder ? 'd:' : 'f:') + id
     if (this.seen.has(key)) throw new Error('目录内容重复，请刷新后重试')
@@ -169,7 +172,8 @@ class Directory {
       const thumb = shareThumbnail(platform, row)
       if (thumb) file.thumbnail = thumb
       if (platform === 'baidu' && baiduMedia(field(row, ['dlink']))) file.download = field(row, ['dlink'])
-      else if (platform === 'pikpak' || platform === 'weiyun' || platform === 'ilanzou') file.download = publicFileLink(platform, row)
+      else if (this.permitted && allowed) file.download = publicFileLink(platform, row)
+      if (platform === 'wopan' && row['fid']) file.grant = field(row, ['fid'])
     }
     this.files.push(file)
   }
@@ -180,7 +184,7 @@ function ctName(value: string): string {
     .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').trim()
 }
 
-function ctEntry(cells: Object[], listing: Directory): void {
+function ctEntry(cells: Object[], listing: Directory, host: string): void {
   const html = cells.join(' ')
   const anchor = /<a\s+([^>]{1,4096})>([\s\S]{1,4096}?)<\/a>/i.exec(html)
   if (!anchor) throw new Error(BAD_LIST)
@@ -193,18 +197,21 @@ function ctEntry(cells: Object[], listing: Directory): void {
   }
   const href = /\bhref\s*=\s*["']([^"']+)["']/i.exec(anchor[1])
   if (!href) throw new Error(BAD_LIST)
-  const path = /\/(f|file|d|dir|s)\/([a-zA-Z0-9_-]+)(?:[/?#]|$)/.exec(href[1])
-  if (!path) throw new Error(BAD_LIST)
+  const target = /^\/(?!\/)/.test(href[1]) ? 'https://' + host + href[1] : href[1]
+  const path = /^https?:\/\/[a-z0-9.-]+\/(f|file|d|dir|s)\/([a-zA-Z0-9_-]{1,512})\/?(?:[?#]|$)/i.exec(target)
+  if (!path || classify(hostOf(target)) !== 'ctfile') throw new Error(BAD_LIST)
   const folder = !path[1].startsWith('f')
   const hidden = /<input\s+[^>]*?\bvalue\s*=\s*["']([df])(\d+)["']/i.exec(html)
   const parts = path[2].split('-')
   const fileId = hidden && hidden[1] === (folder ? 'd' : 'f') ? hidden[2] : (parts[1] || parts[0])
   if (!/^\d+$/.test(fileId)) throw new Error(BAD_LIST)
   listing.add(fileId, name, folder, '')
+  if (!folder) listing.files[listing.files.length - 1].grant = 'https://' + hostOf(target) + '/' + path[1] + '/' + path[2]
 }
 
 export class ExtraShares {
   private link: Link
+  private content?: ShareContent
   private stopped: boolean = false
   private client?: rcp.Session
   private device: string = util.generateRandomUUID().replace(/-/g, '')
@@ -218,8 +225,9 @@ export class ExtraShares {
   private shareId: string = ''
   private referer: string = ''
 
-  constructor(link: Link, account: string = '') {
+  constructor(link: Link, account: string = '', content?: ShareContent) {
     this.link = link
+    this.content = content
     if (link.platform === 'baidu') this.account = account
     this.pass = link.code || parameter(link.url, 'pass_code') || parameter(link.url, 'accessCode')
     if (link.platform === 'feijipan' || link.platform === 'ilanzou') {
@@ -261,7 +269,13 @@ export class ExtraShares {
       }
       const result = await session.fetch(request)
       if (this.stopped) throw new Error('已停止')
-      if (this.account && result.statusCode === 401) throw new Error('登录已过期，请重新登录')
+      if (result.statusCode === 401) {
+        if (this.account || headers['Authorization'] ||
+          address.startsWith('https://cloud.189.cn/api/open/file/getFileDownloadUrl.action?')) {
+          throw new Error('登录已过期，请重新登录')
+        }
+        if (address === 'https://api.guangyapan.com/userres/v1/get_share_download_url') throw new Error('请先登录网盘')
+      }
       if (result.statusCode === 429) throw new Error('服务限流，请稍后重试')
       if (result.statusCode !== 200 || exceeded) throw new Error(NOT_AVAILABLE)
       if (guest && address === guest.page) {
@@ -283,6 +297,12 @@ export class ExtraShares {
     } catch (_) {
       throw new Error(BAD_LIST)
     }
+  }
+
+  async direct(file: DriveFile): Promise<ShareTicket> {
+    if (this.stopped || !this.content) throw new Error('请重新打开分享')
+    return this.content.direct(file, this.pass,
+      (url: string, headers: Fields, body: string) => this.fetch(url, headers, body))
   }
 
   async list(folder: string): Promise<DriveFile[]> {
@@ -406,10 +426,14 @@ export class ExtraShares {
   }
 
   private async unicom(folder: string): Promise<DriveFile[]> {
-    if (folder) throw new Error('浏览联通云盘子目录需要在网页登录')
     const url = this.link.url
-    const id = parameter(url, 'shareId') || parameter(url, 'surl')
+    const id = parameter(url, 'shareId') || parameter(url, 'surl') ||
+      /\/s\/([a-zA-Z0-9_-]{1,128})(?:[/?#]|$)/.exec(url)?.[1] || ''
     if (!id) throw new Error('请使用带分享编号的联通完整链接')
+    if (folder) {
+      if (!this.content) throw new Error('请先登录网盘')
+      return this.unicomFiles(await this.content.children(id, folder))
+    }
     const client = parameter(url, 'clientId')
     const input: Fields = { 'shareId': id, 'shareCode': this.pass || parameter(url, 'shareCode') }
     const body: Json = { 'clientId': /^\d{10}$/.test(client) ? client : '1001000021', 'secret': true,
@@ -422,8 +446,12 @@ export class ExtraShares {
     if (field(res, ['STATUS']) !== '200' || field(rsp, ['RSP_CODE']) !== '0000') throw new Error(NOT_AVAILABLE)
     const value = rsp['DATA']
     const rows = typeof value === 'string' ? JSON.parse(await unpackShare(value, false)) as Object : value
+    return this.unicomFiles(array(rows))
+  }
+
+  private unicomFiles(rows: Json[]): DriveFile[] {
     const result = new Directory()
-    for (const row of array(rows)) {
+    for (const row of rows) {
       const type = field(row, ['type'])
       if (type !== '0' && type !== '1') throw new Error(BAD_LIST)
       result.add(field(row, ['id', 'fileId']), field(row, ['name', 'fileName']), type === '0', field(row, ['size', 'fileSize']), undefined, 'wopan', row)
@@ -442,6 +470,7 @@ export class ExtraShares {
       const request = guest.request(folder, start, view)
       const reply = await this.fetch(request.url, request.headers, request.body)
       const result = guest.result(reply, start, view)
+      listing.restrict(result.permitted)
       // A truncated overview must be replaced by the paged directory from offset 0.
       if (view && (result.more || !result.folders.length && !result.files.length)) continue
       for (const entry of result.folders) {
@@ -494,6 +523,7 @@ export class ExtraShares {
       const address = buildUrl(base + (root ? 'recommend/list?type=0' : 'share/list'), args)
       const data = await this.fetch(address, headers, '{}')
       if (Number(data['code']) !== 200 || [-1, 1, 2].includes(Number(data['status']))) throw new Error(NOT_AVAILABLE)
+      result.restrict(publicAllowed(data))
       if (page === 0) continue
       const start = result.files.length
       for (const top of array(data['list'])) {
@@ -504,7 +534,7 @@ export class ExtraShares {
           const key = field(row, [dir ? 'folderId' : 'fileId'])
           if (!/^\d{1,32}$/.test(key) || dir && folder === key) throw new Error(BAD_LIST)
           result.add(key, field(row, [dir ? 'folderName' : 'fileName']), dir,
-            String(Math.round(Number(row['fileSize']) * 1024)), field(row, ['updTime', 'addTime']), this.link.platform, row)
+            String(Math.round(Number(row['fileSize']) * 1024)), field(row, ['updTime', 'addTime']), this.link.platform, row, publicAllowed(top))
         }
       }
       const count = result.files.length - start
@@ -662,6 +692,7 @@ export class ExtraShares {
       if (isSet(data['Expired'])) throw new Error(NOT_AVAILABLE)
       const raw = data['InfoList'] ?? data['infoList']
       const items = array(Array.isArray(raw) ? raw : unpack(raw)['list'])
+      result.restrict(publicAllowed(data) && publicAllowed(response))
       for (const item of items) {
         result.add(field(item, ['FileId']), field(item, ['FileName']), Number(item['Type']) === 1, field(item, ['Size']),
           field(item, ['UpdateAt']), 'pan123', item)
@@ -703,6 +734,7 @@ export class ExtraShares {
         for (const row of array(data[kind])) {
           result.add(field(row, ['id', 'fileId']), field(row, ['name', 'fileName']),
             kind === 'folderList', field(row, ['size', 'fileSize']), field(row, ['lastOpTime', 'createDate']), 'tianyi', row)
+          if (kind === 'fileList') result.files[result.files.length - 1].grant = shareId
         }
       }
       if (!isDir && (result.files.length !== 1 || result.files[0].id !== home)) throw new Error(BAD_LIST)
@@ -786,6 +818,7 @@ export class ExtraShares {
     for (let page = 0; page < MAX_PAGES; page++) {
       const data = await this.fetch(buildUrl(base + '/detail', params), headers)
       this.checkPikPak(data)
+      result.restrict(publicAllowed(first) && publicAllowed(data))
       for (const item of array(data['files'])) {
         const key = field(item, ['id'])
         const dir = item['kind'] === 'drive#folder'
@@ -816,6 +849,7 @@ export class ExtraShares {
     if (fk) args['fk'] = fk
     const end = kind === 'f' ? '/getfile.php' : kind === 'd' ? '/getdir.php' : '/getshare.php'
     const info = await this.fetch(buildUrl(base + end, args), headers)
+    if (Number(info['code']) === 423) throw new Error('请在城通官网完成分享验证')
     if (Number(info['code']) !== 200) throw new Error(NOT_AVAILABLE)
     const file = unpack(info['file'])
     const result = new Directory()
@@ -841,7 +875,7 @@ export class ExtraShares {
       if (!Array.isArray(rows)) throw new Error(BAD_LIST)
       for (const cells of rows as Object[]) {
         if (!Array.isArray(cells)) throw new Error(BAD_LIST)
-        ctEntry(cells as Object[], result)
+        ctEntry(cells as Object[], result, hostOf(this.link.url))
       }
       const total = Number(response['iTotalDisplayRecords'] ?? response['recordsFiltered'] ?? -1)
       if (total >= 0 && result.files.length >= total) return result.files

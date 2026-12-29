@@ -74,7 +74,7 @@ export struct AccountPicker {
   private confirm(row: AccountRow): void {
     this.getUIContext().showAlertDialog({
       title: '退出“' + row.title + '”？',
-      message: '将从本机移除这个账号的登录信息。其他账号和已下载的文件会保留。',
+      message: '将从本机移除此账号的登录信息和文件收藏。其他账号、收藏的分享链接和已下载文件会保留。',
       primaryButton: { value: '取消', action: () => {} },
       secondaryButton: { value: '退出', fontColor: $r('app.color.warning'), action: () => { this.forget(row) } }
     })

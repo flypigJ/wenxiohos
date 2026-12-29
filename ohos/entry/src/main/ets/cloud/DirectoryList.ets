@@ -15,7 +15,7 @@ export function fileKey(item: DriveFile): string {
 @Component
 export struct DirectoryList {
   @Link @Watch('changed') rows: DriveFile[]
-  private data: DirectoryRows = new DirectoryRows()
+  private data: DirectoryRows<DriveFile> = new DirectoryRows<DriveFile>()
 
   aboutToAppear(): void { this.changed() }
   private changed(): void { this.data.replace(this.rows) }
@@ -26,7 +26,9 @@ export struct DirectoryList {
   @Prop platform: string
   @Prop downloadable: boolean
   @Prop share: boolean
-  @Prop searched: boolean
+  @Prop canSave: boolean = false
+  @Prop saved: string[] = []
+  @Prop @Watch('reveal') highlight: string = ''
   @Prop selectable: boolean
   action: (name: string, item: DriveFile) => void = () => {}
   @State private lanes: number = 3
@@ -34,12 +36,21 @@ export struct DirectoryList {
   onOffset: (value: number) => void = () => {}
   private scroller: ListScroller = new ListScroller()
 
+  private reveal(): void {
+    if (!this.highlight) return
+    const index = this.rows.findIndex((file: DriveFile) => fileKey(file) === this.highlight)
+    if (index < 0) return
+    this.getUIContext().postFrameCallback({ onIdle: () => {}, onFrame: () => {
+      if (this.highlight && index < this.rows.length) this.scroller.scrollToIndex(index, false, ScrollAlign.CENTER)
+    } })
+  }
+
   private direct(file: DriveFile): boolean {
     return !file.space && (this.downloadable || !!file.download || (file.folder && this.platform === 'github'))
   }
 
   private movable(file: DriveFile): boolean {
-    return this.drive && !file.space && (!file.folder || this.platform !== 'lanzou')
+    return this.drive && !file.readOnly && !file.space && (!file.folder || this.platform !== 'lanzou')
   }
 
   @Builder
@@ -50,11 +61,11 @@ export struct DirectoryList {
   @Builder
   private shortcuts(item: DriveFile) {
     Row() {
-      if (this.share && this.drive) { this.quick('分享', $r('sys.symbol.share'), item) }
+      if (this.share && this.drive && !item.readOnly) { this.quick('分享', $r('sys.symbol.share'), item) }
       if (this.direct(item)) { this.quick('下载', $r('sys.symbol.arrow_down_circle'), item) }
       if (!this.drive && this.share) { this.quick('转存', $r('sys.symbol.folder_badge_plus'), item) }
       if (this.movable(item)) { this.quick('移动', $r('sys.symbol.arrow_right_folder_circle'), item) }
-      if (!this.share || !this.drive) {
+      if (!this.share || !this.drive || item.readOnly) {
         this.quick('复制名称', $r('sys.symbol.doc_text_on_doc_text'), item)
       }
     }.width('100%').height(54)
@@ -81,13 +92,17 @@ export struct DirectoryList {
         if (!item.folder && this.direct(item) && kind(item.name) !== 'file') {
           this.command(kind(item.name) === 'media' ? '播放' : '预览', $r('sys.symbol.eye'), item)
         }
+        if (this.canSave && !item.space && !item.readOnly) {
+          if (this.saved.includes(fileKey(item))) { this.command('取消收藏', $r('sys.symbol.star_fill'), item) }
+          else { this.command('收藏', $r('sys.symbol.star'), item) }
+        }
         if (this.selectable) {
           this.command('多选', $r('sys.symbol.checkmark_circle'), item)
         }
-        if (this.share && this.drive) {
+        if (this.share && this.drive && !item.readOnly) {
           this.command('复制名称', $r('sys.symbol.doc_text_on_doc_text'), item)
         }
-        if (this.drive && !item.space) {
+        if (this.drive && !item.space && !item.readOnly) {
           this.command('重命名', $r('sys.symbol.square_and_pencil'), item)
         } else {
           this.command('原网页', $r('sys.symbol.rectangle_on_rectangle'), item)
@@ -95,7 +110,7 @@ export struct DirectoryList {
       }
       MenuItemGroup() {
         this.command('详情', $r('sys.symbol.doc_text'), item)
-        if (this.drive && !item.space) { this.command('删除', $r('sys.symbol.trash'), item) }
+        if (this.drive && !item.space && !item.readOnly) { this.command('删除', $r('sys.symbol.trash'), item) }
       }
     }.width(224)
   }
@@ -117,6 +132,18 @@ export struct DirectoryList {
 
   @Builder
   private icon(item: DriveFile, size: number) {
+    Stack({ alignContent: Alignment.TopStart }) {
+      this.picture(item, size)
+      if (this.saved.includes(fileKey(item))) {
+        SymbolGlyph($r('sys.symbol.star_fill')).fontSize(13).fontColor(['#ED9913'])
+          .width(17).height(17).borderRadius(9).backgroundColor($r('app.color.files_background'))
+          .accessibilityText('已收藏')
+      }
+    }
+  }
+
+  @Builder
+  private picture(item: DriveFile, size: number) {
     if (!item.folder && item.thumbnail) {
       Image(item.thumbnail).alt(fileIcon(item.name, false)).width(size).height(size)
         .sourceSize({ width: size * 3, height: size * 3 }).objectFit(ImageFit.Cover)
@@ -175,6 +202,7 @@ export struct DirectoryList {
       if (this.grid) { this.tile(item) }
       else { this.line(item) }
     }.width('100%').borderRadius(16).attributeModifier(pressLight).accessibilityGroup(this.picking)
+      .backgroundColor(this.highlight === fileKey(item) ? $r('app.color.files_target') : Color.Transparent)
       .accessibilitySelected(this.picking && this.chosen.includes(fileKey(item)))
       .onClick(() => this.action('打开', item))
   }
@@ -182,7 +210,7 @@ export struct DirectoryList {
   build() {
     List({ scroller: this.scroller }) {
       if (!this.rows.length) {
-        ListItem() { EmptyList({ label: this.searched ? '没有匹配的文件' : '目录为空' }) }
+        ListItem() { EmptyList({ label: '目录为空' }) }
       }
       LazyForEach(this.data, (item: DriveFile) => {
         ListItem() {
@@ -198,6 +226,7 @@ export struct DirectoryList {
       .divider(this.grid ? undefined : { strokeWidth: 0.5, color: $r('app.color.files_divider'), startMargin: 62, endMargin: 8 })
       .padding({ left: 8, right: 8 }).contentEndOffset(76).height('100%').width('100%')
       .onAppear(() => {
+        if (this.highlight) { this.reveal(); return }
         const y = this.restoreOffset
         if (y > 0) this.getUIContext().postFrameCallback({ onIdle: () => {}, onFrame: () => {
           this.scroller.scrollTo({ xOffset: 0, yOffset: y, animation: false })

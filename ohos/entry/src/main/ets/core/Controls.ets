@@ -54,3 +54,39 @@ export struct EmptyList {
     }.width('100%').padding({ top: 40, bottom: 40, left: 16, right: 16 })
   }
 }
+
+@CustomDialog
+export struct FavoriteNameDialog {
+  controller?: CustomDialogController
+  original: string = ''
+  fallback: string = ''
+  commit: (name: string) => void = () => {}
+  @State private draft: string = ''
+
+  aboutToAppear(): void { this.draft = this.original }
+
+  private submit(): void {
+    if (this.draft.trim() === this.original) return
+    this.controller?.close()
+    this.commit(this.draft.trim())
+  }
+
+  build() {
+    Column({ space: 8 }) {
+      Text('收藏名称').fontWeight(FontWeight.Bold).fontSize(20)
+        .fontColor($r('app.color.ink')).margin({ top: 14, bottom: 8 })
+      TextInput({ text: this.draft, placeholder: this.fallback })
+        .showUnderline(true).maxLength(80).defaultFocus(true).enterKeyType(EnterKeyType.Done)
+        .width('86%').backgroundColor(Color.Transparent).padding({ left: 0, right: 0 })
+        .onChange((value: string) => { this.draft = value }).onSubmit(() => this.submit())
+      Row() {
+        Button('取消').attributeModifier(pressLight).fontSize(16).fontColor($r('app.color.link')).backgroundColor(Color.Transparent)
+          .layoutWeight(1).onClick(() => this.controller?.close())
+        Divider().vertical(true).height(20).color($r('app.color.files_edge'))
+        Button(this.draft.trim() ? '保存' : '恢复默认').attributeModifier(pressLight).fontSize(16)
+          .fontColor($r('app.color.link')).backgroundColor(Color.Transparent)
+          .layoutWeight(1).enabled(this.draft.trim() !== this.original).onClick(() => this.submit())
+      }.height(44).width('100%')
+    }.width('100%').padding({ bottom: 8, left: 8, right: 8 })
+  }
+}

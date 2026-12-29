@@ -149,3 +149,11 @@ test('directory navigation reverses for back and all ancestor breadcrumbs and st
   assert.match(destinationIssue([{id:'1:a',name:'test'}],'a',[],[space]),/空间/)
   assert.match(destinationIssue([space],'a',[],[]),/空间/)
 })
+
+test('read-only space children cannot be selected as either end of a move',()=>{
+  const {destinationIssue}=load(['cloud/Files.ts'],['destinationIssue'])
+  const item={id:'regular',name:'other'}
+  const folder={id:'@cloud:family',folder:true,readOnly:true}
+  assert.match(destinationIssue([item],'0',[folder],[]),/浏览/)
+  assert.match(destinationIssue([{...item,readOnly:true}],'p',[],[]),/浏览/)
+})

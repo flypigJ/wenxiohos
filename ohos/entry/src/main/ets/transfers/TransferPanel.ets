@@ -9,7 +9,22 @@ import { extension, mimeOf } from '../media/MediaFormat'
 import { openOutside } from '../media/Preview'
 import { sections, TransferSection } from './Folder'
 import { Queue } from './Queue'
-import { active, canPause, canResume, displaySize, Download, isMedia, Phase } from './TransferModel'
+import { UploadList } from './UploadList'
+import { connectionChoices, active, canPause, canResume, displaySize, Download, isMedia, Phase } from './TransferModel'
+
+@Component
+struct TransferChoice {
+  @Prop title: string = ''
+  @Prop checked: boolean = false
+  tap: () => void = () => {}
+
+  build() {
+    Button(this.title).attributeModifier(pressLight).height(36).fontSize(14).fontWeight(FontWeight.Medium)
+      .padding({ left: 12, right: 12 })
+      .backgroundColor(this.checked ? '#0A59F7' : $r('app.color.soft'))
+      .fontColor(this.checked ? Color.White : $r('app.color.link')).onClick(() => this.tap())
+  }
+}
 
 @Component
 export struct TransferPanel {
@@ -23,9 +38,10 @@ export struct TransferPanel {
   @State private selected: string[] = []
   @State private settings: boolean = false
   @State private tab: number = 0
+  @State private uploads: boolean = false
   @State private concurrent: number = 3
   @State private limit: number = 0
-  @State private lanes: number = 256
+  @State private lanes: number = 0
   @State private parallel: boolean = false
   @State private wifi: boolean = false
   @State private throughput: number = 0
@@ -164,16 +180,26 @@ export struct TransferPanel {
     this.refresh()
   }
 
-  @Builder
-  chip(title: string, checked: boolean, onTap: () => void) {
-    Button(title).attributeModifier(pressLight)
-      .height(34)
-      .fontSize(13)
-      .fontWeight(FontWeight.Medium)
-      .padding({ left: 10, right: 10 })
-      .backgroundColor(checked ? '#0A59F7' : $r('app.color.soft'))
-      .fontColor(checked ? Color.White : $r('app.color.link'))
-      .onClick(onTap)
+  private hold(item: Download): void {
+    touchFeedback()
+    if (this.selected.length || item.phase !== Phase.Done) {
+      this.toggle(item.tid)
+      return
+    }
+    this.getUIContext().showActionSheet({
+      title: item.name,
+      message: '已下载 ' + displaySize(item.received),
+      sheets: [
+        { title: '导出到文件管理', action: () => { this.save(item) } },
+        { title: '用其他应用打开', action: () => { this.open(item, true) } },
+        { title: '多选', action: () => this.toggle(item.tid) }
+      ],
+      confirm: { value: '取消', action: () => {} }
+    })
+  }
+
+  private laneName(lanes: number): string {
+    return lanes === 0 ? '自动' : lanes === 1 ? '单路' : lanes + ' 路'
   }
 
   @Builder
@@ -194,10 +220,12 @@ export struct TransferPanel {
       Text('网盘单文件并发上限').fontColor($r('app.color.ink'))
       Row() {
         Text('夸克、UC').layoutWeight(1).fontColor($r('app.color.muted')).fontSize(14)
-        Select([{ value: '单路' }, { value: '4 路' }, { value: '8 路' }, { value: '16 路' }, { value: '32 路' }, { value: '64 路' },
-          { value: '128 路' }, { value: '256 路' }])
-          .selected([1, 4, 8, 16, 32, 64, 128, 256].indexOf(this.lanes)).value(this.lanes === 1 ? '单路' : this.lanes + ' 路')
-          .onSelect((idx: number) => { this.lanes = [1, 4, 8, 16, 32, 64, 128, 256][idx]; this.update(this.concurrent, this.wifi, this.limit) })
+        Select(connectionChoices.map((count: number): SelectOption => { return { value: this.laneName(count) } }))
+          .selected(connectionChoices.indexOf(this.lanes)).value(this.laneName(this.lanes))
+          .onSelect((idx: number) => {
+            this.lanes = connectionChoices[idx] ?? 0
+            this.update(this.concurrent, this.wifi, this.limit)
+          })
       }.width('100%')
       Row() {
         Text('公开直链分片').fontColor($r('app.color.ink')).layoutWeight(1)
@@ -211,8 +239,8 @@ export struct TransferPanel {
       Text('每项限速').fontColor($r('app.color.ink'))
       Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(6) } }) {
         ForEach([0, 256, 1024, 4096], (kb: number) => {
-          this.chip(kb === 0 ? '不限速' : displaySize(kb * 1024) + '/s', this.limit === kb,
-            () => this.update(this.concurrent, this.wifi, kb))
+          TransferChoice({ title: kb === 0 ? '不限速' : displaySize(kb * 1024) + '/s', checked: this.limit === kb,
+            tap: () => this.update(this.concurrent, this.wifi, kb) })
         })
       }.width('100%')
       Text('仅 Wi-Fi 和限速设置对新任务生效。').fontSize(12).fontColor($r('app.color.muted'))
@@ -225,15 +253,13 @@ export struct TransferPanel {
   }
 
   @Builder
-  private transferActions(items: Download[]) {
-    if (items.some((f: Download) => canPause(f.phase))) {
-      IconAction({ glyph: $r('sys.symbol.pause'), label: '暂停', action: () => { this.operate(items, 'pause') } })
-    } else if (items.some((f: Download) => canResume(f.phase))) {
-      IconAction({ glyph: $r('sys.symbol.play_fill'), label: '开始', action: () => { this.operate(items, 'resume') } })
-    } else if (items.length === 1 && items[0].phase === Phase.Done) {
-      IconAction({ glyph: $r('sys.symbol.square_and_arrow_down'), label: '导出', action: () => { this.save(items[0]) } })
+  private transferActions(getItems: () => Download[]) {
+    if (getItems().some((f: Download) => canPause(f.phase))) {
+      IconAction({ glyph: $r('sys.symbol.pause'), label: '暂停', action: () => { this.operate(getItems(), 'pause') } })
+    } else if (getItems().some((f: Download) => canResume(f.phase))) {
+      IconAction({ glyph: $r('sys.symbol.play_fill'), label: '开始', action: () => { this.operate(getItems(), 'resume') } })
     }
-    IconAction({ glyph: $r('sys.symbol.trash'), label: '删除', action: () => this.askRemove(items) })
+    IconAction({ glyph: $r('sys.symbol.trash'), label: '删除', action: () => this.askRemove(getItems()) })
   }
 
   @Builder
@@ -269,14 +295,14 @@ export struct TransferPanel {
             .fontColor($r('app.color.danger')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      if (!this.selected.length) { this.transferActions([item]) }
+      if (!this.selected.length) { this.transferActions(() => [item]) }
     }.padding({ top: 16, bottom: 16, left: 16, right: 10 }).width('100%').borderRadius(20)
       .backgroundColor($r('app.color.surface'))
       .onClick(() => {
         if (this.selected.length) this.toggle(item.tid)
         else if (item.phase === Phase.Done) this.open(item, kind(item.name) === 'file')
       })
-      .gesture(LongPressGesture().onAction(() => { touchFeedback(); this.toggle(item.tid) }))
+      .attributeModifier(pressLight).gesture(LongPressGesture().onAction(() => { this.hold(item) }))
   }
 
   @Builder
@@ -287,16 +313,17 @@ export struct TransferPanel {
           Image(fileIcon(group.title, true)).width(32).height(32).objectFit(ImageFit.Contain)
           Text(group.title).fontColor($r('app.color.ink')).fontSize(16).fontWeight(FontWeight.Medium)
             .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-          this.chip(this.expanded.includes(group.id) ? '收起' : '展开', false, () => {
-            this.expanded = this.expanded.includes(group.id) ?
-              this.expanded.filter((id: string) => id !== group.id) : this.expanded.concat([group.id])
-          })
+          IconAction({ glyph: this.expanded.includes(group.id) ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'),
+            label: this.expanded.includes(group.id) ? '收起' : '展开', action: () => {
+              this.expanded = this.expanded.includes(group.id) ?
+                this.expanded.filter((id: string) => id !== group.id) : this.expanded.concat([group.id])
+            } })
         }.width('100%')
         Progress({ value: group.done, total: group.items.length }).width('100%').color('#0A59F7')
         Text('完成 ' + group.done + ' / ' + group.items.length + '  ·  已下载 ' + displaySize(group.received) +
           (group.failed ? '  ·  异常 ' + group.failed : '')).fontSize(13).fontColor($r('app.color.muted'))
         Row({ space: 8 }) {
-          this.transferActions(group.items)
+          this.transferActions(() => group.items)
         }
         if (this.expanded.includes(group.id)) {
           ForEach(group.items, (item: Download) => { this.task(item) },
@@ -311,45 +338,71 @@ export struct TransferPanel {
   build() {
     Column({ space: 14 }) {
       Row() {
-        Text('传输').fontSize(30).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+        Text(this.uploads ? '上传' : '传输').fontSize(30).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
         Blank()
-        if (this.throughput > 0 && this.rows.filter((r: Download) => r.phase === Phase.Running).length > 1) {
-          Text(displaySize(this.throughput) + '/s').fontColor($r('app.color.link')).fontSize(14).margin({ right: 10 })
-        }
         if (this.selected.length) {
-          this.chip('全选', false, () => this.selected = this.matching().map((row: Download) => row.tid))
+          TransferChoice({ title: '全选', tap: () => { this.selected = this.matching().map((row: Download) => row.tid) } })
+        } else {
+          Button({ type: ButtonType.Capsule }) {
+            Row({ space: 4 }) {
+              SymbolGlyph(this.uploads ? $r('sys.symbol.arrow_down_circle') : $r('sys.symbol.arrow_up_circle'))
+                .fontSize(18).fontColor([$r('app.color.ink')])
+              Text(this.uploads ? '下载任务' : '上传任务').fontColor($r('app.color.ink')).fontSize(14)
+                .maxLines(1).maxFontScale(1.3)
+            }
+          }.attributeModifier(pressLight).height(40).backgroundColor($r('app.color.surface'))
+            .padding({ left: 14, right: 14 }).margin({ right: this.uploads ? 0 : 8 })
+            .onClick(() => {
+              this.getUIContext().animateTo({ duration: 190, curve: Curve.EaseOut }, () => {
+                this.tab = 0
+                this.uploads = !this.uploads
+              })
+            })
         }
-        IconAction({ glyph: this.settings ? $r('sys.symbol.xmark') : $r('sys.symbol.gearshape'),
-          label: this.settings ? '收起' : '下载设置', action: () => { this.settings = !this.settings } })
+        if (!this.uploads && !this.selected.length) {
+          IconAction({ glyph: this.settings ? $r('sys.symbol.xmark') : $r('sys.symbol.gearshape'),
+            label: this.settings ? '收起' : '下载设置', action: () => { this.settings = !this.settings } })
+        }
       }.width('100%').height(48)
       if (this.selected.length > 0) {
         Row({ space: 6 }) {
-          this.chip('取消 ' + this.selected.length, false, () => this.selected = [])
-          this.transferActions(this.group())
+          TransferChoice({ title: '取消 ' + this.selected.length, tap: () => { this.selected = [] } })
+          Blank()
+          this.transferActions(() => this.group())
         }.width('100%')
       } else {
         Sections({ labels: ['全部', '未完成', '已完成'], selected: this.tab, choose: (i: number) => { this.tab = i } })
       }
-      if (this.warning.length > 0) {
-        Text(this.warning).fontSize(13).fontColor($r('app.color.danger'))
+      if (this.uploads) {
+        UploadList({ active: this.activeTab, filter: this.tab, inset: this.bottomInset }).layoutWeight(1)
+      } else {
+        this.downloads()
       }
-      List({ space: 12 }) {
-        if (this.matching().length === 0) {
-          ListItem() {
-            EmptyList({ glyph: $r('sys.symbol.arrow_down_circle'),
-              label: this.tab === 2 ? '还没有已完成的下载' : '暂无下载任务' })
-          }
-        }
-        ForEach(sections(this.matching()), (group: TransferSection) => {
-          ListItem() { this.section(group) }
-        }, (group: TransferSection) => group.id + ':' + JSON.stringify(group.items))
-      }.width('100%').layoutWeight(1).scrollBar(BarState.Off).contentEndOffset(this.bottomInset)
+    }.width('100%').height('100%').backgroundColor($r('app.color.start_window_background'))
+      .padding({ left: 16, right: 16, top: 16 })
+      .bindSheet($$this.settings, this.preferences(), { height: SheetSize.FIT_CONTENT,
+        title: { title: '下载设置' }, showClose: true })
+  }
+
+  @Builder
+  private downloads() {
+    if (this.throughput > 0 && this.rows.filter((r: Download) => r.phase === Phase.Running).length > 1) {
+      Text(displaySize(this.throughput) + '/s').fontColor($r('app.color.link')).fontSize(14)
+        .width('100%').textAlign(TextAlign.End).margin({ right: 10 })
     }
-    .width('100%')
-    .height('100%')
-    .backgroundColor($r('app.color.start_window_background'))
-    .padding({ left: 16, right: 16, top: 16 })
-    .bindSheet($$this.settings, this.preferences(), { height: SheetSize.FIT_CONTENT,
-      title: { title: '下载设置' }, showClose: true })
+    if (this.warning.length > 0) {
+      Text(this.warning).fontSize(13).fontColor($r('app.color.danger'))
+    }
+    List({ space: 12 }) {
+      if (this.matching().length === 0) {
+        ListItem() {
+          EmptyList({ glyph: $r('sys.symbol.arrow_down_circle'),
+            label: this.tab === 2 ? '还没有已完成的下载' : '暂无下载任务' })
+        }
+      }
+      ForEach(sections(this.matching()), (group: TransferSection) => {
+        ListItem() { this.section(group) }
+      }, (group: TransferSection) => group.id + ':' + JSON.stringify(group.items))
+    }.width('100%').layoutWeight(1).scrollBar(BarState.Off).contentEndOffset(this.bottomInset)
   }
 }
