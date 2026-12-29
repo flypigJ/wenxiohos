@@ -23,6 +23,8 @@ export struct DirectoryList {
   @Prop selectable: boolean
   action: (name: string, item: DriveFile) => void = () => {}
   @State private lanes: number = 3
+  restoreOffset: number = 0
+  onOffset: (value: number) => void = () => {}
   private scroller: ListScroller = new ListScroller()
 
   private direct(file: DriveFile): boolean {
@@ -181,6 +183,13 @@ export struct DirectoryList {
     }.lanes(this.grid && this.rows.length ? this.lanes : 1)
       .divider(this.grid ? undefined : { strokeWidth: 0.5, color: $r('app.color.files_divider'), startMargin: 62, endMargin: 8 })
       .padding({ left: 8, right: 8 }).contentEndOffset(76).height('100%').width('100%')
+      .onAppear(() => {
+        const y = this.restoreOffset
+        if (y > 0) this.getUIContext().postFrameCallback({ onIdle: () => {}, onFrame: () => {
+          this.scroller.scrollTo({ xOffset: 0, yOffset: y, animation: false })
+        } })
+      })
+      .onDidScroll(() => this.onOffset(Math.max(0, this.scroller.currentOffset().yOffset)))
       .onAreaChange((_old: Area, area: Area) => {
         const columns = Math.max(2, Math.min(8, Math.floor((Number(area.width) - 16) / 106)))
         if (this.lanes !== columns) this.lanes = columns

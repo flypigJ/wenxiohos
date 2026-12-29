@@ -4,6 +4,10 @@ import { canList } from '../cloud/ExtraShares'
 import { SearchPanel } from '../search/SearchPanel'
 import { SymbolGlyphModifier } from '@kit.ArkUI'
 import { HdsTabs, hdsMaterial } from '@kit.UIDesignKit'
+import { driveIcon } from '../core/DriveIcons'
+import { touchFeedback } from '../core/Feedback'
+import { DriveLogin } from '../cloud/DriveLogin'
+import { DriveGroup, DriveStatus, Presence } from '../cloud/AccountGroups'
 import { nativeManagement } from '../cloud/Capabilities'
 import { fileIo as fs, picker } from '@kit.CoreFileKit'
 import { common, ConfigurationConstant } from '@kit.AbilityKit'
@@ -50,7 +54,10 @@ struct Index {
   @State private ready: boolean = false
   @State private favorites: Link[] = []
   @State private history: Link[] = []
-  @State private filter: string = ''
+  @State @Watch('makeGroups') private filter: string = ''
+  @State private driveGroups: DriveGroup[] = []
+  private loginState: DriveStatus = new DriveStatus()
+  private refreshingAccounts: boolean = false
   @StorageLink('sharedText') @Watch('receive') received: string = ''
   private cloudBack?: () => boolean
   private library?: Library
@@ -109,6 +116,9 @@ struct Index {
   private async start(): Promise<void> {
     try {
       this.library = new Library(this.context())
+      const seen = providers.filter((p: Provider) => this.library?.option('signedIn.' + p.id, false))
+      this.loginState.reset(seen.map((p: Provider) => p.id))
+      this.makeGroups()
       this.reload()
     } catch { this.toast('未能读取本地收藏和偏好') }
     try {
@@ -207,6 +217,7 @@ struct Index {
   private async add(url: string, name: string, headers: Record<string, string> = {}): Promise<void> {
     try {
       await Queue.add(url, name, headers)
+      touchFeedback()
       this.revision++
       this.toast('已加入传输')
     } catch (e) { this.toast((e as Error).message || '添加任务失败') }
@@ -219,6 +230,7 @@ struct Index {
       try { await Queue.add(item.url, item.name); done++ } catch {}
     }
     this.revision++
+    if (done) touchFeedback()
     this.toast('已加入 ' + done + ' / ' + direct.length + ' 个下载任务')
   }
 
@@ -278,6 +290,22 @@ struct Index {
     this.page = 'cloud'
   }
 
+  private chooseDrive(p: Provider): void {
+    if (this.page || this.mediaUrl) return
+    if (p.id === 'github') { this.drive(p); return }
+    if (!nativeManagement(p.id)) return
+    const status = this.loginState.state(p.id)
+    if (status === Presence.Active) { this.drive(p, true); return }
+    this.getUIContext().showAlertDialog({
+      title: '登录' + p.label + '？',
+      message: status === Presence.Check ? '将打开官网验证登录状态。' : '登录后可以浏览和管理网盘文件。',
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: { value: '确认', action: () => {
+        if (!this.page && !this.mediaUrl && this.tab === 1) this.drive(p, true)
+      } }
+    })
+  }
+
   private drive(provider: Provider, manage: boolean = false): void {
     const link: Link = { url: provider.home, name: provider.label, label: provider.label, platform: provider.id, code: '' }
     this.selected = link
@@ -307,6 +335,9 @@ struct Index {
       primaryButton: { value: '取消', action: () => {} },
       secondaryButton: { value: '清除', action: () => {
         try {
+          this.loginState.reset()
+          this.makeGroups()
+          for (const p of providers) this.library?.setOption('signedIn.' + p.id, false)
           webview.WebCookieManager.clearAllCookiesSync()
           webview.WebStorage.deleteAllData()
           this.toast('已请求清除网页数据')
@@ -335,7 +366,12 @@ struct Index {
   private linkCard(item: Link) {
     Column({ space: 10 }) {
       Row({ space: 8 }) {
-        SymbolGlyph($r('sys.symbol.icloud')).fontSize(22).fontColor([$r('app.color.link')])
+        if (nativeManagement(item.platform) || item.platform === 'github') {
+          Image(driveIcon(item.platform)).width(26).height(26).borderRadius(6).objectFit(ImageFit.Contain)
+            .accessibilityLevel('no')
+        } else {
+          SymbolGlyph($r('sys.symbol.link')).fontSize(22).fontColor([$r('app.color.link')])
+        }
         Text(item.label).fontWeight(FontWeight.Medium).fontColor(ink).fontSize(16).maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
         if (item.code) {
@@ -442,48 +478,79 @@ struct Index {
     }.width('100%').height('100%').align(Alignment.Top)
   }
 
-  private matches(): Provider[] {
-    return providers.filter((p: Provider) => p.id !== 'github' &&
-      (p.id + p.label).toLowerCase().includes(this.filter.trim().toLowerCase()))
+  private makeGroups(): void {
+    this.driveGroups = this.loginState.groups(providers, this.filter)
+  }
+
+  private async refreshAccounts(): Promise<void> {
+    if (this.refreshingAccounts || this.page || this.tab !== 1) return
+    this.refreshingAccounts = true
+    try {
+      if (await this.loginState.refresh(providers, (p: Provider, last: Presence) => DriveLogin.presence(p.id, last))) {
+        this.makeGroups()
+      }
+    } finally {
+      this.refreshingAccounts = false
+    }
+  }
+
+  private noteLogin(id: string, status: Presence): void {
+    if (!nativeManagement(id)) return
+    this.loginState.update(id, status)
+    if (status !== Presence.Check) {
+      try { this.library?.setOption('signedIn.' + id, status === Presence.Active) } catch {}
+    }
+    this.makeGroups()
+  }
+
+  @Builder
+  private groupHeading(title: string) {
+    Text(title).fontSize(14).fontWeight(FontWeight.Medium).fontColor(sub).width('100%')
+      .padding({ top: 10, bottom: 8, left: 12 }).textAlign(TextAlign.Start)
+      .backgroundColor(paper).accessibilityLevel('yes')
+  }
+
+  @Builder
+  private driveRow(p: Provider, first: boolean, last: boolean) {
+    ListItem() {
+      Row({ space: 14 }) {
+        Image(driveIcon(p.id)).width(this.compact ? 32 : 38).height(this.compact ? 32 : 38).borderRadius(9)
+          .objectFit(ImageFit.Contain).draggable(false).accessibilityLevel('no')
+        Text(p.label).fontSize(16).fontColor(ink).maxLines(2).layoutWeight(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(16).fontColor([$r('app.color.files_chevron')])
+          .accessibilityLevel('no')
+      }.width('100%').constraintSize({ minHeight: this.compact ? 54 : 66 })
+        .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+    }.backgroundColor($r('app.color.surface')).borderRadius({
+      topLeft: first ? 20 : 0, topRight: first ? 20 : 0, bottomLeft: last ? 20 : 0, bottomRight: last ? 20 : 0
+    }).accessibilityGroup(true).accessibilityText(p.label)
+      .onClick(() => this.chooseDrive(p))
   }
 
   @Builder
   private drives() {
-    Column({ space: 12 }) {
+    Column({ space: 10 }) {
       this.title('网盘')
-      Search({ value: this.filter, placeholder: '搜索网盘' }).height(44).backgroundColor($r('app.color.surface'))
+      Search({ value: this.filter, placeholder: '搜索网盘' }).height(40).backgroundColor($r('app.color.surface'))
         .onChange((value: string) => { this.filter = value })
-      List() {
-        ForEach(this.matches(), (p: Provider) => {
-          ListItem() {
-            Row({ space: 12 }) {
-              SymbolGlyph($r('sys.symbol.icloud')).fontSize(26).fontColor([$r('app.color.link')])
-              Text(p.label).fontSize(16).fontColor(ink).maxLines(2).layoutWeight(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-              if (nativeManagement(p.id)) {
-                IconAction({ glyph: $r('sys.symbol.folder'), label: '文件管理', action: () => this.drive(p, true) })
-              }
-              IconAction({ glyph: $r('sys.symbol.rectangle_on_rectangle'), label: '官网', action: () => this.drive(p) })
-            }.width('100%').constraintSize({ minHeight: this.compact ? 54 : 66 })
-              .padding({ left: 16, right: 12, top: 6, bottom: 6 })
-          }.backgroundColor($r('app.color.surface')).onClick(() => this.drive(p, nativeManagement(p.id)))
-        }, (p: Provider) => p.id)
-        if (!this.matches().length) {
+      List({ space: 6 }) {
+        ForEach(this.driveGroups, (group: DriveGroup) => {
+          ListItemGroup({ header: this.groupHeading(group.title) }) {
+            ForEach(group.rows, (p: Provider, i: number) => {
+              this.driveRow(p, i === 0, i === group.rows.length - 1)
+            }, (p: Provider) => p.id)
+          }.divider({ strokeWidth: 0.5, color: $r('app.color.files_divider'), startMargin: 66, endMargin: 16 })
+        }, (group: DriveGroup) => group.title + ':' + group.rows.map((p: Provider) => p.id).join(','))
+        if (!this.driveGroups.length && this.filter.trim() && !'github'.includes(this.filter.trim().toLowerCase())) {
           ListItem() { EmptyList({ glyph: $r('sys.symbol.magnifyingglass'), label: '没有匹配的网盘' }) }
         }
-        if (!this.filter) {
-          ListItem() {
-            Row({ space: 12 }) {
-              SymbolGlyph($r('sys.symbol.doc_text')).fontSize(26).fontColor([sub])
-              Text('GitHub').fontSize(16).fontColor(ink).layoutWeight(1)
-              SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([sub])
-            }.width('100%').padding(16).backgroundColor($r('app.color.surface')).borderRadius(20)
-              .onClick(() => this.drive(providers.find((p: Provider) => p.id === 'github')!))
-          }.margin({ top: 12 })
+        if ('github'.includes(this.filter.trim().toLowerCase())) {
+          ListItemGroup({ header: this.groupHeading('代码仓库') }) {
+            this.driveRow(providers.find((p: Provider) => p.id === 'github')!, true, true)
+          }
         }
-      }.width('100%').layoutWeight(1).borderRadius(20).clip(true)
-        .divider({ strokeWidth: 0.5, color: $r('app.color.track'), startMargin: 54 })
-        .contentEndOffset(this.floating() ? 92 : 12)
+      }.width('100%').layoutWeight(1).contentEndOffset(this.floating() ? 92 : 12)
     }.alignItems(HorizontalAlign.Start).padding({ left: 16, right: 16, top: 16 })
       .height('100%').width('100%').constraintSize({ maxWidth: 900 })
   }
@@ -572,6 +639,7 @@ struct Index {
     if (index === this.tab) return
     this.stopCommand()
     this.tab = index
+    if (index === 1) this.refreshAccounts()
   }
 
   @Builder
@@ -612,19 +680,22 @@ struct Index {
 
   private pageMotion(): TransitionEffect {
     return TransitionEffect.asymmetric(
-      TransitionEffect.translate({ x: '18%' }).combine(TransitionEffect.OPACITY)
-        .animation({ duration: 240, curve: Curve.EaseOut }),
-      TransitionEffect.translate({ x: '18%' }).combine(TransitionEffect.OPACITY)
-        .animation({ duration: 180, curve: Curve.EaseIn }))
+      TransitionEffect.move(TransitionEdge.END).animation({ duration: 290, curve: Curve.EaseOut }),
+      TransitionEffect.move(TransitionEdge.END).animation({ duration: 235, curve: Curve.EaseInOut }))
   }
 
   build() {
     Stack() {
-      this.navigation()
+      Stack() { this.navigation() }
+        .width('100%').height('100%').enabled(!this.page && !this.mediaUrl)
+        .translate({ x: this.page || this.mediaUrl ? '-18%' : 0 })
+        .opacity(this.page || this.mediaUrl ? 0.77 : 1)
+        .animation({ duration: this.page || this.mediaUrl ? 290 : 235, curve: Curve.EaseOut })
       if (this.page) {
         Column() {
           if (this.page === 'cloud') {
             CloudPanel({ link: this.selected, web: this.web, personal: this.personal, onClose: () => { this.page = '' },
+              onPresence: (id: string, state: Presence) => this.noteLogin(id, state),
               onBackReady: (handler: (() => boolean) | undefined) => { this.cloudBack = handler },
               onCopy: (value: string) => { this.copy(value) },
               onDownload: (url: string, name: string) => { this.add(url, name) },
@@ -632,15 +703,20 @@ struct Index {
           } else if (this.page === 'search') {
             SearchPanel({ onClose: () => { this.page = '' }, onLink: (url: string) => this.fill(url) })
           }
-        }.width('100%').height('100%').backgroundColor(paper).transition(this.pageMotion())
+        }.width('100%').height('100%').backgroundColor(paper)
+          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+          .translate({ x: this.mediaUrl ? '-18%' : 0 }).animation({ duration: 240, curve: Curve.EaseOut })
+          .transition(this.pageMotion())
       }
       if (this.mediaUrl) {
         Column() {
           MediaPanel({ url: this.mediaUrl, title: this.mediaTitle, preview: this.preview, playlist: this.playlist,
             onClose: () => { this.mediaUrl = '' } })
-        }.width('100%').height('100%').backgroundColor(paper).transition(this.pageMotion())
+        }.width('100%').height('100%').backgroundColor(paper)
+          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM]).transition(this.pageMotion())
       }
     }.width('100%').height('100%').backgroundColor(paper)
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
     .onAreaChange((_old: Area, area: Area) => { this.wide = Number(area.width) >= 720 })
   }
 }

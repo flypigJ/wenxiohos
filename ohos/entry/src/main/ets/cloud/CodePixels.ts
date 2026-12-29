@@ -1,4 +1,4 @@
-// Only the visible Web rectangle enters Scan Kit. Do not persist the page or the decoded payload.
+// Only a targeted sign-in image or frame enters Scan Kit. No payload or page is persisted.
 export interface Bounds {
   left: number
   top: number

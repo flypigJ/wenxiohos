@@ -1,3 +1,5 @@
+import { Presence } from './AccountGroups'
+import { touchFeedback } from '../core/Feedback'
 import { providers, Provider } from '../core/Providers'
 import { activeSession, loginUrl, needsPage } from './drives/Session'
 import { Library } from '../core/Library'
@@ -21,7 +23,7 @@ import { picker } from '@kit.CoreFileKit'
 import { common } from '@kit.AbilityKit'
 import { displaySize } from '../transfers/TransferModel'
 import { Link, hostOf, leaf, kind } from '../core/Links'
-import { DriveFile, filterFiles, FileOrder, fileType, fileDate } from './Files'
+import { DriveFile, filterFiles, FileOrder, fileType, fileDate, changeDirection } from './Files'
 import { ShareSession } from './ShareSession'
 
 const DESKTOP_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -33,6 +35,7 @@ export struct CloudPanel {
   @Prop personal: boolean = false
   @Prop web: boolean = false
   onClose: () => void = () => {}
+  onPresence: (id: string, state: Presence) => void = () => {}
   onDownload: (url: string, name: string) => void = () => {}
   onMedia: (url: string, name: string, preview: boolean) => void = () => {}
   onCopy: (value: string) => void = () => {}
@@ -57,6 +60,9 @@ export struct CloudPanel {
   private trail: Scroller = new Scroller()
   @State private refreshing: boolean = false
   @State private grid: boolean = false
+  @State private folderDirection: number = 0
+  private folderOffsets: number[] = []
+  private scrollOffset: number = 0
   @State private days: number = 7
   private orders: FileOrder[] = ['名称', '类型', '时间', '大小']
   @State @Watch('filter') private order: FileOrder = '时间'
@@ -125,6 +131,12 @@ export struct CloudPanel {
 
   private async load(path: DriveFile[]): Promise<void> {
     if (this.pending || this.mode || this.scanning || (this.drive && this.busy)) return
+    this.folderDirection = changeDirection(this.stack.length, path.length)
+    if (this.folderDirection > 0) this.folderOffsets[this.stack.length] = this.scrollOffset
+    if (this.folderDirection !== 0) {
+      this.scrollOffset = this.folderDirection > 0 ? 0 : this.folderOffsets[path.length] ?? 0
+      this.folderOffsets = this.folderOffsets.slice(0, path.length)
+    }
     this.stopSearch()
     this.chosen = []
     this.picking = false
@@ -157,6 +169,7 @@ export struct CloudPanel {
 
   private showWeb(signingIn: boolean = false): void {
     if (this.pending || this.scanning) return
+    if (this.drive || signingIn) this.onPresence(this.link.platform, Presence.Check)
     this.accountPage = signingIn
     this.picking = false
     this.chosen = []
@@ -239,6 +252,7 @@ export struct CloudPanel {
     watch.start(this.link.platform, (account: Personal, files: DriveFile[]) => {
       if (this.disposed || !this.web || this.login !== watch) { account.close(); return }
       this.login = undefined
+      this.onPresence(this.link.platform, Presence.Active)
       if (this.loginPage) {
         account.close()
         const files = this.pendingDownload
@@ -299,9 +313,19 @@ export struct CloudPanel {
         this.info = this.accountInfo(account)
       }
       const files = await account.list(this.parent())
-      if (this.account === account) this.items = files
-    } catch {
-      if (this.account === account) this.error = '请在原网页完成登录后重试，或直接在网页管理文件。'
+      if (this.account === account) {
+        this.items = files
+        this.onPresence(this.link.platform, Presence.Active)
+      }
+    } catch (err) {
+      if (this.account === account) {
+        const reason = (err as Error).message || ''
+        if (/登录|账号|授权|会话/.test(reason) || !this.info) {
+          this.onPresence(this.link.platform, Presence.Check)
+          if (!this.info && this.personal) { this.showWeb(true); return }
+        }
+        this.error = /^[一-鿿]/.test(reason) && !reason.includes('://') ? reason : '目录读取失败，请稍后重试'
+      }
     } finally { if (this.account === account) this.busy = false }
   }
 
@@ -370,6 +394,7 @@ export struct CloudPanel {
         this.batchMessage = (result.stopped ? '已停止，' : '') + '加入 ' + result.added + ' 个文件，' +
           result.empty + ' 个空目录，' + result.failed + ' 项未加入' + (result.reason ? '。' + result.reason : '')
       }
+      if (result.added && !this.disposed && this.job === job) touchFeedback()
       if (single && result.added) this.toast('已加入下载')
       promptLogin = !drive && session.loginRequired && !afterLogin && !result.added && !result.stopped
       this.picking = false
@@ -410,6 +435,7 @@ export struct CloudPanel {
   }
 
   private beginSelection(items: DriveFile[]): void {
+    if (!this.picking) touchFeedback()
     this.picking = true
     this.chosen = items.map((item: DriveFile) => fileKey(item))
   }
@@ -432,6 +458,7 @@ export struct CloudPanel {
   private async mutate(operation: () => Promise<void>, success: string): Promise<void> {
     if (this.pending || this.disposed) return
     this.pending = true
+    touchFeedback()
     try {
       await operation()
       if (this.disposed) return
@@ -563,7 +590,7 @@ export struct CloudPanel {
   @Builder
   private operations() {
     if (this.mode === '目标' && this.destinationOwner) {
-      Destination({ owner: this.destinationOwner, selection: this.targets, source: this.drive ? this.parent() : '',
+      Destination({ platform: this.link.platform, owner: this.destinationOwner, selection: this.targets, source: this.drive ? this.parent() : '',
         title: this.link.label, commit: (id: string) => this.submitDestination(id),
         close: () => { if (!this.pending) this.closeSheet() },
         onBackReady: (back: () => boolean) => { this.destinationBack = back } })
@@ -706,7 +733,7 @@ export struct CloudPanel {
     Menu() {
       MenuItem({ content: this.info }).enabled(false)
       MenuItem({ content: '刷新' }).onClick(() => { this.load(this.stack) })
-      MenuItem({ content: '原网页' }).onClick(() => this.showWeb())
+      MenuItem({ content: '打开官网' }).onClick(() => this.showWeb())
     }
   }
 
@@ -806,6 +833,14 @@ export struct CloudPanel {
       .transition(TransitionEffect.move(TransitionEdge.BOTTOM).combine(TransitionEffect.OPACITY).animation({ duration: 190 }))
   }
 
+  private directoryMotion(): TransitionEffect {
+    if (!this.folderDirection) return TransitionEffect.OPACITY.animation({ duration: 100 })
+    return TransitionEffect.asymmetric(
+      TransitionEffect.translate({ x: this.folderDirection < 0 ? '-22%' : '34%' }).combine(TransitionEffect.OPACITY)
+        .animation({ duration: 245, curve: Curve.EaseOut }),
+      TransitionEffect.OPACITY.animation({ duration: 100 }))
+  }
+
   @Builder
   private directory() {
     Row() { this.pathBar() }.padding({ left: 16, right: 16, top: 8, bottom: 8 }).width('100%')
@@ -835,6 +870,7 @@ export struct CloudPanel {
       Stack({ alignContent: Alignment.Bottom }) {
         Refresh({ refreshing: $$this.refreshing }) {
           DirectoryList({ rows: this.visible, grid: this.grid, picking: this.picking, chosen: this.chosen, drive: this.drive,
+            restoreOffset: this.scrollOffset, onOffset: (value: number) => { this.scrollOffset = value },
             platform: this.link.platform, downloadable: this.downloadable(), share: this.canShare(),
             searched: !!this.query, selectable: this.selectable(),
             action: (name: string, item: DriveFile) => {
@@ -848,8 +884,7 @@ export struct CloudPanel {
           if (this.picking) { this.multiTools() }
           else { this.fileToolbar() }
         }
-      }.width('100%').layoutWeight(1).transition(TransitionEffect.translate({ x: 14 })
-        .combine(TransitionEffect.OPACITY).animation({ duration: 180, curve: Curve.EaseOut }))
+      }.width('100%').layoutWeight(1).transition(this.directoryMotion())
     }
   }
 
@@ -860,8 +895,8 @@ export struct CloudPanel {
         if (this.link.platform !== 'github') {
           Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Center,
             space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) } }) {
-            if (canIUse('SystemCapability.Multimedia.Scan.ScanBarcode')) {
-              WebCode({ revision: this.webRevision })
+            if ((this.loginPage || this.accountPage) && canIUse('SystemCapability.Multimedia.Scan.ScanBarcode')) {
+              WebCode({ revision: this.webRevision, controller: this.controller, platform: this.link.platform })
             }
             if (!this.loginPage && !this.accountPage && this.nativeDrive()) {
               Button('打开我的网盘').fontSize(14).backgroundColor('#0A59F7').onClick(() => this.openDrive())
@@ -900,6 +935,7 @@ export struct CloudPanel {
         this.directory()
       }
     }.width('100%').height('100%').backgroundColor($r('app.color.files_background'))
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       .bindSheet(!!this.mode, this.operations(), {
         height: this.mode === '目标' ? SheetSize.LARGE : SheetSize.FIT_CONTENT,
         showClose: false, dragBar: this.mode !== '目标',

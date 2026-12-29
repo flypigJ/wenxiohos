@@ -1,5 +1,9 @@
 # 鸿蒙端第三方资源
 
+## 网盘图标
+
+上游 `assets/icons` 和 `lib/domain/models.dart` 中的网盘图标及映射通过 `tools/providers.py` 同步到鸿蒙模块。两种蓝奏云共用上游的 `lanzous.png`。图标只用于标识对应服务。执行 `python3 tools/providers.py --check` 可以离线核对资源内容。
+
 ## 文件图标
 
 文件和文件夹的部分 SVG 来自 MeshArc。来源和 BSD-3-Clause 许可随包保存在 `entry/src/main/resources/rawfile` 中。

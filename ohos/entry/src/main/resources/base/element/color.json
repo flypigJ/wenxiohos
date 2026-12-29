@@ -73,6 +73,14 @@
       "value": "#E1EFFE"
     },
     {
+      "name": "segment_track",
+      "value": "#E5E7EA"
+    },
+    {
+      "name": "segment_selection",
+      "value": "#FFFFFF"
+    },
+    {
       "name": "files_sheet",
       "value": "#F1F3F5"
     }

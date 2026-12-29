@@ -87,3 +87,50 @@ test('drive transport denies external paths, redirects, stale cookie and header 
   await assert.rejects(ali.send(req('/a')))
   assert.equal(calls.length,4)
 })
+
+test('account groups keep the registry order, search across groups, and never equate remembered accounts with active ones',async()=>{
+  const {providers,DriveStatus,Presence}=load(['core/Providers.ts','cloud/AccountGroups.ts'],['providers','DriveStatus','Presence'])
+  const list=new DriveStatus()
+  list.reset(['quark','baidu'])
+  let rows=list.groups(providers,'')
+  assert.deepEqual(rows.map(r=>r.title),['待验证','未登录'])
+  assert.ok(rows.every(g=>g.rows.every(p=>p.id!=='github')))
+  list.update('quark',Presence.Active)
+  assert.equal(list.state('quark',Date.now()+16*60000),Presence.Check)
+  await list.refresh(providers, async p=>p.id==='uc'?Presence.Active:undefined)
+  rows=list.groups(providers,'')
+  assert.deepEqual(rows.map(r=>r.title),['已登录','待验证','未登录'])
+  assert.deepEqual(rows[0].rows.map(p=>p.id),['quark','uc'])
+  assert.equal(list.groups(providers,'  夸克 ')[0].title,'已登录')
+  assert.equal(list.groups(providers,'baidu')[0].title,'待验证')
+  assert.deepEqual(list.groups(providers,'Nonexistent'),[])
+  assert.equal(rows.flatMap(g=>g.rows).length,providers.length-1)
+})
+
+test('an earlier account check cannot undo login or restore a cleared account',async()=>{
+  const {DriveStatus,Presence}=load(['cloud/AccountGroups.ts'],['DriveStatus','Presence'])
+  const list=new DriveStatus()
+  const all=[{id:'quark',label:'夸克'}]
+  let ready
+  const initial=list.refresh(all,()=>new Promise(resolve=>{ready=resolve}))
+  list.update('quark',Presence.Active)
+  ready(Presence.Off)
+  assert.equal(await initial,false)
+  assert.equal(list.groups(all,'')[0].title,'已登录')
+  const old=list.refresh(all,()=>new Promise(resolve=>{ready=resolve}))
+  list.reset()
+  ready(Presence.Active)
+  assert.equal(await old,false)
+  assert.equal(list.groups(all,'')[0].title,'未登录')
+})
+
+test('directory navigation reverses for back and all ancestor breadcrumbs and stays still on refresh',()=>{
+  const {changeDirection,destinationIssue}=load(['cloud/Files.ts'],['changeDirection','destinationIssue'])
+  assert.equal(changeDirection(0,1),1)
+  assert.equal(changeDirection(1,0),-1)
+  assert.equal(changeDirection(4,1),-1)
+  assert.equal(changeDirection(1,1),0)
+  const space={id:'1:root',folder:true,space:true,name:'资源库'}
+  assert.match(destinationIssue([{id:'1:a',name:'test'}],'a',[],[space]),/空间/)
+  assert.match(destinationIssue([space],'a',[],[]),/空间/)
+})

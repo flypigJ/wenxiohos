@@ -114,6 +114,12 @@ function pageOrigin(url: string): string {
   return m ? m[0] : ''
 }
 
+export async function cookieSignal(platform: string): Promise<boolean | undefined> {
+  const address = pages[platform]?.cookie
+  if (!address) return undefined
+  return signedIn(platform, await webview.WebCookieManager.fetchCookie(address))
+}
+
 export async function activeSession(platform: string, page: webview.WebviewController): Promise<Login | undefined> {
   const provider = pages[platform]
   const origin = pageOrigin(page.getUrl())

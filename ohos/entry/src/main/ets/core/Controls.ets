@@ -1,4 +1,4 @@
-import { TabSegmentButtonV2, SegmentButtonV2Items, SegmentButtonV2ItemOptions } from '@kit.ArkUI'
+import { ColorMetrics, LengthMetrics, TabSegmentButtonV2, SegmentButtonV2Items, SegmentButtonV2ItemOptions } from '@kit.ArkUI'
 
 @Component
 export struct IconAction {
@@ -28,6 +28,15 @@ export struct Sections {
 
   build() {
     TabSegmentButtonV2({ items: this.segments(), selectedIndex: this.selected,
+      buttonMinHeight: LengthMetrics.vp(40), buttonPadding: LengthMetrics.vp(2),
+      itemMinHeight: LengthMetrics.vp(36), itemMaxFontScale: 1.3,
+      buttonBorderRadius: LengthMetrics.vp(22), itemBorderRadius: LengthMetrics.vp(20),
+      itemFontSize: LengthMetrics.fp(14), itemSelectedFontSize: LengthMetrics.fp(14),
+      itemSelectedFontWeight: FontWeight.Medium, itemFontWeight: FontWeight.Regular,
+      itemFontColor: ColorMetrics.resourceColor($r('app.color.muted')),
+      itemSelectedFontColor: ColorMetrics.resourceColor($r('app.color.ink')),
+      buttonBackgroundColor: ColorMetrics.resourceColor($r('app.color.segment_track')),
+      itemSelectedBackgroundColor: ColorMetrics.resourceColor($r('app.color.segment_selection')),
       $selectedIndex: (index: number) => this.choose(index) }).width('100%')
   }
 }

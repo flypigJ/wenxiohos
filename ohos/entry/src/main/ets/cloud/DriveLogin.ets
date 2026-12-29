@@ -1,4 +1,6 @@
 import { webview } from '@kit.ArkWeb'
+import { cookieSignal } from './drives/Session'
+import { Presence } from './AccountGroups'
 import { Login } from './drives/Protocol'
 import { Personal } from './Personal'
 import { DriveFile } from './Files'
@@ -36,6 +38,26 @@ export class DriveLogin {
     const parts = raw.split(';').map((s: string) => s.trim())
     return check.names.every((name: string) => parts.some((s: string) => s.startsWith(name + '=') &&
       s.length > name.length + 1))
+  }
+
+  // On the drives tab only query account metadata for a present cookie.
+  // Never open a browser, enumerate files or try credentials in the background.
+  static async presence(platform: string, last: Presence): Promise<Presence | undefined> {
+    if (!checkFor(platform)) {
+      const signal = await cookieSignal(platform)
+      if (signal === undefined) return undefined
+      if (!signal) return Presence.Off
+      return last === Presence.Active ? undefined : Presence.Check
+    }
+    if (!await DriveLogin.ready(platform)) return Presence.Off
+    if (last === Presence.Active) return undefined
+    const account = new Personal(platform)
+    try {
+      await account.connect()
+      return await DriveLogin.ready(platform) ? Presence.Active : Presence.Off
+    } catch {
+      return Presence.Check
+    } finally { account.close() }
   }
 
   start(platform: string, success: (account: Personal, files: DriveFile[]) => void,

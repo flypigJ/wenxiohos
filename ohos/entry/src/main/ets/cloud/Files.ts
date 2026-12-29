@@ -93,6 +93,11 @@ export function githubRoute(url: string): RepoRoute {
     ref: decodeURIComponent(parts[1] ?? ''), release }
 }
 
+export function changeDirection(before: number, after: number): number {
+  if (before === after) return 0
+  return after > before ? 1 : -1
+}
+
 export function sameFile(left: DriveFile, right: DriveFile): boolean {
   return left.folder === right.folder && left.id === right.id
 }

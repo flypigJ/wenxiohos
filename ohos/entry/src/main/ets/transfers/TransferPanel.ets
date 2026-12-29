@@ -1,3 +1,6 @@
+import { touchFeedback } from '../core/Feedback'
+import { kind } from '../core/Links'
+import { fileIcon } from '../cloud/FileIcons'
 import { IconAction, EmptyList, Sections } from '../core/Controls'
 import { LengthMetrics } from '@kit.ArkUI'
 import { common } from '@kit.AbilityKit'
@@ -125,6 +128,8 @@ export struct TransferPanel {
   }
 
   private async operate(items: Download[], action: string): Promise<void> {
+    if (items.length === 0) return
+    touchFeedback()
     let errors = 0
     for (const item of items) {
       try {
@@ -201,10 +206,6 @@ export struct TransferPanel {
             this.update(this.concurrent, this.wifi, this.limit)
           })
       }.width('100%')
-      if (this.parallel) {
-        Text('公开直链使用四路分片。限速或仅 Wi-Fi 时由系统接管公开直链。')
-          .fontSize(12).fontColor($r('app.color.muted'))
-      }
       Text('每项限速').fontColor($r('app.color.ink'))
       Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(6) } }) {
         ForEach([0, 256, 1024, 4096], (kb: number) => {
@@ -212,8 +213,7 @@ export struct TransferPanel {
             () => this.update(this.concurrent, this.wifi, kb))
         })
       }.width('100%')
-      Text('网络和限速设置适用于新任务。调整并发数不会中断正在下载的文件。下载 HLS 点播请保持应用在前台，退出进程后需重新添加链接。')
-        .fontSize(12).fontColor($r('app.color.muted'))
+      Text('仅 Wi-Fi 和限速设置对新任务生效。').fontSize(12).fontColor($r('app.color.muted'))
     }
     .padding(16)
     .width('100%')
@@ -223,15 +223,15 @@ export struct TransferPanel {
   }
 
   @Builder
-  private taskMenu(item: Download) {
-    Menu() {
-      if (item.phase === Phase.Done) {
-        MenuItem({ content: '外部打开' }).onClick(() => this.open(item, true))
-        MenuItem({ content: '导出到文件' }).onClick(() => this.save(item))
-      }
-      MenuItem({ content: '多选' }).onClick(() => this.toggle(item.tid))
-      MenuItem({ content: '删除' }).contentFontColor($r('app.color.danger')).onClick(() => this.askRemove([item]))
+  private transferActions(items: Download[]) {
+    if (items.some((f: Download) => canPause(f.phase))) {
+      IconAction({ glyph: $r('sys.symbol.pause'), label: '暂停', action: () => { this.operate(items, 'pause') } })
+    } else if (items.some((f: Download) => canResume(f.phase))) {
+      IconAction({ glyph: $r('sys.symbol.play_fill'), label: '开始', action: () => { this.operate(items, 'resume') } })
+    } else if (items.length === 1 && items[0].phase === Phase.Done) {
+      IconAction({ glyph: $r('sys.symbol.square_and_arrow_down'), label: '导出', action: () => { this.save(items[0]) } })
     }
+    IconAction({ glyph: $r('sys.symbol.trash'), label: '删除', action: () => this.askRemove(items) })
   }
 
   @Builder
@@ -242,6 +242,8 @@ export struct TransferPanel {
           .width(20).height(20).onChange((checked: boolean) => {
             if (checked !== this.selected.includes(item.tid)) this.toggle(item.tid)
           })
+      } else {
+        Image(fileIcon(item.name, false)).width(36).height(36).objectFit(ImageFit.Contain).accessibilityLevel('no')
       }
       Column({ space: 7 }) {
         Text(item.relativePath || item.name).fontWeight(FontWeight.Medium).fontSize(16)
@@ -260,32 +262,19 @@ export struct TransferPanel {
             SymbolGlyph($r('sys.symbol.checkmark')).fontColor([$r('app.color.done')]).fontSize(15)
           }
         }.width('100%')
-        if (item.phase !== Phase.Done && (item.phase !== Phase.Running || item.detail)) {
-          Text(item.phase === Phase.Running ? item.detail : item.phase + (item.detail ? '  ' + item.detail : ''))
-            .fontSize(12).fontColor(item.phase === Phase.Failed || item.phase === Phase.Invalid || item.phase === Phase.Lost ?
-              $r('app.color.danger') : $r('app.color.muted'))
+        if (item.phase === Phase.Failed || item.phase === Phase.Invalid || item.phase === Phase.Lost) {
+          Text(item.phase + (item.detail ? '  ' + item.detail : '')).fontSize(12)
+            .fontColor($r('app.color.danger')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-        .onClick(() => {
-          if (this.selected.length) this.toggle(item.tid)
-          else if (item.phase === Phase.Done) this.open(item, false)
-        })
-      if (!this.selected.length) {
-        if (canPause(item.phase)) {
-          IconAction({ glyph: $r('sys.symbol.pause'), label: '暂停', action: () => { this.operate([item], 'pause') } })
-        } else if (canResume(item.phase)) {
-          IconAction({ glyph: item.phase === Phase.Failed ? $r('sys.symbol.arrow_clockwise') : $r('sys.symbol.play_fill'),
-            label: item.phase === Phase.Failed ? '重试' : '继续', action: () => { this.operate([item], 'resume') } })
-        } else if (item.phase === Phase.Done) {
-          IconAction({ glyph: $r('sys.symbol.square_and_arrow_down'), label: '导出', action: () => { this.save(item) } })
-        }
-        Button({ type: ButtonType.Circle }) {
-          SymbolGlyph($r('sys.symbol.ellipsis_circle')).fontSize(21).fontColor([$r('app.color.muted')])
-        }.width(40).height(40).backgroundColor(Color.Transparent).accessibilityText('更多').bindMenu(this.taskMenu(item))
-      }
+      if (!this.selected.length) { this.transferActions([item]) }
     }.padding({ top: 16, bottom: 16, left: 16, right: 10 }).width('100%').borderRadius(20)
       .backgroundColor($r('app.color.surface'))
-      .gesture(LongPressGesture().onAction(() => this.toggle(item.tid)))
+      .onClick(() => {
+        if (this.selected.length) this.toggle(item.tid)
+        else if (item.phase === Phase.Done) this.open(item, kind(item.name) === 'file')
+      })
+      .gesture(LongPressGesture().onAction(() => { touchFeedback(); this.toggle(item.tid) }))
   }
 
   @Builder
@@ -293,7 +282,7 @@ export struct TransferPanel {
     if (group.title) {
       Column({ space: 10 }) {
         Row({ space: 8 }) {
-          SymbolGlyph($r('sys.symbol.folder_fill')).fontColor(['#E9A12B']).fontSize(24)
+          Image(fileIcon(group.title, true)).width(32).height(32).objectFit(ImageFit.Contain)
           Text(group.title).fontColor($r('app.color.ink')).fontSize(16).fontWeight(FontWeight.Medium)
             .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
           this.chip(this.expanded.includes(group.id) ? '收起' : '展开', false, () => {
@@ -305,9 +294,7 @@ export struct TransferPanel {
         Text('完成 ' + group.done + ' / ' + group.items.length + '  ·  已下载 ' + displaySize(group.received) +
           (group.failed ? '  ·  异常 ' + group.failed : '')).fontSize(13).fontColor($r('app.color.muted'))
         Row({ space: 8 }) {
-          this.chip('暂停', false, () => this.operate(group.items, 'pause'))
-          this.chip('继续', false, () => this.operate(group.items, 'resume'))
-          this.chip('删除', false, () => this.askRemove(group.items))
+          this.transferActions(group.items)
         }
         if (this.expanded.includes(group.id)) {
           ForEach(group.items, (item: Download) => { this.task(item) },
@@ -336,9 +323,7 @@ export struct TransferPanel {
       if (this.selected.length > 0) {
         Row({ space: 6 }) {
           this.chip('取消 ' + this.selected.length, false, () => this.selected = [])
-          IconAction({ glyph: $r('sys.symbol.pause'), label: '暂停', action: () => { this.operate(this.group(), 'pause') } })
-          IconAction({ glyph: $r('sys.symbol.play_fill'), label: '继续', action: () => { this.operate(this.group(), 'resume') } })
-          IconAction({ glyph: $r('sys.symbol.trash'), label: '删除', action: () => this.askRemove(this.group()) })
+          this.transferActions(this.group())
         }.width('100%')
       } else {
         Sections({ labels: ['全部', '未完成', '已完成'], selected: this.tab, choose: (i: number) => { this.tab = i } })

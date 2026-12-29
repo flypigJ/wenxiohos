@@ -1,3 +1,5 @@
+import { driveIcon } from '../core/DriveIcons'
+import { touchFeedback } from '../core/Feedback'
 import { DriveFile, destinationIssue, fileDate, filterFiles, sameFile } from './Files'
 import { FileAction, NameDialog, selectionSize } from './FileControls'
 import { fileIcon } from './FileIcons'
@@ -13,6 +15,7 @@ interface Line {
 @Component
 export struct Destination {
   owner?: Personal
+  platform: string = ''
   selection: DriveFile[] = []
   source: string = ''
   title: string = ''
@@ -97,6 +100,7 @@ export struct Destination {
     if (this.busy || this.saving || this.error || this.disposed || !this.owner || !this.commit) return
     this.saving = true
     try {
+      touchFeedback()
       await this.owner.writeName(this.parent(), name)
     } catch {
       this.getUIContext().getPromptAction().showToast({ message: '未确认创建结果，请刷新后核对' })
@@ -154,9 +158,8 @@ export struct Destination {
           active: !this.busy && !this.saving && !this.error, action: () => { this.accept() } })
       }.width('100%').height(68)
       Row({ space: 12 }) {
-        Stack() {
-          SymbolGlyph($r('sys.symbol.icloud')).fontSize(16).fontColor([Color.White])
-        }.width(24).height(24).borderRadius(12).backgroundColor('#0A59F7')
+        Image(driveIcon(this.platform)).width(24).height(24).objectFit(ImageFit.Contain).borderRadius(6)
+          .accessibilityLevel('no')
         Text(this.title).fontSize(16).fontWeight(FontWeight.Medium).maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.ink')).layoutWeight(1)
         if (this.busy || this.saving) {

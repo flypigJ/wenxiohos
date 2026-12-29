@@ -1,9 +1,25 @@
-import { UIAbility, Want } from '@kit.AbilityKit'
+import { UIAbility, Want, Configuration, ConfigurationConstant } from '@kit.AbilityKit'
 import { window } from '@kit.ArkUI'
 import { systemShare } from '@kit.ShareKit'
 
 export default class EntryAbility extends UIAbility {
   private sequence: number = 0
+  private main?: window.Window
+
+  private updateBars(config: Configuration): void {
+    const dark = config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK
+    const foreground = dark ? '#FFFFFF' : '#000000'
+    try {
+      this.main?.setWindowSystemBarProperties({
+        statusBarColor: '#00000000', navigationBarColor: '#00000000',
+        statusBarContentColor: foreground, navigationBarContentColor: foreground
+      }).catch(() => {})
+    } catch {}
+  }
+
+  onConfigurationUpdate(config: Configuration): void { this.updateBars(config) }
+
+  onWindowStageDestroy(): void { this.main = undefined }
 
   private async receive(want: Want): Promise<void> {
     const current = ++this.sequence
@@ -31,6 +47,8 @@ export default class EntryAbility extends UIAbility {
   onCreate(want: Want): void { this.receive(want) }
   onNewWant(want: Want): void { this.receive(want) }
   onWindowStageCreate(stage: window.WindowStage): void {
+    this.main = stage.getMainWindowSync()
+    this.updateBars(this.context.config)
     stage.loadContent('pages/Index')
   }
 }
