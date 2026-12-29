@@ -1,5 +1,5 @@
 // AGPL-3.0-only. Anonymous listing logic adapted from z7786/wenxi a2d9f03
-// lib/data/providers/{pan123,tianyi,guangya,pikpak,ctfile}.dart.
+// lib/data/providers/{pan123,tianyi,guangya,pikpak,ctfile,baidu,lanzou}.dart.
 // Do not forward WebView login credentials or fabricate direct download URLs.
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { util } from '@kit.ArkTS'
@@ -14,7 +14,7 @@ const NOT_AVAILABLE: string = '分享需要验证、已失效或提取码有误�
 const BAD_LIST: string = '网盘未返回完整目录，请刷新或在官网查看'
 
 export function canList(id: string): boolean {
-  return ['pan123', 'tianyi', 'guangya', 'pikpak', 'ctfile'].includes(id)
+  return ['pan123', 'tianyi', 'guangya', 'pikpak', 'ctfile', 'baidu', 'lanzou'].includes(id)
 }
 
 function field(raw: Json, keys: string[]): string {
@@ -49,8 +49,47 @@ function parseResponse(text: string): Json {
 }
 
 function buildUrl(base: string, params: Fields): string {
-  const pairs = Object.keys(params).map((key: string) => encodeURIComponent(key) + '=' + encodeURIComponent(params[key]))
-  return base + (base.includes('?') ? '&' : '?') + pairs.join('&')
+  return base + (base.includes('?') ? '&' : '?') + encodeForm(params)
+}
+
+function encodeForm(params: Fields): string {
+  return Object.keys(params).map((key: string) => encodeURIComponent(key) + '=' + encodeURIComponent(params[key])).join('&')
+}
+
+// Only read literals and flat variable references from a folder page. Never run remote scripts.
+function folderParams(html: string): Fields {
+  const scripts = html.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi)
+  if (!scripts) throw new Error(NOT_AVAILABLE)
+  const code = scripts.join('\n').replace(/\/\*[\s\S]*?\*\/|^\s*\/\/[^\n]*/gm, '')
+  const params: Fields = {}
+  const vars = new Map<string, string>()
+  const declarations = /\b(?:var|let|const)\s+([\w$]+)\s*=\s*(?:'([^'\r\n]*)'|"([^"\r\n]*)"|(\d+))\s*[,;]/g
+  let found = declarations.exec(code)
+  while (found) {
+    vars.set(found[1], found[2] || found[3] || found[4] || '')
+    found = declarations.exec(code)
+  }
+  const request = /['"]?url['"]?\s*:\s*['"](?:\.\/|\/)?filemoreajax\.php(?:\?[^'"]*)?['"][^{}]{0,2048}?['"]?data['"]?\s*:\s*\{([^{}]{1,8192})\}/i.exec(code)
+  if (!request) throw new Error('此蓝奏地址请在官网打开')
+  const pair = /(?:^|,)\s*['"]?(lx|fid|t|k)['"]?\s*:\s*(?:'([^']*)'|"([^"]*)"|([\w$]+))\s*(?=,|$)/g
+  let match = pair.exec(request[1])
+  while (match) {
+    const symbol = match[4] || ''
+    params[match[1]] = match[2] || match[3] || (/^\d+$/.test(symbol) ? symbol : vars.get(symbol) || '')
+    match = pair.exec(request[1])
+  }
+  if (!/^\d{1,2}$/.test(params['lx']) || !/^\d{1,20}$/.test(params['fid']) ||
+    !params['t'] || !params['k'] || params['t'].length > 128 || params['k'].length > 4096) {
+    throw new Error(NOT_AVAILABLE)
+  }
+  return params
+}
+
+function sizeLabel(label: string): string {
+  const parts = /^([\d.]+)\s*([kmgt]?)i?b?$/i.exec(label.trim())
+  if (!parts) return ''
+  const rank = ['', 'k', 'm', 'g', 't'].indexOf(parts[2].toLowerCase())
+  return Math.round(Number(parts[1]) * Math.pow(1024, rank)).toString()
 }
 
 function parameter(address: string, key: string): string {
@@ -121,7 +160,7 @@ export class ExtraShares {
     try { this.client?.cancel() } catch (_) {}
   }
 
-  private async fetch(address: string, headers: Fields, body: string = ''): Promise<Json> {
+  private async read(address: string, headers: Fields, body: string): Promise<string> {
     if (this.stopped) throw new Error('已停止')
     const session = rcp.createSession({ requestConfiguration: {
       transfer: { autoRedirect: false, timeout: { connectMs: 9000, transferMs: 18000 } }
@@ -145,14 +184,19 @@ export class ExtraShares {
       if (this.stopped) throw new Error('已停止')
       if (result.statusCode === 429) throw new Error('服务限流，请稍后重试')
       if (result.statusCode !== 200 || exceeded) throw new Error(NOT_AVAILABLE)
-      try {
-        return parseResponse(util.TextDecoder.create('utf-8').decodeToString(storage.subarray(0, used)))
-      } catch (_) {
-        throw new Error(BAD_LIST)
-      }
+      return util.TextDecoder.create('utf-8').decodeToString(storage.subarray(0, used))
     } finally {
       this.client = undefined
       session.close()
+    }
+  }
+
+  private async fetch(address: string, headers: Fields, body: string = ''): Promise<Json> {
+    const text = await this.read(address, headers, body)
+    try {
+      return parseResponse(text)
+    } catch (_) {
+      throw new Error(BAD_LIST)
     }
   }
 
@@ -164,6 +208,12 @@ export class ExtraShares {
     if (!/^[A-Za-z0-9_-]{0,32}$/.test(this.pass) || folder.length > 512) throw new Error('请核对分享链接或提取码')
     const route = this.link.url.replace(/^https?:\/\/[^/?#]+/i, '').replace(/^\/?#\//, '/').split(/[?#]/)[0]
     if (this.link.platform === 'ctfile') return this.ctfile(route, folder)
+    if (this.link.platform === 'lanzou') return this.lanzou(folder || route)
+    if (this.link.platform === 'baidu') {
+      const shortId = parameter(this.link.url, 'surl') || /^\/s\/1([a-zA-Z0-9_-]+)\/?$/.exec(route)?.[1]
+      if (!shortId || (folder && !folder.startsWith('/'))) throw new Error('请核对百度分享地址')
+      return this.baidu(shortId, folder || '/')
+    }
     if (this.link.platform === 'tianyi') {
       const code = /^\/t\/([A-Za-z0-9]+)\/?$/.exec(route)?.[1] || parameter(this.link.url, 'code')
       if (!code || !/^\d*$/.test(folder)) throw new Error('请检查天翼分享编号')
@@ -178,6 +228,87 @@ export class ExtraShares {
     if (!id) throw new Error('请使用网盘分享链接')
     if (this.link.platform === 'guangya') return this.guangya(id, folder)
     return this.pikpak(id, folder)
+  }
+
+  private async baidu(id: string, folder: string): Promise<DriveFile[]> {
+    const origin = 'https://pan.baidu.com'
+    const referer = origin + '/s/1' + id
+    const headers: Fields = { 'Referer': referer }
+    const args: Fields = { 'method': 'list', 'shorturl': id, 'num': '100',
+      'root': folder === '/' ? '1' : '0', 'dir': folder }
+    if (this.pass) {
+      const verified = await this.fetch(origin + '/share/verify?surl=' + encodeURIComponent(id), {
+        'Referer': referer, 'Content-Type': 'application/x-www-form-urlencoded'
+      }, encodeForm({ 'pwd': this.pass, 'vcode': '', 'vcode_str': '' }))
+      if (Number(verified['errno']) !== 0) throw new Error(NOT_AVAILABLE)
+      const key = decodeURIComponent(field(verified, ['randsk']))
+      if (!key || /[\x00-\x1f\x7f]/.test(key)) throw new Error(NOT_AVAILABLE)
+      args['sekey'] = key
+      headers['Cookie'] = 'BDCLND=' + encodeURIComponent(key)
+    }
+    const result = new Directory()
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      args['page'] = page.toString()
+      const response = await this.fetch(buildUrl(origin + '/rest/2.0/xpan/share', args), headers)
+      if (Number(response['errno']) !== 0) throw new Error(NOT_AVAILABLE)
+      const batch = array(response['list'])
+      for (const item of batch) {
+        const isDir = isSet(item['isdir'])
+        const token = field(item, [isDir ? 'path' : 'fs_id'])
+        if (isDir && !token.startsWith('/')) throw new Error(BAD_LIST)
+        result.add(token, field(item, ['server_filename']), isDir, field(item, ['size']))
+      }
+      if (batch.length < 100) return result.files
+    }
+    throw new Error(BAD_LIST)
+  }
+
+  private async lanzou(path: string): Promise<DriveFile[]> {
+    const host = hostOf(this.link.url)
+    if (!/^(?:[a-z0-9-]+\.)*lanzou(?:s|x|u|i|t|j|w|y|l|e|b|o)?\.com$/.test(host) ||
+      !/^\/[a-zA-Z0-9_-]{2,128}\/?$/.test(path)) throw new Error('该蓝奏地址请使用网页打开')
+    const origin = 'https://' + host
+    const pageUrl = origin + path
+    const source = await this.read(pageUrl, { 'Referer': origin + '/' }, '')
+    if (/取消分享|文件夹不存在|文件已失效/.test(source)) throw new Error(NOT_AVAILABLE)
+    if (!this.pass && /(?:id\s*=\s*["'](?:pwdload|passwddiv)|type\s*=\s*["']password)/i.test(source)) {
+      throw new Error('请填写蓝奏分享提取码')
+    }
+    const args = folderParams(source)
+    args['pwd'] = this.pass
+    const result = new Directory()
+    const children = /class=["'][^"']*mbxfolder[^"']*["'][^>]*>[\s\S]{0,256}?<a\b([^>]+)>([\s\S]{0,2048}?)<\/a>/ig
+    let child = children.exec(source)
+    while (child) {
+      const entry = /\bhref=["'](\/[\w-]{2,128})["']/i.exec(child[1])
+      if (entry && entry[1] !== path) result.add(entry[1], ctName(child[2]), true, '')
+      child = children.exec(source)
+    }
+    const knownPageSize = /\.length\s*<\s*50\b/.test(source)
+    const seen = new Set<string>()
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      args['pg'] = page.toString()
+      if (page > 1) await new Promise<void>((resolve) => setTimeout(resolve, 350))
+      const reply = await this.fetch(origin + '/filemoreajax.php', { 'Referer': pageUrl, 'Origin': origin,
+        'Content-Type': 'application/x-www-form-urlencoded' }, encodeForm(args))
+      const status = Number(reply['zt'])
+      if (status === 2) return result.files
+      if (status !== 1) throw new Error(NOT_AVAILABLE)
+      const rows = array(reply['text'])
+      if (!rows.length) return result.files
+      const previous = seen.size
+      for (const row of rows) {
+        const ref = field(row, ['id']).split('?')[0]
+        if (!/^[\w-]{1,128}$/.test(ref)) throw new Error(BAD_LIST)
+        if (!seen.has(ref)) {
+          seen.add(ref)
+          result.add(ref, field(row, ['name_all', 'name']), false, sizeLabel(field(row, ['size'])))
+        }
+      }
+      if (seen.size === previous) throw new Error(BAD_LIST)
+      if (knownPageSize && rows.length < 50) return result.files
+    }
+    throw new Error(BAD_LIST)
   }
 
   private async pan123(key: string, folder: string): Promise<DriveFile[]> {

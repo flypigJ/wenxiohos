@@ -18,7 +18,7 @@ function browse(address, fixtures, code = '') {
         this.url = new URL(url)
         this.method = method
         this.headers = {...headers}
-        this.body = content ? JSON.parse(content) : undefined
+        this.body = content?.startsWith('{') ? JSON.parse(content) : content
       }
     },
     createSession(config) {
@@ -113,4 +113,56 @@ test('Canceled sessions stay offline and never reveal the passcode', async () =>
   session.cancel()
   await assert.rejects(session.list(''), /已停止/)
   assert.equal(calls.length, 0)
+})
+
+test('Baidu short IDs, share verification and nested paths use a scoped cookie', async () => {
+  const { session, calls } = browse('https://pan.baidu.com/s/1Foo_x?pwd=abcd', [
+    { errno: 0, randsk: 'A%2BB%3D' },
+    { errno: 0, list: [{ isdir: 1, path: '/视频', server_filename: '视频' }] },
+    { errno: 0, randsk: 'A%2BB%3D' },
+    { errno: 0, list: [{ isdir: 0, fs_id: 4, server_filename: 'clip', size: '23' }] }
+  ])
+  const files = await session.list('')
+  assert.equal(files[0].id, '/视频')
+  assert.equal(calls[0].url.searchParams.get('surl'), 'Foo_x')
+  assert.equal(new URLSearchParams(calls[0].body).get('pwd'), 'abcd')
+  assert.equal(calls[1].headers.Cookie, 'BDCLND=A%2BB%3D')
+  assert.equal(calls[1].url.searchParams.get('sekey'), 'A+B=')
+  assert.equal((await session.list(files[0].id))[0].bytes, 23)
+  assert.equal(calls[3].url.searchParams.get('dir'), '/视频')
+  assert.equal(calls[3].url.searchParams.get('root'), '0')
+  assert.ok(calls.every(call => call.url.origin === 'https://pan.baidu.com'))
+})
+
+test('Baidu stops when verification requires a challenge', async () => {
+  const { session, calls } = browse('https://pan.baidu.com/share/init?surl=Foo', [{ errno: -62 }], 'abcd')
+  await assert.rejects(session.list(''))
+  assert.equal(calls.length, 1)
+})
+
+test('Lanzou reads public page form fields, nested folders and sizes', async () => {
+  const html = '<div class="mbxfolder"><a href="/subname"><span>Sub</span></a></div>' +
+    '<script>var folder_id=123; var tt="a"; var kk="b"; $.ajax({url:"/filemoreajax.php",' +
+    'data:{"lx":2,"fid":folder_id,"t":tt,"k":kk,"pwd":pwd}});</script>'
+  const { session, calls } = browse('https://author.lanzouu.com/bFolder123', [
+    html, { zt: 1, text: [{ id: 'iMovie', name_all: '文件.mp4', size: '1.5 M' }] }, { zt: 2 }
+  ], 'p2')
+  const files = await session.list('')
+  assert.equal(files[0].name, 'Sub')
+  assert.equal(files[0].id, '/subname')
+  assert.equal(files[1].bytes, 1572864)
+  assert.equal(new URLSearchParams(calls[1].body).get('k'), 'b')
+  assert.equal(new URLSearchParams(calls[1].body).get('pwd'), 'p2')
+  assert.equal(new URLSearchParams(calls[2].body).get('pg'), '2')
+  assert.ok(calls.every(call => call.url.origin === 'https://author.lanzouu.com'))
+})
+
+test('Lanzou rejects external forms and untrusted folder paths', async () => {
+  const { session, calls } = browse('https://www.lanzouu.com/b123', [
+    '<script>$.ajax({url:"https://example.net/filemoreajax.php",data:{lx:2,fid:34,t:"a",k:"b"}})</script>'
+  ], 'code')
+  await assert.rejects(session.list('//example.net/path'))
+  await assert.rejects(session.list(''))
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].body, undefined)
 })
