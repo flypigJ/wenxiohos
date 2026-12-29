@@ -1,5 +1,5 @@
-// Personal shares only. A provider with no contract for expiring, protected
-// links must not offer this action even if it can publish a public URL.
+// Timed links, account-managed defaults and existing links require different
+// user choices. Never substitute a public URL for a protected, expiring one.
 import { DriveFile } from './Files'
 
 const shareHosts: Record<string, string[]> = {
@@ -14,11 +14,11 @@ const shareHosts: Record<string, string[]> = {
 }
 
 export function canCreateShare(platform: string): boolean {
-  return Object.keys(shareHosts).includes(platform)
+  return platform === 'ctfile' || platform === 'lanzou' || Object.keys(shareHosts).includes(platform)
 }
 
 export function sharePeriods(platform: string): number[] {
-  if (!canCreateShare(platform)) return []
+  if (!Object.keys(shareHosts).includes(platform)) return []
   return platform === 'tianyi' ? [1, 7] : [1, 7, 30]
 }
 
@@ -27,6 +27,7 @@ export function serverShareCode(platform: string): boolean {
 }
 
 export function shareLimit(platform: string): number {
+  if (platform === 'ctfile' || platform === 'lanzou') return 1
   if (!canCreateShare(platform)) return 0
   return platform === 'feijipan' ? 5 : 100
 }
@@ -84,7 +85,7 @@ function shareRoute(platform: string, path: string): string {
 // unrelated redirect. Never expose an unconfirmed result or retry the write.
 export function shareReceipt(platform: string, pass: string, days: number, ack: ShareAck): string {
   const failure = '分享结果未确认，请到网盘官网检查或取消分享，勿重复创建'
-  if (!canCreateShare(platform) || ack.invalid ||
+  if (!sharePeriods(platform).includes(days) || ack.invalid ||
     (ack.password !== undefined && typeof ack.password !== 'string' && typeof ack.password !== 'number') ||
     (ack.period !== undefined && ack.period !== days && ack.period !== String(days))) throw new Error(failure)
   const hosts = shareHosts[platform]

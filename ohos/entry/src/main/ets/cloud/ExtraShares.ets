@@ -3,7 +3,7 @@
 // Browsing is anonymous. Only explicit file selection can carry validated
 // account authorization to the provider's own download endpoints.
 import { RestoreDetail, RestoreRequest } from './drives/Protocol'
-import { baiduThumbnail, pan123Thumbnail, publicAllowed, publicContent, restoreAllowed, thumbnailUrl } from './ContentLinks'
+import { baiduThumbnail, lanzouHost, pan123Thumbnail, publicAllowed, publicContent, restoreAllowed, thumbnailUrl } from './ContentLinks'
 import { BaiduShare } from './shares/BaiduShare'
 import { WeiyunShare } from './shares/WeiyunShare'
 import { ShareContent, ShareTicket } from './shares/ShareContent'
@@ -783,7 +783,7 @@ export class ExtraShares {
 
   private async lanzou(path: string): Promise<DriveFile[]> {
     const host = hostOf(this.link.url)
-    if (!/^(?:[a-z0-9-]+\.)*lanzou(?:s|x|u|i|t|j|w|y|l|e|b|o)?\.com$/.test(host) ||
+    if (!lanzouHost(host) ||
       !/^\/[a-zA-Z0-9_-]{2,128}\/?$/.test(path)) throw new Error('该蓝奏地址请使用网页打开')
     const origin = 'https://' + host
     const pageUrl = origin + path

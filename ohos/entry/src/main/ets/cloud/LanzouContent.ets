@@ -5,6 +5,7 @@ import { rcp } from '@kit.RemoteCommunicationKit'
 import { util } from '@kit.ArkTS'
 import { hostOf } from '../core/Links'
 import { DriveFile } from './Files'
+import { lanzouHost } from './ContentLinks'
 
 type LanFields = Record<string, string>
 
@@ -36,7 +37,7 @@ function publicHost(url: string): boolean {
 }
 
 function official(url: string): boolean {
-  return publicHost(url) && /^(?:[a-z0-9-]+\.)*lanzou[sxuitjwylebo]?\.com$/.test(hostOf(url))
+  return publicHost(url) && lanzouHost(hostOf(url))
 }
 
 function unescapePage(value: string): string {

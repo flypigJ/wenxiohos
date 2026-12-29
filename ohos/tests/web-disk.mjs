@@ -5,10 +5,10 @@ import {readFileSync} from 'node:fs'
 
 const src=['Files.ts','ContentLinks.ts','LanzouContent.ets','WebDisk.ets'].map(f => readFileSync(new URL('../entry/src/main/ets/cloud/'+f,import.meta.url),'utf8')).join('\n')
   .replace(/^import .+$/gm,'').replace(/^export /gm,'')
-const load=new Function('accountCookie','rcp','hostOf','util',stripTypeScriptTypes(src,{mode:'transform'})+'\nreturn WebDisk')
+const load=new Function('accountCookie','rcp','hostOf','util','AccountStore',stripTypeScriptTypes(src,{mode:'transform'})+'\nreturn WebDisk')
 function open(platform,replies) {
   const ct=platform==='ctfile'
-  const state={cookie:ct?'ctfile_session=demo':'ylogin=123; phpdisk_info=sample',calls:[]}
+  const state={cookie:ct?'ctfile_session=demo':'ylogin=123; phpdisk_info=sample',calls:[],version:0}
   const Disk=load(async()=>state.cookie,{
     Request:class{constructor(url,method,headers,body){
       Object.assign(this,{url:new URL(url),method,headers,body:ct?JSON.parse(body):Object.fromEntries(new URLSearchParams(body))})
@@ -24,7 +24,8 @@ function open(platform,replies) {
       return {statusCode:data.http??200,headers:{},toString:()=>typeof data==='string'?data:JSON.stringify(data)}
       }}
     }
-  },url=>new URL(url).hostname,{TextDecoder:{create:()=>({decodeToString:v=>new TextDecoder().decode(v)})}})
+  },url=>new URL(url).hostname,{TextDecoder:{create:()=>({decodeToString:v=>new TextDecoder().decode(v)})}},
+  {watching(id){assert.equal(id,platform);const snapshot=state.version;return ()=>snapshot===state.version}})
   state.drive=new Disk(platform)
   return state
 }
@@ -149,4 +150,167 @@ test('only explicit Lanzou rejection 9 expires the account; throttling and permi
     const s=open('lanzou',[{zt}])
     await assert.rejects(s.drive.list('0'),err=>/登录已过期/.test(err.message)===(zt===9||zt==='9'))
   }
+})
+
+const ctOk=data=>({code:200,data})
+const owned={id:'45',owner_id:'123',is_default:1,can_write:true}
+const object={fid:'f7',name:'one.bin',size:7,mtime:'1770000000'}
+const ctPage=(...results)=>ctOk({results,totalNum:results.length})
+const ctLink='https://url69.ctfile.com/f/123-7-aab4'
+const linkReply={id:'f7',url:ctLink}
+const createRoute='/v4/file/share/create-individual-links'
+async function ctShare({initial=object,space=owned,spaces=ctOk({workspaces:[owned]}),
+  listing=ctPage(initial),reply=ctOk({share_links:[linkReply]})}={}){
+  const s=open('ctfile',[ctOk({token:'synthetic-bearer',userid:'123'}),ctOk({workspaces:[space]}),
+    ctPage(initial),...(Array.isArray(spaces)?spaces:[spaces]),listing,reply])
+  await s.drive.connect()
+  const [item]=await s.drive.list('d4')
+  s.run=(code='',change=false)=>s.drive.shareLink('d4',item,code,change)
+  s.writes=()=>s.calls.filter(req=>req.url.pathname===createRoute)
+  return s
+}
+
+test('CTFile shares exactly one current file or folder with account defaults in its own workspace',async()=>{
+  for(const [initial,receipt,expected] of [
+    [object,{share_links:[linkReply]},ctLink],
+    [object,{share_links:[{...linkReply,url:ctLink+'?p=0123',passcode:'0123'}]},ctLink+' 提取码：0123'],
+    [{fid:'d8',name:'folder'},{share_links:[{id:'d8',url:'https://url.ctfile.cn/dir/123-8-a1'}],passcode:'A9'},
+      'https://url.ctfile.cn/dir/123-8-a1 提取码：A9']]){
+    const s=await ctShare({initial,reply:ctOk(receipt)})
+    assert.equal(await s.run(),expected)
+    assert.deepEqual(s.writes().map(req=>req.body),[{ids:initial.fid,workspace_id:'45'}])
+    assert.deepEqual(s.calls.map(req=>req.url.pathname),['/v4/user/auth/exchange-token','/v4/workspace/manage/list',
+      '/v4/file/browse/list','/v4/workspace/manage/list','/v4/file/browse/list',createRoute])
+    assert.deepEqual(s.calls[4].body,s.calls[2].body)
+    assert.ok(s.calls.slice(1).every(req=>req.url.origin==='https://api.ctfile.com'&&
+      req.headers.Authorization==='Bearer synthetic-bearer'&&!req.headers.Cookie))
+  }
+})
+
+test('CTFile rejects nondefault options, foreign space, changed ownership and replaced parent entries before sharing',async()=>{
+  const invalid=await ctShare()
+  for(const [code,change] of [['abcd',false],['',true],['xxxx',true]])await assert.rejects(invalid.run(code,change))
+  assert.equal(invalid.calls.length,3)
+  for(const denied of [{owner_id:'456'},{can_write:false},{read_only:1}]){
+    for(const opts of [{space:{...owned,...denied}},{spaces:ctOk({workspaces:[{...owned,...denied}]})}]){
+      const s=await ctShare(opts)
+      await assert.rejects(s.run())
+      assert.equal(s.writes().length,0)
+    }
+  }
+  for(const listing of [ctPage(),ctPage(object,object),ctPage({...object,fid:'f8'}),ctPage({...object,name:'changed'}),
+    ctPage({...object,mtime:'1770000001'}),ctPage({...object,size:9}),ctPage({...object,workspace_id:'46'}),
+    ctOk({folder_id:'d5',results:[object],totalNum:1}),ctPage({...object,key:'f88'})]){
+    const s=await ctShare({listing})
+    await assert.rejects(s.run())
+    assert.equal(s.writes().length,0)
+  }
+  const expired=await ctShare({listing:{code:401}})
+  await assert.rejects(expired.run(),/登录已过期/)
+  assert.equal(expired.writes().length,0)
+  const changed=await ctShare({listing:()=>{changed.version+=2;return ctPage(object)}})
+  await assert.rejects(changed.run(),/登录状态/)
+  assert.equal(changed.writes().length,0)
+})
+
+test('CTFile scans paginated workspace access without double dispatch on concurrent confirms',async()=>{
+  const first=ctOk({workspaces:[{...owned,id:'1'}],has_more:true,next_start:1})
+  const second=ctOk({workspaces:[owned],has_more:false})
+  const s=await ctShare({spaces:[first,second]})
+  const started=s.run()
+  await assert.rejects(s.run(),/重复/)
+  assert.equal(await started,ctLink)
+  assert.deepEqual(s.calls[4].body,{start:1,pagesize:100})
+  assert.equal(s.writes().length,1)
+  for(const spaces of [[first,ctOk({workspaces:[owned,owned]})],
+    [ctOk({workspaces:[owned],has_more:true,next_start:0}),second],ctOk({workspaces:[{...owned,can_write:[1]}]})]){
+    const x=await ctShare({spaces})
+    await assert.rejects(x.run())
+    assert.equal(x.writes().length,0)
+  }
+})
+
+test('CTFile checks the single receipt, route, code and credentials and never repeats a possibly accepted write',async()=>{
+  const urls=['https://url.ctfile.com.evil.test/f/123-7','https://url.ctfile.com:9443/f/123-7',
+    'https://me@url.ctfile.com/f/123-7','https://url.ctfile.com/help/f/123-7',
+    'https://url.ctfile.com/d/123-7','https://url.ctfile.com/f/123-9-aa',
+    ctLink+'?token=hidden',ctLink+'?p=x&p=y',ctLink+'#https://other.test',ctLink+'%0a','http://url.ctfile.com/f/123-7']
+  for(const reply of [{http:401},{http:307},()=>{throw Error('synthetic-bearer')},ctOk({share_links:[]}),
+    ctOk({share_links:[linkReply,linkReply]}),ctOk({share_links:[linkReply],success:false}),
+    ctOk({share_links:[{...linkReply,passcode:'aaa'}],passcode:'bbb'}),
+    {...ctOk({share_links:[linkReply],success:true}),success:false},
+    {...ctOk({share_links:[linkReply]}),share_links:[linkReply]},ctOk({share_links:[linkReply],ids:'f9'}),
+    ctOk({share_links:[linkReply],status:'failed'}),ctOk({share_links:[linkReply],workspace_id:'1'}),
+    ...[{id:'f8'},{success:false},{workspace_id:'99'},{passcode:'secret\n123'},{passcode:['bad']},
+      ...urls.map(url=>({url}))].map(patch=>ctOk({share_links:[{...linkReply,...patch}]}))]){
+    const s=await ctShare({reply})
+    await assert.rejects(s.run(),/^Error: 城通分享结果未确认，请到官网核对，勿重复提交$/)
+    assert.equal(s.writes().length,1)
+  }
+})
+
+const dashboard="<script>var vei='sample';var api='/doupload.php?uid=123';</script>"
+const lanFile={f_id:'iExample123',is_newd:'author.lanzouu.com',pwd:'A1'}
+const lanDir={new_url:'https://wwanc.lanzouq.com/b02vrzkcrg',pwd:'aa'}
+const lanPages=()=>[{zt:1,text:[{fol_id:'123',name:'folder'}]},
+  {zt:1,text:[{id:'123',name_all:'one.zip',size:'1.5 M'}]},{zt:2}]
+async function lanShare(replies,pages=lanPages()){
+  const s=open('lanzou',[...lanPages(),...pages,...replies])
+  const [folder,file]=await s.drive.list('0')
+  s.run=(dir=false,pass='',change=false)=>s.drive.shareLink('0',dir?folder:file,pass,change)
+  s.tasks=()=>s.calls.slice(6).filter(req=>req.method==='POST').map(req=>req.body)
+  return s
+}
+
+test('Lanzou existing links use read-only file 22 or folder 18 and never disclose account credentials',async()=>{
+  for(const [dir,info,expected] of [[false,lanFile,'https://author.lanzouu.com/iExample123 提取码：A1'],
+    [true,lanDir,lanDir.new_url+' 提取码：aa'],[false,{f_id:'iExample123'},'https://pan.lanzoui.com/iExample123']]){
+    const s=await lanShare([{zt:1,info}])
+    assert.equal(await s.run(dir),expected)
+    assert.deepEqual(s.tasks(),[dir?{task:'18',folder_id:'123'}:{task:'22',file_id:'123'}])
+    assert.ok(s.calls.every(req=>req.url.origin==='https://pc.woozooo.com'&&req.headers.Cookie===s.cookie))
+  }
+  for(const patch of [{is_newd:'evil.test'},{is_newd:'https://url.lanzouu.com/private'},
+    {f_id:'https://bad.lanzouq.com.evil.test/iExample123'},{f_id:'//evil.test/iExample123'},
+    {f_id:'https://www.lanzouq.com/login'},{f_id:'a/b'},{f_id:'iExample123?session=hidden'},
+    {file_id:'9'},{pwd:'unsafe password'}]){
+    const s=await lanShare([{zt:1,info:{...lanFile,...patch}}])
+    await assert.rejects(s.run())
+    assert.deepEqual(s.tasks(),[{task:'22',file_id:'123'}])
+  }
+})
+
+test('Lanzou password change explicitly enables a nonempty code once and reads the same item back',async()=>{
+  for(const [dir,pass,info] of [[false,'Ab39Zd012345',lanFile],[true,'a7B9',lanDir],[true,'01',lanDir],[false,'https',lanFile]]){
+    const s=await lanShare([dashboard,{zt:1},{zt:1,info:{...info,pwd:pass}}])
+    assert.equal(await s.run(dir,pass,true),(dir?lanDir.new_url:'https://author.lanzouu.com/iExample123')+' 提取码：'+pass)
+    const ref=dir?{folder_id:'123'}:{file_id:'123'}
+    assert.deepEqual(s.tasks(),[{task:dir?'16':'23',...ref,shows:'1',shownames:pass},{task:dir?'18':'22',...ref}])
+  }
+  const invalid=await lanShare([])
+  for(const code of ['','a','abc1234567890','a b','a&b',' Ab12','ab\n'])await assert.rejects(invalid.run(false,code,true))
+  await assert.rejects(invalid.run(false,'Ab12',false))
+  assert.equal(invalid.calls.length,3)
+  for(const html of [dashboard.replace('123','567'),'<html>verify</html>',{http:401}]){
+    const s=await lanShare([html])
+    await assert.rejects(s.run(false,'Ab12',true))
+    assert.deepEqual(s.tasks(),[])
+  }
+  const stale=await lanShare([],[{zt:1,text:[]},{zt:2}])
+  await assert.rejects(stale.run())
+  assert.equal(stale.calls.length,5)
+})
+
+test('a Lanzou write cannot be replayed or reported successful after lost, inconsistent or stale confirmation',async()=>{
+  const verified={zt:1,info:{...lanFile,pwd:'Ab12'}}
+  for(const replies of [[{http:503}],[{zt:9}],[()=>{throw new Error('secret')}],[{zt:true},verified],
+    [{zt:1,success:false},verified],[{zt:1,info:{file_id:'999'}},verified],[{zt:1},{zt:1,info:lanFile}],
+    [{zt:1},{zt:1,info:{...lanFile,pwd:'ab12'}}],[{zt:1},{zt:1,info:{...lanFile,pwd:'Ab12',file_id:6}}]]){
+    const s=await lanShare([dashboard,...replies])
+    await assert.rejects(s.run(false,'Ab12',true),/^Error: 蓝奏提取码设置结果未确认，请到官网核对，勿重复提交$/)
+    assert.equal(s.tasks().filter(body=>body.task==='23').length,1)
+  }
+  const switcher=await lanShare([dashboard,()=>{switcher.version+=2;return {zt:1}},verified])
+  await assert.rejects(switcher.run(false,'Ab12',true),/官网核对/)
+  assert.deepEqual(switcher.tasks().map(b=>b.task),['23'])
 })

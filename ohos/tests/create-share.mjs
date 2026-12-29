@@ -1,6 +1,8 @@
 // Offline contracts for the personal createShare mutations in lib/data/providers.
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
+import {readFileSync} from 'node:fs'
+import {stripTypeScriptTypes} from 'node:module'
 import {createHash} from 'node:crypto'
 import {driveFixture,loadDrive} from './support/drive.mjs'
 
@@ -23,10 +25,17 @@ const pass='aB23'
 const text=(url,code=pass)=>url+' 提取码：'+code
 
 test('capabilities reject invalid duration, code, empty/duplicate selection and locked spaces before any write',async()=>{
-  for(const id of ['ilanzou','ctfile','lanzou','wopan','weiyun','github','unknown']){
+  for(const id of ['ilanzou','wopan','weiyun','github','unknown']){
     assert.equal(canCreateShare(id),false)
     assert.deepEqual(sharePeriods(id),[])
     assert.equal(shareLimit(id),0)
+  }
+  for (const id of ['lanzou','ctfile']) {
+    assert.equal(canCreateShare(id),true)
+    assert.deepEqual(sharePeriods(id),[])
+    assert.equal(shareLimit(id),1)
+    assert.throws(()=>checkShare(id,[item('5')],pass,7),/不支持/)
+    assert.throws(()=>shareReceipt(id,pass,7,{url:'https://www.'+id+'.com/s/abc'}),/未确认/)
   }
   assert.equal(shareLimit('feijipan'),5)
   for(const [Type,id] of [[DriveV1,'pikpak'],[DriveV1,'xunlei'],[Aliyun,'aliyun'],[Pan123,'pan123'],[Guangya,'guangya'],
@@ -205,5 +214,76 @@ test('receipts never expose off-site redirects, personal pages, embedded credent
     const url=(id==='quark'?'https://pan.quark.cn':'https://drive.uc.cn')+'/s/public-1'
     assert.equal(shareReceipt(id,pass,7,{url}),text(url))
     assert.throws(()=>shareReceipt(id,pass,7,{url,id:'other'}))
+  }
+})
+
+function shareSheet(platform, change = false) {
+  const src=readFileSync(new URL('../entry/src/main/ets/cloud/CloudPanel.ets',import.meta.url),'utf8')
+  const methods=['sendShare','closeSheet','clearSelection','parent','canShare','readOnly'].map(name=>{
+    const pos=src.search(new RegExp('^  private (?:async )?'+name+'\\(','m'))
+    assert.ok(pos>=0,name)
+    return src.slice(pos,src.indexOf('\n  }',pos)+4)
+  }).join('\n')
+  const make=new Function('AccountStore','touchFeedback','canCreateShare',
+    stripTypeScriptTypes('class Sheet {\n'+methods+'\n}',{mode:'transform'})+'\nreturn new Sheet()')
+  const state={valid:true,writes:[],copies:[],messages:[],copyOK:false,space:'89'}
+  const panel=make({watching:()=>()=>state.valid},()=>{},canCreateShare)
+  const issue=async (type,args)=>{
+    state.writes.push([type,...args])
+    if(state.revoke)state.valid=false
+    if(state.error)throw new Error(state.error)
+    await state.wait
+    return 'https://example.invalid/file 提取码：aB12'
+  }
+  const account={uploadSpace:()=>state.space,shareLink:(...args)=>issue('link',args),shareBatch:(...args)=>issue('timed',args)}
+  const text=platform==='ctfile'||platform==='lanzou'&&!change?'':pass
+  Object.assign(panel,{account,mode:'分享',link:{platform},stack:[item('p',true)],drive:true,targets:[item('5')],
+    pending:false,days:7,changeShareCode:change,text,issuedShare:'',listingCurrent:()=>state.valid,
+    onCopy:async result=>{state.copies.push(result);if(state.copyThrows)throw Error('clipboard');return state.copyOK},
+    toast:message=>state.messages.push(message),failure:error=>state.messages.push(error.message)})
+  return {panel,state}
+}
+
+test('the share sheet retries only clipboard access after a successful provider reply',async()=>{
+  for(const [platform,change] of [['quark',false],['ctfile',false],['lanzou',false],['lanzou',true]]) {
+    const {panel,state}=shareSheet(platform,change)
+    let finish
+    state.wait=new Promise(r=>{finish=r})
+    state.copyThrows=change
+    await Promise.resolve()
+    const initial=panel.sendShare()
+    await panel.sendShare()
+    assert.equal(state.writes.length,1)
+    assert.deepEqual(state.writes[0],platform==='quark'?['timed',panel.targets,pass,7]:
+      ['link','p',panel.targets[0],change?pass:'',change])
+    finish()
+    await initial
+    assert.equal(panel.issuedShare,state.copies[0])
+    state.copyOK=true
+    state.copyThrows=false
+    await panel.sendShare()
+    assert.equal(state.writes.length,1)
+    assert.equal(state.copies.length,2)
+    assert.equal(state.copies[0],state.copies[1])
+    assert.equal(panel.issuedShare,'')
+    assert.equal(panel.mode,'')
+    assert.equal(panel.text,'')
+  }
+})
+
+test('expired authority, ambiguous replies and unsupported selections never share another item',async()=>{
+  for(const option of ['stale','space','multiple','after','unknown']) {
+    const {panel,state}=shareSheet('ctfile')
+    if(option==='stale')state.valid=false
+    if(option==='space')state.space=''
+    if(option==='multiple')panel.targets.push(item('6'))
+    if(option==='after')state.revoke=true
+    if(option==='unknown')state.error='城通分享结果未确认，请到官网核对，勿重复提交'
+    await panel.sendShare()
+    await panel.sendShare()
+    assert.equal(state.writes.length,['after','unknown'].includes(option)?1:0)
+    assert.equal(state.copies.length,0)
+    assert.equal(panel.issuedShare,'')
+    if(option==='unknown')assert.deepEqual(state.messages,[state.error])
   }
 })

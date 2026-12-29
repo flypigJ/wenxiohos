@@ -330,22 +330,24 @@ test('Lanzou single files use only static form values and approved HTTPS redirec
     '$.ajax({url:"/ajaxm.php?file=42", data:{"action":"downprocess","sign":wp_sign,"websignkey":ajaxdata,'+
     '"signs":ajaxdata,"websign":"","kd":1,"ves":1}});</script>'
   const url='https://cdn.example/file?key=1&key=2'
-  const {share,calls}=browse('https://author.lanzouu.com/iExample123',[
-    page,page,frame,{zt:1,dom:'https://download.lanzouj.com',url:'ticket',inf:0},
-    {http:302,headers:{location:[url]}},{http:200}
-  ])
-  const [file]=await share.list('')
-  assert.deepEqual([file.id,file.name,file.bytes,file.exactBytes],['iExample123','Example & 1.zip',1572864,false])
-  const spec=await share.fork().direct(file)
-  assert.equal(spec.url,url)
-  assert.equal(spec.headers.Cookie,undefined)
-  assert.deepEqual(calls.map(c=>c.method),['GET','GET','GET','POST','HEAD','HEAD'])
-  assert.equal(calls[2].url.searchParams.get('version'),'2')
-  assert.equal(calls[3].url.href,'https://author.lanzouu.com/ajaxm.php?file=42')
-  assert.deepEqual(Object.fromEntries(new URLSearchParams(calls[3].body)),{
-    sign:'opaque-sign',signs:'a&b+=?',websignkey:'a&b+=?',websign:'',kd:'1',ves:'1',action:'downprocess'
-  })
-  assert.ok(calls.every(c=>!c.headers.Cookie))
+  for (const host of ['author.lanzouu.com','wwanc.lanzouq.com']) {
+    const {share,calls}=browse('https://'+host+'/iExample123',[
+      page,page,frame,{zt:1,dom:'https://download.lanzouj.com',url:'ticket',inf:0},
+      {http:302,headers:{location:[url]}},{http:200}
+    ])
+    const [file]=await share.list('')
+    assert.deepEqual([file.id,file.name,file.bytes,file.exactBytes],['iExample123','Example & 1.zip',1572864,false])
+    const spec=await share.fork().direct(file)
+    assert.equal(spec.url,url)
+    assert.equal(spec.headers.Cookie,undefined)
+    assert.deepEqual(calls.map(c=>c.method),['GET','GET','GET','POST','HEAD','HEAD'])
+    assert.equal(calls[2].url.searchParams.get('version'),'2')
+    assert.equal(calls[3].url.href,'https://'+host+'/ajaxm.php?file=42')
+    assert.deepEqual(Object.fromEntries(new URLSearchParams(calls[3].body)),{
+      sign:'opaque-sign',signs:'a&b+=?',websignkey:'a&b+=?',websign:'',kd:'1',ves:'1',action:'downprocess'
+    })
+    assert.ok(calls.every(c=>!c.headers.Cookie))
+  }
 })
 
 test('Lanzou refuses external frames, passcode collection, mismatched files and unsafe redirects',async()=>{

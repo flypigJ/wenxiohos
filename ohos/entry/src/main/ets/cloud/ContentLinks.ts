@@ -20,6 +20,11 @@ const providerHosts: Record<string, string[]> = {
   'pikpak': ['mypikpak.com', 'mypikpak.net']
 }
 
+export function lanzouHost(host: string): boolean {
+  return typeof host === 'string' && host.length <= 253 &&
+    /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*lanzou[sxuitjwyleboq]?\.com$/.test(host)
+}
+
 export function providerContent(url: string, roots: string[]): boolean {
   if (!url || typeof url !== 'string' || url.length > 8192 || /[\s\\#\x00-\x1f\x7f]/.test(url)) return false
   const host = /^https:\/\/([a-z0-9.-]{1,253})(?::443)?\//i.exec(url)?.[1]?.toLowerCase()

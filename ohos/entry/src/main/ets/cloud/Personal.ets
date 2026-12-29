@@ -498,6 +498,13 @@ export class Personal {
     return { url, headers: this.downloadHeaders(url), bytes }
   }
 
+  async shareLink(parent: string, item: DriveFile, code: string, changePassword: boolean): Promise<string> {
+    if (this.closed || this.binding || !this.disk || item.space || item.readOnly) {
+      throw new Error('请选择当前账号中的可分享文件或文件夹')
+    }
+    return this.disk.shareLink(parent, item, code, changePassword)
+  }
+
   async share(item: DriveFile, pass: string, days: number = 7): Promise<string> {
     return this.shareBatch([item], pass, days)
   }

@@ -68,7 +68,7 @@ export struct CloudPanel {
   onDownload: (url: string, name: string) => void = () => {}
   onMedia: (url: string, name: string, preview: boolean, headers: Record<string, string>, bytes: number,
     valid: () => boolean, refresh: MediaRefresh) => void = () => {}
-  onCopy: (value: string) => void = () => {}
+  onCopy: (value: string) => Promise<boolean> = () => Promise.resolve(false)
   @State private picking: boolean = false
   @State private chosen: string[] = []
   private pendingDownload: DriveFile[] = []
@@ -108,6 +108,8 @@ export struct CloudPanel {
   private driveRead: number = 0
   private scrollOffset: number = 0
   @State private days: number = 7
+  @State private changeShareCode: boolean = false
+  @State private issuedShare: string = ''
   private orders: FileOrder[] = ['名称', '类型', '时间', '大小']
   @State @Watch('filter') private order: FileOrder = '时间'
   @State @Watch('filter') private reverse: boolean = true
@@ -358,11 +360,12 @@ export struct CloudPanel {
 
   private canShare(): boolean {
     if (!this.drive) return shareRestore(this.link.platform)
-    return !this.readOnly() && canCreateShare(this.link.platform)
+    return !this.readOnly() && canCreateShare(this.link.platform) &&
+      (this.link.platform !== 'ctfile' || !!this.account?.uploadSpace())
   }
 
   private initialCode(): string {
-    if (serverShareCode(this.link.platform)) return ''
+    if (!sharePeriods(this.link.platform).length || serverShareCode(this.link.platform)) return ''
     const alphabet = 'abcdefghijkmnpqrstuvwxyz23456789'
     try {
       const bytes = cryptoFramework.createRandom().generateRandomSync(4).data
@@ -1002,6 +1005,8 @@ export struct CloudPanel {
     if (this.destinationOwner !== this.account) this.destinationOwner?.close()
     this.destinationOwner = undefined
     this.destinationBack = undefined
+    this.changeShareCode = false
+    this.issuedShare = ''
     this.text = ''
     this.mode = ''
   }
@@ -1192,16 +1197,45 @@ export struct CloudPanel {
   private async sendShare(): Promise<void> {
     const account = this.account
     if (!account || this.mode !== '分享' || !this.drive || !this.canShare() || this.pending || this.disposed) return
+    const platform = this.link.platform
+    const singleLink = platform === 'lanzou' || platform === 'ctfile'
+    if (singleLink && this.targets.length !== 1) return
+    if (this.listingCurrent && !this.listingCurrent()) {
+      this.closeSheet()
+      this.toast('账号已变更，请重新打开网盘')
+      return
+    }
+    const signed = AccountStore.watching(platform)
+    const active = (): boolean => !this.disposed && this.account === account && this.mode === '分享'
     this.pending = true
     touchFeedback()
     try {
-      const link = await account.shareBatch(this.targets, this.text, this.days)
-      if (this.disposed || this.account !== account || this.mode !== '分享') return
-      this.onCopy(link)
-      this.closeSheet()
-      this.clearSelection()
+      // A clipboard failure must not submit another write. Keep the verified
+      // result in this sheet only, until the user copies it or dismisses it.
+      let link = this.issuedShare
+      if (!link) {
+        link = singleLink ?
+          await account.shareLink(this.parent(), this.targets[0], this.text, this.changeShareCode) :
+          await account.shareBatch(this.targets, this.text, this.days)
+      }
+      if (!active()) return
+      if (!signed()) {
+        this.closeSheet()
+        this.toast('账号已变更，请在原账号核对分享')
+        return
+      }
+      let copied = false
+      try { copied = await this.onCopy(link) } catch {}
+      if (!active()) return
+      if (copied || !signed()) {
+        this.closeSheet()
+        this.clearSelection()
+      } else this.issuedShare = link
     } catch (err) {
-      this.failure(err as Error)
+      if (!active()) return
+      const error = err as Error
+      if (singleLink || /未确认|勿重复/.test(error.message ?? '')) this.closeSheet()
+      this.failure(error)
     } finally { this.pending = false }
   }
 
@@ -1281,7 +1315,42 @@ export struct CloudPanel {
       this.target = item
       this.text = name === '分享' ? this.initialCode() : ''
       this.days = 7
+      this.changeShareCode = false
+      this.issuedShare = ''
       this.mode = name
+    }
+  }
+
+  @Builder
+  private webDiskShare() {
+    if (this.link.platform === 'ctfile') {
+      this.property('有效期和提取码', '城通账号默认设置')
+      Text('链接可能长期有效，且无需提取码即可访问。可在城通官网修改默认设置。')
+        .fontSize(14).lineHeight(21).fontColor($r('app.color.muted')).width('100%')
+      Button(this.pending ? '正在创建' : '按默认设置创建并复制').attributeModifier(pressLight)
+        .width('100%').height(44).enabled(!this.pending).onClick(() => { this.sendShare() })
+    } else {
+      this.property('有效期', '长期有效')
+      Row({ space: 12 }) {
+        Text('更改提取码').fontSize(15).fontColor($r('app.color.ink')).layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.changeShareCode }).accessibilityText('更改提取码')
+          .enabled(!this.pending).onChange((change: boolean) => {
+            this.changeShareCode = change
+            this.text = ''
+          })
+      }.width('100%').constraintSize({ minHeight: 44 })
+      if (this.changeShareCode) {
+        TextInput({ text: this.text, placeholder: '2 至 12 位字母或数字' }).maxLength(12)
+          .width('100%').enabled(!this.pending).fontSize(16).inputFilter('[a-zA-Z0-9]')
+          .onChange((v: string) => { this.text = v })
+      }
+      Text(this.changeShareCode ? '更改后，已收到链接的人也需要使用新提取码。' :
+        '沿用原链接的访问设置。若未设置提取码，任何拿到链接的人都可访问。')
+        .fontSize(14).lineHeight(21).fontColor($r('app.color.muted')).width('100%')
+      Button(this.pending ? '正在处理' : this.changeShareCode ? '更改提取码并复制链接' : '复制现有链接')
+        .attributeModifier(pressLight).width('100%').height(44)
+        .enabled(!this.pending && (!this.changeShareCode || /^[a-z0-9]{2,12}$/i.test(this.text)))
+        .onClick(() => { this.sendShare() })
     }
   }
 
@@ -1332,7 +1401,15 @@ export struct CloudPanel {
               .fontSize(13).fontColor($r('app.color.muted'))
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         }.width('100%').padding({ top: 8, bottom: 8 })
-        if (this.mode === '分享') {
+        if (this.mode === '分享' && this.issuedShare) {
+          Text('复制失败，可长按下方链接手动复制。').fontSize(14).fontColor($r('app.color.muted')).width('100%')
+          Text(this.issuedShare).fontSize(15).fontColor($r('app.color.ink')).copyOption(CopyOptions.LocalDevice)
+            .width('100%').maxLines(4).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Button('重新复制').attributeModifier(pressLight).width('100%').height(44)
+            .enabled(!this.pending).onClick(() => { this.sendShare() })
+        } else if (this.mode === '分享' && (this.link.platform === 'ctfile' || this.link.platform === 'lanzou')) {
+          this.webDiskShare()
+        } else if (this.mode === '分享') {
           Row({ space: 12 }) {
             Text('有效期').fontSize(15).fontColor($r('app.color.ink'))
             Sections({ labels: sharePeriods(this.link.platform).map((day: number) => day + ' 天'),
@@ -1585,7 +1662,8 @@ export struct CloudPanel {
   @Builder
   private multiTools() {
     Row() {
-      if (this.canShare() && (this.drive || !this.selected().some((file: DriveFile) => file.restoreBlocked))) {
+      if (this.canShare() && (this.drive ? this.chosen.length <= shareLimit(this.link.platform) :
+        !this.selected().some((file: DriveFile) => file.restoreBlocked))) {
         this.multiButton(this.drive ? '分享' : '转存', this.drive ? $r('sys.symbol.share') : $r('sys.symbol.folder_badge_plus'))
       }
       if ((this.downloadable() || (!this.drive && (this.link.platform === 'github' ||

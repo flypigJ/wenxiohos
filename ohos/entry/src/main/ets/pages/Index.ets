@@ -271,12 +271,13 @@ struct Index {
     this.getUIContext().getPromptAction().showToast({ message, duration: 2300 })
   }
 
-  private async copy(text: string): Promise<void> {
+  private async copy(text: string): Promise<boolean> {
     try {
       const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text)
       await pasteboard.getSystemPasteboard().setData(data)
       this.toast('已复制')
-    } catch { this.toast('复制失败') }
+      return true
+    } catch { this.toast('复制失败'); return false }
   }
 
   private fill(text: string): void {
@@ -1008,7 +1009,7 @@ struct Index {
             onCapacity: (id: string, used: number, total: number) => this.setCapacity(id, used, total),
             onPresence: (id: string, state: Presence) => this.noteLogin(id, state),
             onBackReady: (handler: (() => boolean) | undefined) => { this.cloudBack = handler },
-            onCopy: (value: string) => { this.copy(value) },
+            onCopy: (value: string) => this.copy(value),
             onDownload: (url: string, title: string) => { this.add(url, title) },
             onMedia: (url: string, title: string, preview: boolean, headers: Record<string, string>, bytes: number,
               valid: () => boolean, refresh: MediaRefresh) => this.play(url, title, preview, headers, bytes, valid, refresh) })

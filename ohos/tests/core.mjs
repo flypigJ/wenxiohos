@@ -499,3 +499,19 @@ test('Quark and UC use exact ticket lengths when the directory omits size and re
     }
   }
 })
+
+test('single-link clipboard text round-trips extraction codes without stealing a URL scheme',()=>{
+  for (const address of ['https://wwanc.lanzouq.com/bShare123','https://example.ctfile.com/f/1123-456']) {
+    for(const code of ['aB','http','HtTPs','A0a1b2c3d4e5']) {
+      const links=parseLinks(address+' 提取码：'+code)
+      assert.equal(links.length,1)
+      assert.equal(links[0].url,address)
+      assert.equal(links[0].code,code)
+    }
+    for(const text of ['提取码：https://pan.quark.cn/s/abc','提取码：http://other.invalid/file','口令 https://drive.uc.cn/s/file']){
+      const links=parseLinks(address+' '+text)
+      assert.equal(links.length,2)
+      assert.ok(links.every(link=>!link.code))
+    }
+  }
+})

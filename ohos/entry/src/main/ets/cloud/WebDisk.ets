@@ -2,8 +2,8 @@
 // The session belongs to one provider and one account for the lifetime of a directory tree.
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { accountCookie, AccountStore, CopyBinding } from './AccountStore'
-import { DriveFile, fileTime } from './Files'
-import { thumbnailUrl } from './ContentLinks'
+import { DriveFile, exactLength, fileTime } from './Files'
+import { lanzouHost, providerContent, thumbnailUrl } from './ContentLinks'
 import { LanzouContent, LanzouTicket } from './LanzouContent'
 import { hostOf } from '../core/Links'
 
@@ -33,6 +33,103 @@ function sizeOf(size: string): number {
   return Number.isSafeInteger(n) ? n : 0
 }
 
+const SHARE_STALE = '文件或目录已变化，请刷新后重新选择'
+const SHARE_INVALID = '分享信息未确认，请到网盘官网核对'
+const SHARE_SPACE = '仅可在本人可写的城通空间中分享'
+const SHARE_ACCOUNT = '登录状态已变更，请重新打开网盘'
+
+function webReply(row: Fields): boolean {
+  if (!row || typeof row !== 'object' || Array.isArray(row) || row['error'] ||
+    (row['errors'] && (!Array.isArray(row['errors']) || (row['errors'] as Object[]).length))) return false
+  for (const key of ['success', 'ok', 'state']) {
+    if (row[key] !== undefined && row[key] !== true && field(row, key) !== '1') return false
+  }
+  for (const key of ['errno', 'error_code', 'failed_count']) {
+    if (row[key] !== undefined && field(row, key) !== '0') return false
+  }
+  if (['error', 'failed', 'failure', 'rejected', 'cancelled', 'canceled'].includes(field(row, 'status').toLowerCase())) return false
+  return (row['code'] === undefined || ['200', '0'].includes(field(row, 'code'))) &&
+    (row['zt'] === undefined || field(row, 'zt') === '1')
+}
+
+function checkCtPacket(data: Fields, content?: Fields): void {
+  if (field(data, 'code') !== '200' || !webReply(data)) throw new Error(SHARE_INVALID)
+  if (!content) return
+  if (!webReply(content) || (data['share_links'] !== undefined && content['share_links'] !== undefined)) {
+    throw new Error(SHARE_INVALID)
+  }
+  for (const key of ['passcode', 'workspace_id', 'id', 'fid', 'ids', 'folder_id']) {
+    if (data[key] !== undefined && content[key] !== undefined && field(data, key) !== field(content, key)) {
+      throw new Error(SHARE_INVALID)
+    }
+  }
+}
+
+function ctFlag(value: Object, expected: boolean): boolean {
+  return value === expected || value === (expected ? 1 : 0) || value === (expected ? '1' : '0') || value === String(expected)
+}
+
+function shareCode(values: Object[]): string {
+  let pass = ''
+  for (const value of values) {
+    if (value === undefined || value === '') continue
+    if ((typeof value !== 'string' && typeof value !== 'number') || !/^[a-zA-Z0-9]{1,12}$/.test(String(value)) ||
+      (pass && pass !== String(value))) throw new Error(SHARE_INVALID)
+    pass = String(value)
+  }
+  return pass
+}
+
+function webShareText(url: string, pass: string): string {
+  return pass ? url + ' 提取码：' + pass : url
+}
+
+function ctShareText(data: Fields, id: string, workspace: string): string {
+  const links = data['share_links'] as Fields[]
+  if (!Array.isArray(links) || links.length !== 1) throw new Error(SHARE_INVALID)
+  const row = links[0]
+  if (!webReply(row) || field(row, 'id') !== id) throw new Error(SHARE_INVALID)
+  for (const source of [data, row]) {
+    if ((source['workspace_id'] !== undefined && field(source, 'workspace_id') !== workspace) ||
+      (source['ids'] !== undefined && field(source, 'ids') !== id) ||
+      (source['fid'] !== undefined && field(source, 'fid') !== id)) throw new Error(SHARE_INVALID)
+  }
+  let url = field(row, 'url')
+  if (url.length > 768 || /[\s\\\x00-\x1f\x7f]/.test(url)) throw new Error(SHARE_INVALID)
+  const suffix = /(?:\?(?:p|code|pwd|pass|password|passcode|pass_code|accessCode)=|#)([a-zA-Z0-9]{1,12})$/.exec(url)
+  if (suffix) url = url.slice(0, suffix.index)
+  const route = /^https:\/\/([a-z0-9.-]+)\/(?:#\/)?(f|file|d|dir|s)\/([a-zA-Z0-9]+(?:[-_][a-zA-Z0-9]+)*)\/?$/.exec(url)
+  if (!route || !providerContent('https://' + route[1] + '/', ['ctfile.com', 'ctfile.cn', '400gb.com', '545c.com', 'pipipan.com']) ||
+    route[3].length > 512 || (route[2] !== 's' && route[2][0] !== id[0])) throw new Error(SHARE_INVALID)
+  // For CTFile's numeric file/dir routes the second segment is the object
+  // number. An opaque share slug is bound by the single id in the receipt.
+  const parts = route[3].split('-')
+  const number = parts[1] || parts[0]
+  if (route[2] !== 's' && /^\d+$/.test(number) && number !== id.slice(1)) throw new Error(SHARE_INVALID)
+  const pass = shareCode([row['passcode'], data['passcode'], suffix ? suffix[1] : ''])
+  return webShareText(url, pass)
+}
+
+function lanAddress(info: Fields, folder: boolean): string {
+  const raw = field(info, folder ? 'new_url' : 'f_id')
+  if (!raw) throw new Error('蓝奏未返回文件访问链接')
+  if (/^https?:\/\//.test(raw)) return raw
+  let base = field(info, 'is_newd') || 'https://pan.lanzoui.com'
+  if (!base.includes('://')) base = 'https://' + base
+  return base.replace(/\/$/, '') + '/' + raw.replace(/^\//, '')
+}
+
+function lanReceipt(data: Fields, folder: boolean, id: string): Fields {
+  const info: Fields = data['info'] && typeof data['info'] === 'object' ? data['info'] as Fields : {}
+  for (const row of [data, info]) {
+    if (!webReply(row)) throw new Error(SHARE_INVALID)
+    for (const key of (folder ? ['folder_id', 'fol_id', 'id'] : ['file_id', 'id'])) {
+      if (row[key] !== undefined && field(row, key) !== id) throw new Error(SHARE_INVALID)
+    }
+  }
+  return info
+}
+
 export class WebDisk {
   private readonly pinned?: string
   private readonly binding?: CopyBinding
@@ -48,6 +145,7 @@ export class WebDisk {
   private client?: rcp.Session
   private lanContent?: LanzouContent
   private issued?: LanzouTicket
+  private sharing: boolean = false
   name: string
   used: number = 0
   total: number = 0
@@ -77,7 +175,7 @@ export class WebDisk {
     if (this.bound && !this.bound()) throw new Error('登录状态已变更，请重新打开网盘')
   }
 
-  private async call(path: string, fields: Fields): Promise<Fields> {
+  private async call(path: string, fields: Fields, before?: () => void): Promise<Fields> {
     const cookie = await accountCookie(this.endpoint, this.pinned, this.binding)
     this.ensureActive()
     if (this.cookie && this.cookie !== cookie) throw new Error('登录状态已变更，请重新打开网盘')
@@ -112,7 +210,9 @@ export class WebDisk {
     } })
     this.client = client
     try {
-      const reply = await client.fetch(new rcp.Request(this.endpoint + path, 'POST', headers, body))
+      const request = new rcp.Request(this.endpoint + path, 'POST', headers, body)
+      if (before) before()
+      const reply = await client.fetch(request)
       this.ensureActive()
       if (reply.statusCode === 401) throw new Error('登录已过期，请重新登录')
       if (reply.statusCode !== 200) throw new Error('请求未完成，请回到官网核对')
@@ -124,6 +224,7 @@ export class WebDisk {
         if (Number(data['code']) === 401) throw new Error('登录已过期，请重新登录')
         if (Number(data['code']) !== 200) throw new Error('城通请求失败，请检查登录与空间权限')
         const content = data['data'] as Fields
+        if (before) checkCtPacket(data, content)
         if (content) for (const k of Object.keys(content)) data[k] = content[k]
         if (data['success'] === false) throw new Error('城通操作失败，请刷新文件列表')
       } else if (data['zt'] === 9 || data['zt'] === '9') {
@@ -251,14 +352,24 @@ export class WebDisk {
   }
 
   async list(parent: string): Promise<DriveFile[]> {
+    return this.readList(parent)
+  }
+
+  private async readList(parent: string, before?: () => void): Promise<DriveFile[]> {
     const folder = folderId(parent, this.ct)
     const rows: DriveFile[] = []
     const seen = new Set<string>()
     for (let page = this.ct ? 1 : 0; page <= 100; page++) {
       const result = this.ct ? await this.call('file/browse/list', {
         'folder_id': folder, 'start': rows.length, 'pagesize': 100, 'orderby': 'old'
-      }) : page === 0 ? await this.call('', { 'task': 47, 'folder_id': folder }) :
-        await this.call('', { 'task': 5, 'folder_id': folder, 'pg': page })
+      }, before) : page === 0 ? await this.call('', { 'task': 47, 'folder_id': folder }, before) :
+        await this.call('', { 'task': 5, 'folder_id': folder, 'pg': page }, before)
+      if (before) {
+        before()
+        if ((result['folder_id'] !== undefined && field(result, 'folder_id') !== folder) ||
+          (this.ct && result['workspace_id'] !== undefined && field(result, 'workspace_id') !== this.workspace) ||
+          (!this.ct && !['1', '2'].includes(field(result, 'zt')))) throw new Error(SHARE_STALE)
+      }
       const entries = result[this.ct ? 'results' : 'text'] as Fields[]
       if (!Array.isArray(entries)) {
         if (!this.ct && Number(result['zt']) === 2) {
@@ -270,6 +381,8 @@ export class WebDisk {
       for (const row of entries) {
         const id = this.ct ? field(row, 'fid') || field(row, 'key') :
           (page === 0 ? 'd:' + (field(row, 'fol_id') || field(row, 'id')) : 'f:' + field(row, 'id'))
+        if (before && this.ct && ((row['key'] !== undefined && field(row, 'key') !== id) ||
+          (row['workspace_id'] !== undefined && field(row, 'workspace_id') !== this.workspace))) throw new Error(SHARE_STALE)
         const name = (!this.ct && page > 0 ? field(row, 'name_all') : '') || field(row, 'name')
         const item: DriveFile = { id, name, folder: id.startsWith('d'), download: '', bytes: sizeOf(field(row, 'size')),
           modified: fileTime(field(row, 'mtime') || field(row, 'time')) }
@@ -283,6 +396,8 @@ export class WebDisk {
         rows.push(item)
       }
       const total = Number(result['totalNum'])
+      if (before && this.ct && result['totalNum'] !== undefined &&
+        (!Number.isSafeInteger(total) || total < rows.length)) throw new Error(SHARE_STALE)
       if (this.ct && total >= 0 && rows.length >= total) return rows
       if (page > 0 && entries.length === 0) {
         if (this.ct && rows.length < total) throw new Error('目录分页中断')
@@ -354,6 +469,129 @@ export class WebDisk {
     } else await this.call('', { 'task': 6, 'file_id': id })
   }
 
+  private async checkShareSpace(space: string, guard: () => void): Promise<void> {
+    const seen = new Set<string>()
+    let start = 0
+    for (let page = 0; page < 1000; page++) {
+      const data = await this.call('workspace/manage/list', { 'start': start, 'pagesize': 100 }, guard)
+      guard()
+      const spaces = data['workspaces'] as Fields[]
+      if (!Array.isArray(spaces) || spaces.length > 100) throw new Error(SHARE_SPACE)
+      for (const row of spaces) {
+        const id = field(row, 'id')
+        if (!/^[1-9]\d{0,31}$/.test(id) || seen.has(id)) throw new Error(SHARE_SPACE)
+        seen.add(id)
+        if (id === space && (field(row, 'owner_id') !== this.user ||
+          (row['read_only'] !== undefined && !ctFlag(row['read_only'], false)) ||
+          (row['can_write'] !== undefined && !ctFlag(row['can_write'], true)))) throw new Error(SHARE_SPACE)
+      }
+      if (data['has_more'] === undefined || ctFlag(data['has_more'], false)) {
+        if (!seen.has(space)) throw new Error(SHARE_SPACE)
+        return
+      }
+      const next = data['next_start'] === undefined ? start + spaces.length : exactLength(data['next_start'])
+      if (!ctFlag(data['has_more'], true) || !spaces.length || next === undefined || next <= start) throw new Error(SHARE_SPACE)
+      start = next
+    }
+    throw new Error(SHARE_SPACE)
+  }
+
+  // Unlike fixed-expiry sharing, CTFile creates one link with the user's
+  // defaults. Lanzou normally reads an existing link, even for a folder.
+  async shareLink(parent: string, item: DriveFile, code: string, changePassword: boolean): Promise<string> {
+    this.ensureActive()
+    if (this.sharing) throw new Error('正在核对分享，请勿重复操作')
+    if (this.ct && (code !== '' || changePassword !== false)) throw new Error('城通分享使用账号默认设置')
+    if (!this.ct && (changePassword === true ? typeof code !== 'string' || !/^[A-Za-z0-9]{2,12}$/.test(code) :
+      changePassword !== false || code !== '')) throw new Error('蓝奏提取码需为 2 至 12 位字母或数字')
+    if (this.binding || item.space || item.readOnly || item.id === '0' || item.id === parent ||
+      typeof item.folder !== 'boolean' || !item.name || !Number.isSafeInteger(item.bytes) || item.bytes < 0) {
+      throw new Error(SHARE_STALE)
+    }
+    folderId(parent, this.ct)
+    const id = fileId(item, this.ct)
+    const folder = item.folder
+    const key = item.id
+    const name = item.name
+    const bytes = item.bytes
+    const exact = item.exactBytes
+    const modified = item.modified
+    const space = item.spaceId || ''
+    const user = this.user
+    if (this.ct ? !space || this.uploadSpace() !== space : !!space || !/^[1-9]\d{0,23}$/.test(id)) {
+      throw new Error(this.ct ? SHARE_SPACE : SHARE_STALE)
+    }
+    const current = AccountStore.watching(this.ct ? 'ctfile' : 'lanzou')
+    const guard = (): void => {
+      this.ensureActive()
+      if (!current() || (this.ct && (this.uploadSpace() !== space || this.user !== user))) throw new Error(SHARE_ACCOUNT)
+    }
+    // Record dispatch only after the last cookie and account checks. Once
+    // submitted, no response, parse or identity failure may replay a write.
+    let submitted = false
+    const dispatch = (): void => {
+      guard()
+      if (submitted) throw new Error(SHARE_INVALID)
+      submitted = true
+    }
+    this.sharing = true
+    try {
+      guard()
+      if (this.ct) await this.checkShareSpace(space, guard)
+      const rows = await this.readList(parent, guard)
+      guard()
+      const live = rows.find((row: DriveFile) => row.id === key)
+      if (!live || live.name !== name || live.folder !== folder || live.bytes !== bytes || live.readOnly || live.space ||
+        (live.spaceId || '') !== space || (modified !== undefined && live.modified !== modified) ||
+        (!folder && (live.exactBytes === false) !== (exact === false))) throw new Error(SHARE_STALE)
+      let text: string
+      if (this.ct) {
+        const receipt = await this.call('file/share/create-individual-links', { 'ids': id }, dispatch)
+        guard()
+        text = ctShareText(receipt, id, space)
+        if (text.includes(this.token)) throw new Error(SHARE_INVALID)
+      } else {
+        const ref = folder ? 'folder_id' : 'file_id'
+        if (changePassword) {
+          const owner = await this.identify()
+          guard()
+          if (!owner || owner !== /(?:^|;\s*)ylogin=([1-9]\d{0,19})(?:;|$)/.exec(this.cookie)?.[1]) {
+            throw new Error('无法确认蓝奏登录账号，请重新打开网盘')
+          }
+          const update: Fields = { 'task': folder ? 16 : 23, 'shows': 1, 'shownames': code }
+          update[ref] = id
+          const ack = await this.call('', update, dispatch)
+          guard()
+          const saved = lanReceipt(ack, folder, id)
+          const echoed = shareCode([ack['pwd'], saved['pwd'], ack['shownames'], saved['shownames']])
+          if (echoed && echoed !== code) throw new Error(SHARE_INVALID)
+        }
+        const query: Fields = { 'task': folder ? 18 : 22 }
+        query[ref] = id
+        const reply = await this.call('', query, guard)
+        guard()
+        const info = lanReceipt(reply, folder, id)
+        const url = lanAddress(info, folder)
+        const path = /^https:\/\/([a-z0-9.-]{1,253})\/([a-zA-Z0-9_-]{2,128})\/?$/.exec(url)
+        const password = shareCode([info['pwd']])
+        if (!path || !lanzouHost(path[1]) || /^(?:login|auth|account|admin|help|redirect|download|verify|api)$/i.test(path[2]) ||
+          (changePassword && password !== code)) throw new Error(SHARE_INVALID)
+        text = webShareText(url, password)
+      }
+      const cookie = await accountCookie(this.endpoint, this.pinned)
+      guard()
+      if (!cookie || cookie !== this.cookie) throw new Error(SHARE_ACCOUNT)
+      return text
+    } catch (error) {
+      if (submitted) throw new Error(this.ct ? '城通分享结果未确认，请到官网核对，勿重复提交' :
+        '蓝奏提取码设置结果未确认，请到官网核对，勿重复提交')
+      const reason = (error as Error).message
+      if ([SHARE_ACCOUNT, SHARE_STALE, SHARE_SPACE, '登录已过期，请重新登录', '请先登录网盘', '操作已取消',
+        '无法确认蓝奏登录账号，请重新打开网盘'].includes(reason)) throw new Error(reason)
+      throw new Error(SHARE_INVALID)
+    } finally { this.sharing = false }
+  }
+
   downloadHeaders(url: string): Record<string, string> {
     const ticket = this.issued
     return !this.closed && (!this.bound || this.bound()) && ticket && ticket.url === url ? ticket.headers : {}
@@ -363,11 +601,7 @@ export class WebDisk {
   private async lanzouDownload(item: DriveFile): Promise<string> {
     const data = await this.call('', { 'task': 22, 'file_id': fileId(item, false) })
     const info = (data['info'] as Fields) ?? {}
-    const raw = field(info, 'f_id')
-    if (!raw) throw new Error('蓝奏未返回文件访问链接')
-    let base = field(info, 'is_newd') || 'https://pan.lanzoui.com'
-    if (!base.includes('://')) base = 'https://' + base
-    const url = /^https?:\/\//.test(raw) ? raw : base.replace(/\/$/, '') + '/' + raw.replace(/^\//, '')
+    const url = lanAddress(info, false)
     const lan = new LanzouContent()
     this.lanContent = lan
     try {

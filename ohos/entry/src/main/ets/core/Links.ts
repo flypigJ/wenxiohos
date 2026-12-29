@@ -108,7 +108,10 @@ function pastedCodes(input: string): PastedCode[] {
     const context = input.slice(Math.max(0, match.index - 12), match.index)
     const unrelated = /^(?:密码|口令)/.test(match[0]) &&
       /(?:账号|帐号|账户|登录|登陆|支付|用户|邮箱|解压|压缩包|开机|wi-?fi)的?[ \t]*$/i.test(context)
-    if (!param && !unrelated && !/^https?$/i.test(match[1])) {
+    // An explicit code can itself be "http". An adjacent URL is never a code.
+    const scheme = /^https?$/i.test(match[1]) && (!/^提取码\s*[:：=]/.test(match[0]) ||
+      /^\s*[:：/]/.test(input.slice(labels.lastIndex)))
+    if (!param && !unrelated && !scheme) {
       codes.push({ start: match.index, end: labels.lastIndex, value: match[1] })
     }
     match = labels.exec(input)
