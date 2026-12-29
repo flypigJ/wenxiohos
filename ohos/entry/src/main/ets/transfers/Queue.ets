@@ -1,0 +1,437 @@
+import { Hls } from './Hls'
+import { Parallel } from './Parallel'
+import { common } from '@kit.AbilityKit'
+import { request } from '@kit.BasicServicesKit'
+import { util } from '@kit.ArkTS'
+import { BusinessError } from '@kit.BasicServicesKit'
+import { fileIo as fs, picker } from '@kit.CoreFileKit'
+import { active, canPause, canResume, checkedUrl, Download, Options, Phase, safeName, sample, terminal } from './TransferModel'
+
+class Index {
+  options: Options = new Options()
+  items: Download[] = []
+}
+
+// request.agent holds the URL, cookies and range-resume state. The app-owned index
+// only contains local paths and display metadata, never Task.config or error URLs.
+export class Queue {
+  private static ctx: common.UIAbilityContext
+  private static dir: string = ''
+  private static index: Index = new Index()
+  private static timer: number = -1
+  private static ticking: boolean = false
+  private static hls: Map<string, Hls> = new Map<string, Hls>()
+  private static fast: Map<string, Parallel> = new Map<string, Parallel>()
+  private static initialized: boolean = false
+  static warning: string = ''
+
+  static async init(context: common.UIAbilityContext): Promise<void> {
+    Queue.ctx = context
+    if (Queue.initialized) return
+    Queue.dir = context.filesDir + '/transfers'
+    if (!fs.accessSync(Queue.dir)) fs.mkdirSync(Queue.dir)
+    const path = Queue.dir + '/queue.json'
+    if (fs.accessSync(path)) {
+      const content = fs.readTextSync(path)
+      const clean = new Index()
+      try {
+        const restored = JSON.parse(content) as Index
+        if (!Array.isArray(restored.items) || !restored.options) throw new Error('损坏的队列')
+        if ([1, 2, 3, 4, 5, 6].includes(restored.options.concurrency)) {
+          clean.options = restored.options
+          clean.options.parallel = restored.options.parallel === true
+        }
+        for (let item of restored.items) {
+          if (typeof item.file !== 'string' || typeof item.tid !== 'string' ||
+            !/^[A-Za-z0-9-]+_[^/\\]+$/.test(item.file)) continue
+          item.busy = false
+          item.rate = 0
+          item.sampleTime = 0
+          if (item.phase === Phase.Done) Queue.checkFile(item)
+          else if (item.tid.startsWith('hls-')) {
+            item.phase = Phase.Lost
+            item.detail = '请重新添加播放列表'
+          }
+          clean.items.push(item)
+        }
+        Queue.index = clean
+      } catch (_) {
+        fs.renameSync(path, path + '.corrupt-' + Date.now())
+        Queue.warning = '传输记录损坏，已保留原文件和下载内容'
+      }
+      for (const item of Queue.index.items) {
+        const temp = Queue.path(item) + '.part'
+        if (fs.accessSync(temp)) fs.unlinkSync(temp)
+      }
+    }
+    Queue.initialized = true
+    await Queue.tick(true)
+  }
+
+  static all(): Download[] {
+    return Queue.index.items.slice().reverse()
+  }
+
+  static options(): Options {
+    return Queue.index.options
+  }
+
+  static configure(max: number, wifi: boolean, limit: number, parallel: boolean): void {
+    if (!Queue.initialized) return
+    const config = Queue.options()
+    config.concurrency = Math.max(1, Math.min(6, Math.floor(max)))
+    config.wifi = wifi
+    config.parallel = parallel
+    config.limit = limit > 0 ? Math.max(16, Math.floor(limit)) : 0
+    Queue.save()
+    Queue.schedule(0)
+  }
+
+  private static save(): boolean {
+    const temp = Queue.dir + '/queue.tmp'
+    try {
+      const file = fs.openSync(temp, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC)
+      try {
+        fs.writeSync(file.fd, JSON.stringify(Queue.index))
+        fs.fsyncSync(file.fd)
+      } finally {
+        fs.closeSync(file.fd)
+      }
+      fs.renameSync(temp, Queue.dir + '/queue.json')
+      Queue.warning = ''
+      return true
+    } catch (_) {
+      Queue.warning = '无法保存传输记录，请检查剩余空间'
+      return false
+    }
+  }
+
+  static async add(url: string, name: string, headers: Record<string, string> = {}): Promise<void> {
+    if (!Queue.initialized) throw new Error('下载服务尚未就绪')
+    const source = checkedUrl(url)
+    const item = new Download()
+    item.name = safeName(name, source)
+    item.file = util.generateRandomUUID(true) + '_' + item.name
+    item.limit = Queue.options().limit
+    item.wifi = Queue.options().wifi
+    // Authenticated WebDAV files must be saved as-is. Never relay their credentials to child URLs.
+    if (Object.keys(headers).length === 0 &&
+      (/\.m3u8$/i.test(source.split('?')[0]) || /\.m3u8$/i.test(item.name))) {
+      item.tid = 'hls-' + util.generateRandomUUID(true)
+      const job = new Hls(source, item)
+      Queue.index.items.push(item)
+      if (!Queue.save()) {
+        Queue.index.items.pop()
+        throw new Error(Queue.warning)
+      }
+      Queue.hls.set(item.tid, job)
+      Queue.schedule(0)
+      return
+    }
+    const config: request.agent.Config = {
+      action: request.agent.Action.DOWNLOAD,
+      mode: request.agent.Mode.BACKGROUND,
+      title: item.name,
+      url: source,
+      headers: headers,
+      saveas: Queue.path(item),
+      overwrite: false,
+      network: item.wifi ? request.agent.Network.WIFI : request.agent.Network.ANY,
+      metered: !item.wifi,
+      roaming: false,
+      retry: true,
+      redirect: Object.keys(headers).length === 0
+    }
+    try {
+      const task = await request.agent.create(Queue.ctx, config)
+      item.tid = task.tid
+    } catch (err) {
+      throw new Error('系统无法创建下载任务，错误码 ' + (err as BusinessError).code)
+    }
+    Queue.index.items.push(item)
+    if (!Queue.save()) {
+      Queue.index.items.pop()
+      await request.agent.remove(item.tid)
+      throw new Error(Queue.warning)
+    }
+    if (Queue.options().parallel && !item.wifi && item.limit === 0 && Object.keys(headers).length === 0) {
+      Queue.fast.set(item.tid, new Parallel(source, item))
+    }
+    Queue.schedule(0)
+  }
+
+  static path(item: Download): string {
+    return Queue.dir + '/' + item.file
+  }
+
+  private static checkFile(item: Download): void {
+    try {
+      const size = fs.statSync(Queue.path(item)).size
+      if (item.total > 0 && size !== item.total) {
+        item.phase = Phase.Invalid
+        return
+      }
+      item.received = size
+      item.total = size
+      item.phase = Phase.Done
+      item.rate = 0
+    } catch (_) {
+      item.phase = Phase.Invalid
+    }
+  }
+
+  private static async refresh(item: Download): Promise<void> {
+    if (item.busy || terminal(item.phase) || Queue.hls.has(item.tid) || Queue.fast.has(item.tid)) return
+    item.busy = true
+    try {
+      const info = await request.agent.show(item.tid)
+      const p = info.progress
+      item.detail = ''
+      if (p.sizes.length > 0 && p.sizes[0] >= 0) item.total = p.sizes[0]
+      switch (p.state) {
+        case request.agent.State.COMPLETED:
+          Queue.checkFile(item)
+          return
+        case request.agent.State.FAILED:
+          if (item.phase !== Phase.Ready && item.phase !== Phase.Paused) {
+            item.phase = Phase.Failed
+            item.detail = '错误码 ' + info.faults
+          }
+          break
+        case request.agent.State.PAUSED:
+          if (item.phase !== Phase.Ready) item.phase = Phase.Paused
+          break
+        case request.agent.State.WAITING:
+        case request.agent.State.RETRYING:
+          item.phase = Phase.Waiting
+          break
+        case request.agent.State.RUNNING:
+          item.phase = Phase.Running
+          break
+        case request.agent.State.REMOVED:
+        case request.agent.State.STOPPED:
+          item.phase = Phase.Lost
+          break
+        default:
+          if (active(item.phase)) item.phase = Phase.Ready
+      }
+      sample(item, p.processed, Date.now())
+    } catch (err) {
+      if ((err as BusinessError).code === 21900006) item.phase = Phase.Lost
+      else item.detail = '暂时无法读取传输状态'
+    } finally {
+      item.busy = false
+    }
+  }
+
+  private static async runHls(item: Download, job: Hls): Promise<void> {
+    const temp = Queue.path(item) + '.part'
+    try {
+      const complete = await job.start(temp)
+      if (job.paused()) return
+      if (!complete) {
+        item.phase = Phase.Failed
+        return
+      }
+      const name = safeName(item.name.replace(/\.m3u8$/i, '') + job.extension(), '')
+      const file = util.generateRandomUUID(true) + '_' + name
+      fs.renameSync(temp, Queue.dir + '/' + file)
+      item.name = name
+      item.file = file
+      item.detail = ''
+      Queue.checkFile(item)
+      Queue.hls.delete(item.tid)
+    } catch (_) {
+      item.phase = Phase.Failed
+      item.detail = '合并文件失败，请检查剩余空间'
+    } finally {
+      Queue.save()
+      Queue.schedule(0)
+    }
+  }
+
+  private static async runParallel(item: Download, job: Parallel): Promise<void> {
+    const path = Queue.path(item)
+    const temp = path + '.part'
+    const complete = await job.start(temp)
+    if (job.paused()) return
+    item.busy = true
+    Queue.fast.delete(item.tid)
+    try {
+      if (complete) {
+        // The reserved agent task has never been started. Remove its placeholder
+        // before atomically publishing the verified file.
+        await request.agent.remove(item.tid)
+        fs.renameSync(temp, path)
+        Queue.checkFile(item)
+      } else {
+        if (fs.accessSync(temp)) fs.unlinkSync(temp)
+        item.received = 0
+        item.total = 0
+        item.rate = 0
+        item.phase = Phase.Ready
+      }
+    } catch (_) {
+      item.phase = Phase.Failed
+      item.detail = '分片文件保存失败'
+    } finally {
+      item.busy = false
+      Queue.save()
+      Queue.schedule(0)
+    }
+  }
+
+  private static async start(item: Download): Promise<void> {
+    const hls = Queue.hls.get(item.tid)
+    if (hls) {
+      Queue.runHls(item, hls)
+      return
+    }
+    const fast = Queue.fast.get(item.tid)
+    if (fast) {
+      Queue.runParallel(item, fast)
+      return
+    }
+    item.busy = true
+    try {
+      const task = await request.agent.getTask(Queue.ctx, item.tid)
+      const state = (await request.agent.show(item.tid)).progress.state
+      if (state === request.agent.State.COMPLETED) {
+        Queue.checkFile(item)
+        return
+      }
+      if (item.limit > 0) await task.setMaxSpeed(item.limit * 1024)
+      if (state === request.agent.State.PAUSED) await task.resume()
+      else if (state === request.agent.State.INITIALIZED || state === request.agent.State.FAILED) await task.start()
+      item.phase = Phase.Waiting
+      item.detail = ''
+      item.sampleTime = 0
+    } catch (err) {
+      const code = (err as BusinessError).code
+      item.phase = code === 21900006 ? Phase.Lost : Phase.Failed
+      item.detail = '系统错误 ' + code
+    } finally {
+      item.busy = false
+    }
+  }
+
+  private static schedule(ms: number): void {
+    if (Queue.timer >= 0) clearTimeout(Queue.timer)
+    Queue.timer = setTimeout(() => {
+      Queue.timer = -1
+      Queue.tick()
+    }, ms)
+  }
+
+  private static async tick(restore: boolean = false): Promise<void> {
+    if (Queue.ticking) return
+    Queue.ticking = true
+    try {
+      let changed = false
+      const items = Queue.index.items.slice()
+      for (const item of items) {
+        if (restore || active(item.phase)) {
+          const before = item.phase
+          await Queue.refresh(item)
+          if (before !== item.phase) changed = true
+        }
+      }
+      let count = Queue.index.items.filter((item: Download) => active(item.phase)).length
+      for (const item of Queue.index.items.slice()) {
+        if (count >= Queue.options().concurrency) break
+        if (item.busy || item.phase !== Phase.Ready) continue
+        await Queue.start(item)
+        changed = true
+        if (active(item.phase)) count++
+      }
+      if (changed) Queue.save()
+    } finally {
+      Queue.ticking = false
+      if (Queue.index.items.some((item: Download) => active(item.phase) || item.phase === Phase.Ready)) {
+        Queue.schedule(950)
+      }
+    }
+  }
+
+  static async pause(item: Download): Promise<void> {
+    if (item.busy || !canPause(item.phase)) return
+    item.busy = true
+    try {
+      const fast = Queue.fast.get(item.tid)
+      const hls = Queue.hls.get(item.tid)
+      if (hls) await hls.pause()
+      else if (fast) await fast.pause()
+      else if (active(item.phase)) {
+        const task = await request.agent.getTask(Queue.ctx, item.tid)
+        await task.pause()
+      }
+      item.phase = Phase.Paused
+      item.rate = 0
+      Queue.save()
+    } finally {
+      item.busy = false
+      Queue.schedule(0)
+    }
+  }
+
+  static resume(item: Download): void {
+    if (item.busy || !canResume(item.phase)) return
+    item.phase = Phase.Ready
+    item.detail = ''
+    Queue.save()
+    Queue.schedule(0)
+  }
+
+  static async remove(item: Download): Promise<void> {
+    if (item.busy) throw new Error('任务正在更新')
+    item.busy = true
+    try {
+      const fast = Queue.fast.get(item.tid)
+      if (fast) {
+        await fast.pause()
+        item.phase = Phase.Paused
+        Queue.fast.delete(item.tid)
+      }
+      if (item.tid.startsWith('hls-')) {
+        const hls = Queue.hls.get(item.tid)
+        if (hls) await hls.pause()
+        Queue.hls.delete(item.tid)
+      } else {
+        try {
+          await request.agent.remove(item.tid)
+        } catch (err) {
+          if ((err as BusinessError).code !== 21900006) throw new Error('未能停止系统下载任务')
+        }
+      }
+      const path = Queue.path(item)
+      if (fs.accessSync(path)) await fs.unlink(path)
+      if (fs.accessSync(path + '.part')) await fs.unlink(path + '.part')
+      Queue.index.items = Queue.index.items.filter((row: Download) => row.tid !== item.tid)
+      item.phase = Phase.Lost
+      Queue.save()
+    } finally {
+      item.busy = false
+      Queue.schedule(0)
+    }
+  }
+
+  static async exportFile(item: Download): Promise<boolean> {
+    if (item.phase !== Phase.Done || item.busy) return false
+    item.busy = true
+    try {
+      const options = new picker.DocumentSaveOptions()
+      options.newFileNames = [item.name]
+      const uris = await new picker.DocumentViewPicker(Queue.ctx).save(options)
+      if (uris.length === 0) return false
+      const file = await fs.open(uris[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC)
+      try {
+        await fs.copyFile(Queue.path(item), file.fd)
+      } finally {
+        await fs.close(file.fd)
+      }
+      return true
+    } finally {
+      item.busy = false
+    }
+  }
+}

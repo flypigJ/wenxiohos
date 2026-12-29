@@ -1,0 +1,131 @@
+export enum Phase {
+  Ready = '等待中',
+  Running = '下载中',
+  Waiting = '等待网络或系统调度',
+  Paused = '已暂停',
+  Done = '已完成',
+  Failed = '下载失败',
+  Lost = '任务已失效，请重新解析',
+  Invalid = '本地文件缺失或不完整'
+}
+
+export class Download {
+  tid: string = ''
+  file: string = ''
+  name: string = ''
+  phase: Phase = Phase.Ready
+  received: number = 0
+  total: number = 0
+  rate: number = 0
+  limit: number = 0
+  wifi: boolean = false
+  detail: string = ''
+  sampleTime: number = 0
+  sampleBytes: number = 0
+  busy: boolean = false
+}
+
+export class Options {
+  parallel: boolean = false
+  concurrency: number = 3
+  wifi: boolean = false
+  limit: number = 0
+}
+
+export function active(p: Phase): boolean {
+  return p === Phase.Waiting || p === Phase.Running
+}
+
+export function terminal(p: Phase): boolean {
+  return p === Phase.Done || p === Phase.Lost || p === Phase.Invalid
+}
+
+export function canPause(p: Phase): boolean {
+  return active(p) || p === Phase.Ready
+}
+
+export function canResume(p: Phase): boolean {
+  return p === Phase.Paused || p === Phase.Failed
+}
+
+export function displaySize(bytes: number): string {
+  if (bytes <= 0 || !Number.isFinite(bytes)) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let i = 0
+  while (bytes >= 1024 && i < units.length - 1) {
+    bytes /= 1024
+    i++
+  }
+  return bytes.toFixed(i === 0 ? 0 : 1) + ' ' + units[i]
+}
+
+export function checkedUrl(input: string): string {
+  const url = input.trim().split('#')[0]
+  if (!/^https?:\/\/[^\/\s?#@\\]+(?:[\/?][^\s\\]*)?$/i.test(url) ||
+    /[\x00-\x1F\x7F]/.test(url) || url.length > 8192) {
+    throw new Error('请提供有效的 HTTP 或 HTTPS 下载链接')
+  }
+  return url
+}
+
+export function safeName(input: string, url: string): string {
+  const path = url.split(/[?#]/)[0]
+  let name = input.trim()
+  if (!name || /^https?:\/\//i.test(name)) {
+    name = path.indexOf('/', path.indexOf('://') + 3) < 0 ? '' : path.slice(path.lastIndexOf('/') + 1)
+    try {
+      name = decodeURIComponent(name)
+    } catch (_) {
+      // Keep malformed percent sequences as literal filename characters.
+    }
+  }
+  name = name.split(/[?#]/)[0].replace(/[\\/:*"<>|\x00-\x1F\x7F\u202A-\u202E\u2066-\u2069]/g, '_')
+    .replace(/^\.+|[.\s]+$/g, '').trim()
+  if (!name) return 'download.bin'
+  if (name.length <= 64) return name
+  const suffix = /\.[A-Za-z0-9]{1,10}$/.exec(name)
+  const ext = suffix ? suffix[0] : ''
+  return name.slice(0, 64 - ext.length).replace(/[\uD800-\uDBFF]$/, '') + ext
+}
+
+export function sample(item: Download, bytes: number, now: number): void {
+  const elapsed = now - item.sampleTime
+  if (item.phase !== Phase.Running || item.sampleTime === 0 || elapsed > 8000 || bytes < item.sampleBytes) {
+    item.rate = 0
+  } else if (elapsed >= 500) {
+    item.rate = Math.round((bytes - item.sampleBytes) * 1000 / elapsed)
+  } else {
+    item.received = bytes
+    return
+  }
+  item.sampleTime = now
+  item.sampleBytes = bytes
+  item.received = bytes
+}
+
+export function isMedia(name: string): boolean {
+  return /\.(mp4|mkv|mov|m4v|avi|webm|m4a|wav|aac|ogg|flac|mp3|ts|opus|3gp)$/i.test(name)
+}
+
+export class ByteSlice {
+  first: number
+  last: number
+  constructor(first: number, last: number) { this.first = first; this.last = last }
+}
+
+export function sliceAt(index: number, total: number, chunk: number): ByteSlice {
+  return new ByteSlice(index * chunk, Math.min((index + 1) * chunk, total) - 1)
+}
+
+export function rangeTotal(value: string, tag: string): number {
+  if (!/^"[^"\r\n]+"$/.test(tag)) return 0
+  const match = /^bytes 0-0\/(\d+)$/i.exec(value)
+  if (!match) return 0
+  const total = Number(match[1])
+  return Number.isSafeInteger(total) ? total : 0
+}
+
+export function validResponse(value: string, length: number, piece: ByteSlice, total: number): boolean {
+  return value.toLowerCase() === 'bytes ' + piece.first + '-' + piece.last + '/' + total &&
+    length === piece.last - piece.first + 1
+}
