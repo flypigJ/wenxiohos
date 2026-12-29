@@ -464,16 +464,16 @@ export struct RepoExport {
   private pickRow(item: Choice) {
     Row({ space: 10 }) {
       Checkbox({ name: item.name })
-        .width(19).height(19).selectedColor('#235EDF')
+        .width(19).height(19).selectedColor('#0A59F7')
         .enabled(!item.unavailable)
         .select(this.selected.includes(item.name))
         .onChange((checked: boolean) => {
           if (!item.unavailable) this.change(item.name, checked)
         })
       Column({ space: 5 }) {
-        Text(item.name).fontColor('#17243A').fontSize(14).wordBreak(WordBreak.BREAK_ALL)
+        Text(item.name).fontColor($r('app.color.ink')).fontSize(14).wordBreak(WordBreak.BREAK_ALL)
         Text(item.unavailable ? item.unavailable : displaySize(item.size))
-          .fontSize(12).fontColor(item.unavailable ? '#A24F28' : '#657590')
+          .fontSize(12).fontColor(item.unavailable ? $r('app.color.warning') : $r('app.color.muted'))
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
     }.width('100%').padding({ top: 9, bottom: 9 })
   }
@@ -482,61 +482,61 @@ export struct RepoExport {
   private sheet() {
     Column({ space: 12 }) {
       Row() {
-        Text('导出目录').fontSize(21).fontColor('#17243A').fontWeight(FontWeight.Bold)
+        Text('导出目录').fontSize(21).fontColor($r('app.color.ink')).fontWeight(FontWeight.Bold)
         Blank()
         if (this.stage !== 'save') {
           Button(this.stage === 'write' || this.stage === 'read' ? '取消' : '关闭')
-            .height(34).backgroundColor('#ECF2FF').fontColor('#235EDF').fontSize(14)
+            .height(34).backgroundColor($r('app.color.soft')).fontColor($r('app.color.link')).fontSize(14)
             .onClick(() => this.dismiss())
         }
       }.width('100%')
       if (this.title) {
-        Text(this.title + '  /  ' + this.revision).fontColor('#62728A').fontSize(13)
+        Text(this.title + '  /  ' + this.revision).fontColor($r('app.color.muted')).fontSize(13)
       }
       if (this.error) {
-        Text(this.error).fontColor('#AC4626').fontSize(13).maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(this.error).fontColor($r('app.color.warning')).fontSize(13).maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
       }
       if (this.stage === 'choose') {
         Row({ space: 8 }) {
           TextInput({ text: this.search, placeholder: '筛选文件路径' }).layoutWeight(1)
-            .fontColor('#17243A').fontSize(14).backgroundColor('#F1F5FA')
+            .fontColor($r('app.color.ink')).fontSize(14).backgroundColor($r('app.color.start_window_background'))
             .onChange((v: string) => this.search = v)
-          Button('切换全选').fontSize(13).height(34).fontColor('#235EDF').backgroundColor('#ECF2FF')
+          Button('切换全选').fontSize(13).height(34).fontColor($r('app.color.link')).backgroundColor($r('app.color.soft'))
             .onClick(() => this.chooseAll())
         }.width('100%')
         if (this.unsupported() > 0) {
           Text('有 ' + this.unsupported() + ' 项无法导出，请查看列表中的原因。')
-            .fontColor('#AC4626').fontSize(13)
+            .fontColor($r('app.color.warning')).fontSize(13)
         }
         List() {
           ForEach(this.visibleChoices(), (file: Choice) => {
             ListItem() { this.pickRow(file) }
           }, (file: Choice) => file.name)
-        }.width('100%').layoutWeight(1).divider({ strokeWidth: 1, color: '#E4E9F2' })
+        }.width('100%').layoutWeight(1).divider({ strokeWidth: 1, color: $r('app.color.track') })
         Text('已选 ' + this.selected.length + ' / ' + this.rows.length + ' 项，共 ' + displaySize(this.bytes()) +
-          '。每次最多 200 项、256 MB。').fontSize(13).fontColor('#62728A')
-        Button('下载并导出 ZIP').backgroundColor('#235EDF').width('100%')
+          '。每次最多 200 项、256 MB。').fontSize(13).fontColor($r('app.color.muted'))
+        Button('下载并导出 ZIP').backgroundColor('#0A59F7').width('100%')
           .enabled(this.selected.length > 0 && this.selected.length <= MAX_SELECTED && this.bytes() <= MAX_BYTES)
           .onClick(() => this.confirm())
       } else {
         if (this.status) {
-          Text(this.status).fontColor('#17243A').fontSize(16)
+          Text(this.status).fontColor($r('app.color.ink')).fontSize(16)
         }
         if (this.stage === 'write') {
           Progress({ value: this.progress, total: 100, type: ProgressType.Linear })
-            .color('#235EDF').width('100%')
-          Text(this.current).fontSize(13).fontColor('#62728A').maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+            .color('#0A59F7').width('100%')
+          Text(this.current).fontSize(13).fontColor($r('app.color.muted')).maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         if (this.stage === 'error') {
-          Button('重新读取').backgroundColor('#235EDF').onClick(() => this.show())
+          Button('重新读取').backgroundColor('#0A59F7').onClick(() => this.show())
         }
       }
-    }.padding(20).height('100%').width('100%').alignItems(HorizontalAlign.Start).backgroundColor(Color.White)
+    }.padding(20).height('100%').width('100%').alignItems(HorizontalAlign.Start).backgroundColor($r('app.color.surface'))
   }
 
   build() {
-    Button('导出目录').fontColor('#235EDF').fontSize(13).height(34)
-      .backgroundColor('#ECF2FF').padding({ left: 12, right: 12 })
+    Button('导出目录为 ZIP').fontColor($r('app.color.link')).fontSize(14).height(40)
+      .backgroundColor($r('app.color.soft')).padding({ left: 12, right: 12 })
       .onClick(() => this.show())
       .bindSheet($$this.opened, this.sheet(), {
         height: SheetSize.LARGE,

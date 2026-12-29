@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
-const source = ['core/Links.ts', 'cloud/Personal.ets'].map(file =>
+const source = ['core/Links.ts', 'cloud/Files.ts', 'cloud/Personal.ets'].map(file =>
   readFileSync(new URL('../entry/src/main/ets/' + file, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
 const build = new Function('webview', 'rcp', 'setTimeout',
@@ -62,9 +62,9 @@ test('A change of login, logout or panel dismissal stops subsequent mutations', 
   const { account, state, calls } = fixture('uc', [{}])
   await account.connect()
   state.value = 'different'
-  await assert.rejects(account.remove(file), /变更/)
+  await assert.rejects(account.remove([file]), /变更/)
   state.value = ''
-  await assert.rejects(account.move(file, 'new'), /登录/)
+  await assert.rejects(account.move([file], 'new'), /登录/)
   account.close()
   await assert.rejects(account.writeName('', 'folder'), /取消/)
   assert.equal(calls.length, 1)
@@ -100,7 +100,7 @@ test('Folder creation, rename and move preserve file IDs and reject invalid name
   await assert.rejects(account.writeName('', 'a/b'), /文件名/)
   await account.writeName('', ' first ')
   await account.writeName('', 'second', file)
-  await account.move(file, '7')
+  await account.move([file], '7')
   assert.equal(calls[0].body.pdir_fid, '0')
   assert.equal(calls[0].body.file_name, 'first')
   assert.deepEqual(calls[1].body, { fid: '42', file_name: 'second' })
@@ -110,9 +110,56 @@ test('Folder creation, rename and move preserve file IDs and reject invalid name
 
 test('Save requires matching share grants and surfaces failed async tasks', async () => {
   const { account, calls } = fixture('quark', [{ task_id: '1' }, { status: 3 }])
-  await assert.rejects(account.save(file, '', 'id', 'parent'), /缺失/)
-  await assert.rejects(account.save(file, 'token', 'id', 'parent'), /失败/)
+  await assert.rejects(account.saveBatch([file], '', 'id', 'parent'), /缺失/)
+  await assert.rejects(account.saveBatch([file], 'token', 'id', 'parent'), /失败/)
   assert.equal(calls[0].body.to_pdir_fid, '0')
   assert.deepEqual(calls[0].body.fid_token_list, ['file-grant'])
   assert.deepEqual(calls[0].body.fid_list, ['42'])
+})
+
+test('Batch sharing issues one request with the selected identities only',async()=>{
+  const {account,calls}=fixture('quark',[{share_id:'ok'},{share_url:'https://pan.quark.cn/s/ok'}])
+  await assert.rejects(account.shareBatch([], 'ab12'),/选择/)
+  await account.shareBatch([file,{...file,id:'43'}],'ab12')
+  assert.deepEqual(calls[0].body.fid_list,['42','43'])
+  assert.equal(calls.length,2)
+})
+
+test('batch saves preserve ID and grant pairs and require a task acknowledgement',async()=>{
+  const {account,calls}=fixture('uc',[{task_id:'a'},{status:2},{}])
+  const other={...file,id:'43',grant:'other'}
+  await assert.rejects(account.saveBatch([file,file],'st','share','parent'),/不同/)
+  await assert.rejects(account.saveBatch([file,{...other,grant:''}],'st','share','parent'),/缺失/)
+  await account.saveBatch([other,file],'st','share','parent')
+  assert.deepEqual(calls[0].body.fid_list,['43','42'])
+  assert.deepEqual(calls[0].body.fid_token_list,['other','file-grant'])
+  assert.equal(calls[0].body.pdir_fid,'parent')
+  await assert.rejects(account.saveBatch([file],'st','share','parent'),/任务号/)
+})
+test('share expiry is restricted to supported finite durations',async()=>{
+  for(const [days,wire] of [[1,2],[7,3],[30,4]]){
+    const {account,calls}=fixture('quark',[{share_id:'x'},{}])
+    await assert.rejects(account.share(file,'Aa12',0),/期限/)
+    await account.share(file,'Aa12',days)
+    assert.equal(calls[0].body.expired_type,wire)
+  }
+})
+test('Batch move and deletion carry only the selection, reject self and duplicate ids', async () => {
+  const {account,calls}=fixture('quark',[{},{}])
+  const dir={id:'dir',folder:true,name:'docs'}
+  await assert.rejects(account.move([dir,file],'dir'),/目标/)
+  await assert.rejects(account.move([file,file],'dir'),/不同/)
+  await assert.rejects(account.remove([]),/请选择/)
+  assert.equal(calls.length,0)
+  await account.move([dir,file],'target')
+  await account.remove([file,dir])
+  assert.deepEqual(calls[0].body,{action_type:1,to_pdir_fid:'target',filelist:['dir','42'],exclude_fids:[]})
+  assert.deepEqual(calls[1].body.filelist,['42','dir'])
+})
+test('Explicit transfer uses a selected directory without requesting a direct download', async () => {
+  const {account,calls}=fixture('uc',[{task_id:'1'},{status:2}])
+  await account.saveBatch([file],'grant','share','source','','target')
+  assert.equal(calls[0].body.to_pdir_fid,'target')
+  assert.equal(calls[0].body.pdir_fid,'source')
+  assert.equal(calls.length,2)
 })

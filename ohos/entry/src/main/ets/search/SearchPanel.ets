@@ -1,3 +1,4 @@
+import { IconAction, Sections } from '../core/Controls'
 import { preferences } from '@kit.ArkData'
 import { common } from '@kit.AbilityKit'
 import { pasteboard } from '@kit.BasicServicesKit'
@@ -12,6 +13,9 @@ export struct SearchPanel {
   @State private channel: number = 0
   @State private found: SearchHit[] = []
   @State private rules: Source[] = []
+  @State private disabled: string[] = []
+  @State private remember: boolean = false
+  @State private recent: string[] = []
   @State private pending: Source[] = []
   @State private catalog: boolean = false
   @State private loading: boolean = false
@@ -36,6 +40,11 @@ export struct SearchPanel {
       this.store = preferences.getPreferencesSync(ctx, { name: 'wenxi_public_sources' })
       const value = this.store.getSync('rules', '') as string
       if (value) this.rules = readSources(value)
+      const disabled = this.store.getSync('disabled', []) as string[]
+      if (Array.isArray(disabled)) this.disabled = disabled
+      this.remember = this.store.getSync('remember', false) as boolean
+      const recent = this.store.getSync('recent', []) as string[]
+      if (this.remember && Array.isArray(recent)) this.recent = recent.slice(0, 12)
     } catch (_) {
       this.note = '无法读取本机规则，可重新选择来源'
     }
@@ -61,9 +70,28 @@ export struct SearchPanel {
     this.failed = []
   }
 
+  private setHistory(on: boolean, next: string[]): void {
+    this.remember = on
+    this.recent = on ? next.slice(0, 12) : []
+    try {
+      this.store?.putSync('remember', on)
+      this.store?.putSync('recent', this.recent)
+      this.store?.flush().catch(() => { this.status = '未能保存搜索历史' })
+    } catch { this.status = '未能保存搜索历史' }
+  }
+
+  private toggle(key: string): void {
+    this.reset()
+    this.disabled = this.disabled.includes(key) ? this.disabled.filter((s: string) => s !== key) : this.disabled.concat([key])
+    try {
+      this.store?.putSync('disabled', this.disabled)
+      this.store?.flush().catch(() => { this.note = '未能保存来源状态' })
+    } catch { this.note = '未能保存来源状态' }
+  }
+
   private selected(): Source[] {
     if (this.channel === 2) return [githubSource()]
-    return this.rules.filter((s: Source) => s.kind === (this.channel === 0 ? 'disk' : 'magnet'))
+    return this.rules.filter((s: Source) => !this.disabled.includes(s.key) && s.kind === (this.channel === 0 ? 'disk' : 'magnet'))
   }
 
   private filtered(): SearchHit[] {
@@ -88,6 +116,7 @@ export struct SearchPanel {
       return
     }
     this.rules = next
+    this.disabled = this.disabled.filter((key: string) => key !== rule.key)
     this.page = 0
     this.found = []
     this.failed = []
@@ -96,6 +125,7 @@ export struct SearchPanel {
     try {
       if (!this.store) throw new Error('存储不可用')
       this.store.putSync('rules', text)
+      this.store.putSync('disabled', this.disabled)
       await this.store.flush()
       this.note = remove ? '已移除 ' + rule.name : '已启用 ' + rule.name
     } catch (_) {
@@ -140,6 +170,9 @@ export struct SearchPanel {
     if (!sources.length) {
       this.catalog = true
       return
+    }
+    if (!next && this.remember) {
+      this.setHistory(true, [keyword].concat(this.recent.filter((word: string) => word !== keyword)))
     }
     if (!next) this.reset()
     else this.stop()
@@ -190,8 +223,8 @@ export struct SearchPanel {
   @Builder
   chip(label: string, selected: boolean, tap: () => void) {
     Button(label).height(34).fontSize(13).fontWeight(FontWeight.Medium)
-      .backgroundColor(selected ? '#235EDF' : '#E7EEFB')
-      .fontColor(selected ? Color.White : '#235EDF')
+      .backgroundColor(selected ? '#0A59F7' : $r('app.color.soft'))
+      .fontColor(selected ? Color.White : $r('app.color.link'))
       .padding({ left: 12, right: 12 })
       .onClick(tap)
   }
@@ -201,11 +234,16 @@ export struct SearchPanel {
     Row({ space: 10 }) {
       Column({ space: 5 }) {
         Text(rule.name + (rule.kind === 'magnet' ? '  ·  磁力' : '  ·  网盘'))
-          .fontSize(16).fontWeight(FontWeight.Medium).fontColor('#17243A')
-        Text(rule.baseUrl).fontSize(13).fontColor('#566987').wordBreak(WordBreak.BREAK_ALL)
+          .fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+        Text(rule.baseUrl).fontSize(13).fontColor($r('app.color.muted')).wordBreak(WordBreak.BREAK_ALL)
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-      this.chip(selected ? '移除' : '启用', !selected, () => this.save(rule, selected))
-    }.padding(14).borderRadius(16).backgroundColor(Color.White).width('100%')
+      if (selected) {
+        this.chip(this.disabled.includes(rule.key) ? '启用' : '停用', false, () => this.toggle(rule.key))
+        this.chip('移除', false, () => this.save(rule, true))
+      } else {
+        this.chip(this.rules.some((s: Source) => s.key === rule.key) ? '更新并启用' : '启用', true, () => this.save(rule, false))
+      }
+    }.padding(14).borderRadius(16).backgroundColor($r('app.color.surface')).width('100%')
   }
 
   @Builder
@@ -214,9 +252,9 @@ export struct SearchPanel {
       ListItem() {
         Column({ space: 12 }) {
           Text('只启用你信任的公开搜索站。点击搜索时，关键词会发送到所选分类下已启用的网站。')
-            .fontSize(14).lineHeight(22).fontColor('#425571')
+            .fontSize(14).lineHeight(22).fontColor($r('app.color.muted'))
           Text('可读取 GitHub 上 gudianxingkongmeng/wenxi-OH 的公开搜索规则，也可以手动粘贴。规则只保存在本机。')
-            .fontSize(13).lineHeight(19).fontColor('#62728A')
+            .fontSize(13).lineHeight(19).fontColor($r('app.color.muted'))
           Row({ space: 8 }) {
             this.chip(this.loading ? '停止' : '读取 GitHub 规则', true, () => {
               if (this.loading) {
@@ -228,7 +266,7 @@ export struct SearchPanel {
           }
           if (this.pasting) {
             TextArea({ text: this.custom, placeholder: '粘贴公开规则或规则组，勿包含账号、密钥和 Cookie' })
-              .height(125).maxLength(120000).fontSize(14).fontColor('#17243A').backgroundColor('#F4F6FA')
+              .height(125).maxLength(120000).fontSize(14).fontColor($r('app.color.ink')).backgroundColor($r('app.color.start_window_background'))
               .onChange((value: string) => this.custom = value)
             this.chip('检查规则', false, () => {
               this.stop()
@@ -236,19 +274,19 @@ export struct SearchPanel {
             })
           }
           if (this.note) {
-            Text(this.note).fontSize(13).fontColor('#235EDF')
+            Text(this.note).fontSize(13).fontColor($r('app.color.link'))
           }
-        }.alignItems(HorizontalAlign.Start).width('100%').padding(16).borderRadius(18).backgroundColor(Color.White)
+        }.alignItems(HorizontalAlign.Start).width('100%').padding(16).borderRadius(18).backgroundColor($r('app.color.surface'))
       }
       if (this.rules.length) {
-        ListItem() { Text('已启用').fontSize(17).fontWeight(FontWeight.Bold).fontColor('#17243A') }
+        ListItem() { Text('本机来源').fontSize(17).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink')) }
         ForEach(this.rules, (rule: Source) => {
           ListItem() { this.sourceRow(rule, true) }
-        }, (rule: Source) => 'on-' + rule.key)
+        }, (rule: Source) => 'on-' + JSON.stringify(rule))
       }
       if (this.pending.length) {
-        ListItem() { Text('可添加的来源').fontSize(17).fontWeight(FontWeight.Bold).fontColor('#17243A') }
-        ForEach(this.pending.filter((row: Source) => !this.rules.some((r: Source) => r.key === row.key)), (rule: Source) => {
+        ListItem() { Text('可添加的来源').fontSize(17).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink')) }
+        ForEach(this.pending.filter((row: Source) => !this.rules.some((r: Source) => JSON.stringify(r) === JSON.stringify(row))), (rule: Source) => {
           ListItem() { this.sourceRow(rule, false) }
         }, (rule: Source) => 'off-' + JSON.stringify(rule))
       }
@@ -258,12 +296,12 @@ export struct SearchPanel {
   @Builder
   resultRow(hit: SearchHit) {
     Column({ space: 8 }) {
-      Text(hit.title).fontWeight(FontWeight.Medium).fontColor('#17243A').fontSize(16)
+      Text(hit.title).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).fontSize(16)
         .maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
       Text(hit.origin + '  ·  ' + (hit.link.startsWith('magnet:') ? '磁力链接' : hit.link.split('/')[2]) +
-        (hit.pass ? '  ·  提取码 ' + hit.pass : '')).fontSize(12).fontColor('#235EDF')
+        (hit.pass ? '  ·  提取码 ' + hit.pass : '')).fontSize(12).fontColor($r('app.color.link'))
       if (hit.info) {
-        Text(hit.info).fontSize(13).fontColor('#62728A').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(hit.info).fontSize(13).fontColor($r('app.color.muted')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
       }
       Row({ space: 8 }) {
         this.chip('交给解析页', true, () => this.onLink(this.raw(hit)))
@@ -272,34 +310,27 @@ export struct SearchPanel {
           this.chip('打开链接', false, () => this.open(hit))
         }
       }.margin({ top: 4 })
-    }.alignItems(HorizontalAlign.Start).padding(16).borderRadius(18).backgroundColor(Color.White).width('100%')
+    }.alignItems(HorizontalAlign.Start).padding(16).borderRadius(18).backgroundColor($r('app.color.surface')).width('100%')
   }
 
   @Builder
   searchBody() {
-    Row({ space: 6 }) {
-      ForEach(['网盘', '磁力', 'GitHub'], (title: string, i: number) => {
-        this.chip(title, i === this.channel, () => {
-          this.reset()
-          this.channel = i
-        })
-      })
-      Blank()
-      this.chip('筛选', this.advanced, () => this.advanced = !this.advanced)
-    }.width('100%')
+    Sections({ labels: ['网盘', '磁力', 'GitHub'], selected: this.channel, choose: (i: number) => {
+      this.reset()
+      this.channel = i
+    } })
     if (!this.selected().length) {
       Column({ space: 13 }) {
         Text(this.channel === 0 ? '添加网盘搜索来源' : '添加磁力搜索来源')
-          .fontSize(18).fontWeight(FontWeight.Medium).fontColor('#17243A')
+          .fontSize(18).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
         Text('选择公开站点后再搜索。部分结果需要在来源网站打开详情页。')
-          .fontSize(14).fontColor('#62728A').textAlign(TextAlign.Center).lineHeight(22)
+          .fontSize(14).fontColor($r('app.color.muted')).textAlign(TextAlign.Center).lineHeight(22)
         this.chip('选择来源', true, () => this.catalog = true)
-      }.padding(24).backgroundColor(Color.White).width('100%').borderRadius(18)
+      }.padding(24).backgroundColor($r('app.color.surface')).width('100%').borderRadius(18)
     } else {
       Row({ space: 8 }) {
-        TextInput({ text: this.term, placeholder: this.channel === 2 ? '搜索 GitHub 公开仓库' : '输入关键词' })
-          .layoutWeight(1).fontSize(15).fontColor('#17243A').backgroundColor(Color.White).maxLength(128)
-          .enterKeyType(EnterKeyType.Search)
+        Search({ value: this.term, placeholder: this.channel === 2 ? '搜索 GitHub 公开仓库' : '输入关键词' })
+          .layoutWeight(1).height(44).fontColor($r('app.color.ink')).backgroundColor($r('app.color.surface')).maxLength(128)
           .onChange((s: string) => this.term = s)
           .onSubmit(() => this.run(false))
         this.chip(this.loading ? '停止' : '搜索', true, () => {
@@ -310,14 +341,29 @@ export struct SearchPanel {
         })
       }.width('100%')
       Text('关键词将发送给 ' + this.selected().map((s: Source) => s.baseUrl.slice(8)).join('、'))
-        .fontColor('#62728A').fontSize(12).maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+        .fontColor($r('app.color.muted')).fontSize(12).maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+      if (!this.loading && !this.found.length && this.remember && this.recent.length) {
+        Scroll() {
+          Row({ space: 6 }) {
+            ForEach(this.recent, (word: string) => {
+              this.chip(word, false, () => { this.term = word })
+            }, (word: string) => word)
+          }
+        }.scrollable(ScrollDirection.Horizontal).width('100%').scrollBar(BarState.Off)
+      }
       if (this.advanced) {
         Row({ space: 8 }) {
+          Text('保留最近搜索').fontColor($r('app.color.ink')).fontSize(14).layoutWeight(1)
+          if (this.recent.length) { this.chip('清除', false, () => this.setHistory(true, [])) }
+          Toggle({ type: ToggleType.Switch, isOn: this.remember })
+            .onChange((value: boolean) => this.setHistory(value, []))
+        }.width('100%')
+        Row({ space: 8 }) {
           TextInput({ text: this.positive, placeholder: '包含词，以空格分隔' })
-            .layoutWeight(1).fontSize(13).fontColor('#17243A').backgroundColor(Color.White)
+            .layoutWeight(1).fontSize(13).fontColor($r('app.color.ink')).backgroundColor($r('app.color.surface'))
             .maxLength(120).onChange((s: string) => this.positive = s)
           TextInput({ text: this.negative, placeholder: '排除词，以空格分隔' })
-            .layoutWeight(1).fontSize(13).fontColor('#17243A').backgroundColor(Color.White)
+            .layoutWeight(1).fontSize(13).fontColor($r('app.color.ink')).backgroundColor($r('app.color.surface'))
             .maxLength(120).onChange((s: string) => this.negative = s)
         }.width('100%')
         if (this.domains().length > 1 && this.channel === 0) {
@@ -334,12 +380,12 @@ export struct SearchPanel {
       List({ space: 10 }) {
         if (this.status) {
           ListItem() {
-            Text(this.status + '，已显示 ' + this.filtered().length + ' 条').fontColor('#425571').fontSize(13)
+            Text(this.status + '，已显示 ' + this.filtered().length + ' 条').fontColor($r('app.color.muted')).fontSize(13)
           }
         }
         if (this.failed.length) {
           ListItem() {
-            Text('查询失败  ' + this.failed.join('、')).fontColor('#AC5727').fontSize(13)
+            Text('查询失败  ' + this.failed.join('、')).fontColor($r('app.color.warning')).fontSize(13)
           }
         }
         ForEach(this.filtered(), (result: SearchHit) => {
@@ -359,14 +405,17 @@ export struct SearchPanel {
   build() {
     Column({ space: 13 }) {
       Row({ space: 12 }) {
-        this.chip('返回', false, () => {
+        IconAction({ action: () => {
           this.stop()
           if (this.catalog) this.catalog = false
           else this.onClose()
-        })
+        } })
         Text(this.catalog ? '搜索来源' : '资源搜索')
-          .fontSize(22).fontWeight(FontWeight.Bold).fontColor('#17243A').layoutWeight(1)
+          .fontSize(22).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink')).layoutWeight(1)
         if (!this.catalog) {
+          if (this.selected().length) {
+            IconAction({ glyph: $r('sys.symbol.slider_horizontal_2'), label: '筛选', action: () => { this.advanced = !this.advanced } })
+          }
           this.chip('来源 ' + this.rules.length, false, () => {
             this.stop()
             this.catalog = true
@@ -380,7 +429,7 @@ export struct SearchPanel {
       }
     }
     .alignItems(HorizontalAlign.Start)
-    .backgroundColor('#F4F6FA')
+    .backgroundColor($r('app.color.start_window_background'))
     .width('100%').height('100%').padding({ top: 16, left: 16, right: 16, bottom: 6 })
   }
 }

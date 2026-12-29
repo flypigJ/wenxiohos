@@ -7,8 +7,8 @@ import { createHash } from 'node:crypto'
 const source = 'function canList(id) {return false}\n' + ['core/Providers.ts', 'core/Links.ts', 'cloud/Files.ts', 'cloud/ShareSession.ets','core/Library.ets']
   .map(f => readFileSync(new URL('../entry/src/main/ets/'+f,import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
-const load = new Function('http','fs','picker','preferences','hash','util',
-  stripTypeScriptTypes(source,{ mode: 'transform' }) + '\nreturn { parseLinks, publicHistory, providers, githubRoute, filterFiles, ShareSession, Library }')
+const load = new Function('http','fs','picker','preferences','hash','util','rcp','webview',
+  stripTypeScriptTypes(source,{ mode: 'transform' }) + '\nreturn { parseLinks, publicHistory, providers, githubRoute, filterFiles, fileTime, ShareSession, Library }')
 const {parseLinks,publicHistory,providers,githubRoute,filterFiles} = load()
 test('domain boundaries, aliases, mixed pasted shares and distinct passcodes', () => {
   assert.equal(providers.length,18)
@@ -37,11 +37,11 @@ test('GitHub tree, release tags, local sort and directory priority',()=>{
   assert.equal(githubRoute('https://github.com/a/b/tree/main/a%20b/c').root,'a b/c')
   assert.throws(()=>githubRoute('https://git.example/a/b'))
   const rows = [{name:'a',bytes:1,folder:false},{name:'b',bytes:3,folder:false},{name:'c',bytes:0,folder:true}]
-  assert.deepEqual(filterFiles(rows,'',true,true).map(i=>i.name),['c','b','a'])
-  assert.equal(filterFiles(rows,'B',false,false)[0].name,'b')
+  assert.deepEqual(filterFiles(rows,'','大小',true).map(i=>i.name),['c','b','a'])
+  assert.equal(filterFiles(rows,'B','名称',false)[0].name,'b')
   assert.equal(rows[0].name,'a')
 })
-function mock(values) {
+function mock(values,webview) {
   const calls = []
   const http = {RequestMethod:{POST:1,GET:0},HttpDataType:{STRING:0},createHttp(){
     return {destroy(){},request:async(url,options)=>{
@@ -50,7 +50,19 @@ function mock(values) {
       return {responseCode:200,result:JSON.stringify(values.shift())}
     }}
   }}
-  return {...load(http),calls}
+  const rcp = {
+    Request: class { constructor(url,method,header,extraData){Object.assign(this,{url,method,header,extraData})} },
+    createSession(config) {
+      assert.equal(config.requestConfiguration.transfer.autoRedirect,false)
+      return {close(){},cancel(){},async fetch(req){
+        calls.push({url:req.url,options:req})
+        const value=values.shift()
+        assert.ok(value)
+        return {statusCode:value.responseCode ?? 200,cookies:value.cookies,toString:()=>JSON.stringify(value)}
+      }}
+    }
+  }
+  return {...load(http,null,null,null,null,null,rcp,webview),calls}
 }
 test('Quark and UC use different origins, support nested directory and never attach account cookies',async()=>{
   for(const [host,endpoint] of [['pan.quark.cn','share/sharepage/detail'],['drive.uc.cn','transfer_share/detail']]){
@@ -97,4 +109,153 @@ test('imports only share URLs from classified v2 backups, rejects a bad checksum
   assert.equal(db.get('favorites').includes('secret'),false)
   body=body.replace('abcd','abcx')
   await assert.rejects(library.restore(),/校验/)
+})
+
+test('natural name order retains folder priority and compares long digit runs without rounding', () => {
+  const rows = ['第10集','第2集','第1000000000000000001集','第1000000000000000000集','资料'].map(
+    name => ({name,folder:name === '资料'}))
+  assert.deepEqual(filterFiles(rows,'','名称',false).map(v=>v.name),
+    ['资料','第2集','第10集','第1000000000000000000集','第1000000000000000001集'])
+  assert.deepEqual(filterFiles(rows,'集','名称',true).slice(-2).map(v=>v.name),['第10集','第2集'])
+})
+test('guest file resolution validates the selected item, separates scan and browse state and sends no login', async()=>{
+  for (const domain of ['quark.cn','uc.cn']) {
+    const row={fid:'f',file_name:'报告.pdf',size:21,share_fid_token:'ft'}
+    const entry={fid:'f',size:21,download_url:'https://cdn.'+domain+'/a'}
+    const {ShareSession,calls}=mock([{data:{stoken:'st'}},{data:{list:[row]}},{data:{list:[]}},
+      {data:[entry]}, {data:[{...entry,fid:'wrong'}]}, {data:[{...entry,size:22}]},
+      {data:[{...entry,download_url:'https://cdn.'+domain+'.example.org/a'}]}, {code:403}])
+    const session=new ShareSession(parseLinks('https://pan.'+domain+'/s/sample')[0])
+    const [file]=await session.list('original')
+    const scan=session.fork()
+    await scan.list('other')
+    assert.equal(session.parent,'original')
+    const result=await scan.direct(file)
+    assert.equal(result.url,entry.download_url)
+    assert.equal(result.headers.Cookie,undefined)
+    assert.equal(result.headers.Origin,undefined)
+    assert.equal(JSON.parse(calls.at(-1).options.extraData).fids_token[0],'ft')
+    for(let i=0;i<4;i++)await assert.rejects(session.direct(file))
+    assert.ok(calls.every(c=>!c.options.header.Cookie))
+    scan.cancel()
+    await assert.rejects(scan.direct(file))
+  }
+})
+
+test('guest download uses only provider-issued anonymous cookies and stops on the wrong host',async()=>{
+  const row={fid:'7',share_fid_token:'grant',file_name:'a.txt',size:9}
+  const {ShareSession,calls}=mock([{data:{stoken:'token'},cookies:[{name:'__pus',value:'guest'},
+    {name:'other',value:'ignore'},{name:'__puus',value:'bad;value'}]},{data:{list:[row]}},
+    {data:[{fid:'7',size:9,download_url:'https://cdn.quark.cn/file'}],cookies:[{name:'__pus',value:'fresh'}]}])
+  const s=new ShareSession(parseLinks('https://pan.quark.cn/s/sample')[0])
+  const [file]=await s.list('')
+  const result=await s.fork().direct(file)
+  assert.equal(calls[0].options.header.Cookie,undefined)
+  assert.equal(calls[1].options.header.Cookie,'__pus=guest')
+  assert.equal(calls[2].options.header.Cookie,'__pus=guest')
+  assert.equal(result.headers.Cookie,'__pus=fresh')
+  await assert.rejects(s.shareRequest('https://drive-pc.quark.cn.example.org/',{},''),/地址/)
+  assert.equal(calls.length,3)
+})
+
+test('explicit account retry refreshes the exact share grant without saving to a drive', async () => {
+  for (const [host,cdn] of [['pan.quark.cn','cdn.quark.cn'],['drive.uc.cn','cdn.uc.cn']]) {
+    let account = '__pus=example; __puus=sample; unrelated=omit'
+    const original = {id:'file', folder:false, bytes:88, name:'report.pdf', grant:'old'}
+    const row = {fid:'file', file_name:'report.pdf', size:88, dir:0, share_fid_token:'new'}
+    const {ShareSession,calls} = mock([{data:{stoken:'grant'}},{data:{list:[row]}},
+      {data:[{fid:'file', size:88, download_url:'https://'+cdn+'/report'}]},
+      {data:[{fid:'file', size:88, download_url:'https://'+cdn+':8081/report'}]}],
+      {WebCookieManager:{fetchCookie:async () => account}})
+    const s = new ShareSession(parseLinks('https://'+host+'/s/id')[0])
+    const [file] = await s.prepareDownload('parent', [original], false)
+    assert.ok(calls[1].url.includes('pdir_fid=parent'))
+    const item = await s.direct(file)
+    assert.equal(item.headers.Cookie, '__pus=example; __puus=sample')
+    assert.deepEqual(JSON.parse(calls[2].options.extraData).fids_token,['new'])
+    await assert.rejects(s.direct(file),/不匹配/)
+    account = '__pus=changed; __puus=another'
+    await assert.rejects(s.direct(file),/登录状态已变更/)
+    assert.equal(calls.length,4)
+    assert.ok(calls.every(c => !c.url.includes('save') && c.options.header.Cookie===item.headers.Cookie))
+  }
+})
+
+test('account retry refuses incomplete login and changed or missing share files', async () => {
+  const original = {id:'1',folder:false,bytes:12,name:'report.pdf',grant:'discard'}
+  const link = parseLinks('https://pan.quark.cn/s/id')[0]
+  const loggedOut = mock([],{WebCookieManager:{fetchCookie:async () => '__pus=alone'}})
+  await assert.rejects(new loggedOut.ShareSession(link).prepareDownload('',[original],true),/登录/)
+  assert.equal(loggedOut.calls.length,0)
+  for (const list of [[],[{fid:'1',file_name:'report.pdf',size:99}],[{fid:'1',file_name:'other',size:12}]]) {
+    const {ShareSession,calls} = mock([{data:{stoken:'ticket'}},{data:{list}}],
+      {WebCookieManager:{fetchCookie:async () => '__pus=example; __puus=sample'}})
+    await assert.rejects(new ShareSession(link).prepareDownload('',[original],true),/分享内容已变化/)
+    assert.equal(calls.length,2)
+  }
+})
+
+test('one tap uses a guest grant only when signed out and continues once after a real login',async()=>{
+  const row={fid:'7',file_name:'sample.bin',size:27,share_fid_token:'guest-file'}
+  let session=''
+  const {ShareSession,calls}=mock([
+    {data:{stoken:'guest-share'}},{data:{list:[row]}},{responseCode:401},
+    {data:{stoken:'member-share'}},{data:{list:[{...row,share_fid_token:'member-file'}]}},
+    {data:[{fid:'7',size:27,download_url:'https://cdn.quark.cn/download'}]}
+  ],{WebCookieManager:{fetchCookie:async()=>session}})
+  const browser=new ShareSession(parseLinks('https://pan.quark.cn/s/id')[0])
+  const selected=await browser.list('dir')
+  const anonymous=browser.fork()
+  const files=await anonymous.prepareDownload('dir',selected,false)
+  await assert.rejects(anonymous.direct(files[0]),/游客/)
+  assert.equal(anonymous.loginRequired,true)
+  assert.ok(calls.every(c=>!c.options.header.Cookie))
+  session='__pus=one; __puus=two'
+  const member=browser.fork()
+  const updated=await member.prepareDownload('dir',selected,true)
+  assert.equal(updated[0].grant,'member-file')
+  assert.equal((await member.direct(updated[0])).url,'https://cdn.quark.cn/download')
+  assert.equal(member.loginRequired,false)
+  assert.equal(calls.length,6)
+  assert.equal(calls.filter(c=>c.url.includes('save')).length,0)
+  assert.ok(calls.slice(3).every(c=>c.options.header.Cookie===session))
+  assert.equal(browser.grant(),'guest-share')
+})
+
+test('server errors and current-account permission failures do not loop back into login',async()=>{
+  for(const status of [403,429,500]){
+    const row={fid:'1',file_name:'test',size:9,share_fid_token:'file'}
+    const {ShareSession}=mock([{data:{stoken:'ticket'}},{data:{list:[row]}},{responseCode:status}],
+      {WebCookieManager:{fetchCookie:async()=> '__pus=one; __puus=two'}})
+    const s=new ShareSession(parseLinks('https://drive.uc.cn/s/id')[0])
+    const [file]=await s.prepareDownload('',[{id:'1',name:'test',folder:false,bytes:9}],false)
+    await assert.rejects(s.direct(file))
+    assert.equal(s.loginRequired,false)
+  }
+})
+test('时间排序兼容秒、毫秒和 ISO 字符串，未知日期放最后', () => {
+  const {fileTime} = load()
+  assert.equal(fileTime(1700000000),1700000000000)
+  assert.equal(fileTime('1700000000000'),1700000000000)
+  assert.equal(fileTime('2023-11-14T22:13:20Z'),1700000000000)
+  for (const value of ['', 0, '昨天', '123', Infinity, '0000']) assert.equal(fileTime(value),undefined)
+  const files = [{name:'3.pdf',modified:3},{name:'1.txt',modified:1},{name:'2.PDF'}]
+  assert.deepEqual(filterFiles(files,'','时间',true).map(f=>f.name),['3.pdf','1.txt','2.PDF'])
+  assert.deepEqual(filterFiles(files,'','时间',false).map(f=>f.name),['1.txt','3.pdf','2.PDF'])
+  assert.deepEqual(filterFiles(files,'','类型',false).map(f=>f.name),['2.PDF','3.pdf','1.txt'])
+  assert.equal(files[0].name,'3.pdf')
+})
+
+test('移动目录与来源独立，拒绝自身、后代、原地和冲突名称',async()=>{
+  const {destinationIssue}=await import('../entry/src/main/ets/cloud/Files.ts')
+  const source={folder:true,id:'from',name:'source'}
+  const item={folder:true,id:'docs',name:'docs'}
+  const next={folder:true,id:'sub',name:'lesson'}
+  assert.match(destinationIssue([item],'from',[source],[item]),/当前/)
+  assert.match(destinationIssue([item],'from',[item],[]),/自身/)
+  assert.match(destinationIssue([item],'from',[item,next],[]),/自身/)
+  assert.match(destinationIssue([item],'from',[next],[{...item,id:'other'}]),/同名/)
+  assert.equal(destinationIssue([item],'from',[next],[]),'')
+  assert.equal(destinationIssue([item],'',[item],[]),'')
+  assert.equal(destinationIssue([item],'from',[],[]),'')
 })

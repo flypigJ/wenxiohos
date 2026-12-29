@@ -1,11 +1,15 @@
 // AGPL-3.0-only. Personal-drive operations adapted from lib/data/providers/quark_uc.dart.
 // The current app's ArkWeb session stays bound to a single HTTPS API origin.
+import { WebDisk } from './WebDisk'
+import { CookieDrive } from './CookieDrive'
 import { webview } from '@kit.ArkWeb'
 import { rcp } from '@kit.RemoteCommunicationKit'
-import { DriveFile } from './Files'
+import { DriveFile, fileTime } from './Files'
 import { hostOf } from '../core/Links'
 
 interface CloudRow {
+  updated_at?: number
+  mtime?: number
   fid: string
   file_name: string
   dir: boolean | number
@@ -60,6 +64,8 @@ interface Mutation {
 }
 
 export class Personal {
+  private readonly other?: CookieDrive
+  private readonly disk?: WebDisk
   private readonly quark: boolean
   private readonly base: string
   private readonly origin: string
@@ -72,7 +78,9 @@ export class Personal {
   total: number = 0
 
   constructor(platform: string) {
-    if (platform !== 'quark' && platform !== 'uc') throw new Error('未接入该网盘')
+    if (platform === 'baidu' || platform === 'pan115') this.other = new CookieDrive(platform)
+    else if (platform === 'lanzou' || platform === 'ctfile') this.disk = new WebDisk(platform)
+    else if (platform !== 'quark' && platform !== 'uc') throw new Error('未接入该网盘')
     this.quark = platform === 'quark'
     this.base = this.quark ? 'https://drive-pc.quark.cn/1/clouddrive/' : 'https://pc-api.uc.cn/1/clouddrive/'
     this.origin = this.quark ? 'https://pan.quark.cn' : 'https://drive.uc.cn'
@@ -80,6 +88,8 @@ export class Personal {
   }
 
   close(): void {
+    this.other?.close()
+    this.disk?.close()
     this.closed = true
     this.session = ''
     try { this.client?.cancel() } catch {}
@@ -87,6 +97,7 @@ export class Personal {
 
   private async send(path: string, more: string = '', body?: Mutation): Promise<Result> {
     if (this.closed) throw new Error('操作已取消')
+    if (this.other || this.disk) throw new Error('此网盘不支持该操作')
     const cookie = await webview.WebCookieManager.fetchCookie(this.base)
     if (!cookie || this.closed) throw new Error('请先在该网盘的官方网页登录')
     if (this.session && this.session !== cookie) throw new Error('登录状态已变更，请重新打开网盘')
@@ -117,6 +128,14 @@ export class Personal {
   }
 
   async connect(): Promise<void> {
+    const adapter = this.disk ?? this.other
+    if (adapter) {
+      await adapter.connect()
+      this.name = adapter.name
+      this.used = adapter.used
+      this.total = adapter.total
+      return
+    }
     const member = await this.send('member', '&fetch_subscribe=true&_ch=home')
     this.name = member.nickname ?? ''
     this.used = Number(member.use_capacity) || 0
@@ -124,6 +143,8 @@ export class Personal {
   }
 
   async list(parent: string): Promise<DriveFile[]> {
+    if (this.disk) return this.disk.list(parent)
+    if (this.other) return this.other.list(parent)
     const files: DriveFile[] = []
     const ids = new Set<string>()
     const count = this.quark ? 100 : 50
@@ -136,7 +157,7 @@ export class Personal {
         if (!row.fid || ids.has(row.fid)) continue
         ids.add(row.fid)
         files.push({ name: row.file_name, id: row.fid, bytes: row.size || 0, download: '',
-          folder: row.dir === true || row.dir === 1 || row.isdir === 1 })
+          modified: fileTime(row.updated_at ?? row.mtime), folder: row.dir === true || row.dir === 1 || row.isdir === 1 })
       }
       if (data.list.length < count || before === ids.size) return files
     }
@@ -157,6 +178,8 @@ export class Personal {
   async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {
     name = name.trim()
     if (!name || /[\/\\\x00-\x1f]/.test(name) || name === '.' || name === '..') throw new Error('文件名无效')
+    if (this.disk) return this.disk.writeName(parent, name, target)
+    if (this.other) return this.other.writeName(parent, name, target)
     if (target) {
       await this.finish(await this.send('file/rename', '', { fid: target.id, file_name: name }))
     } else {
@@ -165,25 +188,47 @@ export class Personal {
     }
   }
 
-  async move(item: DriveFile, folder: string): Promise<void> {
-    if (item.folder) throw new Error('请在网页中移动文件夹')
-    await this.finish(await this.send('file/move', '', { action_type: 1, to_pdir_fid: folder || '0',
-      filelist: [item.id], exclude_fids: [] }))
+  private selection(items: DriveFile[]): string[] {
+    const ids = items.map((item: DriveFile) => item.id)
+    if (!ids.length || ids.length > 100 || new Set(ids).size !== ids.length ||
+      ids.some((id: string) => !id || id === '0' || id === '/')) throw new Error('请选择 1 至 100 个不同的文件或目录')
+    return ids
   }
 
-  async remove(item: DriveFile): Promise<void> {
-    await this.finish(await this.send('file/delete', '', { action_type: 2, filelist: [item.id], exclude_fids: [] }))
+  async move(items: DriveFile[], folder: string): Promise<void> {
+    const ids = this.selection(items)
+    if (!folder || ids.includes(folder)) throw new Error('目标目录无效')
+    if (this.disk) return this.disk.move(items, folder)
+    if (this.other) return this.other.move(items, folder)
+    await this.finish(await this.send('file/move', '', { action_type: 1, to_pdir_fid: folder,
+      filelist: ids, exclude_fids: [] }))
   }
 
-  async save(item: DriveFile, grant: string, share: string, parent: string): Promise<void> {
-    if (!item.grant || !grant || !share) throw new Error('转存凭据缺失，请重新打开分享')
+  async remove(items: DriveFile[]): Promise<void> {
+    const ids = this.selection(items)
+    if (this.disk) return this.disk.remove(items)
+    if (this.other) return this.other.remove(items)
+    await this.finish(await this.send('file/delete', '', { action_type: 2, filelist: ids, exclude_fids: [] }))
+  }
+
+  async saveBatch(items: DriveFile[], grant: string, share: string, parent: string, code: string = '',
+    destination: string = '0'): Promise<void> {
+    if (this.other) return this.other.receive(items, share, code, destination)
+    if (!items.length || items.length > 100 || new Set(items.map((f: DriveFile) => f.id)).size !== items.length) {
+      throw new Error('请选择 1 至 100 个不同的文件或目录')
+    }
+    if (!grant || !share || items.some((f: DriveFile) => !f.id || !f.grant)) {
+      throw new Error('转存凭据缺失，请重新打开分享')
+    }
     const result = await this.send('share/sharepage/save', '', { pwd_id: share, stoken: grant, pdir_fid: parent,
-      to_pdir_fid: '0', fid_list: [item.id], fid_token_list: [item.grant], scene: 'link' })
+      to_pdir_fid: destination, fid_list: items.map((f: DriveFile) => f.id),
+      fid_token_list: items.map((f: DriveFile) => f.grant!), scene: 'link' })
     if (!result.task_id) throw new Error('未收到任务号，请回到网盘核对')
     await this.finish(result)
   }
 
   async direct(item: DriveFile): Promise<string> {
+    if (this.disk) return this.disk.direct(item)
     const data = await this.send('file/download', '&sys=win32&ve=' + (this.quark ? '3.23.2' : '1.6.1'), { fids: [item.id] })
     const rows = (Array.isArray(data) ? data : [data]) as CloudRow[]
     const row = rows.find((entry: CloudRow) => entry.fid === item.id) ?? (rows.length === 1 && !rows[0].fid ? rows[0] : undefined)
@@ -192,9 +237,17 @@ export class Personal {
     return url
   }
 
-  async share(item: DriveFile, pass: string): Promise<string> {
+  async share(item: DriveFile, pass: string, days: number = 7): Promise<string> {
+    return this.shareBatch([item], pass, days)
+  }
+
+  async shareBatch(items: DriveFile[], pass: string, days: number = 7): Promise<string> {
+    if (items.length < 1 || items.length > 100) throw new Error('请选择 1 至 100 项')
     if (!/^[a-z0-9]{4}$/i.test(pass)) throw new Error('提取码需为四位字母或数字')
-    const op: Mutation = { fid_list: [item.id], title: item.name, expired_type: 3, url_type: 2, passcode: pass }
+    if (![1, 7, 30].includes(days)) throw new Error('请选择分享期限')
+    if (this.other) return this.other.share(items, pass, days)
+    const op: Mutation = { fid_list: items.map((f: DriveFile) => f.id), title: items[0].name,
+      expired_type: days === 1 ? 2 : days === 7 ? 3 : 4, url_type: 2, passcode: pass }
     if (this.quark) op.support_error_code = ['41060']
     else op.public_search = 0
     const task = await this.finish(await this.send('share', '', op))

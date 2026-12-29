@@ -1,3 +1,16 @@
+import { providers, Provider } from '../core/Providers'
+import { DriveLogin } from './DriveLogin'
+import { nativeManagement } from './Capabilities'
+import { ActionTile, FileAction, NameDialog, fileSummary, selectionSize } from './FileControls'
+import { EmptyList } from '../core/Controls'
+import { DirectoryList, fileKey } from './DirectoryList'
+import { Destination } from './Destination'
+import { fileIcon } from './FileIcons'
+import { WebCode } from './WebCode'
+import { LengthMetrics } from '@kit.ArkUI'
+import { Batch, FolderJob } from '../transfers/Folder'
+import { Queue } from '../transfers/Queue'
+import { util } from '@kit.ArkTS'
 import { Personal } from './Personal'
 import { RepoExport } from './RepoExport'
 import { webview } from '@kit.ArkWeb'
@@ -5,25 +18,46 @@ import { picker } from '@kit.CoreFileKit'
 import { common } from '@kit.AbilityKit'
 import { displaySize } from '../transfers/TransferModel'
 import { Link, hostOf, leaf, kind } from '../core/Links'
-import { DriveFile, filterFiles } from './Files'
+import { DriveFile, filterFiles, FileOrder, fileType, fileDate } from './Files'
 import { ShareSession } from './ShareSession'
+
+const DESKTOP_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36'
 
 @Component
 export struct CloudPanel {
   @Prop link: Link
+  @Prop personal: boolean = false
   @Prop web: boolean = false
   onClose: () => void = () => {}
   onDownload: (url: string, name: string) => void = () => {}
   onMedia: (url: string, name: string, preview: boolean) => void = () => {}
   onCopy: (value: string) => void = () => {}
-  @State private items: DriveFile[] = []
+  @State private picking: boolean = false
+  @State private chosen: string[] = []
+  private pendingDownload: DriveFile[] = []
+  @State private loginPage: boolean = false
+  @State private batchMessage: string = ''
+  @State private scanning: boolean = false
+  private job?: FolderJob
+  private scanSession?: ShareSession
+  private disposed: boolean = false
+  @State @Watch('filter') private items: DriveFile[] = []
+  @State private visible: DriveFile[] = []
+  @State private searching: boolean = false
   @State private stack: DriveFile[] = []
   @State private error: string = ''
-  @State private query: string = ''
+  @State @Watch('filter') private query: string = ''
   @State private domain: string = ''
   @State private busy: boolean = false
-  @State private sizeOrder: boolean = false
-  @State private reverse: boolean = false
+  private trail: Scroller = new Scroller()
+  @State private refreshing: boolean = false
+  @State private grid: boolean = false
+  @State private days: number = 7
+  private orders: FileOrder[] = ['名称', '类型', '时间', '大小']
+  @State @Watch('filter') private order: FileOrder = '时间'
+  @State @Watch('filter') private reverse: boolean = true
+  @State private webRevision: number = 0
   @State private percent: number = 0
   @State private drive: boolean = false
   @State private info: string = ''
@@ -31,27 +65,44 @@ export struct CloudPanel {
   @State private mode: string = ''
   @State private text: string = ''
   @State private target?: DriveFile = undefined
-  @State private moving?: DriveFile = undefined
+  private destinationOwner?: Personal
+  private destinationBack?: () => boolean
+  private targets: DriveFile[] = []
+  private naming?: CustomDialogController
+  private login?: DriveLogin
   private account?: Personal
   private session?: ShareSession
   private controller: webview.WebviewController = new webview.WebviewController()
-  private back: () => boolean = () => this.previous()
+  onBackReady: (handler: (() => boolean) | undefined) => void = () => {}
 
   aboutToAppear(): void {
     this.domain = hostOf(this.link.url)
-    AppStorage.setOrCreate('cloudBack', this.back)
-    if (!this.web) this.load([])
+    this.onBackReady(() => this.previous())
+    if (this.personal && this.nativeDrive()) this.enterDrive()
+    else if (!this.web) this.load([])
   }
 
   aboutToDisappear(): void {
+    this.disposed = true
+    this.naming?.close()
+    this.closeSheet()
+    this.stopLogin()
+    this.stopBatch()
     this.account?.close()
-    AppStorage.delete('cloudBack')
+    this.onBackReady(undefined)
     this.session?.cancel()
   }
 
   private previous(): boolean {
+    if (this.scanning) { this.stopBatch(); return true }
     if (this.pending) return true
-    if (this.mode) { this.mode = ''; return true }
+    if (this.mode) {
+      if (!this.destinationBack?.()) this.closeSheet()
+      return true
+    }
+    if (this.loginPage) { this.endLogin(); return true }
+    if (this.picking) { this.clearSelection(); return true }
+    if (this.searching) { this.stopSearch(); return true }
     if (this.web) {
       try {
         if (this.controller.accessBackward()) {
@@ -68,7 +119,12 @@ export struct CloudPanel {
   }
 
   private async load(path: DriveFile[]): Promise<void> {
-    if (this.pending || this.mode) return
+    if (this.pending || this.mode || this.scanning || (this.drive && this.busy)) return
+    this.stopSearch()
+    this.chosen = []
+    this.picking = false
+    this.batchMessage = ''
+    this.pendingDownload = []
     if (this.drive) {
       await this.loadDrive(path)
       return
@@ -96,6 +152,11 @@ export struct CloudPanel {
 
   private showWeb(): void {
     if (this.pending) return
+    if (this.scanning) return
+    this.picking = false
+    this.chosen = []
+    this.batchMessage = ''
+    this.pendingDownload = []
     this.session?.cancel()
     this.session = undefined
     this.account?.close()
@@ -103,7 +164,7 @@ export struct CloudPanel {
     this.busy = false
     this.drive = false
     this.mode = ''
-    this.moving = undefined
+    this.stopSearch()
     this.web = true
   }
 
@@ -111,9 +172,80 @@ export struct CloudPanel {
     return this.stack.length > 0 ? this.stack[this.stack.length - 1].id : '0'
   }
 
-  private nativeDrive(): boolean { return this.link.platform === 'quark' || this.link.platform === 'uc' }
+  private nativeDrive(): boolean { return nativeManagement(this.link.platform) }
+
+  private canDownload(): boolean { return this.link.platform === 'quark' || this.link.platform === 'uc' }
+
+  private canShare(): boolean { return this.canDownload() || this.link.platform === 'pan115' }
+
+  private filter(): void {
+    this.visible = filterFiles(this.items, this.query, this.order, this.reverse)
+  }
+
+  private stopSearch(): void {
+    this.query = ''
+    this.searching = false
+  }
+
+  private downloadable(): boolean { return this.canDownload() || (this.drive && this.link.platform === 'ctfile') }
+
+  private selectable(): boolean {
+    return this.drive || this.canShare() || this.items.some((file: DriveFile) => !!file.download)
+  }
+
+  private async enterDrive(): Promise<void> {
+    this.busy = true
+    let present = false
+    try { present = await DriveLogin.ready(this.link.platform) } catch {}
+    if (this.disposed || this.web) return
+    this.busy = false
+    if (present) this.openDrive()
+    else this.showWeb()
+  }
+
+  private stopLogin(): void {
+    this.login?.stop()
+    this.login = undefined
+  }
+
+  private accountInfo(account: Personal): string {
+    return (account.name || this.link.label) + (account.total ? '   ' + displaySize(account.used) +
+      ' / ' + displaySize(account.total) : '')
+  }
+
+  private watchLogin(): void {
+    if (this.disposed || !this.web || this.login || !this.nativeDrive()) return
+    const provider = providers.find((p: Provider) => p.id === this.link.platform)
+    if (!provider || (!this.loginPage && this.link.url !== provider.home)) return
+    if (!provider.hosts.some((h: string) => this.domain === h || this.domain.endsWith('.' + h))) return
+    const watch = new DriveLogin()
+    this.login = watch
+    watch.start(this.link.platform, (account: Personal, files: DriveFile[]) => {
+      if (this.disposed || !this.web || this.login !== watch) { account.close(); return }
+      this.login = undefined
+      if (this.loginPage) {
+        account.close()
+        const files = this.pendingDownload
+        this.endLogin()
+        this.downloadBatch(files, true)
+        return
+      }
+      this.account?.close()
+      this.account = account
+      this.info = this.accountInfo(account)
+      this.items = files
+      this.stack = []
+      this.query = ''
+      this.error = ''
+      this.busy = false
+      this.drive = true
+      this.web = false
+    })
+  }
 
   private openDrive(): void {
+    if (this.scanning) return
+    this.stopLogin()
     this.account?.close()
     this.account = new Personal(this.link.platform)
     this.web = false
@@ -135,8 +267,7 @@ export struct CloudPanel {
       if (!this.info) {
         await account.connect()
         if (this.account !== account) return
-        this.info = (account.name || this.link.label) + (account.total ? '   ' + displaySize(account.used) +
-          ' / ' + displaySize(account.total) : '')
+        this.info = this.accountInfo(account)
       }
       const files = await account.list(this.parent())
       if (this.account === account) this.items = files
@@ -145,85 +276,300 @@ export struct CloudPanel {
     } finally { if (this.account === account) this.busy = false }
   }
 
-  private prompt(mode: string, target?: DriveFile): void {
-    if (this.pending) return
-    this.target = target
-    this.mode = mode
-    this.text = mode === '重命名' && target ? target.name : ''
+  private stopBatch(): void {
+    this.job?.cancel()
+    this.job = undefined
+    this.scanSession?.cancel()
   }
 
-  private async apply(): Promise<void> {
-    if (this.pending) return
-    const file = this.target
-    const action = this.mode
-    const account = this.account
+  private toggleItem(id: string): void {
+    this.chosen = this.chosen.includes(id) ? this.chosen.filter((s: string) => s !== id) : this.chosen.concat([id])
+  }
+
+  private beginLogin(roots: DriveFile[]): void {
+    this.pendingDownload = roots.slice()
+    this.batchMessage = ''
+    this.loginPage = true
+    this.web = true
+    this.percent = 0
+  }
+
+  private endLogin(): void {
+    this.pendingDownload = []
+    this.stopLogin()
+    this.web = false
+    this.loginPage = false
+    this.domain = hostOf(this.link.url)
+  }
+
+  private async downloadBatch(roots: DriveFile[], afterLogin: boolean = false): Promise<void> {
+    if (this.disposed || this.scanning || this.web || !roots.length) return
+    const single = roots.length === 1 && !roots[0].folder
+    const job = new FolderJob()
+    const session = this.session?.fork() ?? new ShareSession(this.link)
+    const drive = this.account
+    this.pendingDownload = []
+    this.job = job
+    this.scanSession = session
+    this.scanning = true
+    this.batchMessage = single ? '正在获取下载地址…' : '正在读取目录…'
+    let promptLogin = false
+    const title = roots.length === 1 ? roots[0].name : this.link.label + ' · ' + roots.length + ' 项'
+    try {
+      const current = drive ? roots : await session.prepareDownload(this.stack.length ? this.parent() : '', roots, afterLogin)
+      if (this.job !== job || this.disposed) return
+      const result = await job.start(util.generateRandomUUID(true), title, current,
+        (row: DriveFile) => drive ? drive.list(row.id) : session.list(row.id),
+        async (row: DriveFile, batch: Batch) => {
+          let url = row.download
+          let headers: Record<string, string> = {}
+          if (drive) url = await drive.direct(row)
+          else if (this.canDownload()) {
+            const spec = await session.direct(row)
+            url = spec.url
+            headers = spec.headers
+          }
+          if (!url || this.disposed || this.job !== job) throw new Error('无法取得直链')
+          await Queue.add(url, row.name, headers, single ? undefined : batch, row.bytes, this.link.platform)
+        }, (n: number) => { this.batchMessage = '已加入 ' + n + ' 个文件' })
+      if (single) {
+        this.batchMessage = result.stopped ? '' : result.added ? '' :
+          result.reason || '未能加入下载，请检查网络或打开原网页'
+      } else {
+        this.batchMessage = (result.stopped ? '已停止，' : '') + '加入 ' + result.added + ' 个文件，' +
+          result.empty + ' 个空目录，' + result.failed + ' 项未加入' + (result.reason ? '。' + result.reason : '')
+      }
+      if (single && result.added) this.toast('已加入下载')
+      promptLogin = !drive && session.loginRequired && !afterLogin && !result.added && !result.stopped
+      this.picking = false
+      this.chosen = []
+    } catch (err) {
+      if (!this.disposed && this.job === job) {
+        const message = (err as Error).message ?? ''
+        this.batchMessage = /^[\u4e00-\u9fff，。]+$/.test(message) ? message : '未能刷新分享，请检查登录和网络'
+        promptLogin = !drive && session.loginRequired && !afterLogin
+      }
+    } finally {
+      const active = this.job === job && !this.disposed
+      session.cancel()
+      this.scanning = false
+      this.scanSession = undefined
+      this.job = undefined
+      if (active && promptLogin) this.beginLogin(roots)
+    }
+  }
+
+  private toast(message: string): void {
+    if (!this.disposed) this.getUIContext().getPromptAction().showToast({ message })
+  }
+
+  private failure(error: Error): void {
+    const reason = error.message ?? ''
+    this.toast(/^[一-鿿]/.test(reason) && !reason.includes('://') ? reason : '操作未完成，请核对登录和文件状态')
+  }
+
+  private clearSelection(): void {
+    this.chosen = []
+    this.picking = false
+  }
+
+  private selected(): DriveFile[] {
+    const ids = new Set(this.chosen)
+    return this.visible.filter((f: DriveFile) => ids.has(fileKey(f)))
+  }
+
+  private beginSelection(items: DriveFile[]): void {
+    this.picking = true
+    this.chosen = items.map((item: DriveFile) => fileKey(item))
+  }
+
+  private selectAll(): void {
+    this.chosen = this.chosen.length === this.visible.length ? [] : this.visible.map((item: DriveFile) => fileKey(item))
+  }
+
+  private movable(items: DriveFile[]): boolean {
+    return this.drive && (this.link.platform !== 'lanzou' || (items.length === 1 && !items[0].folder))
+  }
+
+  private closeSheet(): void {
+    if (this.destinationOwner !== this.account) this.destinationOwner?.close()
+    this.destinationOwner = undefined
+    this.destinationBack = undefined
+    this.mode = ''
+  }
+
+  private async mutate(operation: () => Promise<void>, success: string): Promise<void> {
+    if (this.pending || this.disposed) return
     this.pending = true
     try {
-      if (action === '转存' && file && this.session) {
-        const dest = new Personal(this.link.platform)
-        try { await dest.save(file, this.session.grant(), this.session.shareId, this.session.parent) }
-        finally { dest.close() }
-        this.getUIContext().getPromptAction().showToast({ message: '已转存到网盘根目录' })
-      } else if (account) {
-        if (action === '新建文件夹' || action === '重命名') {
-          await account.writeName(this.parent(), this.text, file)
-        } else if (action === '分享' && file) {
-          this.onCopy(await account.share(file, this.text))
-        } else if (action === '删除' && file) {
-          await account.remove(file)
-        } else if (action === '移到这里' && this.moving) {
-          await account.move(this.moving, this.parent())
-          this.moving = undefined
-        } else if (file && (action === '下载' || action === '播放')) {
-          const url = await account.direct(file)
-          if (action === '播放') this.onMedia(url, file.name, false)
-          else this.onDownload(url, file.name)
-        }
-        if (['新建文件夹', '重命名', '删除', '移到这里'].includes(action)) await this.loadDrive(this.stack)
-      }
-      this.mode = ''
+      await operation()
+      if (this.disposed) return
+      this.closeSheet()
+      this.clearSelection()
+      this.toast(success)
+      if (this.drive) await this.loadDrive(this.stack)
     } catch (err) {
-      const detail = (err as Error).message ?? ''
-      this.getUIContext().getPromptAction().showToast({ message: /^[一-鿿]/.test(detail) && !detail.includes('://') ?
-        detail : '未能完成操作，请在原网页登录并核对状态' })
+      this.failure(err as Error)
     } finally { this.pending = false }
+  }
+
+  private nameItem(item?: DriveFile): void {
+    const owner = this.account
+    if (!owner || this.pending) return
+    const parent = this.parent()
+    this.naming = new CustomDialogController({
+      builder: NameDialog({ original: item?.name ?? '', folder: item?.folder ?? true,
+        existing: this.items.map((entry: DriveFile) => entry.name),
+        commit: (name: string) => {
+          if (this.account === owner && parent === this.parent()) {
+            this.mutate(() => owner.writeName(parent, name, item), item ? '已重命名' : '已新建文件夹')
+          }
+        } }),
+      alignment: DialogAlignment.Center
+    })
+    this.naming.open()
+  }
+
+  private remove(items: DriveFile[]): void {
+    const owner = this.account
+    if (!owner || !items.length || this.pending) return
+    this.getUIContext().showAlertDialog({
+      title: items.length === 1 ? '删除“' + items[0].name + '”？' : '删除所选的 ' + items.length + ' 项？',
+      message: items.some((f: DriveFile) => f.folder) ? '将从网盘删除所选项目及文件夹内的全部内容。' : '将从网盘删除所选文件。',
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: { value: '删除', fontColor: $r('app.color.danger'), action: () => {
+        if (owner === this.account) this.mutate(() => owner.remove(items), '已删除')
+      } }
+    })
+  }
+
+  private destination(items: DriveFile[]): void {
+    if (this.pending || !items.length || (!this.account && !this.session)) return
+    if (items.length > 100) { this.toast('每次最多选择 100 项'); return }
+    this.targets = items
+    this.beginSelection(items)
+    this.destinationOwner = this.account ?? new Personal(this.link.platform)
+    this.mode = '目标'
+  }
+
+  private async submitDestination(parent: string): Promise<void> {
+    const owner = this.destinationOwner
+    const session = this.session
+    const items = this.targets
+    if (!owner || this.mode !== '目标') return
+    if (this.drive && owner === this.account) {
+      await this.mutate(() => owner.move(items, parent), '已移动')
+    } else if (!this.drive && session) {
+      await this.mutate(() => owner.saveBatch(items, session.grant(), session.shareId,
+        session.parent, this.link.code, parent), '已转存')
+    }
+  }
+
+  private async sendShare(): Promise<void> {
+    const account = this.account
+    if (!account || this.pending) return
+    this.pending = true
+    try {
+      const link = await account.shareBatch(this.targets, this.text, this.days)
+      if (this.disposed) return
+      this.onCopy(link)
+      this.closeSheet()
+      this.clearSelection()
+    } catch (err) {
+      this.failure(err as Error)
+    } finally { this.pending = false }
+  }
+
+  private async preview(file: DriveFile): Promise<void> {
+    if (this.pending || file.folder) return
+    this.pending = true
+    try {
+      const url = this.account ? await this.account.direct(file) : file.download
+      if (url && !this.disposed) this.onMedia(url, file.name, kind(file.name) === 'preview')
+    } catch (err) {
+      this.failure(err as Error)
+    } finally { this.pending = false }
+  }
+
+  private action(name: string, items: DriveFile[]): void {
+    if (!items.length || this.pending || this.scanning || this.disposed || this.mode) return
+    const item = items[0]
+    if (name === '打开') {
+      if (this.picking) this.toggleItem(fileKey(item))
+      else if (item.folder) this.load(this.stack.concat([item]))
+      else if (this.downloadable() || item.download) {
+        if (!this.canDownload() && kind(item.name) !== 'file') this.preview(item)
+        else this.downloadBatch([item])
+      } else if (!this.drive) this.showWeb()
+      else this.action('详情', items)
+    } else if (name === '多选') this.beginSelection(items)
+    else if (name === '移动' || name === '转存') this.destination(items)
+    else if (name === '下载') this.downloadBatch(items)
+    else if (name === '重命名') this.nameItem(item)
+    else if (name === '删除') this.remove(items)
+    else if (name === '复制名称') this.onCopy(items.map((f: DriveFile) => f.name).join('\n'))
+    else if (name === '播放' || name === '预览') this.preview(item)
+    else if (name === '原网页') this.showWeb()
+    else if (name === '详情' || name === '分享') {
+      this.targets = items
+      this.target = item
+      this.text = ''
+      this.days = 7
+      this.mode = name
+    }
+  }
+
+  @Builder
+  private property(label: string, value: string) {
+    Row({ space: 14 }) {
+      Text(label).fontSize(14).fontColor($r('app.color.muted'))
+      Text(value).fontSize(14).fontColor($r('app.color.ink')).layoutWeight(1)
+        .textAlign(TextAlign.End).maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+    }.width('100%').constraintSize({ minHeight: 40 })
   }
 
   @Builder
   private operations() {
-    Column({ space: 10 }) {
-      Text((this.mode === '菜单' ? '' : this.mode + '  ') + (this.target?.name ?? ''))
-        .fontSize(15).fontWeight(FontWeight.Medium).maxLines(2)
-      if (this.mode === '菜单' && this.target) {
-        Flex({ wrap: FlexWrap.Wrap }) {
-          ForEach(['重命名', '分享', '删除'], (action: string) => {
-            Button(action).fontSize(13).backgroundColor(action === '删除' ? '#AD3232' : '#235EDF')
-              .margin(4).onClick(() => this.prompt(action, this.target))
-          })
-          if (!this.target.folder) {
-            Button('下载').fontSize(13).margin(4).onClick(() => { this.mode = '下载'; this.apply() })
-            if (kind(this.target.name) === 'media') {
-              Button('播放').fontSize(13).margin(4).onClick(() => { this.mode = '播放'; this.apply() })
-            }
-            Button('移动').fontSize(13).margin(4).onClick(() => { this.moving = this.target; this.mode = '' })
+    if (this.mode === '目标' && this.destinationOwner) {
+      Destination({ owner: this.destinationOwner, selection: this.targets, source: this.drive ? this.parent() : '',
+        title: this.link.label, commit: (id: string) => this.submitDestination(id),
+        close: () => { if (!this.pending) this.closeSheet() },
+        onBackReady: (back: () => boolean) => { this.destinationBack = back } })
+    } else if (this.target) {
+      Column({ space: 10 }) {
+        Text(this.mode).fontSize(20).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+        Row({ space: 14 }) {
+          Image(fileIcon(this.target.name, this.target.folder)).width(44).height(44).objectFit(ImageFit.Contain)
+          Column({ space: 3 }) {
+            Text(this.target.name).fontSize(16).fontWeight(FontWeight.Medium).maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.ink'))
+            Text(this.targets.length > 1 ? this.targets.length + ' 项  ' + selectionSize(this.targets) : fileSummary(this.target))
+              .fontSize(13).fontColor($r('app.color.muted'))
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        }.width('100%').padding({ top: 8, bottom: 8 })
+        if (this.mode === '分享') {
+          TextInput({ text: this.text, placeholder: '四位字母或数字提取码' }).maxLength(4)
+            .onChange((v: string) => { this.text = v })
+          Row({ space: 8 }) {
+            Text('有效期').fontSize(14)
+            ForEach([1, 7, 30], (day: number) => {
+              Button(day + ' 天').fontSize(14).fontColor(this.days === day ? Color.White : $r('app.color.link'))
+                .backgroundColor(this.days === day ? '#0A59F7' : $r('app.color.soft')).onClick(() => { this.days = day })
+            })
           }
+          Button('创建并复制链接').width('100%').height(44).enabled(/^[a-z0-9]{4}$/i.test(this.text))
+            .onClick(() => { this.sendShare() })
+        } else {
+          this.property('位置', this.link.label + this.stack.map((f: DriveFile) => ' / ' + f.name).join(''))
+          if (this.targets.length === 1) {
+            this.property('类型', this.target.folder ? '文件夹' : (fileType(this.target.name).toUpperCase() || '普通') + ' 文件')
+            if (this.target.modified) { this.property('修改时间', fileDate(this.target.modified)) }
+          }
+          Button('复制名称').width('100%').height(44)
+            .onClick(() => { this.closeSheet(); this.action('复制名称', this.targets) })
         }
-      } else if (this.mode === '新建文件夹' || this.mode === '重命名' || this.mode === '分享') {
-        TextInput({ text: this.text, placeholder: this.mode === '分享' ? '设置四位提取码，链接 7 天后失效' : '输入名称' })
-          .maxLength(this.mode === '分享' ? 4 : 200).onChange((v: string) => { this.text = v })
-      } else if (this.mode === '转存') {
-        Text('保存到当前网页登录账号的网盘根目录。').fontSize(14)
-      } else if (this.mode === '删除') {
-        Text('将从个人网盘删除此项及其内容。').fontSize(14).fontColor('#AD3232')
-      }
-      Row({ space: 12 }) {
-        Button('取消').fontColor('#235EDF').backgroundColor('#EFF3FB').onClick(() => { this.mode = '' })
-        if (this.mode !== '菜单') {
-          Button(this.mode === '分享' ? '创建并复制链接' : '确认' + this.mode).backgroundColor('#235EDF')
-            .onClick(() => this.apply())
-        }
-      }
-    }.padding(14).backgroundColor(Color.White).borderRadius(16).width('95%').enabled(!this.pending)
+      }.width('100%').padding({ left: 24, right: 24, bottom: 20, top: 8 }).enabled(!this.pending)
+    }
   }
 
   private offerDownload(url: string): void {
@@ -238,72 +584,270 @@ export struct CloudPanel {
     })
   }
 
-  @Builder
-  private fileRow(item: DriveFile) {
-    Row({ space: 10 }) {
-      Text(item.folder ? '目录' : kind(item.name) === 'media' ? '影音' : '文件')
-        .fontSize(12).fontColor('#235EDF').padding(9).backgroundColor('#ECF2FF').borderRadius(10)
-      Column({ space: 4 }) {
-        Text(item.name).fontSize(15).fontColor('#17243A').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-        if (!item.folder) {
-          Text(displaySize(item.bytes)).fontSize(12).fontColor('#69768C')
-        }
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      if (this.drive && !this.moving) {
-        Button('操作').fontSize(13).fontColor('#235EDF').backgroundColor('#EFF3FB')
-          .onClick(() => this.prompt('菜单', item))
-      } else if (item.grant) {
-        Button('转存').fontSize(13).backgroundColor('#235EDF').onClick(() => this.prompt('转存', item))
-      } else if (item.folder) {
-        Text('›').fontSize(25).fontColor('#7D879B')
-      } else if (item.download) {
-        Button('下载').fontSize(13).fontColor('#235EDF').backgroundColor('#E9F0FF')
-          .onClick(() => this.onDownload(item.download, item.name))
-      } else {
-        Button('网页').fontSize(13).backgroundColor('#235EDF').onClick(() => this.showWeb())
-      }
-    }.padding(13).borderRadius(16).backgroundColor(Color.White).width('100%')
-    .onClick(() => {
-      if (item.folder) this.load(this.stack.concat([item]))
-      else if (this.drive) {
-        if (!this.moving) this.prompt('菜单', item)
-      } else if (!item.download) this.showWeb()
-      else if (kind(item.name) !== 'file') this.onMedia(item.download, item.name, kind(item.name) === 'preview')
-      else this.offerDownload(item.download)
-    })
+  private heading(): string {
+    if (this.web) return this.domain
+    if (this.picking) return this.chosen.length ? '已选择 ' + this.chosen.length + ' 项' : '请选择项目'
+    return this.stack.length ? this.stack[this.stack.length - 1].name : this.link.label
   }
 
-  build() {
-    Column({ space: 10 }) {
-      Row({ space: 8 }) {
-        Button('返回').fontColor('#235EDF').backgroundColor(Color.White).onClick(() => this.previous())
-        Column({ space: 3 }) {
-          Text(this.web ? this.domain : (this.stack.length === 0 ? this.link.label : this.stack[this.stack.length - 1].name))
-            .fontSize(16).fontWeight(FontWeight.Bold).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          if (this.link.code) {
-            Text('复制提取码  ' + this.link.code).fontColor('#235EDF').fontSize(13)
+  @Builder
+  private header() {
+    Row({ space: 8 }) {
+      FileAction({ title: this.picking || this.searching ? '取消' : '返回',
+        icon: this.picking || this.searching ? $r('sys.symbol.xmark') : $r('sys.symbol.chevron_left'),
+        action: () => { this.previous() } })
+      if (this.searching && !this.picking && !this.web) {
+        Search({ placeholder: '搜索本目录', value: this.query }).height(40).defaultFocus(true)
+          .backgroundColor($r('app.color.files_glass')).layoutWeight(1).id('directorySearch')
+          .onChange((value: string) => { this.query = value })
+      } else {
+        Column() {
+          Text(this.heading()).fontSize(20).fontWeight(FontWeight.Bold).maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.ink'))
+          if (this.picking && selectionSize(this.selected())) {
+            Text(selectionSize(this.selected())).fontSize(14).fontColor($r('app.color.muted')).maxLines(1)
+          } else if (this.web && this.link.code && !this.loginPage) {
+            Text('复制提取码  ' + this.link.code).fontColor($r('app.color.link')).fontSize(13)
               .onClick(() => this.onCopy(this.link.code))
           }
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         if (this.web) {
-          Button('关闭').fontColor('#235EDF').backgroundColor(Color.White).onClick(() => this.onClose())
+          FileAction({ icon: $r('sys.symbol.xmark'), title: '关闭', action: () => {
+            if (this.loginPage) this.endLogin()
+            else this.onClose()
+          } })
+        } else if (this.picking) {
+          FileAction({ title: this.chosen.length && this.chosen.length === this.visible.length ? '取消全选' : '全选',
+            pill: true, action: () => this.selectAll() })
         } else {
-          Button('原网页').fontColor('#235EDF').backgroundColor(Color.White).onClick(() => this.showWeb())
+          if (this.selectable() && this.items.length && !this.error) {
+            FileAction({ title: '多选', pill: true, active: !this.scanning && !this.pending,
+              action: () => this.beginSelection([]) })
+          }
+          FileAction({ icon: $r('sys.symbol.magnifyingglass'), title: '搜索', active: !this.busy && !this.scanning,
+            action: () => {
+              this.searching = true
+              this.getUIContext().postFrameCallback({ onIdle: () => {}, onFrame: () => {
+                this.getUIContext().getFocusController().requestFocus('directorySearch')
+              } })
+            } })
         }
-      }.width('100%').padding({ left: 14, right: 14, top: 10 })
+      }
+    }.height(56).padding({ left: 16, right: 16 }).width('100%')
+  }
+
+  @Builder
+  private crumb(name: string, depth: number) {
+    Text(name).fontSize(16).fontWeight(FontWeight.Medium).fontColor(depth === this.stack.length ?
+      $r('app.color.ink') : $r('app.color.muted')).maxLines(1).constraintSize({ maxWidth: 200 }).height(40)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
+      .onClick(() => { if (depth < this.stack.length && !this.picking) this.load(this.stack.slice(0, depth)) })
+  }
+
+  @Builder
+  private pathBar() {
+    Row() {
+      Scroll(this.trail) {
+        Row({ space: 6 }) {
+          this.crumb(this.drive ? this.link.label : '全部文件', 0)
+          ForEach(this.stack, (folder: DriveFile, i: number) => {
+            SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(12).fontColor([$r('app.color.muted')])
+            this.crumb(folder.name, i + 1)
+          }, (f: DriveFile, i: number) => i + ':' + f.id)
+        }.justifyContent(FlexAlign.Start).onAreaChange((before: Area, after: Area) => {
+          if (before.width !== after.width) this.trail.scrollEdge(Edge.End)
+        })
+      }.layoutWeight(1).align(Alignment.Start).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
+      if (this.drive && this.info && !this.picking) {
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.ellipsis_circle')).fontSize(20).fontColor([$r('app.color.ink')])
+        }.width(38).height(38).backgroundColor(Color.Transparent).accessibilityText('网盘账户和操作')
+          .bindMenu(this.driveMenu())
+      }
+    }.width('100%').height(40).padding({ left: 16, right: this.drive && !this.picking ? 4 : 16 })
+      .backgroundBlurStyle(BlurStyle.COMPONENT_THIN).backgroundColor($r('app.color.files_glass'))
+      .border({ width: 0.5, color: $r('app.color.files_edge'), radius: 20 }).enabled(!this.scanning && !this.pending)
+  }
+
+  @Builder
+  private driveMenu() {
+    Menu() {
+      MenuItem({ content: this.info }).enabled(false)
+      MenuItem({ content: '刷新' }).onClick(() => { this.load(this.stack) })
+      MenuItem({ content: '原网页' }).onClick(() => this.showWeb())
+    }
+  }
+
+  @Builder
+  private sortLine(field: FileOrder) {
+    Row({ space: 8 }) {
+      Text(field).fontSize(16).fontColor($r('app.color.ink')).fontWeight(FontWeight.Medium)
+      if (this.order === field) {
+        SymbolGlyph($r('sys.symbol.sort')).fontSize(22).fontColor([$r('app.color.ink')])
+          .rotate({ angle: this.reverse ? 0 : 180 })
+        Blank()
+        SymbolGlyph($r('sys.symbol.checkmark')).fontSize(22).fontColor([$r('app.color.ink')])
+      }
+    }.width('100%').height(48).padding({ left: 12, right: 12 })
+  }
+
+  @Builder
+  private orderMenu() {
+    Menu() {
+      ForEach(this.orders, (field: FileOrder) => {
+        MenuItem(this.sortLine(field)).accessibilityText(field + (this.order === field ? this.reverse ? '降序' : '升序' : ''))
+          .onClick(() => {
+            this.reverse = this.order === field ? !this.reverse : field === '时间' || field === '大小'
+            this.order = field
+          })
+      })
+    }.width(224)
+  }
+
+  @Builder
+  private fileToolbar() {
+    Row() {
+      if (this.drive) {
+        FileAction({ icon: $r('sys.symbol.folder_badge_plus'), title: '新建文件夹', action: () => this.nameItem() })
+      } else {
+        FileAction({ icon: $r('sys.symbol.rectangle_on_rectangle'), title: '原网页', action: () => this.showWeb() })
+      }
+      Blank()
+      Button() {
+        Row({ space: 4 }) {
+          Text('按' + this.order + '排序').fontSize(16).maxFontScale(1.2).fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.ink')).maxLines(1)
+          SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(12).fontColor([$r('app.color.ink')])
+        }
+      }.height(40).padding({ left: 24, right: 24 }).backgroundBlurStyle(BlurStyle.COMPONENT_THIN)
+        .backgroundColor($r('app.color.files_glass')).border({ width: 0.5, color: $r('app.color.files_edge'), radius: 20 })
+        .bindMenu(this.orderMenu(), { placement: Placement.Top })
+      Blank()
+      FileAction({ icon: this.grid ? $r('sys.symbol.list_bullet') : $r('sys.symbol.square_grid_2x2'),
+        title: this.grid ? '列表' : '网格', action: () => {
+          this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, () => { this.grid = !this.grid })
+        } })
+    }.width('100%').padding({ left: 16, right: 16 }).height(40).hitTestBehavior(HitTestMode.Transparent)
+      .transition(TransitionEffect.OPACITY.animation({ duration: 160 }))
+  }
+
+  @Builder
+  private moreMenu() {
+    Menu() {
+      if (this.movable(this.selected())) {
+        MenuItem({ content: '移动' }).onClick(() => this.destination(this.selected()))
+      }
+      if (this.drive && this.chosen.length === 1) {
+        MenuItem({ content: '重命名' }).onClick(() => this.nameItem(this.selected()[0]))
+      }
+      MenuItem({ content: '复制名称' }).onClick(() => this.action('复制名称', this.selected()))
+      MenuItem({ content: '详情' }).onClick(() => this.action('详情', this.selected()))
+    }.width(224)
+  }
+
+  @Builder
+  private multiButton(name: string, icon: Resource) {
+    ActionTile({ title: name, icon, active: this.chosen.length > 0,
+      action: () => this.action(name, this.selected()) }).width(60)
+  }
+
+  @Builder
+  private multiTools() {
+    Row() {
+      if (this.canShare()) {
+        this.multiButton(this.drive ? '分享' : '转存', this.drive ? $r('sys.symbol.share') : $r('sys.symbol.folder_badge_plus'))
+      }
+      if (this.downloadable() || (!this.drive && this.items.some((file: DriveFile) => !!file.download))) {
+        this.multiButton('下载', $r('sys.symbol.arrow_down_circle'))
+      }
+      if (this.drive && (this.link.platform !== 'lanzou' || this.chosen.length === 1)) {
+        this.multiButton('删除', $r('sys.symbol.trash'))
+      }
+      Column({ space: 2 }) {
+        SymbolGlyph($r('sys.symbol.square_grid_2x2')).fontSize(22).fontColor([$r('app.color.ink')])
+        Text('更多').fontSize(10).fontColor($r('app.color.ink'))
+      }.width(60).height(52).justifyContent(FlexAlign.Center).accessibilityText('更多')
+        .enabled(this.chosen.length > 0).bindMenu(this.moreMenu(), { placement: Placement.Top })
+    }.height(56).padding({ left: 8, right: 8 }).borderRadius(28).margin({ bottom: 0 })
+      .backgroundBlurStyle(BlurStyle.COMPONENT_THIN).backgroundColor($r('app.color.files_glass'))
+      .border({ width: 0.5, color: $r('app.color.files_edge'), radius: 28 })
+      .transition(TransitionEffect.move(TransitionEdge.BOTTOM).combine(TransitionEffect.OPACITY).animation({ duration: 190 }))
+  }
+
+  @Builder
+  private directory() {
+    Row() { this.pathBar() }.padding({ left: 16, right: 16, top: 8, bottom: 8 }).width('100%')
+    if (this.link.platform === 'github' && !this.link.url.includes('/releases') && !this.link.url.includes('/blob/')) {
+      RepoExport({ source: this.link.url, folder: this.stack.length > 0 ? this.parent() : '' })
+    }
+    if (this.scanning || this.batchMessage) {
+      Row({ space: 8 }) {
+        if (this.scanning) { LoadingProgress().width(20).height(20) }
+        Text(this.batchMessage).fontColor($r('app.color.muted')).fontSize(13).layoutWeight(1)
+        FileAction({ icon: $r('sys.symbol.xmark'), title: this.scanning ? '停止添加' : '关闭',
+          action: () => { if (this.scanning) this.stopBatch(); else this.batchMessage = '' } })
+      }.padding({ left: 16, right: 16 }).width('100%')
+    }
+    if (this.busy && !this.refreshing) {
+      LoadingProgress().width(32).height(32).margin({ top: 60 })
+      Blank()
+    } else if (this.error) {
+      Column({ space: 12 }) {
+        EmptyList({ label: this.error, glyph: $r('sys.symbol.icloud') })
+        Row({ space: 12 }) {
+          Button('原网页').fontColor($r('app.color.link')).backgroundColor($r('app.color.soft')).onClick(() => this.showWeb())
+          Button('重新加载').onClick(() => { this.load(this.stack) })
+        }
+      }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
+    } else {
+      Stack({ alignContent: Alignment.Bottom }) {
+        Refresh({ refreshing: $$this.refreshing }) {
+          DirectoryList({ rows: this.visible, grid: this.grid, picking: this.picking, chosen: this.chosen, drive: this.drive,
+            platform: this.link.platform, downloadable: this.downloadable(), share: this.canShare(),
+            searched: !!this.query, selectable: this.selectable(),
+            action: (name: string, item: DriveFile) => this.action(name, [item]) })
+        }.width('100%').height('100%').enabled(!this.pending && !this.scanning)
+          .pullToRefresh(!this.picking && !this.searching)
+          .onRefreshing(() => { this.load(this.stack).finally(() => { this.refreshing = false }) })
+        if (!this.scanning && !this.pending) {
+          if (this.picking) { this.multiTools() }
+          else { this.fileToolbar() }
+        }
+      }.width('100%').layoutWeight(1).transition(TransitionEffect.translate({ x: 14 })
+        .combine(TransitionEffect.OPACITY).animation({ duration: 180, curve: Curve.EaseOut }))
+    }
+  }
+
+  build() {
+    Column() {
+      this.header()
       if (this.web) {
-        if (this.nativeDrive()) {
-          Button('使用当前网页登录状态打开个人网盘').fontSize(13).backgroundColor('#235EDF')
-            .onClick(() => this.openDrive())
+        if (this.link.platform !== 'github') {
+          Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Center,
+            space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) } }) {
+            if (canIUse('SystemCapability.Multimedia.Scan.ScanBarcode')) {
+              WebCode({ revision: this.webRevision })
+            }
+            if (!this.loginPage && this.nativeDrive()) {
+              Button('打开我的网盘').fontSize(14).backgroundColor('#0A59F7').onClick(() => this.openDrive())
+            }
+          }.width('100%')
         }
         if (this.percent < 100) {
-          Progress({ value: this.percent, total: 100 }).color('#235EDF').width('100%')
+          Progress({ value: this.percent, total: 100 }).color('#0A59F7').width('100%')
         }
-        Web({ src: this.link.url.replace(/^http:\/\//i, 'https://'), controller: this.controller })
+        Web({ src: this.loginPage ? (this.link.platform === 'quark' ? 'https://pan.quark.cn/' : 'https://drive.uc.cn/') :
+          this.link.url.replace(/^http:\/\//i, 'https://'), controller: this.controller })
+          .id('cloudWeb').onControllerAttached(() => {
+            try { this.controller.setCustomUserAgent(DESKTOP_UA) }
+            catch { this.getUIContext().getPromptAction().showToast({ message: '未能切换桌面版网页' }) }
+          })
+          .zoomAccess(true).overviewModeAccess(true).metaViewport(false)
           .layoutWeight(1).width('100%').domStorageAccess(true).fileAccess(false).javaScriptAccess(true)
           .mixedMode(MixedMode.None)
           .onProgressChange((event) => { if (event) this.percent = event.newProgress })
-          .onPageBegin((event) => { if (event) this.domain = hostOf(event.url) })
+          .onPageBegin((event) => { if (event) { this.stopLogin(); this.webRevision++; this.domain = hostOf(event.url) } })
+          .onPageEnd(() => this.watchLogin())
           .onLoadIntercept((event) => {
             if (!event || !event.data.isMainFrame()) return false
             return !event.data.getRequestUrl().startsWith('https://')
@@ -319,44 +863,17 @@ export struct CloudPanel {
             return true
           })
       } else {
-        if (this.mode) {
-          this.operations()
-        } else if (this.drive) {
-          Row({ space: 6 }) {
-            Text(this.moving ? '选择目标目录' : this.info).layoutWeight(1).fontSize(13).fontColor('#63738A')
-            if (this.moving) {
-              Button('取消').fontSize(13).onClick(() => { this.moving = undefined })
-              Button('移到这里').fontSize(13).onClick(() => this.prompt('移到这里', this.moving))
-            } else {
-              Button('新建文件夹').fontSize(13).onClick(() => this.prompt('新建文件夹'))
-            }
-          }.width('92%').enabled(!this.busy && !this.pending)
-        } else if (this.link.platform === 'github' && !this.link.url.includes('/releases') && !this.link.url.includes('/blob/')) {
-          RepoExport({ source: this.link.url, folder: this.stack.length > 0 ? this.parent() : '' })
-        }
-        Row({ space: 8 }) {
-          TextInput({ placeholder: '搜索本目录', text: this.query }).backgroundColor(Color.White).layoutWeight(1)
-            .onChange((value: string) => { this.query = value })
-          Button(this.sizeOrder ? '大小' : '名称').fontSize(13).backgroundColor('#235EDF')
-            .onClick(() => { this.sizeOrder = !this.sizeOrder })
-          Button(this.reverse ? '降序' : '升序').fontSize(13).fontColor('#235EDF').backgroundColor(Color.White)
-            .onClick(() => { this.reverse = !this.reverse })
-        }.padding({ left: 14, right: 14 })
-        if (this.busy) {
-          LoadingProgress().width(32).height(32).margin({ top: 60 })
-        } else if (this.error) {
-          Text(this.error).fontSize(15).fontColor('#5A6881').padding(22)
-          Button('重新加载').onClick(() => this.load(this.stack))
-        } else if (this.items.length === 0) {
-          Text('目录为空').fontColor('#69768C').padding(24)
-        } else {
-          List({ space: 8 }) {
-            ForEach(filterFiles(this.items, this.query, this.sizeOrder, this.reverse), (item: DriveFile) => {
-              ListItem() { this.fileRow(item) }
-            }, (item: DriveFile) => item.id)
-          }.enabled(!this.mode && !this.pending).layoutWeight(1).width('100%').padding({ left: 14, right: 14, bottom: 12 })
-        }
+        this.directory()
       }
-    }.width('100%').height('100%').backgroundColor('#F4F6FA')
+    }.width('100%').height('100%').backgroundColor($r('app.color.files_background'))
+      .bindSheet(!!this.mode, this.operations(), {
+        height: this.mode === '目标' ? SheetSize.LARGE : SheetSize.FIT_CONTENT,
+        showClose: false, dragBar: this.mode !== '目标',
+        onWillDismiss: (event: DismissSheetAction) => {
+          if (this.pending || (event.reason === DismissReason.PRESS_BACK && this.destinationBack?.())) return
+          event.dismiss()
+        },
+        onDisappear: () => this.closeSheet()
+      })
   }
 }

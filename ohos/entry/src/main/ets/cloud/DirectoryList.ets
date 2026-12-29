@@ -1,0 +1,189 @@
+import { SymbolGlyphModifier } from '@kit.ArkUI'
+import { DriveFile } from './Files'
+import { fileIcon } from './FileIcons'
+import { ActionTile, fileSummary } from './FileControls'
+import { kind } from '../core/Links'
+import { EmptyList } from '../core/Controls'
+
+export function fileKey(item: DriveFile): string {
+  return (item.folder ? 'd:' : 'f:') + item.id
+}
+
+@Component
+export struct DirectoryList {
+  @Prop rows: DriveFile[]
+  @Prop grid: boolean
+  @Prop picking: boolean
+  @Prop chosen: string[]
+  @Prop drive: boolean
+  @Prop platform: string
+  @Prop downloadable: boolean
+  @Prop share: boolean
+  @Prop searched: boolean
+  @Prop selectable: boolean
+  action: (name: string, item: DriveFile) => void = () => {}
+  @State private lanes: number = 3
+  private scroller: ListScroller = new ListScroller()
+
+  private direct(file: DriveFile): boolean {
+    return this.downloadable || !!file.download
+  }
+
+  private movable(file: DriveFile): boolean {
+    return this.drive && (!file.folder || this.platform !== 'lanzou')
+  }
+
+  @Builder
+  private quick(name: string, icon: Resource, item: DriveFile) {
+    ActionTile({ title: name, icon, action: () => this.action(name, item) }).layoutWeight(1)
+  }
+
+  @Builder
+  private shortcuts(item: DriveFile) {
+    Row() {
+      if (this.share && this.drive) { this.quick('分享', $r('sys.symbol.share'), item) }
+      if (this.direct(item)) { this.quick('下载', $r('sys.symbol.arrow_down_circle'), item) }
+      if (!this.drive && this.share) { this.quick('转存', $r('sys.symbol.folder_badge_plus'), item) }
+      if (this.movable(item)) { this.quick('移动', $r('sys.symbol.arrow_right_folder_circle'), item) }
+      if (!this.share || !this.drive) {
+        this.quick('复制名称', $r('sys.symbol.doc_text_on_doc_text'), item)
+      }
+    }.width('100%').height(54)
+  }
+
+  private menuIcon(name: string, icon: Resource): SymbolGlyphModifier {
+    const symbol = new SymbolGlyphModifier(icon)
+    symbol.fontSize(20).fontColor([name === '删除' ? $r('app.color.danger') : $r('app.color.ink')])
+    return symbol
+  }
+
+  @Builder
+  private command(name: string, icon: Resource, item: DriveFile) {
+    MenuItem({ content: name, symbolEndIcon: this.menuIcon(name, icon) })
+      .contentFontColor(name === '删除' ? $r('app.color.danger') : $r('app.color.ink'))
+      .onClick(() => this.action(name, item))
+  }
+
+  @Builder
+  private fileMenu(item: DriveFile) {
+    Menu() {
+      MenuItem(this.shortcuts(item))
+      MenuItemGroup() {
+        if (!item.folder && this.direct(item) && kind(item.name) !== 'file' && (this.drive || item.download)) {
+          this.command(kind(item.name) === 'media' ? '播放' : '预览', $r('sys.symbol.eye'), item)
+        }
+        if (this.selectable) {
+          this.command('多选', $r('sys.symbol.checkmark_circle'), item)
+        }
+        if (this.share && this.drive) {
+          this.command('复制名称', $r('sys.symbol.doc_text_on_doc_text'), item)
+        }
+        if (this.drive) {
+          this.command('重命名', $r('sys.symbol.square_and_pencil'), item)
+        } else {
+          this.command('原网页', $r('sys.symbol.rectangle_on_rectangle'), item)
+        }
+      }
+      MenuItemGroup() {
+        this.command('详情', $r('sys.symbol.doc_text'), item)
+        if (this.drive) { this.command('删除', $r('sys.symbol.trash'), item) }
+      }
+    }.width(224)
+  }
+
+  @Builder
+  private download(item: DriveFile) {
+    Button({ type: ButtonType.Circle }) {
+      SymbolGlyph($r('sys.symbol.arrow_down_circle')).fontSize(22).fontColor([$r('app.color.link')])
+    }.height(40).width(40).padding(0).backgroundColor(Color.Transparent)
+      .accessibilityText('下载 ' + item.name)
+      .onClick(() => this.action('下载', item))
+  }
+
+  @Builder
+  private check(item: DriveFile) {
+    Checkbox().width(20).height(20).margin({ left: 8, right: 8 }).select(this.chosen.includes(fileKey(item)))
+      .hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
+  }
+
+  @Builder
+  private icon(item: DriveFile, size: number) {
+    Image(fileIcon(item.name, item.folder)).width(size).height(size).objectFit(ImageFit.Contain)
+      .accessibilityLevel('no').draggable(false)
+  }
+
+  @Builder
+  private line(item: DriveFile) {
+    Row() {
+      this.icon(item, 38)
+      Column({ space: 3 }) {
+        Text(item.name).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+          .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(fileSummary(item)).fontSize(12).fontColor($r('app.color.muted')).maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1).margin({ left: 16, right: 4 })
+      if (this.picking) {
+        this.check(item)
+      } else if (item.folder) {
+        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(16).fontColor([$r('app.color.files_chevron')])
+      } else if (this.direct(item)) {
+        this.download(item)
+      } else {
+        SymbolGlyph(this.drive ? $r('sys.symbol.ellipsis_circle') : $r('sys.symbol.rectangle_on_rectangle'))
+          .fontSize(20).fontColor([$r('app.color.muted')]).margin({ right: 5 })
+      }
+    }.width('100%').padding({ top: 6, bottom: 6, left: 8, right: 8 }).constraintSize({ minHeight: 59 })
+  }
+
+  @Builder
+  private tile(item: DriveFile) {
+    Column({ space: 5 }) {
+      Stack({ alignContent: Alignment.BottomEnd }) {
+        Row() { this.icon(item, 90) }.width('100%').justifyContent(FlexAlign.Center)
+        if (this.picking) {
+          Row() { this.check(item) }.height(30).borderRadius(16).backgroundColor($r('app.color.files_background'))
+        } else if (!item.folder && this.direct(item)) {
+          Row() { this.download(item) }.width(40).height(40).borderRadius(20)
+            .backgroundColor($r('app.color.files_glass')).backgroundBlurStyle(BlurStyle.COMPONENT_THIN)
+        }
+      }.width('100%').height(90)
+      Text(item.name).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+        .maxLines(2).textAlign(TextAlign.Center).textOverflow({ overflow: TextOverflow.Ellipsis })
+      Text(fileSummary(item)).fontSize(11).fontColor($r('app.color.muted')).maxLines(2)
+        .textAlign(TextAlign.Center).textOverflow({ overflow: TextOverflow.Ellipsis })
+    }.padding({ top: 16, left: 4, right: 4 }).width('100%').constraintSize({ minHeight: 169 })
+  }
+
+  @Builder
+  private entry(item: DriveFile) {
+    Column() {
+      if (this.grid) { this.tile(item) }
+      else { this.line(item) }
+    }.width('100%').borderRadius(16).accessibilityGroup(this.picking)
+      .accessibilitySelected(this.picking && this.chosen.includes(fileKey(item)))
+      .onClick(() => this.action('打开', item))
+  }
+
+  build() {
+    List({ scroller: this.scroller }) {
+      if (!this.rows.length) {
+        ListItem() { EmptyList({ label: this.searched ? '没有匹配的文件' : '目录为空' }) }
+      }
+      ForEach(this.rows, (item: DriveFile) => {
+        ListItem() {
+          if (this.picking) { this.entry(item) }
+          else {
+            Column() { this.entry(item) }.width('100%').borderRadius(16)
+              .bindContextMenu(this.fileMenu(item), ResponseType.LongPress, { preview: MenuPreviewMode.IMAGE })
+          }
+        }
+      }, (item: DriveFile) => fileKey(item) + ':' + item.name + ':' + item.bytes + ':' + item.modified)
+    }.lanes(this.grid && this.rows.length ? this.lanes : 1)
+      .divider(this.grid ? undefined : { strokeWidth: 0.5, color: $r('app.color.files_divider'), startMargin: 62, endMargin: 8 })
+      .padding({ left: 8, right: 8 }).contentEndOffset(76).height('100%').width('100%')
+      .onAreaChange((_old: Area, area: Area) => {
+        const columns = Math.max(2, Math.min(8, Math.floor((Number(area.width) - 16) / 106)))
+        if (this.lanes !== columns) this.lanes = columns
+      })
+  }
+}

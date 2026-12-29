@@ -27,7 +27,7 @@ export function leaf(url: string): string {
 }
 export function kind(name: string): string {
   if (/\.(mp4|mkv|mov|avi|ts|flv|m3u8|m4a|mp3|aac|ogg|flac|wav|webm|m4v)$/i.test(name)) return 'media'
-  if (/\.(txt|json|md|log|csv|srt|vtt|xml|yml|yaml|png|bmp|gif|jpe?g|webp|pdf)$/i.test(name)) return 'preview'
+  if (/\.(txt|json|md|log|csv|srt|vtt|xml|yml|yaml|png|bmp|gif|jpe?g|webp|pdf|tsv)$/i.test(name)) return 'preview'
   return 'file'
 }
 export function parseLinks(raw: string): Link[] {

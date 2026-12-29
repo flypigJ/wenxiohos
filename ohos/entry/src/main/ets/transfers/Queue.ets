@@ -1,4 +1,6 @@
+import { Batch } from './Folder'
 import { Hls } from './Hls'
+import { DriveRanges } from './DriveRanges'
 import { Parallel } from './Parallel'
 import { common } from '@kit.AbilityKit'
 import { request } from '@kit.BasicServicesKit'
@@ -23,7 +25,7 @@ export class Queue {
   private static pending: boolean = false
   private static syncAll: boolean = false
   private static hls: Map<string, Hls> = new Map<string, Hls>()
-  private static fast: Map<string, Parallel> = new Map<string, Parallel>()
+  private static fast: Map<string, Parallel | DriveRanges> = new Map<string, Parallel | DriveRanges>()
   private static initialized: boolean = false
   static warning: string = ''
 
@@ -42,6 +44,9 @@ export class Queue {
         if ([1, 2, 3, 4, 5, 6].includes(restored.options.concurrency)) {
           clean.options = restored.options
           clean.options.parallel = restored.options.parallel === true
+          if (![1, 4, 8, 16, 32, 64].includes(clean.options.driveConnections) ||
+            (clean.options.connectionPolicy !== 2 && clean.options.driveConnections === 8)) clean.options.driveConnections = 32
+          clean.options.connectionPolicy = 2
         }
         for (let item of restored.items) {
           if (typeof item.file !== 'string' || typeof item.tid !== 'string' ||
@@ -63,7 +68,10 @@ export class Queue {
       }
       for (const item of Queue.index.items) {
         const temp = Queue.path(item) + '.part'
-        if (fs.accessSync(temp)) fs.unlinkSync(temp)
+        if (fs.accessSync(temp)) {
+          fs.unlinkSync(temp)
+          if (item.phase === Phase.Paused) { item.received = 0; item.detail = '' }
+        }
       }
     }
     Queue.initialized = true
@@ -84,12 +92,13 @@ export class Queue {
     return Queue.index.options
   }
 
-  static configure(max: number, wifi: boolean, limit: number, parallel: boolean): void {
+  static configure(max: number, wifi: boolean, limit: number, parallel: boolean, lanes: number = 32): void {
     if (!Queue.initialized) return
     const config = Queue.options()
     config.concurrency = Math.max(1, Math.min(6, Math.floor(max)))
     config.wifi = wifi
     config.parallel = parallel
+    config.driveConnections = [1, 4, 8, 16, 32, 64].includes(lanes) ? lanes : 32
     config.limit = limit > 0 ? Math.max(16, Math.floor(limit)) : 0
     Queue.save()
     Queue.schedule(0)
@@ -114,15 +123,22 @@ export class Queue {
     }
   }
 
-  static async add(url: string, name: string, headers: Record<string, string> = {}): Promise<void> {
+  static async add(url: string, name: string, headers: Record<string, string> = {}, batch?: Batch,
+    expectedSize: number = 0, platform: string = ''): Promise<void> {
     if (!Queue.initialized) throw new Error('下载服务尚未就绪')
     const source = checkedUrl(url)
     const item = new Download()
     item.name = safeName(name, source)
+    if (Number.isSafeInteger(expectedSize) && expectedSize > 0) item.expectedSize = expectedSize
+    if (batch) {
+      item.batchId = batch.id
+      item.batchTitle = batch.title
+      item.relativePath = batch.path
+    }
     item.file = util.generateRandomUUID(true) + '_' + item.name
     item.limit = Queue.options().limit
     item.wifi = Queue.options().wifi
-    // Authenticated WebDAV files must be saved as-is. Never relay their credentials to child URLs.
+    // Authenticated files must be saved as-is. Never relay their credentials to child URLs.
     if (Object.keys(headers).length === 0 &&
       (/\.m3u8$/i.test(source.split('?')[0]) || /\.m3u8$/i.test(item.name))) {
       item.tid = 'hls-' + util.generateRandomUUID(true)
@@ -162,7 +178,11 @@ export class Queue {
       await request.agent.remove(item.tid)
       throw new Error(Queue.warning)
     }
-    if (Queue.options().parallel && !item.wifi && item.limit === 0 && Object.keys(headers).length === 0) {
+    const lanes = Math.min(Queue.options().driveConnections, ['quark', 'uc'].includes(platform) ? 64 : 8)
+    if (lanes > 1 && item.limit === 0 && item.expectedSize >= 16 * 1024 * 1024 &&
+      ['quark', 'uc', 'aliyun', 'ctfile', 'github'].includes(platform) && source.startsWith('https://')) {
+      Queue.fast.set(item.tid, new DriveRanges(Queue.ctx, config, item, lanes))
+    } else if (Queue.options().parallel && !item.wifi && item.limit === 0 && Object.keys(headers).length === 0) {
       Queue.fast.set(item.tid, new Parallel(source, item))
     }
     // Submit available slots before returning to the UI. A deferred timer can
@@ -185,7 +205,7 @@ export class Queue {
   private static checkFile(item: Download): void {
     try {
       const size = fs.statSync(Queue.path(item)).size
-      if (item.total > 0 && size !== item.total) {
+      if ((item.total > 0 && size !== item.total) || (item.expectedSize > 0 && size !== item.expectedSize)) {
         item.phase = Phase.Invalid
         return
       }
@@ -271,7 +291,7 @@ export class Queue {
     }
   }
 
-  private static async runParallel(item: Download, job: Parallel): Promise<void> {
+  private static async runParallel(item: Download, job: Parallel | DriveRanges): Promise<void> {
     const path = Queue.path(item)
     const temp = path + '.part'
     const complete = await job.start(temp)
@@ -284,10 +304,15 @@ export class Queue {
         // before atomically publishing the verified file.
         await request.agent.remove(item.tid)
         fs.renameSync(temp, path)
+        item.detail = ''
         Queue.checkFile(item)
       } else {
-        if (fs.accessSync(temp)) fs.unlinkSync(temp)
+        if (fs.accessSync(temp)) {
+          fs.unlinkSync(temp)
+          if (item.phase === Phase.Paused) { item.received = 0; item.detail = '' }
+        }
         item.received = 0
+        item.detail = ''
         item.total = 0
         item.rate = 0
         item.phase = Phase.Ready
@@ -421,6 +446,7 @@ export class Queue {
         }
       }
       item.phase = Phase.Paused
+      item.detail = ''
       item.rate = 0
       Queue.save()
     } finally {

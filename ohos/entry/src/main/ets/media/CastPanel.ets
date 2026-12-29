@@ -181,7 +181,7 @@ export struct CastPanel {
   build() {
     Column({ space: 8 }) {
       Row() {
-        Text('DLNA 设备').fontColor(Color.White).layoutWeight(1)
+        Text('投屏设备').fontWeight(FontWeight.Medium).fontSize(18).fontColor(Color.White).layoutWeight(1)
         Button(this.scanning ? '搜索中' : '重新搜索').fontSize(13).height(32)
           .enabled(!this.scanning && !this.busy).onClick(() => { this.discover() })
       }.width('100%')
@@ -197,8 +197,14 @@ export struct CastPanel {
         }.enabled(!this.busy)
       }
       ForEach(this.devices, (device: Renderer) => {
-        Text(device.name + '  ' + device.host).maxLines(2).fontSize(15).fontColor('#9ABBFF')
-          .width('100%').padding(8).enabled(!this.busy).onClick(() => this.confirm(device))
+        Row({ space: 10 }) {
+          Column({ space: 4 }) {
+            Text(device.name).maxLines(2).fontSize(16).fontColor(Color.White)
+            Text(device.host).fontSize(13).fontColor('#BBBBBF')
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+          SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(16).fontColor([Color.White])
+        }.width('100%').padding(14).backgroundColor('#38383C').borderRadius(16)
+          .accessibilityGroup(true).enabled(!this.busy).onClick(() => this.confirm(device))
       })
     }.width('100%').alignItems(HorizontalAlign.Start)
   }

@@ -4,10 +4,10 @@ import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
-const source = ['core/Providers.ts','core/Links.ts','cloud/ExtraShares.ets'].map(file =>
+const source = ['core/Providers.ts','core/Links.ts','cloud/Files.ts','cloud/ExtraShares.ets'].map(file =>
   readFileSync(new URL('../entry/src/main/ets/' + file, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
-const build = new Function('rcp', 'util', stripTypeScriptTypes(source, { mode: 'transform' }) +
+const build = new Function('rcp', 'util', 'planeTime', 'packShare', 'unpackShare', 'woHeader', stripTypeScriptTypes(source, { mode: 'transform' }) +
   '\nreturn { ExtraShares, parseLinks, canList }')
 
 function browse(address, fixtures, code = '') {
@@ -35,7 +35,8 @@ function browse(address, fixtures, code = '') {
       }
     }
   }
-  const api = build(rcp, { generateRandomUUID: () => 'fixture', TextDecoder: { create: () => ({ decodeToString: value => new TextDecoder().decode(value) }) } })
+  const api = build(rcp, { generateRandomUUID: () => 'fixture', TextDecoder: { create: () => ({ decodeToString: value => new TextDecoder().decode(value) }) } },
+    async () => 'fixture', async s => s, async s => s, async () => ({ key: 'ShareFileDetail' }))
   const [link] = api.parseLinks(address)
   assert.ok(api.canList(link.platform))
   if (code) link.code = code
@@ -165,4 +166,52 @@ test('Lanzou rejects external forms and untrusted folder paths', async () => {
   await assert.rejects(session.list(''))
   assert.equal(calls.length, 1)
   assert.equal(calls[0].body, undefined)
+})
+
+test('Mobile directory uses the resolved password and exact parent, no sign-in data', async () => {
+  const {session,calls} = browse('https://yun.139.com/w/i/test', [
+    {resultCode:0,data:{getOutLinkGeneralResp:{outLinkGeneral:[{passwd:'demo'}]}}},
+    {resultCode:0,data:{getOutLinkInfoResp:{caLst:[{caID:'d',caName:'child'}],coLst:[{coID:'f',coName:'demo',coSize:5}]}}}
+  ])
+  const rows = await session.list('parent')
+  assert.deepEqual(rows.map(r => r.id), ['d','f'])
+  assert.equal(calls[1].body.getOutLinkInfoReq.pCaID,'parent')
+  assert.equal(calls[1].body.getOutLinkInfoReq.passwd,'demo')
+  assert.ok(calls.every(r=>!r.headers.Cookie && !r.headers.Authorization))
+})
+
+test('Wopan rejects unavailable nested listings and displays explicitly shared entries only', async () => {
+  const {session,calls} = browse('https://pan.wo.cn/?shareId=abc&shareCode=pass', [
+    {STATUS:'200',RSP:{RSP_CODE:'0000',DATA:[{id:'42',name:'folder',type:0}]}}
+  ])
+  assert.equal((await session.list(''))[0].folder,true)
+  assert.deepEqual(JSON.parse(calls[0].body.body.param),{shareId:'abc',shareCode:'pass'})
+  await assert.rejects(session.list('42'), /登录/)
+  assert.equal(calls.length,1)
+})
+
+test('Feijipan hash route expands folder, preserves code and converts KiB to bytes', async () => {
+  const {session,calls} = browse('https://www.feijipan.com/#/s/AbcD?code=6543', [
+    {code:200,uuid:'fixture-1234'}, {code:200,list:[]},
+    {code:200,totalPage:1,list:[{fileList:[{fileType:1,fileId:3,fileName:'hello',fileSize:1.5}]}]}
+  ])
+  assert.equal((await session.list('20'))[0].bytes,1536)
+  assert.equal(calls[2].url.searchParams.get('folderId'),'20')
+  assert.equal(calls[2].url.searchParams.get('code'),'6543')
+})
+
+test('115 shares carry code and parent across pages, stop at counts and reject missing rows', async () => {
+  const address = 'https://115cdn.com/s/Abc123?password=Q2w3'
+  const {session,calls}=browse(address,[
+    '{"state":true,"data":{"count":2,"list":[{"cid":99999999999999991,"n":"folder"}]}}',
+    {state:true,data:{count:2,list:[{file_id:'8',file_name:'readme',file_size:'32'}]}}
+  ])
+  const rows=await session.list('7')
+  assert.equal(rows[0].id,'99999999999999991')
+  assert.equal(rows[1].bytes,32)
+  assert.equal(calls[1].url.searchParams.get('offset'),'1')
+  assert.ok(calls.every(c=>c.url.host==='115cdn.com' && c.url.searchParams.get('cid')==='7' &&
+    c.url.searchParams.get('receive_code')==='Q2w3' && !c.headers.Cookie))
+  await assert.rejects(browse(address,[{state:true,data:{count:1,list:[]}}]).session.list(''))
+  await assert.rejects(browse(address,[{state:false}]).session.list(''))
 })

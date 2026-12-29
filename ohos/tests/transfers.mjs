@@ -7,21 +7,29 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
-const source = ['TransferModel.ts', 'Parallel.ets', 'Queue.ets'].map(name =>
+const source = ['TransferModel.ts', 'Parallel.ets', 'DriveRanges.ets', 'Queue.ets'].map(name =>
   sys.readFileSync(new URL('../entry/src/main/ets/transfers/' + name, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
 const factory = new Function('request', 'http', 'fs', 'util', 'setTimeout', 'clearTimeout', 'picker',
   stripTypeScriptTypes(source, { mode: 'transform' }) +
-  '\nreturn { checkedUrl, safeName, sliceAt, validResponse, rangeTotal, Queue, Phase, Download, sample, Parallel }')
+  '\nreturn { checkedUrl, safeName, sliceAt, validResponse, rangeTotal, Queue, Phase, Download, sample, Parallel, DriveRanges }')
 const fs = {
   ...sys,
   accessSync: sys.existsSync,
   readTextSync: p => sys.readFileSync(p, 'utf8'),
   OpenMode: { READ_ONLY: sys.constants.O_RDONLY, CREATE: sys.constants.O_CREAT, READ_WRITE: sys.constants.O_RDWR,
     WRITE_ONLY: sys.constants.O_WRONLY, TRUNC: sys.constants.O_TRUNC },
-  openSync: (p, mode) => ({ fd: sys.openSync(p, mode) }),
+  openSync: (p, mode) => {
+    // Windows rejects O_TRUNC without O_CREAT. Emulate truncation on the same
+    // descriptor so the picker fixture still requires an existing destination.
+    const truncate = process.platform === 'win32' && (mode & sys.constants.O_TRUNC) !== 0
+    const fd = sys.openSync(p, truncate ? mode & ~sys.constants.O_TRUNC : mode)
+    if (truncate) sys.ftruncateSync(fd)
+    return { fd }
+  },
   open: (p, mode) => fs.openSync(p, mode),
-  write: (fd, bytes, options) => sys.writeSync(fd, new Uint8Array(bytes), 0, bytes.byteLength, options.offset),
+  write: (fd, bytes, options) => sys.writeSync(fd, new Uint8Array(bytes), 0, options.length ?? bytes.byteLength, options.offset),
+  read: (fd, bytes, options) => sys.readSync(fd, new Uint8Array(bytes), 0, options.length, options.offset),
   copyFile: (src, dst) => sys.writeFileSync(dst, sys.readFileSync(src)),
   fsync: sys.fsyncSync,
   stat: sys.fstatSync,
@@ -77,7 +85,8 @@ test('System queue persists no URL or headers and enforces concurrency, rate cap
   const { Queue } = load(agent)
   await Queue.init({ filesDir })
   Queue.configure(1, true, 256, true)
-  await Queue.add('https://a/d.m3u8?t=secret', 'test.m3u8', { Authorization: 'Basic secret' })
+  await Queue.add('https://a/d.m3u8?t=secret', 'test.m3u8', { Authorization: 'Basic secret' },
+    { id: 'group', title: 'dir', path: 'dir/test.m3u8' })
   assert.equal(Queue.hls.size, 0)
   await Queue.add('https://a/next', 'test.m3u8', { Authorization: 'Basic secret' })
   await Queue.tick()
@@ -95,6 +104,8 @@ test('System queue persists no URL or headers and enforces concurrency, rate cap
   const restored = load(agent).Queue
   await restored.init({ filesDir })
   assert.equal(second.status, 1)
+  assert.equal(restored.all()[1].batchId, 'group')
+  assert.equal(restored.all()[1].relativePath, 'dir/test.m3u8')
   await restored.resume(restored.all()[1])
   await restored.remove(restored.all()[0])
   await restored.tick()
@@ -228,4 +239,82 @@ test('Document export copies binary bytes and never truncates a destination if t
   await assert.rejects(Queue.exportFile(item),/失效/)
   assert.equal(item.phase, Phase.Invalid)
   assert.deepEqual(sys.readFileSync(destination), bytes)
+})
+
+test('A small error document cannot complete a larger cloud download',async t=>{
+  const filesDir = sys.mkdtempSync(join(tmpdir(),'wenxi-size-'))
+  t.after(() => sys.rmSync(filesDir, { recursive: true, force: true }))
+  const {task,agent}=singleTask()
+  const {Queue,Phase}=load(agent)
+  await Queue.init({filesDir})
+  await Queue.add('https://cdn.example.org/file','item.zip',{},undefined,8192)
+  task.status=3
+  sys.writeFileSync(task.path,'oops')
+  await Queue.reconcile()
+  assert.equal(Queue.all()[0].phase,Phase.Invalid)
+  assert.equal(Queue.verify(Queue.all()[0]),false)
+})
+
+test('drive ranges enforce Wi-Fi, no redirects, matching identity and byte offsets, with single-task fallback', async t => {
+  const root=sys.mkdtempSync(join(tmpdir(),'wenxi-drive-'))
+  t.after(()=>sys.rmSync(root,{recursive:true,force:true}))
+  const input=Buffer.alloc(18*1024*1024+53)
+  for(let i=0;i<input.length;i++) input[i]=(i*17)%193
+  for(const mode of ['ranges','wrongTag','ignored','noVersion']){
+    const {task,agent}=singleTask()
+    agent.Mode.FOREGROUND=1
+    const initial=agent.create
+    const requests=[]
+    let active=0, peak=0
+    const removed=new Set()
+    agent.remove=async tid=>{removed.add(tid)}
+    agent.create=async(ctx,config)=>{
+      if(config.mode===0) return initial(ctx,config)
+      requests.push(config)
+      const handlers={}
+      return {tid:'piece-'+requests.length,on:(k,callback)=>{handlers[k]=callback},
+        async start(){
+          peak=Math.max(++active,peak)
+          const {begins,ends}=config
+          const data=input.subarray(begins,ends+1)
+          await new Promise(done=>setTimeout(done,begins===65536?12:4))
+          if(removed.has(this.tid)){active--;return}
+          const etag=mode==='wrongTag' && begins>0 ? '"new"' : '"stable"'
+          const headers=new Map([['Content-Range',['bytes '+begins+'-'+ends+'/'+input.length]]])
+          if(mode!=='noVersion') headers.set('ETag',[etag])
+          sys.writeFileSync(config.saveas,data)
+          handlers.response({statusCode:mode==='ignored'?200:206,headers})
+          handlers.progress({processed:data.length})
+          handlers.completed({processed:data.length})
+          active--
+        }}
+    }
+    const {Queue,Phase}=load(agent)
+    const filesDir=join(root,mode)
+    sys.mkdirSync(filesDir)
+    await Queue.init({filesDir,cacheDir:filesDir})
+    Queue.configure(1,true,0,false,4)
+    await Queue.add('https://cdn.quark.cn/example','example.bin',{Cookie:'demo'},undefined,input.length,'quark')
+    const job=Queue.fast.get('one')
+    assert.ok(job)
+    await job.work
+    await new Promise(done=>setImmediate(done))
+    assert.ok(requests.length>0)
+    assert.ok(requests.every(c=>c.network===1 && !c.metered && !c.redirect && c.headers.Cookie==='demo'))
+    assert.doesNotMatch(sys.readFileSync(join(filesDir,'transfers/queue.json'),'utf8'),/https:|demo|Cookie/)
+    assert.deepEqual(sys.readdirSync(filesDir),['transfers'])
+    if(mode==='ranges'){
+      assert.equal(peak,3)
+      assert.equal(requests.length,4)
+      assert.ok(requests.slice(1).every(c=>c.headers['If-Range']==='"stable"'))
+      assert.equal(Queue.all()[0].phase,Phase.Done)
+      assert.ok(sys.readFileSync(task.path).equals(input))
+      assert.equal(task.started,0)
+    }else{
+      await Queue.tick()
+      assert.equal(task.started,1)
+      assert.equal(Queue.all()[0].received,0)
+      assert.equal(sys.existsSync(task.path+'.part'),false)
+    }
+  }
 })

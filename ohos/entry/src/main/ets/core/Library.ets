@@ -31,9 +31,10 @@ class Snapshot {
   data?: UpstreamData
   remember: boolean = true
   compact: boolean = false
-  accent: string = '#235EDF'
+  appearance?: string
+  accent: string = '#0A59F7'
 }
-export const colors: string[] = ['#235EDF', '#007E74', '#6D4CC5', '#B74C33', '#36435E']
+export const colors: string[] = ['#0A59F7', '#007E74', '#6D4CC5', '#B74C33', '#36435E']
 
 export class Library {
   private db: preferences.Preferences
@@ -67,6 +68,10 @@ export class Library {
     this.db.flush()
   }
   option(key: string, fallback: boolean): boolean { return this.db.getSync(key, fallback) as boolean }
+  appearance(): string {
+    const value = this.db.getSync('appearance', '跟随系统') as string
+    return ['浅色', '深色'].includes(value) ? value : '跟随系统'
+  }
   color(): string { return this.db.getSync('accent', colors[0]) as string }
   setOption(key: string, value: boolean | string): void {
     this.db.putSync(key, value)
@@ -82,6 +87,7 @@ export class Library {
     state.remember = this.option('remember', true)
     state.compact = this.option('compact', false)
     state.accent = this.color()
+    state.appearance = this.appearance()
     state.favorites = JSON.parse(this.db.getSync('favorites', '[]') as string) as SavedLink[]
     const file = fs.openSync(dest[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.TRUNC)
     try {
@@ -110,8 +116,6 @@ export class Library {
     let entries: SavedLink[] = []
     if (snapshot.kind === 'wenxiohos.library.v1' && Array.isArray(snapshot.favorites)) {
       entries = snapshot.favorites
-      if (colors.includes(snapshot.accent)) this.setOption('accent', snapshot.accent)
-      if (typeof snapshot.compact === 'boolean') this.setOption('compact', snapshot.compact)
     } else if (snapshot.format === 'asterlink-backup-v2' && snapshot.data) {
       const body = snapshot.data
       if (!['com.asterlink.app', 'com.wenxi.app'].includes(body.package) ||
@@ -123,6 +127,17 @@ export class Library {
     } else throw new Error('不支持该备份')
     const old = this.read('favorites')
     const merged = this.links((old as SavedLink[]).concat(entries)).slice(0, 100)
+    if (snapshot.kind === 'wenxiohos.library.v1') {
+      if (colors.includes(snapshot.accent)) this.db.putSync('accent', snapshot.accent)
+      if (typeof snapshot.remember === 'boolean') {
+        this.db.putSync('remember', snapshot.remember)
+        if (!snapshot.remember) this.db.putSync('history', '[]')
+      }
+      if (typeof snapshot.compact === 'boolean') this.db.putSync('compact', snapshot.compact)
+      if (snapshot.appearance && ['跟随系统', '浅色', '深色'].includes(snapshot.appearance)) {
+        this.db.putSync('appearance', snapshot.appearance)
+      }
+    }
     this.persist('favorites', merged)
     return merged.length - old.length
   }

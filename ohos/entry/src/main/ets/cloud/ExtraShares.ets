@@ -1,10 +1,11 @@
 // AGPL-3.0-only. Anonymous listing logic adapted from z7786/wenxi a2d9f03
-// lib/data/providers/{pan123,tianyi,guangya,pikpak,ctfile,baidu,lanzou}.dart.
+// lib/data/providers/{pan123,tianyi,guangya,pikpak,ctfile,baidu,lanzou,pan115,c139,wopan,feijipan}.dart.
 // Do not forward WebView login credentials or fabricate direct download URLs.
+import { planeTime, packShare, unpackShare, woHeader } from './ShareCodec'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { util } from '@kit.ArkTS'
 import { Link, hostOf, classify } from '../core/Links'
-import { DriveFile } from './Files'
+import { DriveFile, fileTime } from './Files'
 
 type Json = Record<string, Object>
 type Fields = Record<string, string>
@@ -14,7 +15,7 @@ const NOT_AVAILABLE: string = '分享需要验证、已失效或提取码有误�
 const BAD_LIST: string = '网盘未返回完整目录，请刷新或在官网查看'
 
 export function canList(id: string): boolean {
-  return ['pan123', 'tianyi', 'guangya', 'pikpak', 'ctfile', 'baidu', 'lanzou'].includes(id)
+  return ['pan123', 'tianyi', 'guangya', 'pikpak', 'ctfile', 'baidu', 'lanzou', 'feijipan', 'c139', 'wopan', 'pan115'].includes(id)
 }
 
 function field(raw: Json, keys: string[]): string {
@@ -100,14 +101,15 @@ function parameter(address: string, key: string): string {
 class Directory {
   files: DriveFile[] = []
   private seen: Set<string> = new Set<string>()
-  add(id: string, name: string, folder: boolean, size: string): void {
+  add(id: string, name: string, folder: boolean, size: string, time?: string): void {
     if (!id || !name.trim() || id.length > 512 || name.length > 4096) throw new Error(BAD_LIST)
     const key = (folder ? 'd:' : 'f:') + id
     if (this.seen.has(key)) throw new Error('目录内容重复，请刷新后重试')
     if (this.files.length >= MAX_FILES) throw new Error('目录过大，请在官网浏览')
     this.seen.add(key)
     const bytes = Number(size)
-    this.files.push({ id, name, folder, bytes: !folder && Number.isSafeInteger(bytes) && bytes > 0 ? bytes : 0, download: '' })
+    this.files.push({ id, name, folder, modified: fileTime(time),
+      bytes: !folder && Number.isSafeInteger(bytes) && bytes > 0 ? bytes : 0, download: '' })
   }
 }
 
@@ -149,6 +151,9 @@ export class ExtraShares {
   constructor(link: Link) {
     this.link = link
     this.pass = link.code || parameter(link.url, 'pass_code') || parameter(link.url, 'accessCode')
+    if (link.platform === 'feijipan') {
+      this.pass = parameter(link.url, 'code') || this.pass || (/#([A-Za-z0-9]{4})$/.exec(link.url)?.[1] ?? '')
+    }
     if (link.platform === 'ctfile') {
       this.pass = this.pass || parameter(link.url, 'p') || parameter(link.url, 'code') ||
         (/#([A-Za-z0-9]{1,12})$/.exec(link.url)?.[1] || '')
@@ -207,6 +212,23 @@ export class ExtraShares {
     }
     if (!/^[A-Za-z0-9_-]{0,32}$/.test(this.pass) || folder.length > 512) throw new Error('请核对分享链接或提取码')
     const route = this.link.url.replace(/^https?:\/\/[^/?#]+/i, '').replace(/^\/?#\//, '/').split(/[?#]/)[0]
+    if (this.link.platform === 'pan115') {
+      const code = /^\/s\/([a-z0-9]+)\/?$/i.exec(route)?.[1]
+      if (!code || !/^\d*$/.test(folder)) throw new Error('请核对 115 分享地址')
+      return this.pan115(code, folder || '0')
+    }
+    if (this.link.platform === 'c139') {
+      const id = parameter(this.link.url, 'linkID') || /^\/w\/(?:i\/)?([A-Za-z0-9_-]+)\/?$/.exec(route)?.[1] ||
+        /\/m\/i\?([A-Za-z0-9]+)(?:&|$)/.exec(this.link.url)?.[1]
+      if (!id) throw new Error('请使用移动云盘完整分享链接，口令需要在网页登录')
+      return this.mobile(id, folder)
+    }
+    if (this.link.platform === 'wopan') return this.unicom(folder)
+    if (this.link.platform === 'feijipan') {
+      const id = /^\/s\/([a-zA-Z0-9]{4,64})\/?$/.exec(route)?.[1]
+      if (!id || (folder && !/^\d+$/.test(folder))) throw new Error('请核对小飞机分享地址')
+      return this.plane(id, folder)
+    }
     if (this.link.platform === 'ctfile') return this.ctfile(route, folder)
     if (this.link.platform === 'lanzou') return this.lanzou(folder || route)
     if (this.link.platform === 'baidu') {
@@ -228,6 +250,136 @@ export class ExtraShares {
     if (!id) throw new Error('请使用网盘分享链接')
     if (this.link.platform === 'guangya') return this.guangya(id, folder)
     return this.pikpak(id, folder)
+  }
+
+  private async pan115(code: string, parent: string): Promise<DriveFile[]> {
+    const result = new Directory()
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const endpoint = buildUrl('https://115cdn.com/webapi/share/snap', {
+        'share_code': code, 'receive_code': this.link.code, 'cid': parent,
+        'offset': String(result.files.length), 'limit': '500', 'asc': '1', 'o': 'file_name'
+      })
+      const reply = await this.fetch(endpoint, { 'Referer': 'https://115cdn.com/' })
+      if (!isSet(reply['state'])) throw new Error(NOT_AVAILABLE)
+      const data = unpack(reply['data'])
+      const rows = array(data['list'])
+      for (const row of rows) {
+        const file = field(row, ['fid', 'file_id'])
+        const id = file || field(row, ['cid', 'category_id'])
+        if (!/^\d+$/.test(id)) throw new Error(BAD_LIST)
+        result.add(id, field(row, ['n', 'file_name', 'category_name']), !file, field(row, ['s', 'file_size']),
+          field(row, ['te', 't']))
+      }
+      const count = Number(data['count'])
+      if (Number.isSafeInteger(count) && count >= 0) {
+        if (result.files.length === count) return result.files
+        if (!rows.length || result.files.length > count) throw new Error(BAD_LIST)
+      } else if (rows.length < 500) return result.files
+    }
+    throw new Error(BAD_LIST)
+  }
+
+  private async mobileCall(method: string, params: Json): Promise<Json> {
+    const body: Json = {}
+    body[method + 'Req'] = params
+    const endpoint = 'https://share-kd-njs.yun.139.com/yun-share/richlifeApp/devapp/IOutLink/' +
+      (method === 'getOutLinkInfo' ? method + 'V6' : method)
+    const value = await this.read(endpoint, { 'hcy-cool-flag': '1', 'Accept-Encoding': 'identity',
+      'x-deviceinfo': '||3|12.27.0|||||chrome 150.0.0.0|360X444|zh-cn|||', 'x-huawei-channelsrc': '10245500',
+      'x-mm-source': '0002', 'Content-Type': 'application/json;charset=UTF-8',
+      'Origin': 'https://yun.139.com', 'Referer': 'https://yun.139.com/' }, await packShare(JSON.stringify(body), true))
+    const j = parseResponse(value.trim().startsWith('{') ? value : await unpackShare(value, true))
+    if (field(j, ['resultCode']) !== '0') throw new Error(NOT_AVAILABLE)
+    const data = unpack(j['data'])
+    return unpack(data[method + 'Resp'] ?? data['getOutLinkRes'] ?? data)
+  }
+
+  private async mobile(id: string, folder: string): Promise<DriveFile[]> {
+    const result = new Directory()
+    const general = await this.mobileCall('getOutLinkGeneral', { 'linkID': id, 'isPasswd': 1, 'account': '' })
+    const first = array(general['outLinkGeneral'])[0]
+    const pass = this.pass || (first ? field(first, ['passwd', 'password']) : '')
+    for (let start = 1; start <= 19801; start += 200) {
+      const data = await this.mobileCall('getOutLinkInfo', { 'account': '', 'linkID': id, 'passwd': pass,
+        'caSrt': 1, 'coSrt': 1, 'srtDr': 0, 'bNum': start, 'pCaID': folder || 'root', 'eNum': start + 199 })
+      if (!Array.isArray(data['caLst']) && !Array.isArray(data['coLst'])) throw new Error(BAD_LIST)
+      const dirs: Json[] = data['caLst'] ? array(data['caLst']) : []
+      const files: Json[] = data['coLst'] ? array(data['coLst']) : []
+      for (const dir of dirs) result.add(field(dir, ['caID']), field(dir, ['caName']), true, '')
+      for (const file of files) {
+        result.add(field(file, ['coID']), field(file, ['coName']),
+          isSet(file['isdir']) || Number(file['coType']) === 2, field(file, ['coSize']))
+      }
+      if (dirs.length + files.length < 200) return result.files
+    }
+    throw new Error(BAD_LIST)
+  }
+
+  private async unicom(folder: string): Promise<DriveFile[]> {
+    if (folder) throw new Error('浏览联通云盘子目录需要在网页登录')
+    const url = this.link.url
+    const id = parameter(url, 'shareId') || parameter(url, 'surl')
+    if (!id) throw new Error('请使用带分享编号的联通完整链接')
+    const client = parameter(url, 'clientId')
+    const input: Fields = { 'shareId': id, 'shareCode': this.pass || parameter(url, 'shareCode') }
+    const body: Json = { 'clientId': /^\d{10}$/.test(client) ? client : '1001000021', 'secret': true,
+      'secretType': 'ClientSecret', 'param': await packShare(JSON.stringify(input), false) }
+    const payload: Json = { 'header': await woHeader(), 'body': body }
+    const origin = 'https://panservice.mail.wo.cn'
+    const res = await this.fetch(origin + '/wohome/dispatcher', { 'Origin': origin,
+      'Referer': origin + '/h5/wocloudshare/', 'Content-Type': 'application/json' }, JSON.stringify(payload))
+    const rsp = unpack(res['RSP'])
+    if (field(res, ['STATUS']) !== '200' || field(rsp, ['RSP_CODE']) !== '0000') throw new Error(NOT_AVAILABLE)
+    const value = rsp['DATA']
+    const rows = typeof value === 'string' ? JSON.parse(await unpackShare(value, false)) as Object : value
+    const result = new Directory()
+    for (const row of array(rows)) {
+      const type = field(row, ['type'])
+      if (type !== '0' && type !== '1') throw new Error(BAD_LIST)
+      result.add(field(row, ['id', 'fileId']), field(row, ['name', 'fileName']), type === '0', field(row, ['size', 'fileSize']))
+    }
+    return result.files
+  }
+
+  private async plane(id: string, folder: string): Promise<DriveFile[]> {
+    const base = 'https://api.feijipan.com/ws/'
+    const headers: Fields = { 'Origin': 'https://www.feijipan.com', 'Referer': 'https://www.feijipan.com/',
+      'Accept-Language': 'zh-CN', 'Content-Type': 'application/json' }
+    const args: Fields = { 'uuid': '', 'devType': '6', 'devCode': '', 'devModel': 'Chrome',
+      'devVersion': '150.0.0.0', 'appVersion': '', 'timestamp': await planeTime(), 'extra': '2' }
+    const uuid = field(await this.fetch(buildUrl(base + 'getUuid', args), headers), ['uuid'])
+    if (!/^[A-Za-z0-9_-]{8,128}$/.test(uuid)) throw new Error(NOT_AVAILABLE)
+    args['uuid'] = uuid
+    args['devCode'] = uuid
+    args['shareId'] = id
+    args['code'] = this.pass
+    args['limit'] = '60'
+    const result = new Directory()
+    for (let page = folder ? 0 : 1; page <= MAX_PAGES; page++) {
+      const root = !folder || page === 0
+      if (!root) args['folderId'] = folder
+      args['offset'] = String(page || 1)
+      args['timestamp'] = await planeTime()
+      const address = buildUrl(base + (root ? 'recommend/list?type=0' : 'share/list'), args)
+      const data = await this.fetch(address, headers, '{}')
+      if (Number(data['code']) !== 200 || [-1, 1, 2].includes(Number(data['status']))) throw new Error(NOT_AVAILABLE)
+      if (page === 0) continue
+      const start = result.files.length
+      for (const top of array(data['list'])) {
+        for (const row of Array.isArray(top['fileList']) ? array(top['fileList']) : [top]) {
+          const type = Number(row['fileType'])
+          if (type !== 1 && type !== 2) throw new Error(BAD_LIST)
+          const dir = type === 2
+          result.add(field(row, [dir ? 'folderId' : 'fileId']), field(row, [dir ? 'folderName' : 'fileName']),
+            dir, String(Math.round(Number(row['fileSize']) * 1024)))
+        }
+      }
+      const count = result.files.length - start
+      const pages = Number(data['totalPage'])
+      if (page > 1 && !count) throw new Error(BAD_LIST)
+      if (pages > 0 ? page >= pages : count < 60) return result.files
+    }
+    throw new Error(BAD_LIST)
   }
 
   private async baidu(id: string, folder: string): Promise<DriveFile[]> {
@@ -256,7 +408,7 @@ export class ExtraShares {
         const isDir = isSet(item['isdir'])
         const token = field(item, [isDir ? 'path' : 'fs_id'])
         if (isDir && !token.startsWith('/')) throw new Error(BAD_LIST)
-        result.add(token, field(item, ['server_filename']), isDir, field(item, ['size']))
+        result.add(token, field(item, ['server_filename']), isDir, field(item, ['size']), field(item, ['server_mtime']))
       }
       if (batch.length < 100) return result.files
     }
@@ -326,7 +478,8 @@ export class ExtraShares {
       const raw = data['InfoList'] ?? data['infoList']
       const items = array(Array.isArray(raw) ? raw : unpack(raw)['list'])
       for (const item of items) {
-        result.add(field(item, ['FileId']), field(item, ['FileName']), Number(item['Type']) === 1, field(item, ['Size']))
+        result.add(field(item, ['FileId']), field(item, ['FileName']), Number(item['Type']) === 1, field(item, ['Size']),
+          field(item, ['UpdateAt']))
       }
       const next = field(data, ['Next'])
       if (!items.length || next === '-1' || (!next && items.length < 100)) return result.files
@@ -364,7 +517,7 @@ export class ExtraShares {
         if (data[kind] === undefined || data[kind] === null) continue
         for (const row of array(data[kind])) {
           result.add(field(row, ['id', 'fileId']), field(row, ['name', 'fileName']),
-            kind === 'folderList', field(row, ['size', 'fileSize']))
+            kind === 'folderList', field(row, ['size', 'fileSize']), field(row, ['lastOpTime', 'createDate']))
         }
       }
       if (!isDir && (result.files.length !== 1 || result.files[0].id !== home)) throw new Error(BAD_LIST)
@@ -436,7 +589,8 @@ export class ExtraShares {
       const data = await this.fetch(buildUrl(base + '/detail', params), headers)
       if (data['error'] || (data['share_status'] && data['share_status'] !== 'OK')) throw new Error(NOT_AVAILABLE)
       for (const item of array(data['files'])) {
-        result.add(field(item, ['id']), field(item, ['name']), item['kind'] === 'drive#folder', field(item, ['size']))
+        result.add(field(item, ['id']), field(item, ['name']), item['kind'] === 'drive#folder', field(item, ['size']),
+          field(item, ['modified_time']))
       }
       const cursor = field(data, ['next_page_token'])
       if (!cursor) return result.files

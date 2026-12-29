@@ -1,1 +1,80 @@
-{"color":[{"name":"start_window_background","value":"#F4F6FA"}]}
+{
+  "color": [
+    {
+      "name": "start_window_background",
+      "value": "#F1F3F5"
+    },
+    {
+      "name": "surface",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "ink",
+      "value": "#191919"
+    },
+    {
+      "name": "muted",
+      "value": "#666666"
+    },
+    {
+      "name": "link",
+      "value": "#0A59F7"
+    },
+    {
+      "name": "soft",
+      "value": "#EAF1FF"
+    },
+    {
+      "name": "track",
+      "value": "#E5E7EA"
+    },
+    {
+      "name": "danger",
+      "value": "#B23131"
+    },
+    {
+      "name": "danger_bg",
+      "value": "#FFF0F0"
+    },
+    {
+      "name": "warning",
+      "value": "#A24F28"
+    },
+    {
+      "name": "done",
+      "value": "#168158"
+    },
+    {
+      "name": "files_background",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "files_glass",
+      "value": "#E6F5F5F5"
+    },
+    {
+      "name": "files_edge",
+      "value": "#10000000"
+    },
+    {
+      "name": "files_divider",
+      "value": "#11000000"
+    },
+    {
+      "name": "files_check",
+      "value": "#E2E2E2"
+    },
+    {
+      "name": "files_chevron",
+      "value": "#4A000000"
+    },
+    {
+      "name": "files_target",
+      "value": "#E1EFFE"
+    },
+    {
+      "name": "files_sheet",
+      "value": "#F1F3F5"
+    }
+  ]
+}

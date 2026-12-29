@@ -1,0 +1,196 @@
+import { DriveFile, destinationIssue, fileDate, filterFiles, sameFile } from './Files'
+import { FileAction, NameDialog, selectionSize } from './FileControls'
+import { fileIcon } from './FileIcons'
+import { Personal } from './Personal'
+
+interface Line {
+  item: DriveFile
+  depth: number
+  expanded: boolean
+  disabled: boolean
+}
+
+@Component
+export struct Destination {
+  owner?: Personal
+  selection: DriveFile[] = []
+  source: string = ''
+  title: string = ''
+  commit?: (parent: string) => Promise<void>
+  close: () => void = () => {}
+  onBackReady: (handler: () => boolean) => void = () => {}
+  @State private path: DriveFile[] = []
+  @State private rows: Line[] = []
+  @State private busy: boolean = false
+  @State private saving: boolean = false
+  @State private error: string = ''
+  @State private issue: string = ''
+  private levels: DriveFile[][] = []
+  private current: DriveFile[] = []
+  private disposed: boolean = false
+  private scroller: ListScroller = new ListScroller()
+  private nameDialog: CustomDialogController = new CustomDialogController({
+    builder: NameDialog({ existing: this.current.map((f: DriveFile) => f.name),
+      commit: (name: string) => { this.createFolder(name) } }),
+    alignment: DialogAlignment.Center
+  })
+
+  aboutToAppear(): void {
+    this.onBackReady((): boolean => {
+      if (this.saving) return true
+      if (!this.path.length) return false
+      if (!this.busy) this.open(this.path.slice(0, -1))
+      return true
+    })
+    this.open([])
+  }
+
+  aboutToDisappear(): void {
+    this.disposed = true
+    this.nameDialog.close()
+  }
+
+  private parent(): string {
+    return this.path.length ? this.path[this.path.length - 1].id : '0'
+  }
+
+  private flatten(level: number, result: Line[]): void {
+    const selected = this.path[level]
+    for (const item of this.levels[level] ?? []) {
+      const expanded = !!selected && sameFile(item, selected)
+      const disabled = !!this.source && this.selection.some((f: DriveFile) => sameFile(f, item))
+      result.push({ item, depth: level + 1, expanded, disabled })
+      if (expanded) this.flatten(level + 1, result)
+    }
+  }
+
+  private async open(path: DriveFile[]): Promise<void> {
+    if (this.busy || this.saving || this.disposed || !this.owner || !this.commit) return
+    this.busy = true
+    this.error = ''
+    this.issue = ''
+    this.path = path
+    this.current = []
+    try {
+      if (!this.levels.length && !this.source) await this.owner.connect()
+      const entries = await this.owner.list(this.parent())
+      if (this.disposed) return
+      this.current = entries
+      this.issue = destinationIssue(this.selection, this.source, path, entries)
+      const children = entries.filter((f: DriveFile) => f.folder)
+      this.levels = this.levels.slice(0, path.length).concat([filterFiles(children, '', '名称', false)])
+      const result: Line[] = []
+      this.flatten(0, result)
+      this.rows = result
+      if (path.length) {
+        const index = result.findIndex((line: Line) => line.item.id === this.parent())
+        if (index >= 0) this.scroller.scrollToIndex(index, true, ScrollAlign.AUTO)
+      } else this.scroller.scrollEdge(Edge.Top)
+    } catch {
+      if (!this.disposed) this.error = '无法读取目标目录，请检查网络和网盘登录状态'
+    } finally { this.busy = false }
+  }
+
+  private async createFolder(name: string): Promise<void> {
+    if (this.busy || this.saving || this.error || this.disposed || !this.owner || !this.commit) return
+    this.saving = true
+    try {
+      await this.owner.writeName(this.parent(), name)
+    } catch {
+      this.getUIContext().getPromptAction().showToast({ message: '未确认创建结果，请刷新后核对' })
+    } finally {
+      this.saving = false
+      this.open(this.path)
+    }
+  }
+
+  private async accept(): Promise<void> {
+    if (this.busy || this.saving || this.error || this.disposed || !this.owner || !this.commit) return
+    if (this.issue) {
+      this.getUIContext().getPromptAction().showToast({ message: this.issue })
+      return
+    }
+    this.saving = true
+    try { await this.commit(this.parent()) }
+    finally { this.saving = false }
+  }
+
+  private choose(line: Line): void {
+    if (line.disabled || this.busy || this.saving || line.depth > 64) return
+    const base = this.path.slice(0, line.depth - 1)
+    this.open(line.expanded ? base : base.concat([line.item]))
+  }
+
+  @Builder
+  private folder(line: Line) {
+    Row({ space: 12 }) {
+      Image(fileIcon(line.item.name, true)).width(24).height(24).objectFit(ImageFit.Contain)
+      Column({ space: 3 }) {
+        Text(line.item.name).fontSize(14).fontWeight(FontWeight.Medium).maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.ink'))
+        if (line.item.modified) {
+          Text(fileDate(line.item.modified)).fontSize(12).maxLines(1).fontColor($r('app.color.muted'))
+        }
+      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      SymbolGlyph(line.expanded ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_right'))
+        .fontColor([$r('app.color.files_chevron')]).fontSize(16)
+    }.padding({ left: 12 + Math.min(line.depth, 6) * 12, right: 12 }).height(56).width('100%')
+      .borderRadius(16).backgroundColor(line.item.id === this.parent() ? $r('app.color.files_target') : Color.Transparent)
+      .opacity(line.disabled ? 0.38 : 1).enabled(!line.disabled).accessibilityGroup(true)
+      .onClick(() => this.choose(line))
+  }
+
+  build() {
+    Column() {
+      Row({ space: 8 }) {
+        FileAction({ title: '取消', icon: $r('sys.symbol.xmark'), active: !this.saving, action: () => this.close() })
+        Text(this.source ? '移动到' : '转存到').fontSize(20).fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.ink')).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        FileAction({ title: '新建文件夹', icon: $r('sys.symbol.folder_badge_plus'),
+          active: !this.busy && !this.saving && !this.error, action: () => { this.nameDialog.open() } })
+        FileAction({ title: this.source ? '确认移动' : '确认转存', icon: $r('sys.symbol.checkmark'),
+          active: !this.busy && !this.saving && !this.error, action: () => { this.accept() } })
+      }.width('100%').height(68)
+      Row({ space: 12 }) {
+        Stack() {
+          SymbolGlyph($r('sys.symbol.icloud')).fontSize(16).fontColor([Color.White])
+        }.width(24).height(24).borderRadius(12).backgroundColor('#0A59F7')
+        Text(this.title).fontSize(16).fontWeight(FontWeight.Medium).maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.ink')).layoutWeight(1)
+        if (this.busy || this.saving) {
+          LoadingProgress().width(20).height(20)
+        } else {
+          SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(16).fontColor([$r('app.color.files_chevron')])
+        }
+      }.padding({ left: 12, right: 12 }).width('100%').height(56).borderRadius(16)
+        .backgroundColor(!this.path.length ? $r('app.color.files_target') : Color.Transparent)
+        .onClick(() => { this.open([]) })
+      if (this.error) {
+        Text(this.error).fontSize(14).fontColor($r('app.color.muted')).margin(16)
+        Button('重新加载').onClick(() => { this.open(this.path) })
+        Blank()
+      } else {
+        List({ scroller: this.scroller }) {
+          ForEach(this.rows, (line: Line) => {
+            ListItem() { this.folder(line) }
+          }, (line: Line) => line.depth + ':' + line.item.id + ':' + line.item.name + ':' + line.expanded)
+        }.width('100%').layoutWeight(1).enabled(!this.saving && !this.busy)
+          .divider({ strokeWidth: 0.5, color: $r('app.color.files_divider'), startMargin: 60, endMargin: 12 })
+      }
+      if (this.selection.length) {
+        Row({ space: 14 }) {
+          Image(fileIcon(this.selection[0].name, this.selection[0].folder)).width(36).height(36).objectFit(ImageFit.Contain)
+          Column({ space: 1 }) {
+            Text(this.selection[0].name).fontSize(14).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              .fontColor($r('app.color.ink'))
+            Text(this.selection.length + ' 项  ' + selectionSize(this.selection)).fontSize(12)
+              .fontColor($r('app.color.muted')).maxLines(1)
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        }.height(60).padding({ left: 16, right: 16 }).width('100%').borderRadius(30)
+          .backgroundBlurStyle(BlurStyle.COMPONENT_THIN).border({ width: 0.5, color: $r('app.color.files_edge') })
+          .margin({ top: 8, bottom: 16 })
+      }
+    }.width('100%').height('100%').padding({ left: 16, right: 16 })
+      .backgroundColor($r('app.color.files_sheet'))
+  }
+}

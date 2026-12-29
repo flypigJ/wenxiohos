@@ -4,6 +4,15 @@
 
 [第三方鸿蒙版 0.1.3](https://github.com/gudianxingkongmeng/wenxi-OH/releases/tag/v0.1.3-20261223) 作为行为参考。下文关于该版本的判断来自静态分析，未经真机测试。本清单列出待验收行为，不能作为本仓库已实现或已通过测试的证明。
 
+## 当前鸿蒙端范围
+
+本分支面向在线网盘，不提供自建存储和局域网互传。网盘登录使用官方桌面网页，文件管理使用 ArkUI。在上游的 17 家在线网盘中，鸿蒙端个人盘已接入夸克、UC、百度、115、城通和蓝奏云。其余为官网入口，不能计作原生管理已完成。详见[功能表](../README.md)。
+
+- 真机检查可用 `python3 tools/share_smoke.py --device <设备编号>`。脚本会打开应用并输入不含真实分享编号的测试内容，分别点地址和打开按钮，检查系统返回及进程是否重启。
+- 用测试账号完成桌面网页登录，确认只在能读取根目录后跳回原生界面。登录二维码只应保存选中的图片，验证相册回读、过期、网页跳转以及多码选择。
+- 夸克和 UC 分享分别验证游客、未登录、登录成功、身份切换和无权下载，核查直下未触发转存。受限网络下每个分片都应遵守仅 Wi-Fi 设置。比较相同设备、网络、文件、时间段下的单路与分片实收字节和耗时，校验内容。
+- 下文为跨端差异和待验收行为。未完成逐项验收前不能认定已对齐。
+
 ## 网盘覆盖
 
 按上游 [连接器注册表][providers] 和 [分享识别代码][links] 对照。个人目录、分享解析、上传、分享创建、跨盘保存是独立能力。每家都需要用测试账号和自有文件分开验证。
@@ -14,7 +23,6 @@
 | 中国移动、联通、城通、PikPak | 有个人盘连接器，解析页未见相应分享处理 | 除账号目录外，检查分享能否进入文件列表并下载。移动口令转换后也要继续验证取链 |
 | 微云、蓝奏云优享版 | 发现微云连接器，未见独立的优享版连接器 | 上游将两者列为个人网盘。分别测试账号隔离和文件管理 |
 | GitHub | 有仓库和 Releases 文件浏览 | 检查分支、标签、文件、附件，区分公开读取和已授权的私有仓库操作 |
-| WebDAV、FTP、SMB | 未见独立连接器 | 依次验证只读、读写、目录边界、断线恢复。覆盖 FTP、隐式与显式 TLS、SMB 2.0/2.1，参考[协议范围][network] |
 
 ## 端到端验收
 
@@ -35,7 +43,6 @@
 | [预览][preview] | 离线打开本地图片、文本、PDF、DOCX、表格和 PPTX。大文件、损坏文档和用户取消应有可恢复提示，向外部查看器提交前先确认 | [文档][tpreview] |
 | [播放][player] | 本地、网盘、HTTP、HLS 和可边下边播的任务分别验证起播、拖动、倍速、选集、记忆进度、跳片头尾、音轨字幕、截图、睡眠定时、双指缩放、手势和布局 | [播放][tplayer]、[缩放][tzoom] |
 | [系统播放][pip]、[投屏][cast] | 切换前后台、媒体控制、画中画、外部播放器。实测 DLNA 发现、投播、暂停、跳转、换集、字幕、音量和断开后本机续播 | [小窗][tpip]、[投屏][tcast] |
-| [局域网互传][lan] | 两台设备扫码及手动配对，互传文本、文件和目录。验证浏览器收发、限时链接、断点续传、错误配对码和过期链接。单独测试从对端共享列表拉取 256 MiB 与 256 MiB 加 1 字节的文件 | [配对][tpair]、[网页][tbrowser] |
 | [备份与收藏][backup] | 分类导出、恢复账号、设置、规则、带分类的收藏与背景，覆盖本地和网络存储。验证旧备份、错误密码、无匹配账号及导入失败后原数据完整 | [分类恢复][tbackup]、[收藏][tfav] |
 | [外观与交互][theme] | 切换浅深色、实色、玻璃、磨砂和日夜背景。手机、平板、横屏、分屏分别检查字体放大、遮挡、系统返回和重启后偏好 | [外观][ttheme] |
 | [启动与诊断][state]、[更新][update] | 模拟损坏配置、离线、公告源不可用、更新失败和可选媒体组件异常。主界面可恢复，更新可取消，导出的诊断信息不含账号凭据 | [恢复][tstartup]、[诊断][tdiag] |
@@ -44,17 +51,16 @@
 
 - 第三方 HAP 的账号页有上传、跨盘转存调用，但传输页仍有未开放提示。需要验证任务能从发起一直走到目标文件确认。
 - 其多线程下载会读取全局线程设置，夸克与 UC 上限为 64，百度与阿里为 8，其他默认上限为 16。线程上限、实际连接数与限速分别验证。
-- 其解析页将磁力和 ED2K 交给外部应用。批量下载会跳过目录，局域网共享列表对超过 256 MiB 的单个文件有独立限制。
+- 其解析页将磁力和 ED2K 交给外部应用。批量下载会跳过目录。
 - 其截图处理要求本地路径，投屏音量提示到电视端调整。PDF 的 MIME 类型识别不代表应用内可阅读文档。
 - 2.6.0 较 2.4.5 增加 FTP、SMB、目录下载分组等功能，还调整了播放缩放、字幕、收藏恢复和夸克快传。详见[上游更新记录][changes]。另有[播放器诊断开发分支][dev]，需单独评估。
 
 ## 同步和分发
 
-每次同步记录上游提交，复查连接器、平台代码、测试和[许可范围][license]。上游原创代码及适用移植采用 AGPL-3.0-only。使用 Gopeed 等第三方组件时保留各自的源码、许可和构建材料，核对[第三方说明][notices]。分发时用自己的应用标识、签名和更新渠道。
+每次同步记录上游提交，复查连接器、平台代码、测试和[许可范围][license]。上游原创代码及适用移植采用 AGPL-3.0-only。使用 Gopeed 等第三方组件时保留各自的源码、许可和构建材料，核对[第三方说明][notices]。当前使用上游 Android 包名 `com.asterlink.app`。分发前需核对应用标识、签名和更新渠道的归属。
 
 [providers]: https://github.com/z7786/wenxi/blob/a2d9f036608aab9079f560b9b7a861eaf2c095f5/lib/data/cloud_repository.dart
 [links]: https://github.com/z7786/wenxi/blob/a2d9f036608aab9079f560b9b7a861eaf2c095f5/lib/domain/links.dart
-[network]: https://github.com/z7786/wenxi/blob/a2d9f036608aab9079f560b9b7a861eaf2c095f5/docs/NETWORK-STORAGE.md
 [search]: https://github.com/z7786/wenxi/blob/a2d9f036608aab9079f560b9b7a861eaf2c095f5/lib/data/resource_search.dart
 [parser]: https://github.com/z7786/wenxi/blob/a2d9f036608aab9079f560b9b7a861eaf2c095f5/lib/data/parser_rules/engine.dart
 [cloud]: https://github.com/z7786/wenxi/blob/a2d9f036608aab9079f560b9b7a861eaf2c095f5/lib/ui/cloud_page.dart
@@ -68,7 +74,6 @@
 [player]: https://github.com/z7786/wenxi/blob/a2d9f036608aab9079f560b9b7a861eaf2c095f5/lib/playback/playback_controller.dart
 [pip]: https://github.com/z7786/wenxi/blob/a2d9f036608aab9079f560b9b7a861eaf2c095f5/lib/playback/playback_pip.dart
 [cast]: https://github.com/z7786/wenxi/blob/a2d9f036608aab9079f560b9b7a861eaf2c095f5/lib/playback/cast/dlna.dart
-[lan]: https://github.com/z7786/wenxi/blob/a2d9f036608aab9079f560b9b7a861eaf2c095f5/lib/lan/lan_service.dart
 [backup]: https://github.com/z7786/wenxi/blob/a2d9f036608aab9079f560b9b7a861eaf2c095f5/lib/data/classified_backup.dart
 [theme]: https://github.com/z7786/wenxi/blob/a2d9f036608aab9079f560b9b7a861eaf2c095f5/lib/ui/app_theme.dart
 [state]: https://github.com/z7786/wenxi/blob/a2d9f036608aab9079f560b9b7a861eaf2c095f5/lib/data/state_store.dart
@@ -97,8 +102,6 @@
 [tzoom]: https://github.com/z7786/wenxi/blob/a2d9f036608aab9079f560b9b7a861eaf2c095f5/test/player_pinch_zoom_test.dart
 [tpip]: https://github.com/z7786/wenxi/blob/a2d9f036608aab9079f560b9b7a861eaf2c095f5/test/playback_small_window_test.dart
 [tcast]: https://github.com/z7786/wenxi/blob/a2d9f036608aab9079f560b9b7a861eaf2c095f5/test/cast_control_test.dart
-[tpair]: https://github.com/z7786/wenxi/blob/a2d9f036608aab9079f560b9b7a861eaf2c095f5/test/lan_pairing_endpoint_test.dart
-[tbrowser]: https://github.com/z7786/wenxi/blob/a2d9f036608aab9079f560b9b7a861eaf2c095f5/test/lan_browser_test.dart
 [tbackup]: https://github.com/z7786/wenxi/blob/a2d9f036608aab9079f560b9b7a861eaf2c095f5/test/classified_backup_test.dart
 [tfav]: https://github.com/z7786/wenxi/blob/a2d9f036608aab9079f560b9b7a861eaf2c095f5/test/cloud_favorites_restore_widget_test.dart
 [ttheme]: https://github.com/z7786/wenxi/blob/a2d9f036608aab9079f560b9b7a861eaf2c095f5/test/appearance_test.dart

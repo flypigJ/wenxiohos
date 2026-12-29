@@ -4,16 +4,73 @@ export interface DriveFile {
   folder: boolean
   bytes: number
   download: string
+  modified?: number
   grant?: string
 }
-export function filterFiles(files: DriveFile[], query: string, bySize: boolean, reverse: boolean): DriveFile[] {
+// Compare digit runs as strings so long sequence numbers retain precision.
+function compareName(left: string, right: string): number {
+  const a = left.match(/\d+|\D+/g) ?? []
+  const b = right.match(/\d+|\D+/g) ?? []
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    if (a[i] === b[i]) continue
+    if (/^\d/.test(a[i]) && /^\d/.test(b[i])) {
+      const x = a[i].replace(/^0+(?=\d)/, '')
+      const y = b[i].replace(/^0+(?=\d)/, '')
+      if (x.length !== y.length) return x.length - y.length
+      if (x !== y) return x < y ? -1 : 1
+    } else {
+      const order = a[i].localeCompare(b[i])
+      if (order !== 0) return order
+    }
+  }
+  return a.length - b.length || left.localeCompare(right)
+}
+
+export type FileOrder = '名称' | '类型' | '时间' | '大小'
+
+export function fileType(name: string): string {
+  const offset = name.lastIndexOf('.')
+  return offset < 0 ? '' : name.substring(offset + 1).toLowerCase()
+}
+
+// Providers return Unix seconds, milliseconds or ISO dates. Missing dates stay
+// unknown, so a refresh never makes old files look newly modified.
+export function fileTime(value?: string | number): number | undefined {
+  if (!value) return undefined
+  const raw = String(value).trim()
+  let ms = 0
+  if (/^\d{9,10}$/.test(raw)) ms = Number(raw) * 1000
+  else if (/^\d{12,13}$/.test(raw)) ms = Number(raw)
+  else if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[T ]|$)/.test(raw)) ms = Date.parse(raw)
+  return ms > 0 && Number.isFinite(ms) ? ms : undefined
+}
+
+function two(n: number): string {
+  return n < 10 ? '0' + n : n.toString()
+}
+
+export function fileDate(ms?: number): string {
+  if (!ms) return ''
+  const date = new Date(ms)
+  return date.getFullYear() + '/' + two(date.getMonth() + 1) + '/' + two(date.getDate()) +
+    ' ' + two(date.getHours()) + ':' + two(date.getMinutes())
+}
+
+export function filterFiles(files: DriveFile[], query: string, order: FileOrder, reverse: boolean): DriveFile[] {
   const word = query.toLowerCase().trim()
   return files.filter((f: DriveFile) => f.name.toLowerCase().includes(word)).sort((a: DriveFile, b: DriveFile) => {
     if (a.folder !== b.folder) return a.folder ? -1 : 1
-    const order = bySize && a.bytes !== b.bytes ? a.bytes - b.bytes : a.name.localeCompare(b.name)
-    return reverse ? -order : order
+    let diff = 0
+    if (order === '时间') {
+      if (!!a.modified !== !!b.modified) return a.modified ? -1 : 1
+      diff = (a.modified ?? 0) - (b.modified ?? 0)
+    } else if (order === '大小') diff = a.bytes - b.bytes
+    else if (order === '类型' && !a.folder) diff = fileType(a.name).localeCompare(fileType(b.name))
+    else if (order === '名称') diff = compareName(a.name, b.name)
+    return diff ? (reverse ? -diff : diff) : compareName(a.name, b.name)
   })
 }
+
 export interface RepoRoute {
   base: string
   root: string
@@ -33,4 +90,22 @@ export function githubRoute(url: string): RepoRoute {
   if (parts.length > 0 && parts[0] !== 'tree' && parts[0] !== 'blob') throw new Error('请使用文件目录、文件或发行版地址')
   return { base, root: parts.slice(2).map((p: string) => decodeURIComponent(p)).join('/'),
     ref: decodeURIComponent(parts[1] ?? ''), release }
+}
+
+export function sameFile(left: DriveFile, right: DriveFile): boolean {
+  return left.folder === right.folder && left.id === right.id
+}
+
+// A destination must come from the current account's visible folder tree.
+// Moving a folder into itself or into one of its descendants is never valid.
+export function destinationIssue(selection: DriveFile[], source: string, path: DriveFile[], entries: DriveFile[]): string {
+  const target = path.length ? path[path.length - 1].id : '0'
+  if (!selection.length || !target) return '请选择文件'
+  if (source && target === source) return '已在当前文件夹'
+  if (source && path.some((dir: DriveFile) => selection.some((item: DriveFile) => sameFile(item, dir)))) {
+    return '无法移入自身或其子文件夹'
+  }
+  const names = new Set(selection.map((file: DriveFile) => file.name))
+  if (entries.some((file: DriveFile) => names.has(file.name))) return '目标目录已有同名项目'
+  return ''
 }

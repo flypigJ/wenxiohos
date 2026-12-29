@@ -11,6 +11,10 @@ export enum Phase {
 
 export class Download {
   tid: string = ''
+  batchId: string = ''
+  batchTitle: string = ''
+  expectedSize: number = 0
+  relativePath: string = ''
   file: string = ''
   name: string = ''
   phase: Phase = Phase.Ready
@@ -26,6 +30,8 @@ export class Download {
 }
 
 export class Options {
+  driveConnections: number = 32
+  connectionPolicy: number = 2
   parallel: boolean = false
   concurrency: number = 3
   wifi: boolean = false

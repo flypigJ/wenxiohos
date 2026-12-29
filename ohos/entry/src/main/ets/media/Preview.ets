@@ -1,4 +1,5 @@
 import { fileIo as fs, fileUri } from '@kit.CoreFileKit'
+import { IconAction } from '../core/Controls'
 import { common, wantConstant } from '@kit.AbilityKit'
 import { http } from '@kit.NetworkKit'
 import { util } from '@kit.ArkTS'
@@ -167,14 +168,17 @@ export struct DocumentPreview {
   build() {
     Column() {
       Row({ space: 10 }) {
-        Button('返回').fontSize(14).fontColor('#235EDF').backgroundColor('#E6EEFF')
-          .onClick(() => this.onClose())
+        IconAction({ action: () => this.onClose() })
         Text(this.title).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          .fontWeight(FontWeight.Medium).fontSize(16).fontColor('#17243A').layoutWeight(1)
-        Button('其他应用').fontSize(14).fontColor('#235EDF').backgroundColor('#E6EEFF')
+          .fontWeight(FontWeight.Bold).fontSize(20).fontColor($r('app.color.ink')).layoutWeight(1)
+        Button('其他应用').fontSize(14).fontColor($r('app.color.link')).backgroundColor($r('app.color.soft'))
           .onClick(() => {
-            openOutside(this.getUIContext().getHostContext() as common.UIAbilityContext, this.url, this.mime)
-              .catch(() => this.getUIContext().getPromptAction().showToast({ message: '未找到可打开该文件的应用' }))
+            this.getUIContext().showAlertDialog({ title: '允许其他应用读取此文件？', message: this.title,
+              primaryButton: { value: '取消', action: () => {} },
+              secondaryButton: { value: '打开', action: () => {
+                openOutside(this.getUIContext().getHostContext() as common.UIAbilityContext, this.url, this.mime)
+                  .catch(() => this.getUIContext().getPromptAction().showToast({ message: '未找到可打开该文件的应用' }))
+              } } })
           })
       }.width('100%').padding(12)
       Stack() {
@@ -194,29 +198,29 @@ export struct DocumentPreview {
         } else if (this.mime === 'text/plain') {
           Column() {
             Scroll() {
-              Text(this.text).fontSize(this.font).fontColor('#17243A').width('100%').padding(18)
+              Text(this.text).fontSize(this.font).fontColor($r('app.color.ink')).width('100%').padding(18)
                 .lineHeight(this.font * 1.65).copyOption(CopyOptions.LocalDevice)
             }.layoutWeight(1).align(Alignment.TopStart)
             Row({ space: 14 }) {
-              Button('缩小').fontColor('#235EDF').backgroundColor('#E6EEFF').onClick(() => {
+              Button('缩小').fontColor($r('app.color.link')).backgroundColor($r('app.color.soft')).onClick(() => {
                 this.font = Math.max(12, this.font - 2)
               })
-              Text(this.font.toString()).fontColor('#17243A')
-              Button('放大').fontColor('#235EDF').backgroundColor('#E6EEFF').onClick(() => {
+              Text(this.font.toString()).fontColor($r('app.color.ink'))
+              Button('放大').fontColor($r('app.color.link')).backgroundColor($r('app.color.soft')).onClick(() => {
                 this.font = Math.min(32, this.font + 2)
               })
             }.padding(12)
           }.height('100%')
         } else {
-          Text('该格式请用其他应用打开').fontColor('#62738B')
+          Text('该格式请用其他应用打开').fontColor($r('app.color.muted'))
         }
         if (this.loading) {
-          LoadingProgress().width(38).height(38).color('#235EDF')
+          LoadingProgress().width(38).height(38).color('#0A59F7')
         } else if (this.status.length > 0) {
-          Text(this.status).padding(18).fontColor('#17243A').backgroundColor('#F4F6FA').borderRadius(16)
+          Text(this.status).padding(18).fontColor($r('app.color.ink')).backgroundColor($r('app.color.start_window_background')).borderRadius(16)
         }
-      }.layoutWeight(1).width('100%').clip(true).backgroundColor(Color.White)
-    }.width('100%').height('100%').backgroundColor('#F4F6FA')
+      }.layoutWeight(1).width('100%').clip(true).backgroundColor($r('app.color.surface'))
+    }.width('100%').height('100%').backgroundColor($r('app.color.start_window_background'))
     .onAppear(() => { this.load() })
   }
 }
