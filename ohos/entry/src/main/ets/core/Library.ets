@@ -1,0 +1,129 @@
+import { common } from '@kit.AbilityKit'
+import { fileIo as fs, picker, hash } from '@kit.CoreFileKit'
+import { util } from '@kit.ArkTS'
+import { preferences } from '@kit.ArkData'
+import { Link, parseLinks, publicHistory } from './Links'
+
+interface Origin { normalizedUrl: string }
+interface CloudSession { sourceLink?: Origin }
+interface Section { cloudFavorites?: SavedLink[] }
+interface Categories { favorites?: Section }
+
+class SavedLink {
+  session?: CloudSession
+  url: string = ''
+  sourceLink?: string
+  normalizedUrl?: string
+}
+class UpstreamData {
+  package: string = ''
+  schema?: number
+  classifiedVersion?: number
+  categories?: Categories
+  cloudFavorites: SavedLink[] = []
+  favorites: SavedLink[] = []
+}
+class Snapshot {
+  kind: string = 'wenxiohos.library.v1'
+  format: string = ''
+  favorites: SavedLink[] = []
+  sha256: string = ''
+  data?: UpstreamData
+  remember: boolean = true
+  compact: boolean = false
+  accent: string = '#235EDF'
+}
+export const colors: string[] = ['#235EDF', '#007E74', '#6D4CC5', '#B74C33', '#36435E']
+
+export class Library {
+  private db: preferences.Preferences
+  private context: common.UIAbilityContext
+  constructor(ctx: common.UIAbilityContext) {
+    this.context = ctx
+    this.db = preferences.getPreferencesSync(ctx, { name: 'wenxi_library' })
+  }
+  private links(values: SavedLink[]): Link[] {
+    const arr: Link[] = []
+    if (!Array.isArray(values)) return arr
+    for (const entry of values.slice(0, 300)) {
+      const value = entry?.session?.sourceLink?.normalizedUrl || entry?.url || entry?.sourceLink || entry?.normalizedUrl
+      if (typeof value !== 'string' || value.length > 512) continue
+      const link = parseLinks(value)[0]
+      if (link && publicHistory(link) && !arr.some((v: Link) => v.url === link.url)) arr.push(link)
+    }
+    return arr
+  }
+  read(key: string): Link[] {
+    const raw = this.db.getSync(key, '[]') as string
+    return this.links(JSON.parse(raw) as SavedLink[])
+  }
+  persist(key: string, values: Link[]): void {
+    const list = values.filter(publicHistory).slice(0, 100).map((link: Link): SavedLink => {
+      const item = new SavedLink()
+      item.url = link.url
+      return item
+    })
+    this.db.putSync(key, JSON.stringify(list))
+    this.db.flush()
+  }
+  option(key: string, fallback: boolean): boolean { return this.db.getSync(key, fallback) as boolean }
+  color(): string { return this.db.getSync('accent', colors[0]) as string }
+  setOption(key: string, value: boolean | string): void {
+    this.db.putSync(key, value)
+    this.db.flush()
+  }
+  async save(): Promise<boolean> {
+    const p = new picker.DocumentViewPicker(this.context)
+    const options = new picker.DocumentSaveOptions()
+    options.newFileNames = ['wenxi-' + Date.now().toString() + '.json']
+    const dest = await p.save(options)
+    if (!dest.length) return false
+    const state = new Snapshot()
+    state.remember = this.option('remember', true)
+    state.compact = this.option('compact', false)
+    state.accent = this.color()
+    state.favorites = JSON.parse(this.db.getSync('favorites', '[]') as string) as SavedLink[]
+    const file = fs.openSync(dest[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.TRUNC)
+    try {
+      const bytes = new util.TextEncoder().encodeInto(JSON.stringify(state))
+      const count = await fs.write(file.fd, bytes.buffer as ArrayBuffer)
+      if (count !== bytes.byteLength) throw new Error('写入不完整')
+    } finally { fs.closeSync(file) }
+    return true
+  }
+  async restore(): Promise<number> {
+    const p = new picker.DocumentViewPicker(this.context)
+    const opts = new picker.DocumentSelectOptions()
+    opts.maxSelectNumber = 1
+    const selected = await p.select(opts)
+    if (!selected.length) return -1
+    const file = fs.openSync(selected[0], fs.OpenMode.READ_ONLY)
+    let data = ''
+    try {
+      const len = (await fs.stat(file.fd)).size
+      if (len > 4 * 1024 * 1024 || len === 0) throw new Error('文件大小异常')
+      const buffer = new ArrayBuffer(len)
+      if (await fs.read(file.fd, buffer) !== len) throw new Error('文件读取不完整')
+      data = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buffer))
+    } finally { fs.closeSync(file) }
+    const snapshot = JSON.parse(data) as Snapshot
+    let entries: SavedLink[] = []
+    if (snapshot.kind === 'wenxiohos.library.v1' && Array.isArray(snapshot.favorites)) {
+      entries = snapshot.favorites
+      if (colors.includes(snapshot.accent)) this.setOption('accent', snapshot.accent)
+      if (typeof snapshot.compact === 'boolean') this.setOption('compact', snapshot.compact)
+    } else if (snapshot.format === 'asterlink-backup-v2' && snapshot.data) {
+      const body = snapshot.data
+      if (!['com.asterlink.app', 'com.wenxi.app'].includes(body.package) ||
+        (body.schema ?? 1) !== 1 || (body.classifiedVersion ?? 1) !== 1) throw new Error('备份来源或版本不匹配')
+      const verifier = hash.createHash('sha256')
+      verifier.update(new util.TextEncoder().encodeInto(JSON.stringify(body)).buffer as ArrayBuffer)
+      if (verifier.digest().toLowerCase() !== snapshot.sha256) throw new Error('备份校验失败')
+      entries = body.categories?.favorites?.cloudFavorites ?? body.cloudFavorites ?? []
+    } else throw new Error('不支持该备份')
+    const old = this.read('favorites')
+    const merged = this.links((old as SavedLink[]).concat(entries)).slice(0, 100)
+    this.persist('favorites', merged)
+    return merged.length - old.length
+  }
+}
