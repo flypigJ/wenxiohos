@@ -1,5 +1,6 @@
 // The Xunlei and PikPak web clients share the drive/v1 file contract.
 import { DriveFile } from '../Files'
+import { shareReceipt, wrongShareItems } from '../ShareCapabilities'
 import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
 
 const FILES = '/drive/v1/files'
@@ -53,6 +54,27 @@ export class DriveV1 extends Adapter {
       if (cursor) result.next(cursor)
     } while (cursor)
     return result.files
+  }
+
+  async share(items: DriveFile[], pass: string, days: number): Promise<string> {
+    const ids = this.shareSelection(items, pass, days)
+    const platform = this.login.platform
+    let body: Json
+    if (platform === 'xunlei') {
+      const params: Json = { 'subscribe_push': 'false', 'WithPassCodeInLink': 'true',
+        'with_pass_code_in_link': 'true', 'pass_code': pass }
+      body = { 'file_ids': ids, 'share_to': 'copy', 'params': params, 'title': items[0].name,
+        'restore_limit': '-1', 'expiration_days': String(days) }
+    } else if (platform === 'pikpak') {
+      body = { 'file_ids': ids, 'expiration_days': days, 'share_to': 'encryptedlink',
+        'pass_code_option': 'REQUIRED', 'custom_pass_code': pass }
+    } else throw new Error('此网盘不支持创建分享')
+    const result = await this.call('POST', '/drive/v1/share', body)
+    return shareReceipt(platform, pass, days, {
+      url: field(result, ['share_url']), id: field(result, ['share_id']), password: result['pass_code'],
+      period: result['expiration_days'], invalid: result['success'] === false || result['share_to'] === 'publiclink' ||
+        result['pass_code_option'] === 'NOT_REQUIRED' || wrongShareItems(ids, result['file_ids'])
+    })
   }
 
   async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {

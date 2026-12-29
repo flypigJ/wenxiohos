@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
-const source = ['core/Links.ts', 'cloud/Files.ts', 'cloud/ContentLinks.ts', 'cloud/Personal.ets'].map(file =>
+const source = ['core/Links.ts', 'cloud/Files.ts', 'cloud/ContentLinks.ts', 'cloud/ShareCapabilities.ts', 'cloud/Personal.ets'].map(file =>
   readFileSync(new URL('../entry/src/main/ets/' + file, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
 const build = new Function('accountCookie', 'rcp', 'setTimeout',
@@ -157,6 +157,31 @@ test('Batch sharing issues one request with the selected identities only',async(
   await account.shareBatch([file,{...file,id:'43'}],'ab12')
   assert.deepEqual(calls[0].body.fid_list,['42','43'])
   assert.equal(calls.length,2)
+})
+
+test('UC public link uses pwd_id independently of the internal task share_id', async () => {
+  for (const share_url of [undefined,'https://drive.uc.cn/s/public-id']) {
+    const { account, calls } = fixture('uc', [
+      {share_id:'internal-id'}, {pwd_id:'public-id', share_url, passcode:'a123'}
+    ])
+    assert.equal(await account.share(file, 'a123'), 'https://drive.uc.cn/s/public-id 提取码：a123')
+    assert.equal(calls[1].body.share_id,'internal-id')
+  }
+})
+
+test('share creation rejects conflicting server replies and never sends the write twice', async () => {
+  for (const ack of [{share_id:'other'}, {pwd_id:'public',share_url:'https://pan.quark.cn/s/other'}, {passcode:'zzzz'},
+    {expired_type:4}, {url_type:1}, {share_url:'https://pan.quark.cn/s/x?pwd=zzzz'}]) {
+    const { account, calls } = fixture('quark', [{share_id:'x'},ack])
+    await assert.rejects(account.share(file, 'ab12', 7), /未确认/)
+    assert.equal(calls.length,2)
+    assert.equal(calls.filter(req=>req.url.pathname.endsWith('/share')).length,1)
+  }
+  const {account,calls} = fixture('quark', [])
+  await assert.rejects(account.shareBatch([file,file], 'ZK98'), /不同/)
+  account.close()
+  await assert.rejects(account.share(file, 'A1da'), /取消/)
+  assert.equal(calls.length, 0)
 })
 
 test('batch saves preserve ID and grant pairs and require a task acknowledgement',async()=>{

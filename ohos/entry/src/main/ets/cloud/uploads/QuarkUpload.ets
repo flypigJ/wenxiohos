@@ -2,7 +2,7 @@
 import { hash } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
 import { FileHashes, MAX_PART, UploadFile, wireMd5 } from './UploadFile'
-import { ossOrigin, parseReply, replyValue, UploadFields, UploadReply, UploadSession } from './UploadSession'
+import { checkUploadFlags, ossOrigin, parseReply, replyValue, UploadFields, UploadReply, UploadSession } from './UploadSession'
 
 const OSS_AGENT = 'aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit'
 
@@ -36,6 +36,7 @@ export class QuarkUpload {
   private clockOffset: number = 0
 
   constructor(session: UploadSession) {
+    if (session.platform !== 'quark' && session.platform !== 'uc') throw new Error('unsupported')
     this.session = session
     const quark = session.platform === 'quark'
     this.origin = quark ? 'https://pan.quark.cn' : 'https://drive.uc.cn'
@@ -55,6 +56,7 @@ export class QuarkUpload {
     if (code === '401' || status === '401') throw new Error('login')
     if (code === '32003') throw new Error('quota')
     if ((status && status !== '200') || (code && code !== '0') || (!status && !code)) throw new Error('refused')
+    checkUploadFlags(reply)
     const server = Date.parse(response.date)
     if (Number.isFinite(server)) this.clockOffset = server - Date.now()
     if (path === 'file/upload/pre') {
@@ -64,6 +66,7 @@ export class QuarkUpload {
     const data = reply['data'] as UploadReply
     if (!data && path === 'file/upload/finish') return {}
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('reply')
+    checkUploadFlags(data)
     return data
   }
 
@@ -120,7 +123,6 @@ export class QuarkUpload {
       const target = url + '?partNumber=' + n + '&uploadId=' + encodeURIComponent(upload)
       const result = await this.session.send('PUT', target, head, data,
         (ratio: number) => file.uploading(start + Math.floor((data.byteLength - 1) * ratio)))
-      if (/<(?:[\w-]+:)?Error(?:\s|>)/i.test(result.raw)) throw new Error('refused')
       const etag = result.etag
       if (!/^(?:[a-z0-9._-]{1,128}|"[a-z0-9._-]{1,128}")$/i.test(etag)) throw new Error('checksum')
       const digest = etag.replace(/"/g, '').toLowerCase()
@@ -141,11 +143,10 @@ export class QuarkUpload {
       callback + '\nx-oss-date:' + date + '\nx-oss-user-agent:' + OSS_AGENT + '\n/' + bucket + '/' + object +
       '?uploadId=' + upload)
     this.session.submitted = true
-    const merged = await this.session.send('POST', url + '?uploadId=' + encodeURIComponent(upload), {
+    await this.session.send('POST', url + '?uploadId=' + encodeURIComponent(upload), {
       'Authorization': key, 'Content-Type': 'application/xml', 'Content-MD5': md5, 'Referer': this.origin + '/',
       'x-oss-callback': callback, 'x-oss-date': date, 'x-oss-user-agent': OSS_AGENT
     }, xml)
-    if (/<(?:[\w-]+:)?Error(?:\s|>)/i.test(merged.raw)) throw new Error('refused')
     const result = await this.post('file/upload/finish', { 'obj_key': object, 'task_id': task })
     return receipt(result, this.session, file)
   }

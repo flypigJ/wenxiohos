@@ -40,6 +40,10 @@ export class DriveTransport implements Transport {
     }
     const sky = route.startsWith('/open/family/')
     const mobile = route.startsWith('/orchestration/familyCloud-rebuild/')
+    const outlink = route.startsWith('/orchestration/personalCloud-rebuild/')
+    if (outlink && (this.login.platform !== 'c139' || !this.login.cookie || call.method !== 'POST' ||
+      call.path !== '/orchestration/personalCloud-rebuild/outlink/v1.0/getOutLink' || !call.body ||
+      call.headers['Cookie'] !== this.login.access)) throw new Error('移动云盘分享请求无效')
     if (sky && (this.login.platform !== 'tianyi' || !this.login.cookie || call.method !== 'GET' || call.body ||
       !['/open/family/manage/getFamilyList.action', '/open/family/file/listFiles.action',
         '/open/family/file/getFileDownloadUrl.action'].includes(route))) throw new Error('家庭空间请求无效')
@@ -72,7 +76,7 @@ export class DriveTransport implements Transport {
     } })
     this.client = client
     try {
-      let origin = sky ? 'https://api.cloud.189.cn' : mobile ? 'https://yun.139.com' : site[0]
+      let origin = sky ? 'https://api.cloud.189.cn' : mobile || outlink ? 'https://yun.139.com' : site[0]
       if (profile) origin = this.login.platform === 'pikpak' ? 'https://user.mypikpak.com' : 'https://account.guangyapan.com'
       if (this.login.platform === 'aliyun' && call.path === '/v2/user/get') origin = 'https://user.aliyundrive.com'
       if (this.login.platform === 'c139' &&

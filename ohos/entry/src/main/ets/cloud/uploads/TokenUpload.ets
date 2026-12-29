@@ -1,8 +1,8 @@
-// AGPL-3.0-only. Adapted from lib/data/providers/aliyun.dart and pan123.dart.
+// AGPL-3.0-only. Adapted from lib/data/providers/{aliyun,pan123,c139}.dart.
 // Only the logged-in drive signs API requests. A storage grant is good for
 // a single uncommitted part. No commit request is ever replayed.
-import { UploadFile, MAX_PART, wireMd5 } from './UploadFile'
-import { UploadReply, UploadSession, replyValue } from './UploadSession'
+import { UploadFile, MAX_PART, SelectedBytes, wireMd5 } from './UploadFile'
+import { checkUploadFlags, UploadReply, UploadSession, replyValue } from './UploadSession'
 import { Pan123 } from '../drives/Pan123'
 
 function uploadRecord(value: Object): UploadReply {
@@ -34,11 +34,11 @@ async function sendPart(session: UploadSession, file: UploadFile, start: number,
     (progress: number) => file.uploading(start + Math.floor((length - 1) * progress)))
   const etag = response.etag.replace(/^"|"$/g, '').toLowerCase()
   if (/^[0-9a-f]{32}$/.test(etag) && etag !== wireMd5(body)) throw new Error('checksum')
-  if (/<Error[\s>]/i.test(response.raw)) throw new Error('refused')
   file.uploading(start + length)
 }
 
 function aliReceipt(row: UploadReply, parent: string, file: UploadFile, id: string): void {
+  checkUploadFlags(row)
   const location = parent.split(':')
   sameField(row, 'drive_id', location[0])
   sameField(row, 'parent_file_id', location[1])
@@ -104,6 +104,7 @@ export async function uploadAliyun(session: UploadSession, file: UploadFile): Pr
 }
 
 function panReceipt(info: UploadReply, parent: string, file: UploadFile, md5: string, expected: string): string {
+  checkUploadFlags(info)
   const id = replyValue(info, 'FileId') || expected
   if (!/^[1-9]\d{0,31}$/.test(id) || id !== expected) throw new Error('receipt')
   sameField(info, 'ParentFileId', parent)
@@ -128,6 +129,7 @@ async function panResult(session: UploadSession, drive: Pan123, body: UploadRepl
   const deadline = Date.now() + 15 * 60 * 1000
   for (let attempt = 0; attempt <= 450; attempt++) {
     session.check()
+    checkUploadFlags(reply)
     if (reply['file_info']) {
       const info = uploadRecord(reply['file_info'])
       if (replyValue(info, 'FileId') && replyValue(info, 'FileId') !== '0') return info
@@ -150,6 +152,7 @@ export async function uploadPan123(session: UploadSession, file: UploadFile, md5
   session.submitted = true
   const start = await drive.beginUpload(session.parent, file.name, file.size, md5)
   session.check()
+  checkUploadFlags(start)
   const info: UploadReply = start['Info'] ? uploadRecord(start['Info']) : {}
   const reuse = uploadFlag(start, 'Reuse')
   const id = reuse ? replyValue(info, 'FileId') || replyValue(start, 'FileId') :
@@ -174,6 +177,7 @@ export async function uploadPan123(session: UploadSession, file: UploadFile, md5
       'partNumberStart': n, 'partNumberEnd': n + 1
     })
     session.check()
+    checkUploadFlags(result)
     const grants = uploadRecord(result['presignedUrls'])
     const grant = replyValue(grants, String(n))
     if (used.has(grant)) throw new Error('reply')
@@ -189,4 +193,89 @@ export async function uploadPan123(session: UploadSession, file: UploadFile, md5
   const receipt = await panResult(session, drive, { 'StorageNode': node, 'bucket': bucket,
     'key': key, 'uploadId': upload, 'fileId': id, 'fileSize': file.size, 'isMultipart': count > 1 })
   return panReceipt(receipt, session.parent, file, md5, id)
+}
+
+function mobileParts(file: UploadFile, size: number, first: number, count: number): UploadReply[] {
+  const parts: UploadReply[] = []
+  for (let index = first; index < Math.min(count, first + 100); index++) {
+    const position: UploadReply = { 'partOffset': index * size }
+    parts.push({ 'partNumber': index + 1, 'partSize': Math.min(size, file.size - index * size),
+      'parallelHashCtx': position })
+  }
+  return parts
+}
+
+function mobileReceipt(row: UploadReply, file: UploadFile, id: string, parent: string, hash: string): void {
+  checkUploadFlags(row)
+  sameField(row, 'fileId', id)
+  sameField(row, 'parentFileId', parent === '0' ? 'root' : parent)
+  sameField(row, 'type', 'file')
+  sameField(row, 'name', file.name)
+  sameField(row, 'size', String(file.size))
+  if (row['contentHash'] && replyValue(row, 'contentHash').toLowerCase() !== hash) throw new Error('receipt')
+}
+
+export async function uploadMobile(session: UploadSession, file: UploadFile): Promise<string> {
+  const drive = session.mobile
+  if (!drive || session.platform !== 'c139') throw new Error('unsupported')
+  const size = (file.size > 30 * 1024 * 1024 * 1024 ? 512 : 100) * 1024 * 1024
+  const count = Math.ceil(file.size / size)
+  const hash = await file.sha256()
+  await session.vacant(file)
+  await session.checkAccount()
+  session.submitted = true
+  const start = await drive.beginUpload(session.parent, file.name, file.size, hash, mobileParts(file, size, 0, count))
+  session.check()
+  if (uploadFlag(start, 'exist')) {
+    session.submitted = false
+    throw new Error('duplicate')
+  }
+  const id = uploadValue(start, 'fileId')
+  if (!/^[A-Za-z0-9_-]{1,256}$/.test(id) || ['0', 'root'].includes(id)) throw new Error('reply')
+  mobileReceipt(start, file, id, session.parent, hash)
+  if (uploadFlag(start, 'rapidUpload')) return id
+  const upload = uploadValue(start, 'uploadId')
+  session.submitted = false
+  const used = new Set<string>()
+  file.uploading(0)
+  for (let first = 0; first < count; first += 100) {
+    await session.checkAccount()
+    const batch = first ? await drive.nextUpload(session.parent, id, upload, mobileParts(file, size, first, count)) : start
+    checkUploadFlags(batch)
+    sameField(batch, 'fileId', id)
+    sameField(batch, 'uploadId', upload)
+    const raw = batch['partInfos']
+    const expected = Math.min(100, count - first)
+    if (!Array.isArray(raw) || raw.length !== expected) throw new Error('reply')
+    const grants = new Map<number, string>()
+    for (const entry of raw as Object[]) {
+      const part = uploadRecord(entry)
+      const index = Number(replyValue(part, 'partNumber'))
+      const url = replyValue(part, 'uploadUrl')
+      if (!Number.isSafeInteger(index) || index <= first || index > first + expected || grants.has(index) ||
+        used.has(url)) throw new Error('reply')
+      session.checkPart(url, index, upload)
+      grants.set(index, url)
+      used.add(url)
+    }
+    for (let i = first; i < first + expected; i++) {
+      const address = grants.get(i + 1)
+      if (!address) throw new Error('reply')
+      const offset = i * size
+      const bytes = Math.min(size, file.size - offset)
+      const source = new SelectedBytes(file, offset, bytes)
+      await session.putMobile(address, bytes, (limit: number) => source.read(limit),
+        (ratio: number) => file.uploading(offset + Math.floor((bytes - 1) * ratio)))
+      await source.complete()
+      file.uploading(offset + bytes)
+    }
+  }
+  await session.vacant(file)
+  await session.checkAccount()
+  file.confirming()
+  session.submitted = true
+  const saved = await drive.completeUpload(session.parent, id, upload, hash)
+  session.check()
+  mobileReceipt(saved, file, id, session.parent, hash)
+  return id
 }

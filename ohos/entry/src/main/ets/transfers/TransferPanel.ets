@@ -1,7 +1,7 @@
 import { pressLight } from '../core/TouchLight'
 import { touchFeedback } from '../core/Feedback'
 import { kind } from '../core/Links'
-import { fileIcon } from '../cloud/FileIcons'
+import { FileGlyph } from '../cloud/FileIcons'
 import { IconAction, EmptyList, Sections } from '../core/Controls'
 import { LengthMetrics } from '@kit.ArkUI'
 import { common } from '@kit.AbilityKit'
@@ -288,7 +288,7 @@ export struct TransferPanel {
             if (checked !== this.selected.includes(view.item.tid)) this.toggle(view.item.tid)
           })
       } else {
-        Image(fileIcon(view.item.name, false)).width(36).height(36).objectFit(ImageFit.Contain).accessibilityLevel('no')
+        FileGlyph({ name: view.item.name, folder: false, extent: 36 })
       }
       Column({ space: 7 }) {
         Text(view.item.relativePath || view.item.name).fontWeight(FontWeight.Medium).fontSize(16)
@@ -331,7 +331,7 @@ export struct TransferPanel {
     if (view.group.title) {
       Column({ space: 10 }) {
         Row({ space: 8 }) {
-          Image(fileIcon(view.group.title, true)).width(32).height(32).objectFit(ImageFit.Contain)
+          FileGlyph({ name: view.group.title, folder: true, extent: 32 })
           Text(view.group.title).fontColor($r('app.color.ink')).fontSize(16).fontWeight(FontWeight.Medium)
             .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
           IconAction({ glyph: this.expanded.includes(view.group.id) ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'),

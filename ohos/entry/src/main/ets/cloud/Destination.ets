@@ -2,8 +2,8 @@ import { pressLight } from '../core/TouchLight'
 import { driveIcon } from '../core/DriveIcons'
 import { touchFeedback } from '../core/Feedback'
 import { DriveFile, destinationIssue, fileDate, filterFiles, sameFile } from './Files'
-import { FileAction, NameDialog, selectionSize } from './FileControls'
-import { fileIcon } from './FileIcons'
+import { FileAction, NameDialog, fileMaterial, selectionSize } from './FileControls'
+import { FileGlyph } from './FileIcons'
 import { Personal } from './Personal'
 
 interface Line {
@@ -138,7 +138,7 @@ export struct Destination {
   @Builder
   private folder(line: Line) {
     Row({ space: 12 }) {
-      Image(fileIcon(line.item.name, true)).width(24).height(24).objectFit(ImageFit.Contain)
+      FileGlyph({ name: line.item.name, folder: true, extent: 24 })
       Column({ space: 3 }) {
         Text(line.item.name).fontSize(14).fontWeight(FontWeight.Medium).maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.ink'))
@@ -192,7 +192,7 @@ export struct Destination {
       }
       if (this.selection.length) {
         Row({ space: 14 }) {
-          Image(fileIcon(this.selection[0].name, this.selection[0].folder)).width(36).height(36).objectFit(ImageFit.Contain)
+          FileGlyph({ name: this.selection[0].name, folder: this.selection[0].folder, extent: 36 })
           Column({ space: 1 }) {
             Text(this.selection[0].name).fontSize(14).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
               .fontColor($r('app.color.ink'))
@@ -200,7 +200,8 @@ export struct Destination {
               .fontColor($r('app.color.muted')).maxLines(1)
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         }.height(60).padding({ left: 16, right: 16 }).width('100%').borderRadius(30)
-          .backgroundBlurStyle(BlurStyle.COMPONENT_THIN).border({ width: 0.5, color: $r('app.color.files_edge') })
+          .backgroundColor($r('app.color.files_glass')).backgroundEffect(fileMaterial())
+          .border({ width: 0.5, radius: 30, color: $r('app.color.files_edge') })
           .margin({ top: 8, bottom: 16 })
       }
     }.width('100%').height('100%').padding({ left: 16, right: 16 })

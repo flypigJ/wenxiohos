@@ -3,7 +3,7 @@ import { util } from '@kit.ArkTS'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { netdiskAgent } from '../BaiduContent'
 import { BAIDU_BLOCK, FileHashes, UploadFile, wireMd5 } from './UploadFile'
-import { parseReply, pcsOrigin, replyValue, UploadFields, UploadReply, UploadSession } from './UploadSession'
+import { checkUploadFlags, parseReply, pcsOrigin, replyValue, UploadFields, UploadReply, UploadSession } from './UploadSession'
 
 function form(fields: UploadFields): string {
   return Object.keys(fields).map((key: string) =>
@@ -27,6 +27,7 @@ function baiduReply(raw: string, optionalCode: boolean = false): UploadReply {
   if (code !== '0' && (!optionalCode || data['errno'] !== undefined || data['error_code'] !== undefined)) {
     throw new Error('refused')
   }
+  checkUploadFlags(data)
   return data
 }
 
@@ -59,8 +60,9 @@ function neededParts(input: Object, count: number): number[] {
 
 function checkReceipt(reply: UploadReply, path: string, file: UploadFile): string {
   if (!reply || typeof reply !== 'object' || Array.isArray(reply)) throw new Error('receipt')
+  checkUploadFlags(reply)
   const id = replyValue(reply, 'fs_id')
-  if (id && !/^\d{1,32}$/.test(id)) throw new Error('receipt')
+  if (!/^\d{1,32}$/.test(id)) throw new Error('receipt')
   if ((reply['path'] !== undefined && reply['path'] !== path) ||
     (reply['server_filename'] !== undefined && reply['server_filename'] !== file.name) ||
     (reply['size'] !== undefined && replyValue(reply, 'size') !== String(file.size)) ||
@@ -70,6 +72,7 @@ function checkReceipt(reply: UploadReply, path: string, file: UploadFile): strin
 
 export async function uploadBaidu(session: UploadSession, file: UploadFile, sums: FileHashes,
   cookie: string): Promise<string> {
+  if (session.platform !== 'baidu') throw new Error('unsupported')
   const dir = session.parent === '0' || session.parent === '/' ? '' : session.parent
   const path = dir + '/' + file.name
   const params = parameters(cookie)

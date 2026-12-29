@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
 const source = ['core/Providers.ts','core/Links.ts','cloud/Files.ts','cloud/ContentLinks.ts','cloud/BaiduContent.ets','cloud/LanzouContent.ets',
-  'cloud/shares/WeiyunShare.ets','cloud/ExtraShares.ets','cloud/ShareSession.ets'].map(file =>
+  'cloud/shares/WeiyunShare.ets','cloud/shares/ShareContent.ets','cloud/ExtraShares.ets','cloud/ShareSession.ets'].map(file =>
   readFileSync(new URL('../entry/src/main/ets/' + file, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
 const build = new Function('rcp', 'util', 'planeTime', 'packShare', 'unpackShare', 'woHeader', 'accountCookie', 'recordField', stripTypeScriptTypes(source, { mode: 'transform' }) +
@@ -202,6 +202,7 @@ test('Feijipan hash route expands folder, preserves code and converts KiB to byt
   assert.equal((await session.list('20'))[0].bytes,1536)
   assert.equal(calls[2].url.searchParams.get('folderId'),'20')
   assert.equal(calls[2].url.searchParams.get('code'),'6543')
+  for (const req of calls) assert.ok(req.headers['User-Agent'].includes('Chrome/' + req.url.searchParams.get('devVersion')))
 })
 
 test('115 shares carry code and parent across pages, stop at counts and reject missing rows', async () => {

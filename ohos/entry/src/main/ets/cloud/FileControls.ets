@@ -2,6 +2,13 @@ import { pressLight } from '../core/TouchLight'
 import { DriveFile, fileDate } from './Files'
 import { displaySize } from '../transfers/TransferModel'
 
+// A tint and a fine rim keep the control distinct even when the system
+// reduces blur. Custom file controls sit outside the system title and tab bars.
+export function fileMaterial(): BackgroundEffectOptions {
+  return { radius: 18, saturation: 1.08, brightness: 1.02,
+    color: $r('app.color.files_glass'), adaptiveColor: AdaptiveColor.DEFAULT }
+}
+
 export function fileSummary(item: DriveFile): string {
   if (item.space) return item.readOnly ? '只读空间' : '网盘空间'
   const date = fileDate(item.modified)
@@ -34,8 +41,8 @@ export struct FileAction {
         SymbolGlyph(this.icon).fontSize(24).fontColor([$r('app.color.ink')])
       }
     }.attributeModifier(pressLight).constraintSize({ minWidth: this.pill ? 60 : 40 }).height(40).padding(0)
-      .backgroundBlurStyle(BlurStyle.COMPONENT_THIN).backgroundColor($r('app.color.files_glass'))
-      .borderRadius(20)
+      .backgroundColor($r('app.color.files_glass')).backgroundEffect(fileMaterial())
+      .border({ width: 0.5, radius: 20, color: $r('app.color.files_edge') })
       .accessibilityText(this.title).enabled(this.active).onClick(() => this.action())
   }
 }

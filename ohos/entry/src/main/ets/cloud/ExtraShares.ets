@@ -150,6 +150,11 @@ class Directory {
   files: DriveFile[] = []
   private seen: Set<string> = new Set<string>()
   private permitted: boolean = true
+  private permittedPlaneRows: Set<DriveFile> = new Set()
+
+  planeRows(): Set<DriveFile> {
+    return this.permitted ? this.permittedPlaneRows : new Set<DriveFile>()
+  }
 
   restrict(allowed: boolean): void {
     if (allowed || !this.permitted) return
@@ -167,6 +172,7 @@ class Directory {
     const bytes = Number(size)
     const file: DriveFile = { id, name, folder, modified: fileTime(time),
       bytes: !folder && Number.isSafeInteger(bytes) && bytes > 0 ? bytes : 0, download: '' }
+    if (platform === 'feijipan' && allowed && row && publicAllowed(row)) this.permittedPlaneRows.add(file)
     if (!folder && (platform === 'lanzou' || platform === 'feijipan' || platform === 'ilanzou')) file.exactBytes = false
     if (!folder && row) {
       const thumb = shareThumbnail(platform, row)
@@ -270,6 +276,9 @@ export class ExtraShares {
       const result = await session.fetch(request)
       if (this.stopped) throw new Error('已停止')
       if (result.statusCode === 401) {
+        if (address.startsWith('https://api.feijipan.com/ws/file/download?')) {
+          throw new Error(this.content?.usesAccount() ? '登录已过期，请重新登录' : '请先登录网盘')
+        }
         if (this.account || headers['Authorization'] ||
           address.startsWith('https://cloud.189.cn/api/open/file/getFileDownloadUrl.action?')) {
           throw new Error('登录已过期，请重新登录')
@@ -284,6 +293,15 @@ export class ExtraShares {
         }
       }
       return util.TextDecoder.create('utf-8').decodeToString(storage.subarray(0, used))
+    } catch (err) {
+      // A network error can include the request URI (including a share code
+      // or an account token). Only expose our explicit user-facing errors.
+      const message = (err as Error).message
+      if (this.link.platform === 'feijipan' &&
+        !['请先登录网盘', '登录已过期，请重新登录', '已停止', '服务限流，请稍后重试'].includes(message)) {
+        throw new Error(NOT_AVAILABLE)
+      }
+      throw new Error(message)
     } finally {
       this.client = undefined
       session.close()
@@ -503,10 +521,15 @@ export class ExtraShares {
     } else {
       args['uuid'] = ''
       args['devCode'] = ''
-      args['devVersion'] = '150.0.0.0'
       args['appVersion'] = ''
+      this.content?.beginPlaneDirectory(folder)
       args['timestamp'] = await planeTime()
-      const uuid = field(await this.fetch(buildUrl(base + 'getUuid', args), headers), ['uuid'])
+      // A user-initiated resolution uses one consistent browser profile for
+      // the guest UUID, membership check, file grant and content request.
+      ShareContent.planeProfile(args, headers)
+      const device = await this.fetch(buildUrl(base + 'getUuid', args), headers)
+      if (Number(device['code']) !== 200) throw new Error(NOT_AVAILABLE)
+      const uuid = field(device, ['uuid'])
       if (!/^[A-Za-z0-9_-]{8,128}$/.test(uuid)) throw new Error(NOT_AVAILABLE)
       args['uuid'] = uuid
       args['devCode'] = uuid
@@ -524,7 +547,18 @@ export class ExtraShares {
       const data = await this.fetch(address, headers, '{}')
       if (Number(data['code']) !== 200 || [-1, 1, 2].includes(Number(data['status']))) throw new Error(NOT_AVAILABLE)
       result.restrict(publicAllowed(data))
-      if (page === 0) continue
+      if (page === 0) {
+        if (!premium && this.content) {
+          // A directory explicitly denied at the share root is not a grant.
+          for (const top of array(data['list'])) {
+            for (const row of Array.isArray(top['fileList']) ? array(top['fileList']) : [top]) {
+              if (Number(row['fileType']) === 2 && field(row, ['folderId']) === folder &&
+                (!publicAllowed(top) || !publicAllowed(row))) result.restrict(false)
+            }
+          }
+        }
+        continue
+      }
       const start = result.files.length
       for (const top of array(data['list'])) {
         for (const row of Array.isArray(top['fileList']) ? array(top['fileList']) : [top]) {
@@ -540,7 +574,10 @@ export class ExtraShares {
       const count = result.files.length - start
       const pages = Number(data['totalPage'])
       if (!count && (page > 1 || page < pages)) throw new Error(BAD_LIST)
-      if (pages > 0 ? page >= pages : count < 60) return result.files
+      if (pages > 0 ? page >= pages : count < 60) {
+        if (!premium && this.content) this.content.planeDirectory(folder, id, args['uuid'], result.files, result.planeRows())
+        return result.files
+      }
     }
     throw new Error(BAD_LIST)
   }

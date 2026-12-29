@@ -5,6 +5,7 @@ import { createAdapter } from './drives/Factory'
 import { WebDisk } from './WebDisk'
 import { CookieDrive } from './CookieDrive'
 import { accountCookie } from './AccountStore'
+import { checkShare, shareReceipt } from './ShareCapabilities'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { DriveFile, fileTime } from './Files'
 import { providerContent, thumbnailUrl } from './ContentLinks'
@@ -37,8 +38,11 @@ interface Result {
   use_capacity?: number
   total_capacity?: number
   share_id?: string
+  pwd_id?: string
   share_url?: string
   passcode?: string
+  expired_type?: number
+  url_type?: number
 }
 interface Envelope {
   status?: number | string
@@ -345,10 +349,12 @@ export class Personal {
 
   async shareBatch(items: DriveFile[], pass: string, days: number = 7): Promise<string> {
     if (items.some((f: DriveFile) => f.readOnly || f.space)) throw new Error('不能分享此空间')
-    if (items.length < 1 || items.length > 100) throw new Error('请选择 1 至 100 项')
-    if (!/^[a-z0-9]{4}$/i.test(pass)) throw new Error('提取码需为四位字母或数字')
-    if (![1, 7, 30].includes(days)) throw new Error('请选择分享期限')
+    if (this.closed) throw new Error('操作已取消')
+    if (this.extra) return this.extra.share(items, pass, days)
     if (this.other) return this.other.share(items, pass, days)
+    if (this.disk) throw new Error('此网盘不支持限时加密分享')
+    const platform = this.quark ? 'quark' : 'uc'
+    checkShare(platform, items, pass, days)
     const op: Mutation = { fid_list: items.map((f: DriveFile) => f.id), title: items[0].name,
       expired_type: days === 1 ? 2 : days === 7 ? 3 : 4, url_type: 2, passcode: pass }
     if (this.quark) op.support_error_code = ['41060']
@@ -356,8 +362,12 @@ export class Personal {
     const task = await this.finish(await this.send('share', '', op))
     if (!task.share_id) throw new Error('没有返回分享编号，请在网页中核对')
     const info = await this.send('share/password', '', { share_id: task.share_id })
-    const link = info.share_url || this.origin + '/s/' + task.share_id
+    // The write returns a private task ID. The external link can have a distinct pwd_id.
+    const link = info.share_url || this.origin + '/s/' + (info.pwd_id || task.share_id)
     if (!link.startsWith(this.origin + '/') || hostOf(link) !== hostOf(this.origin)) throw new Error('分享域名异常')
-    return link + ' 提取码：' + (info.passcode || pass)
+    return shareReceipt(platform, pass, days, { id: info.pwd_id, url: link, password: info.passcode,
+      invalid: (info.share_id !== undefined && info.share_id !== task.share_id) ||
+        (info.expired_type !== undefined && Number(info.expired_type) !== op.expired_type) ||
+        (info.url_type !== undefined && Number(info.url_type) !== 2) })
   }
 }

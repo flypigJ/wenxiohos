@@ -42,11 +42,13 @@ export function validName(name: string): boolean {
 }
 
 export function uploadSupported(platform: string): boolean {
-  return ['quark', 'uc', 'baidu', 'aliyun', 'pan123', 'ctfile', 'lanzou'].includes(platform)
+  return ['quark', 'uc', 'baidu', 'aliyun', 'pan123', 'ctfile', 'lanzou', 'c139', 'pan115'].includes(platform)
 }
 
 export function validParent(platform: string, parent: string): boolean {
   if (!uploadSupported(platform)) return false
+  if (platform === 'pan115') return /^(0|[1-9]\d{0,31})$/.test(parent)
+  if (platform === 'c139') return /^[a-zA-Z0-9_-]{1,256}$/.test(parent) && parent !== 'root'
   if (platform === 'ctfile') return parent === '0' || /^d[1-9]\d{0,31}$/.test(parent)
   if (platform === 'lanzou') return parent === '0' || /^d:[1-9]\d{0,23}$/.test(parent)
   if (platform === 'aliyun') return parent === '0' || /^[A-Za-z0-9_-]{1,128}:[A-Za-z0-9_-]{1,160}$/.test(parent)

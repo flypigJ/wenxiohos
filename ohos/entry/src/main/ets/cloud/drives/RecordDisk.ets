@@ -2,6 +2,7 @@
 // but distinct hosts, timestamp codecs and URL prefixes.
 import { util } from '@kit.ArkTS'
 import { DriveFile } from '../Files'
+import { shareReceipt } from '../ShareCapabilities'
 import { recordField } from '../ShareCodec'
 import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
 
@@ -70,6 +71,21 @@ export class RecordDisk extends Adapter {
       if (!rows.length) break
     }
     throw new Error('分页不完整，请重新打开目录')
+  }
+
+  async share(items: DriveFile[], pass: string, days: number): Promise<string> {
+    this.shareSelection(items, pass, days)
+    if (this.login.platform !== 'feijipan' ||
+      items.some((item: DriveFile) => !item.id.startsWith(item.folder ? 'd:' : 'f:'))) {
+      throw new Error('请选择小飞机网盘中的文件或目录')
+    }
+    const folders = items.filter((f: DriveFile) => f.folder).map((f: DriveFile) => numericPart(f.id))
+    const files = items.filter((f: DriveFile) => !f.folder).map((f: DriveFile) => numericPart(f.id))
+    const data = await this.call('/share/url', {}, { 'folderIds': folders.join(','), 'fileIds': files.join(','),
+      'code': pass, 'term': days, 'amt': '', 'freeDownload': 1, 'showRecommend': 0, 'showUpTime': 1,
+      'showDownloads': 0, 'showComments': 0, 'showStars': 0, 'showLikes': 0 })
+    return shareReceipt('feijipan', pass, days, { url: field(data, ['shareUrl']), password: data['shareCode'],
+      period: data['term'], invalid: data['success'] === false })
   }
 
   async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {

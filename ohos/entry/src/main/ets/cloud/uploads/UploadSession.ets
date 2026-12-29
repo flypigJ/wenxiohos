@@ -43,6 +43,52 @@ export function parseReply(raw: string, baidu: boolean = false): UploadReply {
   return reply
 }
 
+// Providers can report business errors with HTTP 200. A success flag or
+// receipt on one level must not mask an explicit failure on another.
+export function checkUploadFlags(row: UploadReply): void {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) throw new Error('reply')
+  for (const key of ['success', 'ok']) {
+    if (row[key] !== undefined && !['true', '1'].includes(String(row[key]))) throw new Error('refused')
+  }
+  for (const key of ['errno', 'errNo', 'errorCode', 'error_code']) {
+    if (row[key] !== undefined && !/^0+$/.test(replyValue(row, key))) throw new Error('refused')
+  }
+  for (const key of ['code', 'Code', 'resultCode']) {
+    if (row[key] !== undefined && !/^(?:0+|200|201|204|ok|success)$/i.test(replyValue(row, key))) {
+      throw new Error('refused')
+    }
+  }
+  if (row['error'] && !['false', '0'].includes(String(row['error']))) throw new Error('refused')
+}
+
+function checkPartFlags(row: UploadReply): boolean {
+  checkUploadFlags(row)
+  if (row['state'] !== undefined && !['true', '1', 'ok', 'success'].includes(String(row['state']).toLowerCase())) {
+    throw new Error('refused')
+  }
+  if (row['status'] !== undefined && !/^(?:0+|200|201|204|ok|success)$/i.test(replyValue(row, 'status'))) {
+    throw new Error('refused')
+  }
+  return ['success', 'ok', 'code', 'Code', 'resultCode', 'status', 'state', 'errno', 'errorCode']
+    .some((key: string) => row[key] !== undefined) || !!(replyValue(row, 'etag') || replyValue(row, 'ETag'))
+}
+
+function checkStorageReply(raw: string, merge: boolean): void {
+  const text = raw.trim()
+  if (!text) return
+  if (text.startsWith('<')) {
+    const xml = text.replace(/^<\?xml[^>]*\?>\s*/i, '')
+    if (!merge || !/^<(?:[\w.-]+:)?CompleteMultipartUploadResult(?:\s|\/?>)/i.test(xml) ||
+      /<(?:[\w.-]+:)?Error(?:\s|\/?>)/i.test(xml) ||
+      !/(?:\/>|<\/(?:[\w.-]+:)?CompleteMultipartUploadResult>)$/i.test(xml)) throw new Error('refused')
+    return
+  }
+  const data = parseReply(text)
+  const outer = checkPartFlags(data)
+  const inner = data['data'] && typeof data['data'] === 'object' && checkPartFlags(data['data'] as UploadReply)
+  if (!outer && !inner) throw new Error('refused')
+}
+
 function header(headers: rcp.ResponseHeaders, key: string): string {
   for (const name of Object.keys(headers)) {
     if (name.toLowerCase() !== key) continue
@@ -235,6 +281,7 @@ export class UploadSession {
     if (this.disk115) return this.disk115.createUploadFolder(this.parent, name)
     if (this.mobile) {
       const row = await this.mobile.beginUpload(this.parent, name, 0, '', [])
+      checkUploadFlags(row)
       const id = replyValue(row, 'fileId')
       if (!id || id === 'root' || (row['name'] && row['name'] !== name) ||
         (row['type'] && row['type'] !== 'folder') || (row['parentFileId'] &&
@@ -253,7 +300,9 @@ export class UploadSession {
     }
     if (this.pan) {
       const data = await this.pan.beginUpload(this.parent, name, 0, '')
+      checkUploadFlags(data)
       const row = data['Info'] ? data['Info'] as UploadReply : data
+      checkUploadFlags(row)
       const id = replyValue(row, 'FileId') || replyValue(data, 'FileId') || replyValue(data, 'fileId')
       if (!id || id === '0' || !validParent('pan123', id) || (row['Type'] !== undefined && Number(row['Type']) !== 1) ||
         (row['FileName'] && row['FileName'] !== name) ||
@@ -323,6 +372,7 @@ export class UploadSession {
       const remote = this.identity(entry)
       if (matches.length !== 1 || entry.folder || entry.name !== file.name || !this.sameSize(entry, file.size) ||
         !remote || (id && id !== remote)) throw new Error('receipt')
+      await file.unchanged()
       await this.checkAccount()
       return remote
     }
@@ -364,11 +414,16 @@ export class UploadSession {
     const result = parseReply(response.raw, true)
     const code = Number(result['errno'] ?? result['errNo'] ?? result['code'] ?? 0)
     if ([99, 401, 990001].includes(code)) throw new Error('login')
+    checkUploadFlags(result)
     if (code !== 0 || (result['state'] !== undefined && !['true', '1'].includes(String(result['state'])))) {
       throw new Error('refused')
     }
     for (const key of ['object', 'policy', 'accessid', 'signature', 'callback', 'host']) {
       const value = replyValue(result, key)
+      for (const entry of this.cookie.split(';')) {
+        const secret = entry.slice(entry.indexOf('=') + 1).trim()
+        if (secret.length >= 8 && value.includes(secret)) throw new Error('host')
+      }
       if (!value || value.length > 32768 || /[\x00-\x1f\x7f]|(?:^|[;&\s])(?:UID|CID|SEID|KID)=/i.test(value)) {
         throw new Error('reply')
       }
@@ -398,10 +453,27 @@ export class UploadSession {
 
   async send(method: rcp.HttpMethod, url: string, headers: UploadFields, body?: rcp.RequestContent,
     progress?: (ratio: number) => void): Promise<UploadResponse> {
-    if (this.pan || this.ali || this.disk115 || this.mobile || !this.api || this.platform === 'ctfile') throw new Error('host')
-    if (this.platform === 'lanzou' && (method !== 'POST' || url !== 'https://pc.woozooo.com/html5up.php')) {
-      throw new Error('host')
+    if (!this.api) throw new Error('host')
+    const target = url.split('?')[0]
+    let allowed = false
+    if (this.platform === 'lanzou') {
+      allowed = method === 'POST' && url === 'https://pc.woozooo.com/html5up.php'
+    } else if (this.platform === 'baidu') {
+      allowed = method === 'GET' && target === 'https://d.pcs.baidu.com/rest/2.0/pcs/file' &&
+        /[?&]method=locateupload(?:&|$)/.test(url)
+      if (method === 'POST') {
+        allowed = target === this.api + 'create' || target === this.api + 'precreate' ||
+          (!!this.storage && target === this.storage + '/rest/2.0/pcs/superfile2' && /[?&]method=upload(?:&|$)/.test(url))
+      }
+    } else if (this.platform === 'quark' || this.platform === 'uc') {
+      const paths = ['file/upload/pre', 'file/update/hash', 'file/upload/auth', 'file/upload/finish']
+      allowed = method === 'POST' && paths.some((path: string) => target === this.api + path)
+      if (this.storage && target.startsWith(this.storage + '/')) {
+        allowed = (method === 'POST' || method === 'PUT') &&
+          /^OSS [A-Za-z0-9+\/_=:.-]{1,8192}$/.test(headers['Authorization'] ?? '')
+      }
     }
+    if (!allowed) throw new Error('host')
     return this.transmit(false, method, url, headers, body, progress)
   }
 
@@ -461,7 +533,7 @@ export class UploadSession {
       if (status === 401 && !object) throw new Error('login')
       if (status >= 300 && status < 400) throw new Error('host')
       if ([408, 429, 500, 502, 503, 504].includes(status)) throw new Error('network')
-      if (status < 200 || status >= 300) throw new Error('refused')
+      if (![200, 201, 204].includes(status)) throw new Error('refused')
       const data = new Uint8Array(length)
       let offset = 0
       for (const part of chunks) {
@@ -469,6 +541,9 @@ export class UploadSession {
         offset += part.byteLength
       }
       const raw = length ? util.TextDecoder.create('utf-8').decodeToString(data) : ''
+      if (object && this.platform !== 'baidu' && this.platform !== 'ctfile' && this.platform !== 'pan115') {
+        checkStorageReply(raw, method === 'POST')
+      }
       return { raw, etag: header(response.headers, 'etag'), date: header(response.headers, 'date') }
     } finally {
       this.client = undefined

@@ -1,9 +1,13 @@
 // AGPL-3.0-only. Read-only share downloads follow guangya.dart, ctfile.dart,
-// tianyi.dart and wopan.dart. A resolver is scoped to one foreground selection.
+// tianyi.dart, feijipan.dart and wopan.dart. A resolver is scoped to one foreground selection.
 // It cannot create files, transfer shares, or forward a login to a storage node.
 import { util } from '@kit.ArkTS'
+import { cryptoFramework as crypto } from '@kit.CryptoArchitectureKit'
 import { Link, classify, hostOf } from '../../core/Links'
 import { AccountStore } from '../AccountStore'
+import { publicAllowed, publicContent } from '../ContentLinks'
+import { recordField } from '../ShareCodec'
+import { RecordDisk } from '../drives/RecordDisk'
 import { DriveFile } from '../Files'
 import { Login } from '../drives/Protocol'
 import { DriveTransport } from '../drives/Transport'
@@ -16,6 +20,34 @@ type TicketFetch = (url: string, headers: TicketFields, body: string) => Promise
 export interface ShareTicket {
   url: string
   headers: TicketFields
+}
+
+interface PlaneGrant {
+  parent: string
+  revision: number
+  share: string
+  uuid: string
+  id: string
+  name: string
+  folder: boolean
+  bytes: number
+  download: string
+}
+
+// The public share endpoint returns the same wire format as recordField,
+// not the personal-drive redirect. Reject malformed blocks and invalid UTF-8.
+async function planeDownloadUrl(raw: string): Promise<string> {
+  if (!raw || raw.length > 16384 || raw.length % 32 !== 0 || !/^[0-9a-f]+$/i.test(raw)) throw new Error(noTicket)
+  try {
+    const data = new Uint8Array(raw.length / 2)
+    for (let i = 0; i < data.length; i++) data[i] = Number.parseInt(raw.slice(i * 2, i * 2 + 2), 16)
+    const key = new util.TextEncoder().encodeInto('dingHao-disk-app')
+    const sym = await crypto.createSymKeyGenerator('AES128').convertKey({ data: key })
+    const cipher = crypto.createCipher('AES128|ECB|PKCS7')
+    await cipher.init(crypto.CryptoMode.DECRYPT_MODE, sym, null)
+    const decoded = (await cipher.doFinal({ data })).data
+    return util.TextDecoder.create('utf-8', { fatal: true }).decodeToString(decoded)
+  } catch { throw new Error(noTicket) }
 }
 
 const staleFile = '分享文件已变化，请重新选择'
@@ -59,11 +91,16 @@ export class ShareContent {
   private unicom?: Wopan
   private stopped: boolean = false
   private release?: () => void
+  private planeGrants: WeakMap<DriveFile, PlaneGrant> = new WeakMap()
+  private planeRevisions: Map<string, number> = new Map()
+  private planeBlocked: Set<string> = new Set()
+  private planeAccount?: RecordDisk
+  private planeUser: string = ''
 
   constructor(link: Link) {
     this.link = link
     if (classify(hostOf(link.url)) !== link.platform) throw new Error('网盘来源不匹配')
-    if (['guangya', 'tianyi', 'wopan'].includes(link.platform)) {
+    if (['guangya', 'tianyi', 'wopan', 'feijipan'].includes(link.platform)) {
       this.login = AccountStore.active(link.platform)
       if (this.login && this.login.platform !== link.platform) throw new Error('网盘来源不匹配')
     }
@@ -79,6 +116,10 @@ export class ShareContent {
     this.stopped = true
     this.release?.()
     this.unicom?.close()
+    this.planeAccount?.close()
+    this.planeAccount = undefined
+    this.planeRevisions.clear()
+    this.planeBlocked.clear()
     this.login = undefined
   }
 
@@ -111,9 +152,112 @@ export class ShareContent {
       ticket = await this.guangya(file, pass, fetch)
     } else if (this.link.platform === 'ctfile') {
       ticket = await this.ctfile(file, pass, fetch)
+    } else if (this.link.platform === 'feijipan') {
+      ticket = await this.feijipan(file, pass, fetch)
     } else throw new Error('请在网盘官网查看该分享')
     await this.check()
     return ticket
+  }
+
+  static planeProfile(args: TicketFields, headers: TicketFields): void {
+    args['devModel'] = 'Chrome'
+    args['devVersion'] = /Chrome\/([\d.]+)/.exec(ticketAgent)?.[1] ?? ''
+    headers['User-Agent'] = ticketAgent
+  }
+
+  // Keep grants local to this selection. Recursive traversal can replace an
+  // ExtraShares instance before a sibling is enqueued, so key by the actual
+  // freshly listed row, and invalidate only the directory being refreshed.
+  beginPlaneDirectory(parent: string): void {
+    if (this.stopped || this.link.platform !== 'feijipan') throw new Error('已停止')
+    if (this.planeBlocked.has(parent)) throw new Error('该分享目录未开放下载')
+    this.planeRevisions.set(parent, (this.planeRevisions.get(parent) ?? 0) + 1)
+  }
+
+  planeDirectory(parent: string, share: string, uuid: string, rows: DriveFile[], allowed: Set<DriveFile>): void {
+    const revision = this.planeRevisions.get(parent)
+    if (this.stopped || !revision) throw new Error('已停止')
+    for (const file of rows) {
+      if (!allowed.has(file)) {
+        if (file.folder) this.planeBlocked.add(file.id)
+        continue
+      }
+      this.planeGrants.set(file, { parent, revision, share, uuid, id: file.id, name: file.name, folder: file.folder,
+        bytes: file.bytes, download: file.download })
+    }
+  }
+
+  private planeGrant(file: DriveFile): PlaneGrant {
+    const grant = this.planeGrants.get(file)
+    if (!grant) throw new Error('分享文件未开放下载，请核对权限')
+    if (this.planeRevisions.get(grant.parent) !== grant.revision || file.id !== grant.id || file.folder !== grant.folder ||
+      file.name !== grant.name || file.bytes !== grant.bytes || file.download !== grant.download) throw new Error(staleFile)
+    return grant
+  }
+
+  checkPlaneSelection(files: DriveFile[]): void {
+    for (const file of files) this.planeGrant(file)
+  }
+
+  private planeTarget(target: string, headers: TicketFields): ShareTicket {
+    const ticket = verifyTicket(target, headers)
+    const decoded = decodeURIComponent(target)
+    const token = this.login?.access
+    if ((token && (target.includes(token) || decoded.includes(token))) ||
+      /[?&](?:code|passcode|pwd|share_token|uuid|devCode|thumbnail|preview|x-oss-process|resize)=/i.test(decoded) ||
+      /\/(?:ws|app|s|share|thumb|thumbnail|preview)(?:[/?]|$)/i.test(decoded.split('?')[0])) throw new Error(noTicket)
+    return ticket
+  }
+
+  private async feijipan(file: DriveFile, pass: string, fetch: TicketFetch): Promise<ShareTicket> {
+    const grant = this.planeGrant(file)
+    const origin = 'https://www.feijipan.com'
+    const headers: TicketFields = { 'Origin': origin, 'Referer': origin + '/', 'Accept-Language': 'zh-CN',
+      'User-Agent': ticketAgent }
+    if (grant.download) return this.planeTarget(publicContent('feijipan', grant.download), headers)
+    const login = this.login
+    const uuid = login?.device || grant.uuid
+    if (!/^[A-Za-z0-9_-]{8,128}$/.test(uuid) || !/^\d{1,32}$/.test(grant.id) ||
+      !/^[a-zA-Z0-9]{4,64}$/.test(grant.share)) throw new Error(staleFile)
+    let user = ''
+    if (login) {
+      if (!login.access || login.cookie || login.access.length > 8192 || /[\s\x00-\x1f\x7f]/.test(login.access)) {
+        throw new Error('登录已过期，请重新登录')
+      }
+      user = login.subject || this.planeUser
+      if (!user) {
+        this.planeAccount = new RecordDisk(login, new DriveTransport(login))
+        try { user = await this.planeAccount.identify() }
+        catch (err) {
+          if ((err as Error).message === '登录已过期，请重新登录') throw new Error('登录已过期，请重新登录')
+          throw new Error('暂时无法确认网盘账号，请稍后重试')
+        }
+        finally { this.planeAccount?.close(); this.planeAccount = undefined }
+        await this.check()
+        this.planeUser = user
+      }
+      if (!/^[1-9]\d{0,31}$/.test(user)) throw new Error('网盘账号信息不完整，请重新登录')
+    }
+    const now = String(Date.now())
+    const args: TicketFields = { 'uuid': uuid, 'devType': '6', 'devCode': uuid, 'appVersion': '',
+      'timestamp': await recordField(now, true), 'extra': '2', 'shareId': grant.share, 'code': pass, 'enable': '1',
+      'downloadId': await recordField(grant.id + '|' + user, true), 'auth': await recordField(grant.id + '|' + now, true) }
+    ShareContent.planeProfile(args, headers)
+    let url = ticketQuery('https://api.feijipan.com/ws/file/download', args)
+    if (login) url += '&appToken=' + encodeURIComponent(login.access).replace(/%3A/gi, ':')
+    await this.check()
+    this.planeGrant(file)
+    const reply = await fetch(url, headers, '')
+    await this.check()
+    if (Number(reply['code']) === -2) throw new Error(login ? '登录已过期，请重新登录' : '请先登录网盘')
+    if (Number(reply['code']) !== 200 || !publicAllowed(reply) || [-1, 1, 2].includes(Number(reply['status']))) {
+      throw new Error(noTicket)
+    }
+    if ((reply['fileId'] !== undefined && String(reply['fileId']) !== grant.id) ||
+      (reply['shareId'] !== undefined && String(reply['shareId']) !== grant.share)) throw new Error(staleFile)
+    const target = await planeDownloadUrl(ticketField(reply, ['downloadUrl']))
+    this.planeGrant(file)
+    return this.planeTarget(target, headers)
   }
 
   private async tianyi(file: DriveFile, pass: string, fetch: TicketFetch): Promise<ShareTicket> {

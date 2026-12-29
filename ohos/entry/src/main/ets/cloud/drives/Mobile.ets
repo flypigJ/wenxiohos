@@ -1,6 +1,7 @@
 import { util } from '@kit.ArkTS'
 import { cryptoFramework as crypto } from '@kit.CryptoArchitectureKit'
 import { DriveFile } from '../Files'
+import { shareReceipt } from '../ShareCapabilities'
 import { FamilyEntry, FamilyRoot, FamilySpaces } from './FamilySpaces'
 import { cookieValue } from './Session'
 import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, record } from './Protocol'
@@ -43,6 +44,7 @@ export class Mobile extends Adapter {
   private spaces: FamilySpaces = new FamilySpaces('c139')
 
   private async api(action: string, params: Json, quota: boolean = false, family: boolean = false): Promise<Json> {
+    const creating = action === 'outlink/v1.0/getOutLink'
     const body = JSON.stringify(params)
     const headers: Fields = { 'Authorization': auth(this.login.access), 'mcloud-sign': await signature(body),
       'x-yun-channel-source': '10000034', 'x-yun-app-channel': '10000034', 'x-huawei-channelSrc': '10000034',
@@ -56,16 +58,40 @@ export class Mobile extends Adapter {
       headers['x-SvcType'] = '2'
       if (record(params['commonAccountInfo'])['userDomainId']) headers['mcloud-userid-flag'] = '1'
     }
-    if (quota || family) {
+    if (quota || family || creating) {
       headers['Cookie'] = this.login.access
       const key = cookieValue(this.login.access, 'skey')
       if (key) headers['mcloud-skey'] = key
     }
-    const base = family ? '/orchestration/familyCloud-rebuild/' : quota ? '/user/disk/' : '/hcy/'
+    const base = creating ? '/orchestration/personalCloud-rebuild/' :
+      family ? '/orchestration/familyCloud-rebuild/' : quota ? '/user/disk/' : '/hcy/'
     const reply = await this.http.send({ method: 'POST', path: base + action, body, headers })
     const code = field(reply, ['resultCode', 'code'])
     if (reply['success'] === false || !['', '0', '0000', '200'].includes(code)) throw new Error('移动云盘拒绝操作')
     return record(reply['data'])
+  }
+
+  async share(items: DriveFile[], pass: string, days: number): Promise<string> {
+    this.shareSelection(items, pass, days)
+    this.spaces.writable(items)
+    const req: Json = { 'subLinkType': 0, 'encrypt': 1, 'pubType': 1, 'dedicatedName': items[0].name,
+      'coIDLst': items.filter((item: DriveFile) => !item.folder).map((item: DriveFile) => item.id),
+      'caIDLst': items.filter((item: DriveFile) => item.folder).map((item: DriveFile) => item.id),
+      'periodUnit': 1, 'period': days, 'viewerLst': new Array<string>(),
+      'extInfo': { 'isWatermark': 0, 'shareChannel': '3001' } as Json, 'commonAccountInfo': this.familyIdentity(true) }
+    const data = await this.api('outlink/v1.0/getOutLink', { 'getOutLinkReq': req })
+    const result = data['getOutLinkRes'] ? record(data['getOutLinkRes']) : data
+    const rows = dataRows(result['getOutLinkResSet'])
+    if (rows.length !== 1) throw new Error('移动云盘分享结果未确认，请到官网核对')
+    const row = rows[0]
+    return shareReceipt('c139', pass, days, {
+      url: field(row, ['linkUrl', 'shareUrl']), password: row['passwd'], period: row['period'],
+      invalid: result['success'] === false || row['success'] === false ||
+        !['', '0', '0000', '200'].includes(field(result, ['resultCode', 'code'])) ||
+        !['', '0', '0000', '200'].includes(field(row, ['resultCode', 'code'])) ||
+        (row['encrypt'] !== undefined && field(row, ['encrypt']) !== '1') ||
+        (row['periodUnit'] !== undefined && field(row, ['periodUnit']) !== '1')
+    })
   }
 
   async capacity(): Promise<Capacity | undefined> {
@@ -111,7 +137,7 @@ export class Mobile extends Adapter {
         if (account && /^[+a-zA-Z0-9_.@-]{1,128}$/.test(account)) return { 'account': account, 'accountType': 1 }
       }
     } catch {}
-    throw new Error('移动家庭云缺少必要的账号信息，请在官网确认授权')
+    throw new Error('移动云盘缺少必要的账号信息，请在官网确认授权')
   }
 
   private async familyApi(action: string, args: Json): Promise<Json> {

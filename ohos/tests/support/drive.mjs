@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 import { randomUUID, randomBytes } from 'node:crypto'
 
-const common = ['Files.ts', 'ContentLinks.ts', 'drives/Protocol.ts', 'drives/FamilySpaces.ts']
+const common = ['Files.ts', 'ContentLinks.ts', 'ShareCapabilities.ts', 'drives/Protocol.ts', 'drives/FamilySpaces.ts']
 
 export function loadDrive(files, names, env={}) {
   const source = [...common,...files].map(file =>

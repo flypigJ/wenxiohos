@@ -1,6 +1,7 @@
 import { util } from '@kit.ArkTS'
 import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { DriveFile } from '../Files'
+import { shareReceipt, wrongExpiry } from '../ShareCapabilities'
 import { Adapter, Capacity, capacityOf, thumbnail, Json, Fields, Listing, checkLink, dataRows, field, idNumber, query, record } from './Protocol'
 
 // Compatibility with the upstream 123 web request checksum. All inputs are ASCII.
@@ -49,8 +50,31 @@ export class Pan123 extends Adapter {
     headers['loginuuid'] = this.uuid
     const response = await this.http.send({ method: body ? 'POST' : 'GET', path: route + (params ? '?' + query(params) : ''),
       headers, body: body ? JSON.stringify(body) : undefined })
-    if (field(response, ['code']) !== '0') throw new Error('123 网盘拒绝请求，请检查登录和文件状态')
+    if (field(response, ['code']) !== '0' || response['success'] === false) {
+      throw new Error('123 网盘拒绝请求，请检查登录和文件状态')
+    }
     return response['data'] ? record(response['data']) : {}
+  }
+
+  async share(items: DriveFile[], pass: string, days: number): Promise<string> {
+    const selected = this.shareSelection(items, pass, days)
+    const ids = selected.map((id: string) => {
+      if (!/^[1-9]\d*$/.test(id)) throw new Error('请选择有效的 123 网盘文件')
+      return idNumber(id)
+    })
+    const expiry = new Date(Date.now() + days * 86400000 + 8 * 3600000).toISOString().slice(0, 19) + '+08:00'
+    const result = await this.call('/b/api/share/create', { 'driveId': 0, 'fileIdList': ids.length === 1 ? ids[0] : ids,
+      'expiration': expiry, 'shareName': items[0].name, 'event': 'shareCreate', 'fileNum': ids.length,
+      'shareModality': 4, 'trafficLimitSwitch': 1, 'trafficLimit': 0, 'trafficSwitch': 1, 'fillPwdSwitch': 0, 'sharePwd': pass })
+    const links: Json = result['shareLinkList'] ? record(result['shareLinkList']) : {}
+    const list = links['list']
+    const first = Array.isArray(list) && list.length ? (list as Object[])[0] : ''
+    return shareReceipt('pan123', pass, days, {
+      id: field(result, ['ShareKey']), url: typeof first === 'string' && first ? first : field(links, ['standBy']),
+      password: result['sharePwd'] !== undefined ? result['sharePwd'] : result['SharePwd'],
+      invalid: wrongExpiry(expiry, result['expiration']) || (result['fileNum'] !== undefined &&
+        field(result, ['fileNum']) !== String(ids.length))
+    })
   }
 
   async identify(): Promise<string> {

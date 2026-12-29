@@ -1,6 +1,7 @@
 // Personal-drive operations are adapted from lib/data/providers. A folder
 // listing is the login check. No account secrets enter a DriveFile.
 import { DriveFile, fileTime } from '../Files'
+import { checkShare } from '../ShareCapabilities'
 import { thumbnailUrl } from '../ContentLinks'
 
 export type Json = Record<string, Object>
@@ -152,6 +153,14 @@ export abstract class Adapter {
   close(): void { this.http.close() }
   // Empty keeps a successful login isolated from every older account.
   async identify(): Promise<string> { return '' }
+  protected shareSelection(items: DriveFile[], pass: string, days: number): string[] {
+    if (!this.login.access) throw new Error('请登录网盘后分享')
+    checkShare(this.login.platform, items, pass, days)
+    return items.map((item: DriveFile) => item.id)
+  }
+  async share(_items: DriveFile[], _pass: string, _days: number): Promise<string> {
+    throw new Error('此网盘暂不支持创建限时分享')
+  }
   abstract capacity(): Promise<Capacity | undefined>
   abstract list(parent: string): Promise<DriveFile[]>
   abstract writeName(parent: string, name: string, target?: DriveFile): Promise<void>

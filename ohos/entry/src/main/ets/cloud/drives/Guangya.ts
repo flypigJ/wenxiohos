@@ -1,4 +1,5 @@
 import { DriveFile } from '../Files'
+import { shareReceipt, wrongShareItems } from '../ShareCapabilities'
 import { Adapter, Capacity, capacityOf, thumbnail, Json, Listing, checkLink, dataRows, field, record } from './Protocol'
 
 export class Guangya extends Adapter {
@@ -60,6 +61,18 @@ export class Guangya extends Adapter {
       if (status !== 0 && status !== 1) throw new Error('光鸭云盘操作未成功，请刷新核对')
     }
     throw new Error('网盘仍在处理，请稍后刷新，勿重复提交')
+  }
+
+  async share(items: DriveFile[], pass: string, days: number): Promise<string> {
+    const ids = this.shareSelection(items, pass, days)
+    const data = await this.request('share_file', { 'fileIds': ids, 'title': items[0].name,
+      'validateDuration': days, 'shareType': 1, 'code': pass, 'autoFillCode': false, 'trafficLimit': '0',
+      'maxRestoreCount': 0, 'downloadType': 1 })
+    return shareReceipt('guangya', pass, days, {
+      id: field(data, ['shareId', 'id']), url: field(data, ['shareUrl']), password: data['code'],
+      period: data['validateDuration'], invalid: (data['shareType'] !== undefined && field(data, ['shareType']) !== '1') ||
+        wrongShareItems(ids, data['fileIds'])
+    })
   }
 
   async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {

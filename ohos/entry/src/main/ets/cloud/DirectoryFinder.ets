@@ -6,7 +6,7 @@ import { DirectorySearch } from './DirectorySearch'
 import { DirectoryRows } from './DirectoryRows'
 import { DriveFile } from './Files'
 import { FileAction, fileSummary } from './FileControls'
-import { fileIcon } from './FileIcons'
+import { FileGlyph } from './FileIcons'
 import { Personal } from './Personal'
 import { ShareSession } from './ShareSession'
 
@@ -143,13 +143,7 @@ export struct DirectoryFinder {
   @Builder
   private result(hit: Hit) {
     Row({ space: 12 }) {
-      if (hit.file.thumbnail && !hit.file.folder) {
-        Image(hit.file.thumbnail).alt(fileIcon(hit.file.name, false)).width(38).height(38)
-          .sourceSize({ width: 114, height: 114 }).objectFit(ImageFit.Cover).borderRadius(7).draggable(false)
-      } else {
-        Image(fileIcon(hit.file.name, hit.file.folder)).width(38).height(38).objectFit(ImageFit.Contain)
-          .draggable(false).accessibilityLevel('no')
-      }
+      FileGlyph({ name: hit.file.name, folder: hit.file.folder, extent: 38, thumbnail: hit.file.thumbnail ?? '' })
       Column({ space: 3 }) {
         Text(hit.file.name).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
           .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })

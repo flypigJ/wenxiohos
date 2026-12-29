@@ -2,6 +2,7 @@
 // Only call after the user explicitly chooses the current sign-in. Never attach
 // these credentials to share links or arbitrary download URLs.
 import { accountCookie } from './AccountStore'
+import { checkShare, shareReceipt, wrongShareItems } from './ShareCapabilities'
 import { hash } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
 import { Pan115Content } from './Pan115Content'
@@ -91,10 +92,12 @@ export class CookieDrive {
       const locate = this.baidu && endpoint === 'locatedownload'
       const profile = this.baidu && endpoint === 'uinfo'
       const navigation = !this.baidu && endpoint === 'nav'
-      const media = locate || profile || this.baidu && endpoint === 'filemetas'
+      const createShare = this.baidu && endpoint === 'pset'
+      const media = locate || profile || createShare || this.baidu && endpoint === 'filemetas'
       if (media) headers['User-Agent'] = netdiskAgent
       const path = locate ? 'https://d.pcs.baidu.com/rest/2.0/pcs/file' : profile ?
-        'https://pan.baidu.com/rest/2.0/xpan/nas' : navigation ? 'https://my.115.com/' : this.base + endpoint
+        'https://pan.baidu.com/rest/2.0/xpan/nas' : navigation ? 'https://my.115.com/' :
+        createShare ? 'https://pan.baidu.com/share/pset' : this.base + endpoint
       const url = path + '?' + (media ? form(this.mediaParams(session)) + '&' : this.query) + form(params)
       const response = await client.fetch(new rcp.Request(url, body ? 'POST' : 'GET', headers, body ? form(body) : undefined))
       if (response.statusCode === 401) throw new Error('登录已过期，请重新登录')
@@ -293,18 +296,32 @@ export class CookieDrive {
   }
 
   async share(items: DriveFile[], pass: string, days: number): Promise<string> {
-    if (!/^[a-z0-9]{4}$/i.test(pass) || ![1, 7, 30].includes(days)) throw new Error('请检查分享期限和提取码')
+    checkShare(this.baidu ? 'baidu' : 'pan115', items, pass, days)
+    if (this.baidu) {
+      const paths = items.map((item: DriveFile) => item.id)
+      const result = await this.send('pset', {}, { 'path_list': JSON.stringify(paths), 'schannel': '4',
+        'channel_list': '[]', 'period': String(days), 'pwd': pass })
+      await this.current()
+      return shareReceipt('baidu', pass, days, {
+        url: value(result, 'shorturl') || value(result, 'link'), password: result['pwd'], period: result['period'],
+        invalid: (result['schannel'] !== undefined && value(result, 'schannel') !== '4') ||
+          result['success'] === false || wrongShareItems(paths, result['path_list'])
+      })
+    }
     const reply = await this.send('share/send', {}, { 'file_ids': this.ids(items), 'ignore_warn': '1',
       'is_asc': '1', 'order': 'file_name' })
     const code = value((reply['data'] as Result) ?? {}, 'share_code')
     if (!/^[a-z0-9]+$/i.test(code)) throw new Error('未返回分享标识，请在官网核对分享记录')
     try {
-      await this.send('share/updateshare', {}, { 'share_code': code, 'share_duration': String(days),
+      const result = await this.send('share/updateshare', {}, { 'share_code': code, 'share_duration': String(days),
         'receive_code': pass })
+      await this.current()
+      const data = (result['data'] as Result) ?? result
+      return shareReceipt('pan115', pass, days, { id: code, password: data['receive_code'], period: data['share_duration'],
+        invalid: data['share_code'] !== undefined && value(data, 'share_code') !== code })
     } catch {
       throw new Error('分享已创建，但有效期和提取码未确认。请到 115 官网检查或取消分享。')
     }
-    return 'https://115cdn.com/s/' + code + ' 提取码：' + pass
   }
 
   private indexed(items: DriveFile[]): Params {

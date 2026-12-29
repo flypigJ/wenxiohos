@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto'
 import {readFileSync} from 'node:fs'
 import {stripTypeScriptTypes} from 'node:module'
 
-const names=['Files.ts','ContentLinks.ts','WebDisk.ets','AccountCookies.ets',
+const names=['Files.ts','ContentLinks.ts','WebDisk.ets','CookieDrive.ets','AccountCookies.ets',
   ...['UploadFile','UploadGrant','UploadSession','WebUpload','PersonalUpload'].map(name=>'uploads/'+name+'.ets')]
 const code=names.map(name=>readFileSync(new URL('../entry/src/main/ets/cloud/'+name,import.meta.url),'utf8')
   .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
@@ -15,7 +15,8 @@ const md5=data=>createHash('md5').update(data).digest('hex')
 const uri='https://upload.ctfile.com/upload?ticket=storage-only'
 function web(platform,opts={}) {
   const ct=platform==='ctfile'
-  const cookie=ct?'ctfile_session=personal-cookie':'ylogin=1234; phpdisk_info=personal-cookie'
+  const pan=platform==='pan115'
+  const cookie=pan?'UID=fixture; CID=personal-cookie; SEID=secret':ct?'ctfile_session=personal-cookie':'ylogin=1234; phpdisk_info=personal-cookie'
   const contents=Buffer.alloc(1000123,5)
   contents.fill(3,1000000)
   const stat={ino:1n,mtimeNs:1n,ctimeNs:2n,location:1,isFile:()=>true,mtime:5,size:contents.length}
@@ -41,6 +42,18 @@ function web(platform,opts={}) {
     return Buffer.concat(chunks)
   }
   function api(req) {
+    if(pan) {
+      assert.equal(req.url.origin,'https://webapi.115.com')
+      assert.equal(req.headers.Cookie,cookie)
+      if(req.url.pathname==='/files/add'){
+        assert.equal(new URLSearchParams(req.body).get('pid'),'4')
+        state.folders.push({cid:'7',n:'child'})
+        return {state:true,cid:'7'}
+      }
+      assert.equal(req.url.pathname,'/files')
+      const data=state.files.concat(state.folders)
+      return {state:true,count:data.length,cid:'4',data}
+    }
     if(ct) {
       const payload=JSON.parse(req.body)
       const path=req.url.pathname
@@ -92,9 +105,30 @@ function web(platform,opts={}) {
         assert.equal(config.transfer.autoRedirect,false)
         state.requests.push(req)
         if(!req.destination)return {statusCode:200,toString:()=>JSON.stringify(api(req))}
+        if(pan&&req.url.origin==='https://uplb.115.com') {
+          assert.equal(req.url.pathname,'/3.0/sampleinitupload.php')
+          assert.equal(req.method,'POST')
+          assert.equal(req.headers.Cookie,cookie)
+          assert.equal(new URLSearchParams(req.body).get('target'),'U_1_4')
+          const policy={host:opts.url??'https://bucket.oss-cn-shenzhen.aliyuncs.com',object:'target',
+            accessid:opts.leak?'personal-cookie':'ephemeral',signature:opts.missing?'':'signed',policy:'job-grant',callback:'service-callback'}
+          req.destination(new TextEncoder().encode(JSON.stringify(policy)).buffer)
+          return {statusCode:200,headers:{}}
+        }
         state.transfers++
         let response
-        if(ct) {
+        if(pan) {
+          assert.equal(req.method,'POST')
+          assert.equal(req.url.origin,'https://bucket.oss-cn-shenzhen.aliyuncs.com')
+          assert.equal(req.headers.Cookie,undefined)
+          assert.equal(req.headers.Authorization,undefined)
+          assert.equal(req.body.fields.callback,'service-callback')
+          assert.ok(!JSON.stringify(req.body.fields).includes('personal-cookie'))
+          const bytes=await read(req.body.fields.file.contentOrPath)
+          if(!opts.truncated)assert.ok(bytes.equals(contents))
+          state.files.push({fid:'77',n:'sample.txt',s:contents.length})
+          response={state:true,data:{file_id:opts.mismatch?'78':'77'}}
+        } else if(ct) {
           assert.equal(req.method,'PUT')
           assert.equal(req.url.origin,'https://upload.ctfile.com')
           assert.equal(req.headers.Authorization,undefined)
@@ -121,34 +155,37 @@ function web(platform,opts={}) {
           state.files.push({name_all:'sample.txt',id:'7',size:'0.95 M'})
           response={zt:1,text:[{id:opts.mismatch?'8':'7',name_all:'sample.txt'}]}
         }
+        if(opts.failed)response.success=false
+        if(opts.errno)response.errno=99
+        if(opts.timeout)throw new Error('lost submission')
         req.destination(new TextEncoder().encode(opts.challenge?'<html>verify</html>':JSON.stringify(response)).buffer)
-        return {statusCode:200,headers:{}}
+        return {statusCode:opts.redirect?307:opts.accepted?202:200,headers:{}}
       },close(){},cancel(){}
     })
   }
   const {UploadFile,UploadSession,sendFile}=build(rcp,fs,project,{createRandom:()=>({generateRandomSync:n=>({data:new Uint8Array(n)})})},
     {sdkApiVersion:opts.old?18:26},{TextDecoder:{create:()=>({decodeToString:v=>new TextDecoder().decode(v)})}},
     async()=>cookie,()=>'.txt',()=>'text/plain')
-  const session=new UploadSession(platform,ct?'d4':'d:4',cookie,()=>state.active,ct?'11':'')
+  const session=new UploadSession(platform,pan?'4':ct?'d4':'d:4',cookie,()=>state.active,ct?'11':'')
   const file=new UploadFile({name:'sample.txt',fd:1},stat,()=>session.check(),()=>{})
   state.session=session
   state.run=()=>sendFile(session,file,cookie)
   return state
 }
 
-for (const platform of ['ctfile','lanzou']) {
+for (const platform of ['ctfile','lanzou','pan115']) {
   test(platform+' sends a complete payload with its own grant and confirms the exact new file ID',async()=>{
     const s=web(platform)
-    assert.equal(await s.run(),platform==='ctfile'?'f7':'f:7')
+    assert.equal(await s.run(),platform==='pan115'?'77':platform==='ctfile'?'f7':'f:7')
     assert.equal(s.bytes,1000123)
     assert.equal(s.transfers,1)
     const folder=web(platform)
-    assert.equal((await folder.session.directory('child','')).id,platform==='ctfile'?'d7':'d:7')
+    assert.equal((await folder.session.directory('child','')).id,platform==='pan115'?'7':platform==='ctfile'?'d7':'d:7')
   })
   test(platform+' never accepts wrong IDs, early stream termination or a switched owner',async()=>{
-    for(const opt of ['mismatch','truncated','changeAccount']){
+    for(const opt of ['mismatch','truncated','changeAccount','failed','errno','timeout','redirect','accepted']){
       const s=web(platform,{[opt]:true})
-      await assert.rejects(s.run(),/receipt|account/)
+      await assert.rejects(s.run(),/receipt|account|network|refused|host/)
       assert.equal(s.transfers,1)
       assert.equal(s.session.submitted,true)
     }
@@ -167,4 +204,13 @@ test('Lanzou uses an in-memory form for bounded API 18 uploads, stops at a web c
   const challenged=web('lanzou',{challenge:true})
   await assert.rejects(challenged.run(),/reply/)
   assert.equal(challenged.transfers,1)
+})
+
+test('115 refuses a missing grant or arbitrary object host and never reuses a browser cookie on storage',async()=>{
+  for (const opts of [{missing:true},{leak:true},{url:'https://bucket.oss-cn-test.aliyuncs.com.evil.invalid'},
+    {url:'https://oss.invalid/object'},{url:'https://bucket.oss-cn-test.aliyuncs.com/private'}]) {
+    const s=web('pan115',opts)
+    await assert.rejects(s.run(),/reply|host/)
+    assert.equal(s.transfers,0)
+  }
 })

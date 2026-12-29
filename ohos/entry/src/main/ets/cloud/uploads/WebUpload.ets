@@ -4,7 +4,7 @@ import { rcp } from '@kit.RemoteCommunicationKit'
 import { deviceInfo } from '@kit.BasicServicesKit'
 import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { UploadFile, MAX_PART, SelectedBytes, wireMd5 } from './UploadFile'
-import { UploadReply, UploadSession, ossOrigin, parseReply, replyValue } from './UploadSession'
+import { checkUploadFlags, UploadReply, UploadSession, ossOrigin, parseReply, replyValue } from './UploadSession'
 
 async function multipartBytes(file: UploadFile, source: SelectedBytes): Promise<rcp.GetDataCallback | rcp.FileContent> {
   const read: rcp.GetDataCallback = (limit: number) => source.read(limit)
@@ -29,6 +29,7 @@ export async function uploadLanzou(session: UploadSession, file: UploadFile): Pr
   })
   await session.checkAccount()
   file.uploading(0)
+  session.check()
   session.submitted = true
   const response = await session.send('POST', 'https://pc.woozooo.com/html5up.php', {
     'Origin': 'https://pc.woozooo.com', 'Referer': 'https://pc.woozooo.com/mydisk.php',
@@ -36,9 +37,11 @@ export async function uploadLanzou(session: UploadSession, file: UploadFile): Pr
   }, body, (ratio: number) => file.uploading(Math.floor((file.size - 1) * ratio)))
   const result = parseReply(response.raw, true)
   if (Number(result['zt']) === 9) throw new Error('login')
+  checkUploadFlags(result)
   const rows = result['text']
   if (Number(result['zt']) !== 1 || !Array.isArray(rows) || rows.length !== 1) throw new Error('receipt')
   const row = rows[0] as UploadReply
+  checkUploadFlags(row)
   const id = replyValue(row, 'id')
   if (!/^[1-9]\d{0,23}$/.test(id) || (row['name_all'] && row['name_all'] !== file.name)) throw new Error('receipt')
   await source.complete()
@@ -52,6 +55,7 @@ export async function uploadCT(session: UploadSession, file: UploadFile): Promis
   session.submitted = true
   const task = await session.web.prepareUpload(session.workspace, session.parent, file.name, file.size, checksum)
   session.check()
+  checkUploadFlags(task)
   if (Number(task['exists']) === 1 || ['true', '1'].includes(String(task['instant_upload']))) {
     const id = replyValue(task, 'id') || replyValue(task, 'fid')
     if (!/^f?[1-9]\d{0,31}$/.test(id)) throw new Error('receipt')
@@ -64,11 +68,14 @@ export async function uploadCT(session: UploadSession, file: UploadFile): Promis
   const nonce = wireMd5(cryptoFramework.createRandom().generateRandomSync(32).data.buffer as ArrayBuffer)
   await session.vacant(file)
   file.uploading(0)
+  session.check()
   session.submitted = true
   const response = await session.putCT(address, file.name, file.size, nonce, (limit: number) => source.read(limit),
     (ratio: number) => file.uploading(Math.floor((file.size - 1) * ratio)))
   const reply = parseReply(response.raw, true)
   const data: UploadReply = reply['data'] ? reply['data'] as UploadReply : reply
+  checkUploadFlags(reply)
+  checkUploadFlags(data)
   const id = replyValue(data, 'id')
   if (Number(reply['code']) !== 200 || (data['message'] ?? reply['message']) !== 'upload complete' ||
     data['name'] !== file.name || Number(data['size']) !== file.size || !/^[1-9]\d{0,31}$/.test(id)) {
@@ -95,10 +102,13 @@ export async function upload115(session: UploadSession, file: UploadFile): Promi
   })
   await session.vacant(file)
   file.uploading(0)
+  session.check()
   session.submitted = true
   const result = await session.post115(origin, form, (ratio: number) => file.uploading(Math.floor((file.size - 1) * ratio)))
   const receipt = parseReply(result.raw, true)
   const data: UploadReply = receipt['data'] ? receipt['data'] as UploadReply : receipt
+  checkUploadFlags(receipt)
+  checkUploadFlags(data)
   const id = replyValue(data, 'file_id') || replyValue(receipt, 'file_id')
   if (!['true', '1'].includes(String(receipt['state'])) || !/^[1-9]\d{0,31}$/.test(id) ||
     (data['file_name'] && data['file_name'] !== file.name) ||

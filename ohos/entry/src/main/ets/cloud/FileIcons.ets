@@ -1,20 +1,19 @@
 // Based on MeshArc's FileKindCatalog. See resources/rawfile/MeshArc-LICENSE.txt.
 import { fileType } from './Files'
 
-function folderIcon(name: string): Resource {
+function folderBadge(name: string): Resource | undefined {
   switch (name.toLowerCase()) {
     case 'download': case 'downloads': case '下载': return $r('app.media.taildrive_folder_download')
-    case 'documents': case '文档': return $r('app.media.taildrive_folder_document')
-    case 'pictures': case '图片': return $r('app.media.taildrive_folder_picture')
+    case 'documents': case 'document': case '文档': return $r('app.media.taildrive_folder_document')
+    case 'photos': case 'pictures': case 'dcim': case '图片': case '相机上传': case '相册': case '图库': return $r('app.media.taildrive_folder_picture')
     case 'music': case '音乐': return $r('app.media.taildrive_folder_music')
     case 'videos': case 'movies': case '视频': return $r('app.media.taildrive_folder_video')
     case 'desktop': case '桌面': return $r('app.media.taildrive_folder_desktop')
-    default: return $r('app.media.cloud_folder')
+    default: return undefined
   }
 }
 
-export function fileIcon(name: string, folder: boolean = false): Resource {
-  if (folder) return folderIcon(name)
+function fileIcon(name: string): Resource {
   const extension = fileType(name)
   switch (extension) {
     case '7z': return $r('app.media.ic_light_7z')
@@ -76,5 +75,47 @@ export function fileIcon(name: string, folder: boolean = false): Resource {
     case 'iso': case 'dmg': return $r('app.media.ic_light_zip_1')
     case '': return $r('app.media.ic_light_unknow')
     default: return $r('app.media.ic_light_other')
+  }
+}
+
+// Keep the folder silhouette even when a directory is named after a file type.
+// The small mark uses the source image's alpha as a stencil.
+const folderStamp = new ColorFilter([
+  0, 0, 0, 0, 0.75,
+  0, 0, 0, 0, 0.45,
+  0, 0, 0, 0, 0.06,
+  0, 0, 0, 0.29, 0
+])
+
+@Component
+export struct FileGlyph {
+  @Prop name: string = ''
+  @Prop folder: boolean = false
+  @Prop extent: number = 38
+  @Prop thumbnail: string = ''
+
+  build() {
+    Stack() {
+      if (this.folder) {
+        Image($r('app.media.cloud_folder')).objectFit(ImageFit.Contain)
+          .width(this.extent).height(this.extent).draggable(false)
+        if (folderBadge(this.name)) {
+          Image(folderBadge(this.name)).objectFit(ImageFit.Contain)
+            .width(this.extent * 0.41).height(this.extent * 0.41)
+            .colorFilter(folderStamp).translate({ y: this.extent * 0.09 }).draggable(false)
+        }
+      } else if (this.thumbnail) {
+        Image(this.thumbnail).alt(fileIcon(this.name)).width(this.extent).height(this.extent)
+          .sourceSize({ width: this.extent * 3, height: this.extent * 3 })
+          .objectFit(ImageFit.Cover).borderRadius(this.extent > 60 ? 12 : 7).draggable(false)
+      } else {
+        Image(fileIcon(this.name)).width(this.extent).height(this.extent).objectFit(ImageFit.Contain).draggable(false)
+        if (['hap', 'hsp', 'har', 'apk', 'aab', 'ipa'].includes(fileType(this.name))) {
+          SymbolGlyph($r('sys.symbol.square_grid_2x2')).fontSize(this.extent * 0.42)
+            .fontColor([Color.White]).translate({ y: this.extent * 0.07 })
+        }
+      }
+    }.width(this.extent).height(this.extent).accessibilityLevel('no-hide-descendants')
+      .hitTestBehavior(HitTestMode.None)
   }
 }

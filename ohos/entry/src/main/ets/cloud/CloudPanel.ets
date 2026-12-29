@@ -8,8 +8,10 @@ import { Login } from './drives/Protocol'
 import { AccountStore } from './AccountStore'
 import { DriveLogin } from './DriveLogin'
 import { personalDownload, shareDownload, nativeManagement } from './Capabilities'
-import { ActionTile, FileAction, NameDialog, fileSummary, selectionSize } from './FileControls'
-import { EmptyList } from '../core/Controls'
+import { ActionTile, FileAction, NameDialog, fileMaterial, fileSummary, selectionSize } from './FileControls'
+import { EmptyList, Sections } from '../core/Controls'
+import { cryptoFramework } from '@kit.CryptoArchitectureKit'
+import { canCreateShare, serverShareCode, shareLimit, sharePeriods } from './ShareCapabilities'
 import { DirectoryList, fileKey } from './DirectoryList'
 import { DirectoryTrail } from './DirectoryTrail'
 import { DirectoryFinder } from './DirectoryFinder'
@@ -18,7 +20,7 @@ import { Destination } from './Destination'
 import { FileFavorite, FileFavorites } from './FileFavorites'
 import { SavedFiles } from './SavedFiles'
 import { SpaceChooser } from './SpaceChooser'
-import { fileIcon } from './FileIcons'
+import { FileGlyph } from './FileIcons'
 import { WebCode } from './WebCode'
 import { LengthMetrics } from '@kit.ArkUI'
 import { Batch, FolderJob } from '../transfers/Folder'
@@ -310,7 +312,21 @@ export struct CloudPanel {
 
   private readOnly(): boolean { return this.drive && this.stack.some((f: DriveFile) => f.readOnly === true) }
 
-  private canShare(): boolean { return !this.readOnly() && ['quark', 'uc', 'pan115'].includes(this.link.platform) }
+  private canShare(): boolean {
+    if (!this.drive) return ['quark', 'uc', 'pan115'].includes(this.link.platform)
+    return !this.readOnly() && canCreateShare(this.link.platform)
+  }
+
+  private initialCode(): string {
+    if (serverShareCode(this.link.platform)) return ''
+    const alphabet = 'abcdefghijkmnpqrstuvwxyz23456789'
+    try {
+      const bytes = cryptoFramework.createRandom().generateRandomSync(4).data
+      let code = ''
+      for (const byte of bytes) code += alphabet.charAt(byte & 31)
+      return code
+    } catch { return '' }
+  }
 
   private spaceId(): string {
     if (this.stack.length && this.stack[0].spaceId) return this.stack[0].spaceId
@@ -829,6 +845,7 @@ export struct CloudPanel {
     if (this.destinationOwner !== this.account) this.destinationOwner?.close()
     this.destinationOwner = undefined
     this.destinationBack = undefined
+    this.text = ''
     this.mode = ''
   }
 
@@ -941,11 +958,12 @@ export struct CloudPanel {
 
   private async sendShare(): Promise<void> {
     const account = this.account
-    if (!account || this.pending) return
+    if (!account || this.mode !== '分享' || !this.drive || !this.canShare() || this.pending || this.disposed) return
     this.pending = true
+    touchFeedback()
     try {
       const link = await account.shareBatch(this.targets, this.text, this.days)
-      if (this.disposed) return
+      if (this.disposed || this.account !== account || this.mode !== '分享') return
       this.onCopy(link)
       this.closeSheet()
       this.clearSelection()
@@ -1025,9 +1043,14 @@ export struct CloudPanel {
     else if (name === '播放' || name === '预览') this.preview(item)
     else if (name === '原网页') this.showWeb()
     else if (name === '详情' || name === '分享') {
+      if (name === '分享') {
+        if (!this.drive || !this.canShare() || items.some((f: DriveFile) => f.space)) return
+        const limit = shareLimit(this.link.platform)
+        if (items.length > limit) { this.toast('一次最多分享 ' + limit + ' 项'); return }
+      }
       this.targets = items
       this.target = item
-      this.text = ''
+      this.text = name === '分享' ? this.initialCode() : ''
       this.days = 7
       this.mode = name
     }
@@ -1061,7 +1084,7 @@ export struct CloudPanel {
       Column({ space: 10 }) {
         Text(this.mode).fontSize(20).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
         Row({ space: 14 }) {
-          Image(fileIcon(this.target.name, this.target.folder)).width(44).height(44).objectFit(ImageFit.Contain)
+          FileGlyph({ name: this.target.name, folder: this.target.folder, extent: 44 })
           Column({ space: 3 }) {
             Text(this.target.name).fontSize(16).fontWeight(FontWeight.Medium).maxLines(2)
               .textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.ink'))
@@ -1070,16 +1093,28 @@ export struct CloudPanel {
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         }.width('100%').padding({ top: 8, bottom: 8 })
         if (this.mode === '分享') {
-          TextInput({ text: this.text, placeholder: '四位字母或数字提取码' }).maxLength(4)
-            .onChange((v: string) => { this.text = v })
-          Row({ space: 8 }) {
-            Text('有效期').fontSize(14)
-            ForEach([1, 7, 30], (day: number) => {
-              Button(day + ' 天').attributeModifier(pressLight).fontSize(14).fontColor(this.days === day ? Color.White : $r('app.color.link'))
-                .backgroundColor(this.days === day ? '#0A59F7' : $r('app.color.soft')).onClick(() => { this.days = day })
-            })
-          }
-          Button('创建并复制链接').attributeModifier(pressLight).width('100%').height(44).enabled(/^[a-z0-9]{4}$/i.test(this.text))
+          Row({ space: 12 }) {
+            Text('有效期').fontSize(15).fontColor($r('app.color.ink'))
+            Sections({ labels: sharePeriods(this.link.platform).map((day: number) => day + ' 天'),
+              selected: sharePeriods(this.link.platform).indexOf(this.days),
+              choose: (index: number) => {
+                const day = sharePeriods(this.link.platform)[index]
+                if (day && !this.pending) this.days = day
+              } }).layoutWeight(1).enabled(!this.pending)
+          }.width('100%')
+          Row({ space: 12 }) {
+            Text('提取码').fontSize(15).fontColor($r('app.color.ink'))
+            if (serverShareCode(this.link.platform)) {
+              Text('由网盘自动生成').fontSize(14).fontColor($r('app.color.muted')).layoutWeight(1)
+                .textAlign(TextAlign.End)
+            } else {
+              TextInput({ text: this.text, placeholder: '4 位字母或数字' }).maxLength(4)
+                .layoutWeight(1).enabled(!this.pending).fontSize(16).textAlign(TextAlign.Center)
+                .inputFilter('[a-zA-Z0-9]').onChange((v: string) => { this.text = v })
+            }
+          }.width('100%').constraintSize({ minHeight: 44 })
+          Button(this.pending ? '正在创建' : '创建并复制链接').attributeModifier(pressLight).width('100%').height(44)
+            .enabled(!this.pending && (serverShareCode(this.link.platform) || /^[a-z0-9]{4}$/i.test(this.text)))
             .onClick(() => { this.sendShare() })
         } else {
           this.property('位置', this.link.label + this.stack.map((f: DriveFile) => ' / ' + f.name).join(''))
@@ -1186,8 +1221,8 @@ export struct CloudPanel {
           .bindMenu(this.driveMenu())
       }
     }.width('100%').height(40).padding({ left: 16, right: this.drive && !this.picking ? 4 : 16 })
-      .backgroundBlurStyle(BlurStyle.COMPONENT_THIN).backgroundColor($r('app.color.files_glass'))
-      .borderRadius(20).enabled(!this.scanning && !this.pending)
+      .backgroundColor($r('app.color.files_glass')).backgroundEffect(fileMaterial())
+      .border({ width: 0.5, radius: 20, color: $r('app.color.files_edge') }).enabled(!this.scanning && !this.pending)
   }
 
   @Builder
@@ -1256,8 +1291,9 @@ export struct CloudPanel {
             .fontColor($r('app.color.ink')).maxLines(1)
           SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(12).fontColor([$r('app.color.ink')])
         }
-      }.attributeModifier(pressLight).height(40).padding({ left: 24, right: 24 }).backgroundBlurStyle(BlurStyle.COMPONENT_THIN)
-        .backgroundColor($r('app.color.files_glass')).borderRadius(20)
+      }.attributeModifier(pressLight).height(40).padding({ left: 24, right: 24 })
+        .backgroundColor($r('app.color.files_glass')).backgroundEffect(fileMaterial())
+        .border({ width: 0.5, radius: 20, color: $r('app.color.files_edge') })
         .bindMenu(this.orderMenu(), { placement: Placement.Top })
       Blank()
       FileAction({ icon: this.grid ? $r('sys.symbol.list_bullet') : $r('sys.symbol.square_grid_2x2'),
@@ -1306,7 +1342,7 @@ export struct CloudPanel {
       }.width(60).height(52).borderRadius(20).attributeModifier(pressLight).justifyContent(FlexAlign.Center).accessibilityText('更多')
         .enabled(this.chosen.length > 0).bindMenu(this.moreMenu(), { placement: Placement.Top })
     }.height(56).padding({ left: 8, right: 8 }).borderRadius(28).margin({ bottom: 0 })
-      .backgroundBlurStyle(BlurStyle.COMPONENT_THIN).backgroundColor($r('app.color.files_glass'))
+      .backgroundColor($r('app.color.files_glass')).backgroundEffect(fileMaterial())
       .border({ width: 0.5, color: $r('app.color.files_edge'), radius: 28 })
       .transition(TransitionEffect.move(TransitionEdge.BOTTOM).combine(TransitionEffect.OPACITY).animation({ duration: 190 }))
   }
@@ -1368,6 +1404,9 @@ export struct CloudPanel {
             .transition(this.directoryMotion())
         }, (stamp: number) => String(stamp))
         if (!this.scanning && !this.pending) {
+          Row().width('100%').height(74).hitTestBehavior(HitTestMode.None)
+            .linearGradient({ direction: GradientDirection.Bottom, colors: [
+              [$r('app.color.files_fade'), 0], [$r('app.color.files_background'), 0.72] ] })
           if (this.picking) { this.multiTools() }
           else { this.fileToolbar() }
         }

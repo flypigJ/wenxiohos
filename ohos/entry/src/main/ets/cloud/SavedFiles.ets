@@ -3,7 +3,7 @@ import { EmptyList } from '../core/Controls'
 import { FileAction } from './FileControls'
 import { DriveFile } from './Files'
 import { FileFavorite } from './FileFavorites'
-import { fileIcon } from './FileIcons'
+import { FileGlyph } from './FileIcons'
 
 @Component
 export struct SavedFiles {
@@ -53,8 +53,7 @@ export struct SavedFiles {
   private entry(item: FileFavorite) {
     Row({ space: 6 }) {
       Row({ space: 12 }) {
-        Image(fileIcon(item.file.name, item.file.folder)).width(38).height(38).objectFit(ImageFit.Contain)
-          .accessibilityLevel('no')
+        FileGlyph({ name: item.file.name, folder: item.file.folder, extent: 38 })
         Column({ space: 3 }) {
           Text(item.note || item.file.name).fontSize(15).fontColor($r('app.color.ink')).fontWeight(FontWeight.Medium)
             .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })

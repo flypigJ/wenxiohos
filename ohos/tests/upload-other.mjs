@@ -108,6 +108,8 @@ const stateFor=(platform='aliyun',opts={})=>{
       assert.ok(Buffer.concat(s.exports).equals(s.bytes))
       const row=add(parent,id,name)
       if(opts.mismatch)ali?row.size++:row.Size++
+      s.onCommit?.()
+      if(opts.lostAfter)throw new Error('no receipt')
       if(ali)return {...row,status:'available'}
       s.receipt={...row,Etag:md5(s.bytes)}
       if(opts.lost)throw new Error('dropped response')
@@ -115,6 +117,7 @@ const stateFor=(platform='aliyun',opts={})=>{
     }
     if(route==='/b/api/file/upload_complete/result'){
       s.queries++
+      if(opts.lostAfter)throw new Error('result unavailable')
       assert.equal(url.searchParams.get('uploadId'),'job')
       assert.equal(url.searchParams.get('fileId'),s.file.id)
       return ok({file_info:s.receipt})
@@ -134,11 +137,14 @@ const stateFor=(platform='aliyun',opts={})=>{
           assert.deepEqual(Object.keys(headers),['Content-Type'])
           s.exports.push(Buffer.from(req.body))
           s.onPut?.()
-          return {statusCode:opts.redirect?307:200,headers:{ETag:opts.corrupt?'0'.repeat(32):md5(Buffer.from(req.body))}}
+          if(opts.disconnect)throw new Error('lost PUT')
+          if(opts.storageReply)req.destination(new TextEncoder().encode(opts.storageReply).buffer)
+          return {statusCode:opts.redirect?307:opts.status||200,headers:{ETag:opts.corrupt?'0'.repeat(32):md5(Buffer.from(req.body))}}
         }
         assert.equal(headers.authorization??headers.Authorization,'Bearer '+access)
         assert.equal(url.origin,ali?(url.pathname==='/v2/user/get'?'https://user.aliyundrive.com':'https://api.aliyundrive.com'):'https://yun.123pan.cn')
         const payload=api(url,req.body?JSON.parse(req.body):{})
+        if(opts.failure && url.pathname.endsWith(ali?'/complete':'/upload_complete/v2'))payload.success=false
         return {statusCode:200,toString:()=>JSON.stringify(payload)}
       },cancel(){},close(){}
     })
@@ -243,11 +249,34 @@ for(const platform of ['aliyun','pan123']) {
     host.url=()=>objectUrl(ali,1).replace('/volume','.evil.invalid/volume')
     assert.equal((await host.run()).finished,false)
     assert.equal(host.exports.length,0)
-    for(const opts of [{corrupt:true},{redirect:true}]) {
+    for(const opts of [{corrupt:true},{redirect:true},{disconnect:true},{status:202},{status:206},
+      {storageReply:'{"message":"access denied"}'},{storageReply:'{"state":0}'},
+      {storageReply:'<html>verify</html>'},{storageReply:'<ns:Error/>'},{storageReply:'{"code":503}'},
+      {storageReply:'{"code":0,"data":{"success":false}}'},{storageReply:'{"status":200,"error":"Denied"}'}]) {
       const s=stateFor(platform,opts)
       assert.equal((await s.run()).finished,false)
       assert.equal(s.commits,0)
       assert.equal(s.exports.length,1)
+    }
+  })
+}
+
+for(const platform of ['aliyun','pan123']) {
+  test(platform+' cancellation before merge remains resumable, loss after commit never replays the write',async()=>{
+    const before=stateFor(platform)
+    before.onPut=()=>before.q.pause(before.q.rows()[0].id)
+    const paused=await before.run()
+    assert.ok(!paused.finished && !paused.uncertain && paused.retryable)
+    assert.equal(before.commits,0)
+    for(const opts of [{lostAfter:true},{cancel:true},{failure:true}]) {
+      const s=stateFor(platform,opts)
+      if(opts.cancel)s.onCommit=()=>s.q.pause(s.q.rows()[0].id)
+      const row=await s.run()
+      assert.ok(row.uncertain&&!row.retryable&&!row.finished)
+      s.q.remove(row.id)
+      await assert.rejects(s.pick(),/未确认/)
+      assert.equal(s.commits,1)
+      assert.equal(s.writes,1)
     }
   })
 }
@@ -299,9 +328,33 @@ test('signed PUTs reject unsigned or foreign targets, embedded account data and 
   const s=stateFor()
   const base=objectUrl(true,1)
   for(const wrong of [base.replace('https','http'),base.replace('drive.','drive:password@'),
-    base.replace('/volume','/../volume'),base.replace('/volume',':8443/volume'),base.split('&Signature')[0],
+    base.replace('/volume','/../volume'),base.replace('/volume','/%252e%252e/volume'),
+    base.replace('/volume','/api/control'),base.replace('drive.oss-cn-hangzhou.aliyuncs.com','api.aliyundrive.com'),base.replace('/volume',':8443/volume'),base.split('&Signature')[0],
     base+'&Cookie=login',base+'&q='+access,base+'&partNumber=1',base.replace('partNumber=1','partNumber=2'),
     base.replace('uploadId=job','uploadId=other'),objectUrl(false,1)]) {
     assert.throws(()=>s.verify('aliyun',wrong,access,1,'job'))
   }
+})
+
+test('Quark, UC and Baidu reject conflicting business receipts and unexpected API routes',async()=>{
+  const {baiduReply,UploadSession,QuarkUpload,checkStorageReply}=loadDrive([
+    'AccountCookies.ets','uploads/UploadFile.ets','uploads/UploadSession.ets','uploads/BaiduUpload.ets','uploads/QuarkUpload.ets'
+  ],['baiduReply','UploadSession','QuarkUpload','checkStorageReply'],{Personal:class{}})
+  for(const platform of ['quark','uc','baidu']) {
+    const cookie=platform==='baidu'?'BDUSS=fake-value':'__pus=fake-value; __puus=second-value'
+    const session=new UploadSession(platform,'0',cookie,()=>true)
+    await assert.rejects(session.send('POST',session.api+'other',{}), /host/)
+    if(platform==='baidu') {
+      assert.throws(()=>baiduReply('{"errno":0,"error_code":31061}'),/refused/)
+      assert.throws(()=>new QuarkUpload(session),/unsupported/)
+    } else {
+      session.bindStorage('https://disk.oss-cn-test.aliyuncs.com')
+      const object='https://disk.oss-cn-test.aliyuncs.com/file?partNumber=1&uploadId=job'
+      await assert.rejects(session.send('PUT',object,{Authorization:'Bearer token'}),/host/)
+      session.send=async()=>({raw:'{"status":200,"data":{"success":false,"task_id":"job"}}'})
+      await assert.rejects(new QuarkUpload(session).upload({},{}),/refused/)
+    }
+  }
+  checkStorageReply('<?xml version="1.0"?><CompleteMultipartUploadResult/>',true)
+  assert.throws(()=>checkStorageReply('<CompleteMultipartUploadResult><s:Error/></CompleteMultipartUploadResult>',true))
 })

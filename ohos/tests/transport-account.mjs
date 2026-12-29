@@ -211,6 +211,23 @@ test('the additional mobile quota origin is reachable only for the two exact pat
     'personal-kd-njs.yun.139.com','personal-kd-njs.yun.139.com'])
 })
 
+test('the mobile outlink mutation is exact, scoped to the logged-in owner and never replayed after a switch',async()=>{
+  const {store,add,state,DriveTransport}=await setup()
+  const access='authorization=synthetic'
+  const path='/orchestration/personalCloud-rebuild/outlink/v1.0/getOutLink'
+  await add(login('c139',access))
+  const drive=new DriveTransport(store.active('c139'))
+  const req=()=>({method:'POST',path,headers:{Cookie:access},body:'{}'})
+  for(const patch of [{path:path+'?extra=1'},{path:path+'/file'},{method:'GET'},{body:undefined},
+    {headers:{Cookie:'stale'}}]) await assert.rejects(drive.send({...req(),...patch}))
+  assert.equal(state.calls.length,0)
+  state.reply=()=>add(login('c139','authorization=other'))
+  await assert.rejects(drive.send(req()),/变更/)
+  await assert.rejects(drive.send(req()),/变更/)
+  assert.equal(state.calls.length,1)
+  assert.equal(state.calls[0].url.href,'https://yun.139.com'+path)
+})
+
 test('only an authenticated, consistent root can promote the incognito session and populate capacity',async()=>{
   const {state,store,DriveLogin,accountCookie,Presence}=await setup()
   state.legacy.set(quark,'__pus=old; __puus=old')

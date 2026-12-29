@@ -1,5 +1,6 @@
 import { util } from '@kit.ArkTS'
 import { DriveFile } from '../Files'
+import { shareReceipt, wrongExpiry, wrongShareItems } from '../ShareCapabilities'
 import { signDevice } from './AliDevice'
 import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, record } from './Protocol'
 
@@ -229,6 +230,26 @@ export class Aliyun extends Adapter {
       if (this.album?.id === file.spaceId && this.album?.readOnly) file.readOnly = true
     }
     return listing.files
+  }
+
+  async share(items: DriveFile[], pass: string, days: number): Promise<string> {
+    this.shareSelection(items, pass, days)
+    // Resolve every item against this already opened, writable drive before
+    // registering a device or creating a link. A mixed-space batch is invalid.
+    const locations = items.map((item: DriveFile) => this.fileLocation(item, true))
+    const drive = locations[0].drive
+    if (locations.some((loc: Location) => loc.drive !== drive || !/^[a-zA-Z0-9_-]{1,160}$/.test(loc.file))) {
+      throw new Error('请在同一个阿里云盘空间中选择文件')
+    }
+    const ids = locations.map((loc: Location) => loc.file)
+    const expiry = new Date(Date.now() + days * 86400000).toISOString()
+    const result = await this.api('/adrive/v2/share_link/create', { 'drive_id': drive, 'file_id_list': ids,
+      'share_name': items[0].name, 'share_pwd': pass, 'expiration': expiry })
+    return shareReceipt('aliyun', pass, days, {
+      id: field(result, ['share_id']), url: field(result, ['share_url']), password: result['share_pwd'],
+      invalid: (result['drive_id'] !== undefined && field(result, ['drive_id']) !== drive) ||
+        wrongExpiry(expiry, result['expiration']) || wrongShareItems(ids, result['file_id_list'])
+    })
   }
 
   private async finish(body: Json): Promise<void> {

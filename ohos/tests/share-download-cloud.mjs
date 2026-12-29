@@ -3,6 +3,7 @@ import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {stripTypeScriptTypes} from 'node:module'
+import {createCipheriv, createDecipheriv} from 'node:crypto'
 
 function source(files) {
   return stripTypeScriptTypes(files.map(name =>
@@ -11,8 +12,33 @@ function source(files) {
 }
 const disk = new Function('woHeader','woEnvelope',source(['cloud/drives/Protocol.ts','cloud/drives/Wopan.ets'])+
   '\nreturn Wopan')(async key=>({key}),async value=>value)
+// Run the account-independent share wire codec against local synthetic
+// records. The native cipher API is substituted, not the request builder.
+const nativeUtil={generateRandomUUID:()=> 'fixture-id', TextEncoder:class {
+  encodeInto(value) { return new TextEncoder().encode(value) }
+}, TextDecoder:{create:(encoding, options)=>({decodeToString:v=>new TextDecoder(encoding, options).decode(v)})}}
+const cipherKit={
+  CryptoMode:{ENCRYPT_MODE:'encrypt',DECRYPT_MODE:'decrypt'},
+  createSymKeyGenerator(type) {
+    assert.equal(type,'AES128')
+    return {convertKey:async ({data})=>data}
+  },
+  createCipher(name) {
+    assert.equal(name,'AES128|ECB|PKCS7')
+    let cipher
+    return {
+      async init(mode,key,iv) {
+        assert.equal(iv,null)
+        cipher=(mode==='encrypt'?createCipheriv:createDecipheriv)('aes-128-ecb',key,null)
+      },
+      async doFinal({data}) {return {data:Buffer.concat([cipher.update(data),cipher.final()])}}
+    }
+  }
+}
+const plane=new Function('util','crypto',source(['cloud/ShareCodec.ets'])+
+  '\nreturn {planeTime, recordField}')(nativeUtil,cipherKit)
 const sessions = new Function('rcp','util','AccountStore','DriveTransport','Wopan','packShare','unpackShare','woHeader',
-  'planeTime','setTimeout','clearTimeout',source(['core/Providers.ts','core/Links.ts','cloud/Files.ts',
+  'planeTime','setTimeout','clearTimeout','recordField','crypto','RecordDisk',source(['core/Providers.ts','core/Links.ts','cloud/Files.ts',
     'cloud/Capabilities.ts','cloud/ContentLinks.ts','cloud/shares/ShareContent.ets','cloud/ExtraShares.ets','cloud/ShareSession.ets'])+
   '\nreturn {ShareSession,parseLinks,shareDownload}')
 
@@ -56,9 +82,14 @@ function open(address, responses, account) {
     }
     close(){}
   }
-  const util={generateRandomUUID:()=> 'fixture-id', TextDecoder:{create:()=>({decodeToString:v=>new TextDecoder().decode(v)})}}
-  const api=sessions(rcp,util,accountStore,WoTransport,disk,async s=>s,async s=>s,async()=>({key:'ShareFileDetail'}),
-    async()=>'time',(callback,ms)=>state.timers.push({callback,ms}),id=>{state.timers[id-1].cleared=true})
+  class Profile {
+    constructor(login) { assert.equal(login,state.account) }
+    async identify() { state.identities=(state.identities??0)+1; return '999' }
+    close() {}
+  }
+  const api=sessions(rcp,nativeUtil,accountStore,WoTransport,disk,async s=>s,async s=>s,async()=>({key:'ShareFileDetail'}),
+    plane.planeTime,(callback,ms)=>state.timers.push({callback,ms}),id=>{state.timers[id-1].cleared=true},
+    plane.recordField,cipherKit,Profile)
   const [link]=api.parseLinks(address)
   assert.ok(link)
   state.mode=api.shareDownload
@@ -236,6 +267,135 @@ test('Only a provider-issued HTTPS file link is offered for a Feijipan share',as
   const files=await share.list('')
   assert.deepEqual(files.map(row=>row.download),['',link,'',''])
   assert.equal(calls.length,2)
-  for(const name of ['ctfile','guangya','wopan','tianyi']) assert.equal(mode(name),true)
-  for(const name of ['pan123','c139','aliyun','pikpak','feijipan']) assert.equal(mode(name),false)
+  for(const name of ['ctfile','guangya','wopan','tianyi','feijipan']) assert.equal(mode(name),true)
+  for(const name of ['pan123','c139','aliyun','pikpak','ilanzou','weiyun']) assert.equal(mode(name),false)
+})
+
+const planeShare='https://www.feijipan.com/#/s/Share123?code=a123'
+const device={code:200,uuid:'fixture-guest-uuid'}
+const accountPlane={platform:'feijipan',access:'fixture:alice+opaque',device:'fixture-user-uuid',subject:'999'}
+const selectedPlane={id:'9876543210987654321',name:'test.bin',bytes:1536,folder:false,download:''}
+const planeRow={fileType:1,fileId:selectedPlane.id,fileName:selectedPlane.name,fileSize:1.5}
+const planeList=(...rows)=>({code:200,status:0,totalPage:1,list:[{fileList:rows}]})
+const issued=async(url=cdn)=>({code:200,shareId:'Share123',fileId:selectedPlane.id,downloadUrl:await plane.recordField(url,true)})
+
+test('Feijipan refreshes membership before requesting the original file for a guest or a bound account',async()=>{
+  for(const account of [undefined,accountPlane,{...accountPlane,subject:''}]) {
+    const state=open(planeShare,[device,planeList(planeRow),await issued()],account)
+    const {share,calls}=state
+    const [row]=await share.prepareDownload('',[selectedPlane],false)
+    assert.equal(row.exactBytes,false)
+    assert.equal(share.usesAccount(),!!account)
+    const ticket=await share.direct(row)
+    assert.equal(ticket.url,cdn)
+    assert.equal(state.identities??0,account&&!account.subject?1:0)
+    assert.deepEqual(calls.map(r=>[r.method,r.url.pathname]),[
+      ['GET','/ws/getUuid'],['POST','/ws/recommend/list'],['GET','/ws/file/download']])
+    for(const req of calls) {
+      assert.equal(req.url.origin,'https://api.feijipan.com')
+      assert.equal(req.headers['User-Agent'],ticket.headers['User-Agent'])
+      assert.equal(req.url.searchParams.get('devVersion'),/Chrome\/([\d.]+)/.exec(req.headers['User-Agent'])[1])
+      assert.equal(req.headers.Cookie,undefined)
+      if(req!==calls[2]) assert.equal(req.url.searchParams.has('appToken'),false)
+    }
+    const q=calls[2].url.searchParams
+    assert.equal(q.get('uuid'), account?.device??device.uuid)
+    assert.equal(q.get('devCode'),q.get('uuid'))
+    assert.equal(q.get('code'),'a123')
+    assert.equal(q.get('enable'),'1')
+    assert.equal(q.get('shareId'),'Share123')
+    assert.equal(q.get('appToken'),account?.access??null)
+    assert.equal(q.get('downloadId'),await plane.recordField(selectedPlane.id+'|'+(account?'999':''),true))
+    assert.ok(q.get('auth')&&q.get('timestamp'))
+    assert.doesNotMatch(JSON.stringify(ticket),/alice|uuid|Cookie|Authorization|appToken|a123/)
+    share.cancel()
+    await assert.rejects(share.direct(row),/已停止/)
+  }
+})
+
+test('Feijipan rejects stale, denied, unlisted, spoofed and expired selections before handing out a URL',async()=>{
+  for (const listing of [
+    planeList(), planeList({...planeRow,fileName:'changed'}), planeList({...planeRow,fileSize:20}),
+    planeList({...planeRow,allowDownload:false}), {...planeList(planeRow),canDownload:0},
+    {...planeList(planeRow),list:[{disableDownload:true,fileList:[planeRow]}]},
+    {...planeList(planeRow),status:1}
+  ]) {
+    const {share,calls}=open(planeShare,[device,listing])
+    await assert.rejects(share.prepareDownload('',[selectedPlane],false),/变化|权限|提取码/)
+    assert.equal(calls.length,2)
+  }
+  const {share,calls}=open(planeShare,[device,planeList(planeRow),device,planeList(planeRow)])
+  const [row]=await share.prepareDownload('',[selectedPlane],false)
+  await assert.rejects(share.direct({...row}),/权限/)
+  row.name='other'
+  await assert.rejects(share.direct(row),/变化/)
+  row.name=selectedPlane.name
+  await share.list('')
+  await assert.rejects(share.direct(row),/变化/)
+  assert.equal(calls.length,4)
+})
+
+test('Feijipan per-folder grants survive a nested scan, reject blocked folders and use explicit safe public URLs',async()=>{
+  const child={fileType:2,folderId:'66',folderName:'sub'}
+  const sibling={...planeRow,fileId:'33',downloadUrl:'https://cdn.feijipan.com/content?sig=example'}
+  const {share,calls}=open(planeShare,[device,planeList(child,sibling),device,planeList(child),planeList(planeRow),await issued()])
+  const [folder,top]=await share.prepareDownload('',[{folder:true,id:'66',name:'sub',bytes:0},
+    {...selectedPlane,id:'33'}],false)
+  const [leaf]=await share.list(folder.id)
+  assert.equal((await share.direct(leaf)).url,cdn)
+  assert.equal((await share.direct(top)).url,sibling.downloadUrl)
+  assert.equal(calls[4].url.searchParams.get('folderId'),'66')
+  assert.equal(calls.length,6)
+  const denied=open(planeShare,[device,planeList({...child,disableDownload:1})])
+  await assert.rejects(denied.share.prepareDownload('',[folder],false),/权限/)
+  assert.equal(denied.calls.length,2)
+})
+
+test('Feijipan never follows a redirect, stale identity, bad encrypted URL or unapproved fallback',async()=>{
+  for(const response of [
+    {http:302}, {code:200,downloadUrl:'abc'}, {code:200,downloadUrl:cdn}, {code:200,downloadUrl:'00'.repeat(16)},
+    {...await issued(),fileId:'42'}, {...await issued(),shareId:'changed'}, {...await issued(),allowDownload:false},
+    await issued('http://cdn.example.org/a'),await issued('https://127.0.0.1/file'),await issued('javascript:alert(1)'),
+    await issued('https://cdn.example.org/a?token=fixture%3Aalice%2Bopaque'),
+    await issued('https://cdn.example.org/a?appToken=fixture'),await issued('https://www.feijipan.com/s/Share123'),
+    await issued('https://cdn.example.org/a?code=a123'),await issued('https://cdn.example.org/preview/123')
+  ]) {
+    const {share,calls}=open(planeShare,[device,planeList(planeRow),response],accountPlane)
+    const [row]=await share.prepareDownload('',[selectedPlane],false)
+    await assert.rejects(share.direct(row),e=>!/https:|fixture|appToken|a123/.test(e.message))
+    assert.equal(calls.length,3)
+  }
+  for (const account of [undefined,accountPlane]) {
+    for (const response of [{http:401},{code:-2}]) {
+      const {share}=open(planeShare,[device,planeList(planeRow),response],account)
+      const [row]=await share.prepareDownload('',[selectedPlane],false)
+      await assert.rejects(share.direct(row),/登录/)
+      assert.equal(share.loginRequired,true)
+    }
+  }
+  const valid=await issued()
+  const switched=open(planeShare,[device,planeList(planeRow),()=>{switched.account=undefined; return valid}],accountPlane)
+  const [row]=await switched.share.prepareDownload('',[selectedPlane],false)
+  await assert.rejects(switched.share.direct(row),/变更/)
+})
+
+test('Feijipan revokes grants on a failed refresh, rejects preview URLs and redacts network errors',async()=>{
+  const failed=open(planeShare,[device,planeList(planeRow),{code:500,uuid:device.uuid}])
+  const [old]=await failed.share.prepareDownload('',[selectedPlane],false)
+  await assert.rejects(failed.share.list(''),/官网/)
+  await assert.rejects(failed.share.direct(old),/变化/)
+  assert.equal(failed.calls.length,3)
+  for(const url of ['https://cdn.feijipan.com/preview/ab', 'https://cdn.feijipan.com/a?code=a123',
+    'https://cdn.feijipan.com/%74humbnail/100', 'https://cdn.feijipan.com/a?x-oss-process=thumb']) {
+    const {share,calls}=open(planeShare,[device,planeList({...planeRow,downloadUrl:url})])
+    const [row]=await share.prepareDownload('',[selectedPlane],false)
+    await assert.rejects(share.direct(row),/下载地址/)
+    assert.equal(calls.length,2)
+  }
+  const service=open(planeShare,[device,planeList(planeRow),()=>{
+    throw new Error('failed https://host.example/?code=a123&appToken='+accountPlane.access)
+  }],accountPlane)
+  const [item]=await service.share.prepareDownload('',[selectedPlane],false)
+  await assert.rejects(service.share.direct(item),e=>!/https:|appToken|fixture|a123/.test(e.message))
+  assert.equal(service.calls.length,3)
 })

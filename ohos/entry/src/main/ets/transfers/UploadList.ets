@@ -1,5 +1,5 @@
 import { UploadQueue, UploadRow } from '../cloud/uploads/UploadQueue'
-import { fileIcon } from '../cloud/FileIcons'
+import { FileGlyph } from '../cloud/FileIcons'
 import { IconAction, EmptyList } from '../core/Controls'
 import { touchFeedback } from '../core/Feedback'
 import { providers, Provider } from '../core/Providers'
@@ -30,8 +30,7 @@ struct UploadLine {
 
   build() {
     Row({ space: 10 }) {
-      Image(fileIcon(this.item.name, this.item.folder)).width(36).height(36)
-        .objectFit(ImageFit.Contain).accessibilityLevel('no')
+      FileGlyph({ name: this.item.name, folder: this.item.folder, extent: 36 })
       Column({ space: 5 }) {
         Text(this.item.name).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
           .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })

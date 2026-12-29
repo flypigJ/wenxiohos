@@ -3,8 +3,8 @@ import { touchFeedback } from '../core/Feedback'
 import { SymbolGlyphModifier } from '@kit.ArkUI'
 import { DriveFile } from './Files'
 import { DirectoryRows } from './DirectoryRows'
-import { fileIcon } from './FileIcons'
-import { ActionTile, fileSummary } from './FileControls'
+import { FileGlyph } from './FileIcons'
+import { ActionTile, fileMaterial, fileSummary } from './FileControls'
 import { kind } from '../core/Links'
 import { EmptyList } from '../core/Controls'
 
@@ -133,24 +133,12 @@ export struct DirectoryList {
   @Builder
   private icon(item: DriveFile, size: number) {
     Stack({ alignContent: Alignment.TopStart }) {
-      this.picture(item, size)
+      FileGlyph({ name: item.name, folder: item.folder, extent: size, thumbnail: item.thumbnail ?? '' })
       if (this.saved.includes(fileKey(item))) {
         SymbolGlyph($r('sys.symbol.star_fill')).fontSize(13).fontColor(['#ED9913'])
           .width(17).height(17).borderRadius(9).backgroundColor($r('app.color.files_background'))
           .accessibilityText('已收藏')
       }
-    }
-  }
-
-  @Builder
-  private picture(item: DriveFile, size: number) {
-    if (!item.folder && item.thumbnail) {
-      Image(item.thumbnail).alt(fileIcon(item.name, false)).width(size).height(size)
-        .sourceSize({ width: size * 3, height: size * 3 }).objectFit(ImageFit.Cover)
-        .borderRadius(this.grid ? 12 : 7).accessibilityLevel('no').draggable(false)
-    } else {
-      Image(fileIcon(item.name, item.folder)).width(size).height(size).objectFit(ImageFit.Contain)
-        .accessibilityLevel('no').draggable(false)
     }
   }
 
@@ -186,7 +174,8 @@ export struct DirectoryList {
           Row() { this.check(item) }.height(30).borderRadius(16).backgroundColor($r('app.color.files_background'))
         } else if (!item.folder && this.direct(item)) {
           Row() { this.download(item) }.width(40).height(40).borderRadius(20)
-            .backgroundColor($r('app.color.files_glass')).backgroundBlurStyle(BlurStyle.COMPONENT_THIN)
+            .backgroundColor($r('app.color.files_glass')).backgroundEffect(fileMaterial())
+            .border({ width: 0.5, radius: 20, color: $r('app.color.files_edge') })
         }
       }.width('100%').height(90)
       Text(item.name).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))

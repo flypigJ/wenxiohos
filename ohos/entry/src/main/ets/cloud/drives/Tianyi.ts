@@ -1,4 +1,5 @@
 import { DriveFile } from '../Files'
+import { shareReceipt, wrongShareItems } from '../ShareCapabilities'
 import { FamilyRoot, FamilySpaces } from './FamilySpaces'
 import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
 
@@ -29,18 +30,41 @@ export class Tianyi extends Adapter {
     return data
   }
 
-  private async api(path: string, params: Fields, post: boolean = false): Promise<Json> {
+  private async api(path: string, params: Fields, post: boolean = false, jsonBody?: Json): Promise<Json> {
     const headers: Fields = { 'Sign-Type': '1', 'Referer': 'https://cloud.189.cn/web/' }
-    if (post) headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=utf-8'
+    if (post) headers['Content-Type'] = jsonBody ? 'application/json; charset=utf-8' :
+      'application/x-www-form-urlencoded; charset=utf-8'
     const data = await this.http.send({ method: post ? 'POST' : 'GET',
       path: '/api/open/' + path + '.action?noCache=' + Date.now() + (post ? '' : '&' + query(params)),
-      body: post ? query(params) : undefined, headers })
+      body: jsonBody ? JSON.stringify(jsonBody) : post ? query(params) : undefined, headers })
     for (const key of ['errorCode', 'res_code', 'code']) {
       if (!['', '0', 'success'].includes(field(data, [key]).toLowerCase())) {
         throw new Error('天翼云盘请求失败，请核对账号权限和文件状态')
       }
     }
     return data
+  }
+
+  async share(items: DriveFile[], pass: string, days: number): Promise<string> {
+    const ids = this.shareSelection(items, pass, days)
+    this.spaces.writable(items)
+    if (!items.every(mutable)) throw new Error('请选择有效的天翼文件')
+    const single = ids.length === 1
+    const reply = single ? await this.api('share/createShareLink', {
+      'fileId': ids[0], 'shareType': '3', 'expireTime': String(days)
+    }) : await this.api('share/createBatchShare', {}, true, {
+      'fileIdList': ids, 'shareType': 3, 'expireTime': days
+    })
+    const rows = single ? dataRows(reply['shareLinkList']) : [record(reply['data'])]
+    if (rows.length !== 1) throw new Error('天翼分享结果未确认，请到官网核对')
+    const row = rows[0]
+    return shareReceipt('tianyi', pass, days, {
+      url: field(row, ['url']), password: row['accessCode'], period: row['expireTime'],
+      invalid: reply['success'] === false || row['success'] === false ||
+        (row['shareType'] !== undefined && field(row, ['shareType']) !== '3') ||
+        (single && row['fileId'] !== undefined && field(row, ['fileId']) !== ids[0]) ||
+        wrongShareItems(ids, row['fileIdList'])
+    })
   }
 
   async identify(): Promise<string> {

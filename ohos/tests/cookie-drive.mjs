@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import {stripTypeScriptTypes} from 'node:module'
 import {readFileSync} from 'node:fs'
 
-const source = ['Files.ts','ContentLinks.ts','BaiduContent.ets','CookieDrive.ets'].map(f => readFileSync(new URL('../entry/src/main/ets/cloud/'+f,import.meta.url),'utf8')).join('\n')
+const source = ['Files.ts','ContentLinks.ts','ShareCapabilities.ts','BaiduContent.ets','CookieDrive.ets'].map(f => readFileSync(new URL('../entry/src/main/ets/cloud/'+f,import.meta.url),'utf8')).join('\n')
   .replace(/^import .+$/gm,'').replace(/^export /gm,'')
 const build = new Function('accountCookie','rcp','hash','util',stripTypeScriptTypes(source,{mode:'transform'})+'\nreturn CookieDrive')
 function fixture(platform,replies,pinned){
@@ -15,7 +15,8 @@ function fixture(platform,replies,pinned){
       assert.equal(opts.requestConfiguration.transfer.autoRedirect,false)
       return {close(){},async fetch(req){
         state.calls.push(req)
-        const answer=replies.shift()
+        const next=replies.shift()
+        const answer=typeof next==='function'?next(state):next
         assert.ok(answer,'unexpected exchange')
         return {statusCode:answer.http ?? 200, headers:answer.headers ?? {}, toString:()=>typeof answer==='string'?answer:JSON.stringify(answer)}
       }}
@@ -46,6 +47,43 @@ test('Baidu and 115 read the authenticated user from the fixed profile route, no
   }
 })
 
+test('Baidu posts one protected share for exact paths and refuses unstable or mismatched receipts',async()=>{
+  const rows=[{id:'/课程/A & B.mp4'},{id:'/课程/材料',folder:true}]
+  const reply={errno:0,shorturl:'https://pan.baidu.com/s/1fixture'}
+  const s=fixture('baidu',[reply],'BDUSS=synthetic')
+  assert.equal(await s.drive.share(rows,'x3Y7',30),reply.shorturl+' 提取码：x3Y7')
+  assert.equal(s.calls.length,1)
+  const [req]=s.calls
+  assert.equal(req.method,'POST')
+  assert.equal(req.url.origin+req.url.pathname,'https://pan.baidu.com/share/pset')
+  assert.doesNotMatch(req.url.href,/x3Y7|synthetic/)
+  assert.deepEqual(Object.fromEntries(req.body),{path_list:JSON.stringify(rows.map(row=>row.id)),schannel:'4',
+    channel_list:'[]',period:'30',pwd:'x3Y7'})
+  for(const patch of [{shorturl:'https://pan.baidu.com.evil/s/1fake'},{errno:115},{pwd:'wrong'},{period:0},
+    {path_list:['/other']},{schannel:0},{errno:-6},{http:503},{shorturl:'https://pan.baidu.com/s/1a?token=secret'}]){
+    const fail=fixture('baidu',[{...reply,...patch}],'BDUSS=synthetic')
+    await assert.rejects(fail.drive.share(rows,'x3Y7',30))
+    assert.equal(fail.calls.length,1)
+  }
+  for(const bad of ['', '/', '/a/../b','/a//b','/folder/', 'relative','/a\\b']){
+    const reject=fixture('baidu',[],'BDUSS=synthetic')
+    await assert.rejects(reject.drive.share([{id:bad}],'x3Y7',1))
+    assert.equal(reject.calls.length,0)
+  }
+})
+
+test('a late response after a browser account switch cannot be copied or drive a 115 update',async()=>{
+  for(const platform of ['pan115','baidu']){
+    const s=fixture(platform,[state=>{
+      state.cookie='BDUSS=other'
+      return platform==='baidu'?{errno:0,shorturl:'https://pan.baidu.com/s/1s'}:{state:true,data:{share_code:'id'}}
+    }])
+    s.cookie='BDUSS=fixture'
+    await assert.rejects(s.drive.share([{id:platform==='baidu'?'/x':'4'}],'Bd12',1))
+    assert.equal(s.calls.length,1)
+  }
+})
+
 test('Baidu uses exact parent and refuses a changed identity before mutation',async()=>{
   const s=fixture('baidu',[{errno:0,list:[{path:'/a/test',server_filename:'test',isdir:0,size:5}]},{errno:0}])
   const [row]=await s.drive.list('/a')
@@ -70,6 +108,8 @@ test('115 paginates using returned count, writes form fields to the pinned host'
 test('115 saves selected files together and confirms password and expiry before copying a link',async()=>{
   const rows=[{id:'4'},{id:'9'}]
   const state=fixture('pan115',[{state:true},{state:true,data:{share_code:'test'}},{state:true}])
+  for (const id of ['00','04','-1']) await assert.rejects(state.drive.share([...rows,{id}],'K1c4',7),/115/)
+  assert.equal(state.calls.length,0)
   await state.drive.receive(rows,'abc','Q2w3')
   assert.equal(state.calls[0].body.get('file_id'),'4,9')
   assert.equal(state.calls[0].body.get('cid'),'0')
@@ -79,6 +119,11 @@ test('115 saves selected files together and confirms password and expiry before 
   const partial=fixture('pan115',[{state:true,data:{share_code:'abc'}},{state:false}])
   await assert.rejects(partial.drive.share(rows,'Ab12',1),/已创建/)
   assert.equal(partial.calls.length,2)
+  for(const data of [{share_code:'different'},{share_duration:-1},{receive_code:'other'}]){
+    const stale=fixture('pan115',[{state:true,data:{share_code:'abc'}},{state:true,data}])
+    await assert.rejects(stale.drive.share(rows,'Ab12',1),/已创建/)
+    assert.equal(stale.calls.length,2)
+  }
 })
 test('Batch actions keep the full list and the destination for 115 and Baidu',async()=>{
   const rows=[{id:'3',name:'photos',folder:true},{id:'9',name:'a.png'}]

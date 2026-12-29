@@ -49,6 +49,10 @@
       "value": "#FFFFFF"
     },
     {
+      "name": "files_fade",
+      "value": "#00FFFFFF"
+    },
+    {
       "name": "files_glass",
       "value": "#E6F5F5F5"
     },

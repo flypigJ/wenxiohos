@@ -3,8 +3,8 @@ import { UploadFile } from './UploadFile'
 import { UploadSession } from './UploadSession'
 import { uploadBaidu } from './BaiduUpload'
 import { QuarkUpload } from './QuarkUpload'
-import { uploadAliyun, uploadPan123 } from './TokenUpload'
-import { uploadCT, uploadLanzou } from './WebUpload'
+import { uploadAliyun, uploadPan123, uploadMobile } from './TokenUpload'
+import { uploadCT, uploadLanzou, upload115 } from './WebUpload'
 
 export function uploadError(reason: string, submitted: boolean): string {
   if (reason === 'login') return '登录已过期，请重新登录网盘'
@@ -48,7 +48,11 @@ export async function sendFile(session: UploadSession, file: UploadFile, cookie:
   await session.vacant(file)
   const start = Date.now()
   let id = ''
-  if (session.platform === 'ctfile') {
+  if (session.platform === 'pan115') {
+    id = await upload115(session, file)
+  } else if (session.platform === 'c139') {
+    id = await uploadMobile(session, file)
+  } else if (session.platform === 'ctfile') {
     id = await uploadCT(session, file)
   } else if (session.platform === 'lanzou') {
     id = await uploadLanzou(session, file)

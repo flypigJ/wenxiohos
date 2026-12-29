@@ -219,7 +219,7 @@ export class ShareSession {
       try { return await this.xunlei.prepareDownload(parent, selected, afterLogin) }
       finally { this.loginRequired = this.xunlei.loginRequired }
     }
-    if (['ctfile', 'guangya', 'tianyi', 'wopan'].includes(this.link.platform)) {
+    if (['ctfile', 'guangya', 'tianyi', 'wopan', 'feijipan'].includes(this.link.platform)) {
       this.loginRequired = false
       this.content?.cancel()
       try {
@@ -230,7 +230,9 @@ export class ShareSession {
           this.extra = new ExtraShares(this.link, '', this.content)
           return selected
         }
-        return this.reselect(selected, await this.list(parent))
+        const fresh = this.reselect(selected, await this.list(parent))
+        if (this.link.platform === 'feijipan') this.content.checkPlaneSelection(fresh)
+        return fresh
       } catch (error) { throw this.contentError((error as Error).message, afterLogin) }
     }
     if (this.link.platform === 'pan115') {
