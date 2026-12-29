@@ -4,3 +4,11 @@ export function nativeManagement(platform: string): boolean {
     'xunlei', 'pikpak', 'guangya', 'pan123', 'feijipan', 'ilanzou', 'tianyi', 'c139',
     'wopan', 'weiyun', 'aliyun'].includes(platform)
 }
+
+export function personalDownload(platform: string): boolean {
+  return nativeManagement(platform)
+}
+
+export function shareDownload(platform: string): boolean {
+  return ['quark', 'uc', 'baidu', 'pan115', 'lanzou', 'xunlei'].includes(platform)
+}

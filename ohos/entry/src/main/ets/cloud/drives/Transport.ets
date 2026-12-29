@@ -1,4 +1,4 @@
-import { webview } from '@kit.ArkWeb'
+import { AccountStore } from '../AccountStore'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { Call, Json, Login, Transport, record } from './Protocol'
 
@@ -27,10 +27,10 @@ export class DriveTransport implements Transport {
     const site = sites[this.login.platform]
     if (!site || !/^\/[a-zA-Z0-9_-]/.test(call.path) || /[\r\n\\#]/.test(call.path) ||
       /(^|\/)\.\.(\/|$)/.test(call.path.split('?')[0]) || this.closed) throw new Error('操作已失效')
+    if (!await AccountStore.confirm(this.login) || this.closed) throw new Error('登录状态已变更，请重新打开')
     const headers = call.headers
     if (this.login.cookie) {
-      const current = await webview.WebCookieManager.fetchCookie(site[1] + '/')
-      if (!current || current !== this.login.access || this.closed) throw new Error('登录状态已变更，请重新打开')
+      const current = this.login.access
       if (site[0] === site[1]) headers['Cookie'] = current
     }
     headers['Origin'] = site[1]
@@ -45,16 +45,22 @@ export class DriveTransport implements Transport {
     } })
     this.client = client
     try {
-      const origin = this.login.platform === 'aliyun' && call.path === '/v2/user/get' ?
-        'https://user.aliyundrive.com' : site[0]
+      let origin = site[0]
+      if (this.login.platform === 'aliyun' && call.path === '/v2/user/get') origin = 'https://user.aliyundrive.com'
+      if (this.login.platform === 'c139' &&
+        ['/user/disk/quota/detail', '/user/disk/getPersonalDiskInfo'].includes(call.path)) {
+        origin = 'https://user-njs.yun.139.com'
+      }
       const response = await client.fetch(new rcp.Request(origin + call.path, call.method, headers, call.body))
       if (this.closed) throw new Error('已关闭网盘')
+      if (!AccountStore.valid(this.login)) throw new Error('登录状态已变更，请重新打开')
       if (call.location && [301, 302, 303, 307, 308].includes(response.statusCode)) {
         const address = response.headers['location'] ?? response.headers['Location']
         if (typeof address === 'string' && address.startsWith('https://')) return { 'url': address }
         throw new Error('网盘返回了无效下载地址')
       }
-      if (response.statusCode === 401 || response.statusCode === 403) throw new Error('请在官网重新登录或完成验证')
+      if (response.statusCode === 401) throw new Error('登录已过期，请重新登录')
+      if (response.statusCode === 403) throw new Error('网盘拒绝访问，请确认文件权限或完成验证')
       if (response.statusCode === 429) throw new Error('请求过于频繁，请稍后再试')
       if (response.statusCode < 200 || response.statusCode >= 300) throw new Error('网盘拒绝操作，请核对文件状态')
       const raw = response.toString() ?? ''

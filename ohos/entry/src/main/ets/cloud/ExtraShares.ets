@@ -1,7 +1,12 @@
 // AGPL-3.0-only. Anonymous listing logic adapted from z7786/wenxi a2d9f03
 // lib/data/providers/{pan123,tianyi,guangya,pikpak,ctfile,baidu,lanzou,pan115,c139,wopan,feijipan}.dart.
-// Do not forward WebView login credentials or fabricate direct download URLs.
-import { planeTime, packShare, unpackShare, woHeader } from './ShareCodec'
+// Browsing is anonymous. Only explicit file selection can carry validated
+// account authorization to the provider's own download endpoints.
+import { baiduThumbnail, baiduMedia, providerContent, thumbnailUrl } from './ContentLinks'
+import { WeiyunShare } from './shares/WeiyunShare'
+import { baiduHeaders } from './BaiduContent'
+import { lanzouFile } from './LanzouContent'
+import { recordField, planeTime, packShare, unpackShare, woHeader } from './ShareCodec'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { util } from '@kit.ArkTS'
 import { Link, hostOf, classify } from '../core/Links'
@@ -15,7 +20,7 @@ const NOT_AVAILABLE: string = '分享需要验证、已失效或提取码有误�
 const BAD_LIST: string = '网盘未返回完整目录，请刷新或在官网查看'
 
 export function canList(id: string): boolean {
-  return ['pan123', 'tianyi', 'guangya', 'pikpak', 'ctfile', 'baidu', 'lanzou', 'feijipan', 'c139', 'wopan', 'pan115'].includes(id)
+  return ['pan123', 'tianyi', 'guangya', 'pikpak', 'ctfile', 'baidu', 'lanzou', 'feijipan', 'c139', 'wopan', 'pan115', 'ilanzou', 'weiyun'].includes(id)
 }
 
 function field(raw: Json, keys: string[]): string {
@@ -98,18 +103,75 @@ function parameter(address: string, key: string): string {
   return match ? match[1] : ''
 }
 
+function shareThumbnail(platform: string, row: Json): string | undefined {
+  if (platform === 'baidu') return baiduThumbnail(row)
+  const links: string[] = []
+  if (platform === 'tianyi') {
+    const icon = (row['icon'] as Json) ?? {}
+    links.push(field(icon, ['largeUrl']), field(icon, ['smallUrl']))
+  } else if (platform === 'pan123') {
+    const source = field(row, ['DownloadUrl'])
+    if (/_\d{2,3}_\d{2,3}$/.test(source.split('?')[0])) links.push(source)
+  } else if (platform === 'c139' && Array.isArray(row['thumbnailUrls'])) {
+    for (const thumb of (row['thumbnailUrls'] as Json[]).slice(0, 16)) {
+      if (thumb) links.push(field(thumb, ['url']))
+    }
+  }
+  for (const key of ['thumbnail', 'thumbnail_link', 'thumbUrl', 'thumb_url', 'thumbnailUrl', 'thumbnailURL',
+    'bigthumbnailURL', 'midthumbnailURL', 'imgsrc', 'cover', 'thumb']) {
+    if (typeof row[key] === 'string') links.push(row[key] as string)
+  }
+  if (platform === 'weiyun') links.push(field(row, ['abstract_url']))
+  if (platform === 'pan115') links.push(field(row, ['u']))
+  return thumbnailUrl(platform, links)
+}
+
+// Only consume an explicit content link on a file. Never reinterpret a
+// preview, share page, file ID or personal-drive link as a download grant.
+function publicFileLink(platform: string, row: Json): string {
+  let url = ''
+  let origins: string[] = []
+  if (platform === 'pikpak') {
+    const links = (row['links'] as Json) ?? {}
+    const binary = (links['application/octet-stream'] as Json) ?? {}
+    url = field(binary, ['url']) || field(row, ['web_content_link'])
+    origins = ['mypikpak.net', 'mypikpak.com']
+  } else if (platform === 'ilanzou') {
+    url = field(row, ['downloadUrl'])
+    origins = ['ilanzou.com']
+  } else if (platform === 'weiyun') {
+    if (row['cookie_name'] || row['cookie_value']) return ''
+    url = field(row, ['download_url'])
+    origins = ['weiyun.com', 'weiyun.cn']
+  }
+  if (!url || !providerContent(url, origins)) return ''
+  try {
+    const decoded = decodeURIComponent(url)
+    if (/[\x00-\x1f\x7f\\]|[?&](?:authorization|appToken|cookie|access_token|refresh_token|pass_code(?:_token)?|password|pwd|share_pwd|session|g_tk|wyctoken)=/i.test(decoded)) return ''
+    return url
+  } catch { return '' }
+}
+
 class Directory {
   files: DriveFile[] = []
   private seen: Set<string> = new Set<string>()
-  add(id: string, name: string, folder: boolean, size: string, time?: string): void {
+  add(id: string, name: string, folder: boolean, size: string, time?: string, platform: string = '', row?: Json): void {
     if (!id || !name.trim() || id.length > 512 || name.length > 4096) throw new Error(BAD_LIST)
     const key = (folder ? 'd:' : 'f:') + id
     if (this.seen.has(key)) throw new Error('目录内容重复，请刷新后重试')
     if (this.files.length >= MAX_FILES) throw new Error('目录过大，请在官网浏览')
     this.seen.add(key)
     const bytes = Number(size)
-    this.files.push({ id, name, folder, modified: fileTime(time),
-      bytes: !folder && Number.isSafeInteger(bytes) && bytes > 0 ? bytes : 0, download: '' })
+    const file: DriveFile = { id, name, folder, modified: fileTime(time),
+      bytes: !folder && Number.isSafeInteger(bytes) && bytes > 0 ? bytes : 0, download: '' }
+    if (!folder && (platform === 'lanzou' || platform === 'feijipan' || platform === 'ilanzou')) file.exactBytes = false
+    if (!folder && row) {
+      const thumb = shareThumbnail(platform, row)
+      if (thumb) file.thumbnail = thumb
+      if (platform === 'baidu' && baiduMedia(field(row, ['dlink']))) file.download = field(row, ['dlink'])
+      else if (platform === 'pikpak' || platform === 'weiyun' || platform === 'ilanzou') file.download = publicFileLink(platform, row)
+    }
+    this.files.push(file)
   }
 }
 
@@ -148,10 +210,19 @@ export class ExtraShares {
   private device: string = util.generateRandomUUID().replace(/-/g, '')
   private pass: string = ''
 
-  constructor(link: Link) {
+  private account: string = ''
+  private shareKey: string = ''
+  private sign: string = ''
+  private timestamp: string = ''
+  private owner: string = ''
+  private shareId: string = ''
+  private referer: string = ''
+
+  constructor(link: Link, account: string = '') {
     this.link = link
+    if (link.platform === 'baidu') this.account = account
     this.pass = link.code || parameter(link.url, 'pass_code') || parameter(link.url, 'accessCode')
-    if (link.platform === 'feijipan') {
+    if (link.platform === 'feijipan' || link.platform === 'ilanzou') {
       this.pass = parameter(link.url, 'code') || this.pass || (/#([A-Za-z0-9]{4})$/.exec(link.url)?.[1] ?? '')
     }
     if (link.platform === 'ctfile') {
@@ -162,11 +233,14 @@ export class ExtraShares {
 
   cancel(): void {
     this.stopped = true
+    this.account = ''
+    this.shareKey = ''
     try { this.client?.cancel() } catch (_) {}
   }
 
-  private async read(address: string, headers: Fields, body: string): Promise<string> {
+  private async read(address: string, headers: Fields, body: string, guest?: WeiyunShare): Promise<string> {
     if (this.stopped) throw new Error('已停止')
+    if (this.account && !address.startsWith('https://pan.baidu.com/')) throw new Error('网盘地址异常')
     const session = rcp.createSession({ requestConfiguration: {
       transfer: { autoRedirect: false, timeout: { connectMs: 9000, transferMs: 18000 } }
     } })
@@ -187,8 +261,14 @@ export class ExtraShares {
       }
       const result = await session.fetch(request)
       if (this.stopped) throw new Error('已停止')
+      if (this.account && result.statusCode === 401) throw new Error('登录已过期，请重新登录')
       if (result.statusCode === 429) throw new Error('服务限流，请稍后重试')
       if (result.statusCode !== 200 || exceeded) throw new Error(NOT_AVAILABLE)
+      if (guest && address === guest.page) {
+        for (const cookie of result.cookies ?? []) {
+          if (cookie.maxAge !== 0) guest.accept(cookie.name, cookie.value ?? '')
+        }
+      }
       return util.TextDecoder.create('utf-8').decodeToString(storage.subarray(0, used))
     } finally {
       this.client = undefined
@@ -224,10 +304,20 @@ export class ExtraShares {
       return this.mobile(id, folder)
     }
     if (this.link.platform === 'wopan') return this.unicom(folder)
+    if (this.link.platform === 'weiyun') {
+      const id = /^\/(?:s\/)?([a-zA-Z0-9_-]{1,128})\/?$/.exec(route)?.[1]
+      if (hostOf(this.link.url) !== 'share.weiyun.com' || !id) throw new Error('请使用微云的完整分享地址')
+      return this.weiyun(id, folder)
+    }
+    if (this.link.platform === 'ilanzou') {
+      const id = /^\/s\/([a-zA-Z0-9_-]{2,128})\/?$/.exec(route)?.[1]
+      if (!id || !/^\d{0,32}$/.test(folder)) throw new Error('请核对蓝奏云优享版分享地址')
+      return this.recordList(id, folder)
+    }
     if (this.link.platform === 'feijipan') {
       const id = /^\/s\/([a-zA-Z0-9]{4,64})\/?$/.exec(route)?.[1]
       if (!id || (folder && !/^\d+$/.test(folder))) throw new Error('请核对小飞机分享地址')
-      return this.plane(id, folder)
+      return this.recordList(id, folder)
     }
     if (this.link.platform === 'ctfile') return this.ctfile(route, folder)
     if (this.link.platform === 'lanzou') return this.lanzou(folder || route)
@@ -268,7 +358,7 @@ export class ExtraShares {
         const id = file || field(row, ['cid', 'category_id'])
         if (!/^\d+$/.test(id)) throw new Error(BAD_LIST)
         result.add(id, field(row, ['n', 'file_name', 'category_name']), !file, field(row, ['s', 'file_size']),
-          field(row, ['te', 't']))
+          field(row, ['te', 't']), 'pan115', row)
       }
       const count = Number(data['count'])
       if (Number.isSafeInteger(count) && count >= 0) {
@@ -308,7 +398,7 @@ export class ExtraShares {
       for (const dir of dirs) result.add(field(dir, ['caID']), field(dir, ['caName']), true, '')
       for (const file of files) {
         result.add(field(file, ['coID']), field(file, ['coName']),
-          isSet(file['isdir']) || Number(file['coType']) === 2, field(file, ['coSize']))
+          isSet(file['isdir']) || Number(file['coType']) === 2, field(file, ['coSize']), undefined, 'c139', file)
       }
       if (dirs.length + files.length < 200) return result.files
     }
@@ -336,30 +426,71 @@ export class ExtraShares {
     for (const row of array(rows)) {
       const type = field(row, ['type'])
       if (type !== '0' && type !== '1') throw new Error(BAD_LIST)
-      result.add(field(row, ['id', 'fileId']), field(row, ['name', 'fileName']), type === '0', field(row, ['size', 'fileSize']))
+      result.add(field(row, ['id', 'fileId']), field(row, ['name', 'fileName']), type === '0', field(row, ['size', 'fileSize']), undefined, 'wopan', row)
     }
     return result.files
   }
 
-  private async plane(id: string, folder: string): Promise<DriveFile[]> {
-    const base = 'https://api.feijipan.com/ws/'
-    const headers: Fields = { 'Origin': 'https://www.feijipan.com', 'Referer': 'https://www.feijipan.com/',
+  private async weiyun(id: string, folder: string): Promise<DriveFile[]> {
+    if (folder && !/^[a-zA-Z0-9_.=-]{1,256}$/.test(folder)) throw new Error(BAD_LIST)
+    const guest = new WeiyunShare(id, this.pass)
+    await this.read(guest.page, { 'Referer': 'https://share.weiyun.com/' }, '', guest)
+    const listing = new Directory()
+    for (let page = folder ? 1 : 0; page <= MAX_PAGES; page++) {
+      const view = page === 0
+      const start = listing.files.length
+      const request = guest.request(folder, start, view)
+      const reply = await this.fetch(request.url, request.headers, request.body)
+      const result = guest.result(reply, start, view)
+      // A truncated overview must be replaced by the paged directory from offset 0.
+      if (view && (result.more || !result.folders.length && !result.files.length)) continue
+      for (const entry of result.folders) {
+        const key = field(entry, ['dir_key'])
+        if (key === folder || !/^[a-zA-Z0-9_.=-]{1,256}$/.test(key)) throw new Error(BAD_LIST)
+        listing.add(key, field(entry, ['dir_name']), true, '', field(entry, ['mtime', 'modify_time']))
+      }
+      for (const entry of result.files) {
+        const file = field(entry, ['file_id'])
+        if (!/^[a-zA-Z0-9_.=-]{1,256}$/.test(file)) throw new Error(BAD_LIST)
+        listing.add(file, field(entry, ['file_name', 'filename']), false, field(entry, ['file_size', 'size']),
+          field(entry, ['mtime', 'modify_time']), 'weiyun', entry)
+      }
+      if (!result.more) return listing.files
+    }
+    throw new Error(BAD_LIST)
+  }
+
+  // Both services expose a KiB-based record listing. Their hosts, request
+  // timestamps and guest identifiers are distinct, with no shared account.
+  private async recordList(id: string, folder: string): Promise<DriveFile[]> {
+    const premium = this.link.platform === 'ilanzou'
+    const origin = premium ? 'https://www.ilanzou.com' : 'https://www.feijipan.com'
+    const base = premium ? 'https://api.ilanzou.com/unproved/' : 'https://api.feijipan.com/ws/'
+    const headers: Fields = { 'Origin': origin, 'Referer': origin + '/',
       'Accept-Language': 'zh-CN', 'Content-Type': 'application/json' }
-    const args: Fields = { 'uuid': '', 'devType': '6', 'devCode': '', 'devModel': 'Chrome',
-      'devVersion': '150.0.0.0', 'appVersion': '', 'timestamp': await planeTime(), 'extra': '2' }
-    const uuid = field(await this.fetch(buildUrl(base + 'getUuid', args), headers), ['uuid'])
-    if (!/^[A-Za-z0-9_-]{8,128}$/.test(uuid)) throw new Error(NOT_AVAILABLE)
-    args['uuid'] = uuid
-    args['devCode'] = uuid
+    const args: Fields = { 'devType': '6', 'devModel': 'Chrome', 'extra': '2' }
+    if (premium) {
+      args['uuid'] = util.generateRandomUUID().toLowerCase()
+    } else {
+      args['uuid'] = ''
+      args['devCode'] = ''
+      args['devVersion'] = '150.0.0.0'
+      args['appVersion'] = ''
+      args['timestamp'] = await planeTime()
+      const uuid = field(await this.fetch(buildUrl(base + 'getUuid', args), headers), ['uuid'])
+      if (!/^[A-Za-z0-9_-]{8,128}$/.test(uuid)) throw new Error(NOT_AVAILABLE)
+      args['uuid'] = uuid
+      args['devCode'] = uuid
+    }
     args['shareId'] = id
-    args['code'] = this.pass
+    if (!premium || this.pass) args['code'] = this.pass
     args['limit'] = '60'
     const result = new Directory()
     for (let page = folder ? 0 : 1; page <= MAX_PAGES; page++) {
       const root = !folder || page === 0
       if (!root) args['folderId'] = folder
       args['offset'] = String(page || 1)
-      args['timestamp'] = await planeTime()
+      args['timestamp'] = premium ? await recordField(Date.now().toString(), false) : await planeTime()
       const address = buildUrl(base + (root ? 'recommend/list?type=0' : 'share/list'), args)
       const data = await this.fetch(address, headers, '{}')
       if (Number(data['code']) !== 200 || [-1, 1, 2].includes(Number(data['status']))) throw new Error(NOT_AVAILABLE)
@@ -370,45 +501,97 @@ export class ExtraShares {
           const type = Number(row['fileType'])
           if (type !== 1 && type !== 2) throw new Error(BAD_LIST)
           const dir = type === 2
-          result.add(field(row, [dir ? 'folderId' : 'fileId']), field(row, [dir ? 'folderName' : 'fileName']),
-            dir, String(Math.round(Number(row['fileSize']) * 1024)))
+          const key = field(row, [dir ? 'folderId' : 'fileId'])
+          if (!/^\d{1,32}$/.test(key) || dir && folder === key) throw new Error(BAD_LIST)
+          result.add(key, field(row, [dir ? 'folderName' : 'fileName']), dir,
+            String(Math.round(Number(row['fileSize']) * 1024)), field(row, ['updTime', 'addTime']), this.link.platform, row)
         }
       }
       const count = result.files.length - start
       const pages = Number(data['totalPage'])
-      if (page > 1 && !count) throw new Error(BAD_LIST)
+      if (!count && (page > 1 || page < pages)) throw new Error(BAD_LIST)
       if (pages > 0 ? page >= pages : count < 60) return result.files
     }
     throw new Error(BAD_LIST)
   }
 
+  private baiduCookie(): string {
+    const headers = baiduHeaders(this.account)
+    const cookie = (headers['Cookie'] || '').split('; ').filter((part: string) => part && !part.startsWith('BDCLND='))
+    if (this.shareKey) cookie.push('BDCLND=' + encodeURIComponent(this.shareKey))
+    return cookie.join('; ')
+  }
+
+  baiduTransferHeaders(): Fields {
+    return baiduHeaders(this.baiduCookie())
+  }
+
+  async baiduDownload(file: DriveFile): Promise<string> {
+    if (this.stopped || this.link.platform !== 'baidu' || file.folder || !/^\d{1,32}$/.test(file.id)) {
+      throw new Error('请选择百度分享中的文件')
+    }
+    if (baiduMedia(file.download)) return file.download
+    // Only use a grant issued with the share listing. Do not synthesize
+    // signatures, save a temporary copy or turn a share ID into a personal ID.
+    if (!this.account || !/^[a-zA-Z0-9_-]{1,256}$/.test(this.sign) || !/^\d{1,16}$/.test(this.timestamp) ||
+      !/^\d{1,32}$/.test(this.owner) || !/^\d{1,32}$/.test(this.shareId)) {
+      throw new Error('该分享未提供直链，请在百度网盘查看下载权限')
+    }
+    const params: Fields = { 'encrypt': '0', 'product': 'share', 'uk': this.owner, 'primaryid': this.shareId,
+      'fid_list': '[' + file.id + ']' }
+    if (this.shareKey) params['extra'] = JSON.stringify({ 'sekey': this.shareKey } as Fields)
+    const reply = await this.fetch(buildUrl('https://pan.baidu.com/api/sharedownload',
+      { 'sign': this.sign, 'timestamp': this.timestamp, 'app_id': '250528', 'clienttype': '0', 'web': '1' }),
+      { 'Referer': this.referer, 'Cookie': this.baiduCookie(), 'Content-Type': 'application/x-www-form-urlencoded' },
+      encodeForm(params))
+    if (Number(reply['errno']) === -6) throw new Error('登录已过期，请重新登录')
+    if (Number(reply['errno']) !== 0) throw new Error('百度未允许直接下载该分享文件')
+    const entries = array(reply['list'])
+    if (entries.length !== 1 || field(entries[0], ['fs_id']) !== file.id ||
+      (entries[0]['size'] !== undefined && Number(entries[0]['size']) !== file.bytes) ||
+      !baiduMedia(field(entries[0], ['dlink']))) throw new Error('百度未返回匹配的下载地址')
+    return field(entries[0], ['dlink'])
+  }
+
   private async baidu(id: string, folder: string): Promise<DriveFile[]> {
     const origin = 'https://pan.baidu.com'
     const referer = origin + '/s/1' + id
+    this.referer = referer
+    this.shareKey = ''
     const headers: Fields = { 'Referer': referer }
-    const args: Fields = { 'method': 'list', 'shorturl': id, 'num': '100',
+    if (this.account) headers['Cookie'] = this.baiduCookie()
+    const args: Fields = { 'method': 'list', 'shorturl': id, 'num': '100', 'dlink': '1',
       'root': folder === '/' ? '1' : '0', 'dir': folder }
     if (this.pass) {
-      const verified = await this.fetch(origin + '/share/verify?surl=' + encodeURIComponent(id), {
-        'Referer': referer, 'Content-Type': 'application/x-www-form-urlencoded'
-      }, encodeForm({ 'pwd': this.pass, 'vcode': '', 'vcode_str': '' }))
+      const verify: Fields = { 'Referer': referer, 'Content-Type': 'application/x-www-form-urlencoded' }
+      if (this.account) verify['Cookie'] = this.baiduCookie()
+      const verified = await this.fetch(origin + '/share/verify?surl=' + encodeURIComponent(id), verify, encodeForm({ 'pwd': this.pass, 'vcode': '', 'vcode_str': '' }))
+      if (this.account && Number(verified['errno']) === -6) throw new Error('登录已过期，请重新登录')
       if (Number(verified['errno']) !== 0) throw new Error(NOT_AVAILABLE)
       const key = decodeURIComponent(field(verified, ['randsk']))
       if (!key || /[\x00-\x1f\x7f]/.test(key)) throw new Error(NOT_AVAILABLE)
       args['sekey'] = key
-      headers['Cookie'] = 'BDCLND=' + encodeURIComponent(key)
+      this.shareKey = key
+      headers['Cookie'] = this.baiduCookie()
     }
     const result = new Directory()
     for (let page = 1; page <= MAX_PAGES; page++) {
       args['page'] = page.toString()
       const response = await this.fetch(buildUrl(origin + '/rest/2.0/xpan/share', args), headers)
+      if (this.account && Number(response['errno']) === -6) throw new Error('登录已过期，请重新登录')
       if (Number(response['errno']) !== 0) throw new Error(NOT_AVAILABLE)
+      if (page === 1) {
+        this.shareId = field(response, ['share_id', 'shareid'])
+        this.owner = field(response, ['uk'])
+        this.sign = field(response, ['sign'])
+        this.timestamp = field(response, ['timestamp'])
+      }
       const batch = array(response['list'])
       for (const item of batch) {
         const isDir = isSet(item['isdir'])
         const token = field(item, [isDir ? 'path' : 'fs_id'])
         if (isDir && !token.startsWith('/')) throw new Error(BAD_LIST)
-        result.add(token, field(item, ['server_filename']), isDir, field(item, ['size']), field(item, ['server_mtime']))
+        result.add(token, field(item, ['server_filename']), isDir, field(item, ['size']), field(item, ['server_mtime']), 'baidu', item)
       }
       if (batch.length < 100) return result.files
     }
@@ -426,6 +609,8 @@ export class ExtraShares {
     if (!this.pass && /(?:id\s*=\s*["'](?:pwdload|passwddiv)|type\s*=\s*["']password)/i.test(source)) {
       throw new Error('请填写蓝奏分享提取码')
     }
+    const single = lanzouFile(source, path)
+    if (single) return [single]
     const args = folderParams(source)
     args['pwd'] = this.pass
     const result = new Directory()
@@ -454,7 +639,7 @@ export class ExtraShares {
         if (!/^[\w-]{1,128}$/.test(ref)) throw new Error(BAD_LIST)
         if (!seen.has(ref)) {
           seen.add(ref)
-          result.add(ref, field(row, ['name_all', 'name']), false, sizeLabel(field(row, ['size'])))
+          result.add(ref, field(row, ['name_all', 'name']), false, sizeLabel(field(row, ['size'])), undefined, 'lanzou', row)
         }
       }
       if (seen.size === previous) throw new Error(BAD_LIST)
@@ -479,7 +664,7 @@ export class ExtraShares {
       const items = array(Array.isArray(raw) ? raw : unpack(raw)['list'])
       for (const item of items) {
         result.add(field(item, ['FileId']), field(item, ['FileName']), Number(item['Type']) === 1, field(item, ['Size']),
-          field(item, ['UpdateAt']))
+          field(item, ['UpdateAt']), 'pan123', item)
       }
       const next = field(data, ['Next'])
       if (!items.length || next === '-1' || (!next && items.length < 100)) return result.files
@@ -517,7 +702,7 @@ export class ExtraShares {
         if (data[kind] === undefined || data[kind] === null) continue
         for (const row of array(data[kind])) {
           result.add(field(row, ['id', 'fileId']), field(row, ['name', 'fileName']),
-            kind === 'folderList', field(row, ['size', 'fileSize']), field(row, ['lastOpTime', 'createDate']))
+            kind === 'folderList', field(row, ['size', 'fileSize']), field(row, ['lastOpTime', 'createDate']), 'tianyi', row)
         }
       }
       if (!isDir && (result.files.length !== 1 || result.files[0].id !== home)) throw new Error(BAD_LIST)
@@ -557,7 +742,7 @@ export class ExtraShares {
           isSet(item['dir']) || isSet(item['isFolder']) || isSet(item['folder']) || !!item['dirName'] ||
           ['folder', 'dir', 'directory', '0'].includes(type)))
         result.add(field(item, ['fileId', 'file_id', 'id', 'resId', 'resourceId']), name, dir,
-          field(item, ['fileSize', 'size', 'file_size']))
+          field(item, ['fileSize', 'size', 'file_size']), undefined, 'guangya', item)
       }
       const cursor = field(data, ['cursor'])
       const more = data['hasMore'] !== undefined ? isSet(data['hasMore']) : data['total'] !== undefined ?
@@ -570,31 +755,47 @@ export class ExtraShares {
     throw new Error(BAD_LIST)
   }
 
+  private checkPikPak(response: Json): void {
+    const status = field(response, ['share_status'])
+    if (status === 'PASS_CODE_EMPTY') throw new Error('请填写 PikPak 分享提取码')
+    if (status === 'PASS_CODE_ERROR') throw new Error('PikPak 分享提取码错误')
+    if (['EXPIRED', 'NOT_FOUND', 'DELETED'].includes(status)) throw new Error('PikPak 分享已失效或被取消')
+    if (response['error'] || Number(response['error_code'] ?? 0) !== 0 || status && status !== 'OK') {
+      throw new Error('PikPak 暂未提供分享目录，请在官网查看')
+    }
+  }
+
   private async pikpak(id: string, folder: string): Promise<DriveFile[]> {
+    const ancestors = folder ? folder.split('/') : []
+    if (id.length > 128 || ancestors.some((key: string) => !/^[a-zA-Z0-9_-]{1,128}$/.test(key)) ||
+      new Set(ancestors).size !== ancestors.length) throw new Error('请核对 PikPak 分享路径')
+    // The public share profile in pikpak.dart uses a per-share device ID and no user account.
     const base = 'https://api-drive.mypikpak.com/drive/v1/share'
-    const headers: Fields = { 'Origin': 'https://mypikpak.com', 'Referer': 'https://mypikpak.com/',
-      'X-Device-Id': this.device }
+    const headers: Fields = { 'X-Client-Id': 'YNxT9w7GMdWvEOKa', 'X-Device-Id': this.device,
+      'User-Agent': 'ANDROID-com.pikcloud.pikpak/1.21.0' }
     const args: Fields = { 'share_id': id, 'limit': '100', 'thumbnail_size': 'SIZE_SMALL' }
     if (this.pass) args['pass_code'] = this.pass
     const first = await this.fetch(buildUrl(base, args), headers)
+    this.checkPikPak(first)
     const grant = field(first, ['pass_code_token'])
-    if (!grant || first['error'] || (first['share_status'] && first['share_status'] !== 'OK')) {
-      throw new Error(NOT_AVAILABLE)
-    }
+    if (!grant || grant.length > 8192 || /[\x00-\x1f\x7f]/.test(grant)) throw new Error(NOT_AVAILABLE)
     const params: Fields = { 'share_id': id, 'limit': '100', 'thumbnail_size': 'SIZE_SMALL', 'pass_code_token': grant }
-    if (folder) params['parent_id'] = folder
+    if (ancestors.length) params['parent_id'] = ancestors[ancestors.length - 1]
     const result = new Directory()
     const cursors = new Set<string>()
     for (let page = 0; page < MAX_PAGES; page++) {
       const data = await this.fetch(buildUrl(base + '/detail', params), headers)
-      if (data['error'] || (data['share_status'] && data['share_status'] !== 'OK')) throw new Error(NOT_AVAILABLE)
+      this.checkPikPak(data)
       for (const item of array(data['files'])) {
-        result.add(field(item, ['id']), field(item, ['name']), item['kind'] === 'drive#folder', field(item, ['size']),
-          field(item, ['modified_time']))
+        const key = field(item, ['id'])
+        const dir = item['kind'] === 'drive#folder'
+        if (!/^[a-zA-Z0-9_-]{1,128}$/.test(key) || dir && ancestors.includes(key)) throw new Error(BAD_LIST)
+        result.add(dir && folder ? folder + '/' + key : key, field(item, ['name']), dir, field(item, ['size']),
+          field(item, ['modified_time', 'created_time']), 'pikpak', item)
       }
       const cursor = field(data, ['next_page_token'])
       if (!cursor) return result.files
-      if (cursors.has(cursor)) throw new Error(BAD_LIST)
+      if (cursor.length > 8192 || /[\x00-\x1f\x7f]/.test(cursor) || cursors.has(cursor)) throw new Error(BAD_LIST)
       cursors.add(cursor)
       params['page_token'] = cursor
     }
@@ -620,7 +821,7 @@ export class ExtraShares {
     const result = new Directory()
     if (kind === 'f') {
       result.add(field(file, ['file_id']), field(file, ['file_name', 'name']), false,
-        field(file, ['file_size_bytes', 'file_size', 'size']))
+        field(file, ['file_size_bytes', 'file_size', 'size']), undefined, 'ctfile', file)
       return result.files
     }
     const source = field(file, ['url'])

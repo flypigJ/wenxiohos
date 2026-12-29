@@ -1,0 +1,374 @@
+// No live website, device data or credentials. These doubles model API semantics,
+// including delayed writes and credential changes while the user is elsewhere.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { stripTypeScriptTypes } from 'node:module'
+
+const files = ['core/Providers.ts', 'cloud/AccountGroups.ts', 'cloud/drives/Protocol.ts', 'cloud/AccountCookies.ets', 'cloud/drives/Session.ets',
+  'cloud/AccountStore.ets', 'cloud/drives/Transport.ets', 'cloud/DriveLogin.ets']
+const source = files.map(file=>readFileSync(new URL('../entry/src/main/ets/'+file,import.meta.url),'utf8')
+  .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
+const load = new Function('webview','relationalStore','preferences','util','rcp','Personal','setInterval','clearInterval',
+  stripTypeScriptTypes(source,{mode:'transform'}) +
+  '\nreturn { AccountStore,accountCookie,accountFields,DriveTransport,DriveLogin,Presence }')
+
+const quark='https://drive-pc.quark.cn/1/clouddrive/'
+const uc='https://pc-api.uc.cn/1/clouddrive/'
+const flush=()=>new Promise(done=>setImmediate(done))
+const login=(platform,access,subject='')=>({platform,access,subject,device:'test-device',client:'',
+  cookie:['quark','uc','pan115','baidu','weiyun','c139'].includes(platform)})
+
+async function setup(storage=new Map()) {
+  const state={reads:[],clears:[],writes:[],legacy:new Map(),isolated:new Map(),calls:[],status:200,root:[],connects:0}
+  const db={
+    async executeSql(sql,args){
+      if(sql.startsWith('DELETE')) storage.clear()
+      if(!args) return
+      assert.equal(sql,'INSERT OR REPLACE INTO sessions (provider,state) VALUES '+Array(args.length/2).fill('(?,?)').join(','))
+      if(state.beforeSave) await state.beforeSave()
+      for (let i=0;i<args.length;i+=2) storage.set(args[i],args[i+1])
+    },
+    async querySql(){
+      const rows=[...storage.entries()]
+      let index=-1
+      return {goToNextRow:()=>++index<rows.length,getString:column=>rows[index][column],close(){}}
+    }
+  }
+  const sql={SecurityLevel:{S4:'private'},async getRdbStore(ctx,config){
+    assert.equal(config.encrypt,true)
+    assert.equal(config.securityLevel,'private')
+    assert.equal(config.allowRebuild,false)
+    return db
+  }}
+  const web={WebCookieManager:{
+    async fetchCookie(url,privateMode=false){
+      state.reads.push([url,privateMode])
+      return (privateMode ? state.isolated : state.legacy).get(url)||''
+    },
+    clearAllCookiesSync(privateMode){
+      assert.equal(privateMode,true)
+      state.clears.push('private')
+      state.isolated.clear()
+    },
+    configCookieSync(origin,data,priv,httpOnly) {
+      state.writes.push({origin,data,priv,httpOnly})
+    }
+  },WebStorage:{deleteAllData(priv){assert.equal(priv,true)},deleteOrigin(origin){state.clears.push(origin)}}}
+  const pref={getPreferencesSync:()=>({getSync:()=>false})}
+  const rcp={Request:class{constructor(url,method,header){this.url=new URL(url);this.headers=header}},
+    createSession(){return {close(){},async fetch(req){
+      state.calls.push(req)
+      if(state.reply) await state.reply()
+      return {statusCode:state.status,toString:()=>'{}'}
+    }}}}
+  class Account {
+    constructor(platform,auth,pinned) {
+      this.name=''
+      this.platform=platform
+      this.auth=auth
+      this.pinned=pinned
+      this.total=40
+      this.used=10
+    }
+    async connect() {
+      state.connects++
+      if(state.error) throw new Error(state.error)
+      if(state.connect) await state.connect()
+    }
+    async capacity() {state.queried=true; if(state.capacity) await state.capacity(this)}
+    async list() {
+      if(typeof state.root==='function') return state.root(this)
+      return state.root
+    }
+    close() {this.closed=true}
+  }
+  const api=load(web,sql,pref,{generateRandomUUID:()=>randomUUID()},rcp,Account,
+    callback=>{state.tick=callback;return 1},()=>{})
+  const {AccountStore:store}=api
+  await store.init({})
+  const add=async (auth,label='')=>{
+    await store.prepareLogin()
+    await store.accept(store.begin(auth),auth,label)
+    store.finishLogin()
+  }
+  return {state,store,storage,add,...api}
+}
+
+test('two accounts on one drive, another drive, restart, custom labels, scoped logout and no automatic identity fallback',async()=>{
+  const {store,add,accountCookie,state,storage}=await setup()
+  const first=login('quark','__pus=first; __puus=a')
+  const second=login('quark','__pus=second; __puus=b')
+  await add(first,'A')
+  await add(login('uc','__pus=other; __puus=z'))
+  await add(second,'B')
+  assert.equal(await accountCookie(quark),second.access)
+  await assert.rejects(accountCookie(quark, first.access),/变更/)
+  await assert.rejects(accountCookie(quark+'other'),/来源/)
+  await assert.rejects(accountCookie('https://drive-pc.quark.cn.invalid/1/clouddrive/'),/来源/)
+  const rows=await store.list('quark')
+  assert.deepEqual(rows.map(r=>[r.title,r.selected]),[['A',false],['B',true]])
+  assert.doesNotMatch(JSON.stringify(rows),/__pu|device|access/)
+  await store.select('quark',rows[0].id)
+  assert.equal(await accountCookie(quark),first.access)
+  await assert.rejects(store.rename('quark',rows[0].id,'B'))
+  await store.rename('quark',rows[0].id,'work')
+  assert.deepEqual(state.clears,['private','private','private'])
+  const restart=await setup(storage)
+  assert.equal(await restart.accountCookie(quark),first.access)
+  await restart.store.forget('quark',rows[0].id)
+  assert.equal(await restart.accountCookie(quark),'')
+  assert.equal((await restart.store.list('quark'))[0].selected,false)
+  assert.equal(await restart.accountCookie(uc),'__pus=other; __puus=z')
+  assert.ok(!storage.get('quark').includes(first.access))
+  await restart.store.select('quark',rows[1].id)
+  assert.equal(await restart.accountCookie(quark),second.access)
+  await restart.store.clear()
+  assert.doesNotMatch(JSON.stringify([...storage.values()]),/__pus|device|work/)
+  const afterLogout=await setup(storage)
+  afterLogout.state.legacy.set(uc,'__pus=stale; __puus=stale')
+  assert.equal(await afterLogout.accountCookie(uc),'')
+  assert.equal(await restart.accountCookie(uc),'')
+})
+
+test('legacy session stays scoped and is not reactivated by a stale browser cookie after logout',async()=>{
+  const {state,store,accountCookie,add}=await setup()
+  state.legacy.set(quark,'tracking=unused; __puus=legacy; __pus=old; password=unused')
+  assert.equal(await accountCookie(quark),'__pus=old; __puus=legacy')
+  await add(login('quark','__pus=isolated; __puus=test'))
+  assert.equal((await store.list('quark')).length,2)
+  await store.forget('quark','web')
+  assert.ok(state.writes.length>0)
+  for (const entry of state.writes) {
+    assert.match(new URL(entry.origin).host,/\.quark\.cn$/)
+    assert.match(entry.data,/Max-Age=0/)
+    assert.equal(entry.priv,false)
+    assert.equal(entry.httpOnly,true)
+  }
+  const [current]=await store.list('quark')
+  assert.ok(current.selected)
+  await store.forget('quark',current.id)
+  assert.equal(await accountCookie(quark),'')
+  assert.deepEqual(await store.list('quark'),[])
+})
+
+test('stale transports cannot read a response or mutate after switching, session expiry is distinct from permission errors',async()=>{
+  const {store,add,state,DriveTransport,DriveLogin}=await setup()
+  const auth=login('pan123','token-A','a')
+  await add(auth)
+  const req=()=>({path:'/a',method:'GET',headers:{}})
+  const old=new DriveTransport(store.active('pan123'))
+  state.status=403
+  await assert.rejects(old.send(req()),e=>!DriveLogin.expired(e))
+  state.status=401
+  await assert.rejects(old.send(req()),e=>DriveLogin.expired(e))
+  state.status=200
+  state.reply=()=>add(login('pan123','token-B','b'))
+  await assert.rejects(old.send(req()),/变更/)
+  await assert.rejects(old.send(req()),/变更/)
+  assert.equal(state.calls.length,3)
+  await store.expire('pan123')
+  assert.equal(store.active('pan123'),undefined)
+  assert.equal(store.expired('pan123'),true)
+  await add(login('pan123','token-C','b'))
+  assert.equal((await store.list('pan123')).length,2)
+  assert.equal(store.active('pan123').access,'token-C')
+})
+
+test('the additional mobile quota origin is reachable only for the two exact paths',async()=>{
+  const {store,add,state,DriveTransport}=await setup()
+  await add(login('c139','authorization=m'))
+  const drive=new DriveTransport(store.active('c139'))
+  for(const path of ['/user/disk/getPersonalDiskInfo','/user/disk/quota/detail','/user/disk/quota/detail?x=1','/user/disk/other']) {
+    await drive.send({method:'POST',path,headers:{}})
+  }
+  assert.deepEqual(state.calls.map(r=>r.url.host),['user-njs.yun.139.com','user-njs.yun.139.com',
+    'personal-kd-njs.yun.139.com','personal-kd-njs.yun.139.com'])
+})
+
+test('only an authenticated, consistent root can promote the incognito session and populate capacity',async()=>{
+  const {state,store,DriveLogin,accountCookie,Presence}=await setup()
+  state.legacy.set(quark,'__pus=old; __puus=old')
+  await store.prepareLogin()
+  state.isolated.set(quark,'__pus=new; __puus=new; junk=test')
+  let result
+  state.root=async a=>{
+    assert.equal(await accountCookie(quark),'__pus=old; __puus=old')
+    assert.equal(await accountCookie(quark,a.pinned),'__pus=new; __puus=new')
+    return []
+  }
+  const watch=new DriveLogin()
+  watch.start('quark',account=>{result=account},undefined,true)
+  await flush()
+  assert.ok(result && !result.closed)
+  store.finishLogin()
+  assert.equal(await accountCookie(quark,result.pinned),'__pus=new; __puus=new')
+  assert.ok(state.reads.some(([_,privateMode])=>privateMode===true))
+  const quota=[]
+  const status=await DriveLogin.presence('quark',Presence.Off,(...args)=>quota.push(args))
+  assert.equal(status,Presence.Active)
+  assert.deepEqual(quota,[['quark',10,40]])
+  state.error='网络异常'
+  assert.equal(await DriveLogin.presence('quark',Presence.Check),Presence.Check)
+  assert.equal(store.expired('quark'),false)
+  state.error='登录已过期，请重新登录'
+  assert.equal(await DriveLogin.presence('quark',Presence.Check),Presence.Check)
+  assert.equal(store.expired('quark'),true)
+  assert.equal(await accountCookie(quark),'')
+})
+
+test('manual refresh checks even active accounts, retains transient failures, persists expiry and revalidates the same identity',async()=>{
+  const {store,storage,add,DriveLogin,state,Presence}=await setup()
+  await add(login('xunlei','valid-A','A'),'original')
+  await add(login('xunlei','valid-B','B'),'second')
+  const first=await store.list('xunlei')
+  const quotas=[]
+  const refresh=(force=false)=>DriveLogin.presence('xunlei',Presence.Active,(...args)=>quotas.push(args),force)
+  assert.equal(await refresh(),undefined)
+  assert.equal(state.connects,0)
+  state.capacity=async account=>{account.used=23;account.total=65}
+  assert.equal(await refresh(true),Presence.Active)
+  assert.deepEqual(quotas,[['xunlei',23,65]])
+  state.capacity=async()=>{throw Error('暂时无法访问')}
+  assert.equal(await refresh(true),undefined)
+  assert.equal(store.active('xunlei').access,'valid-B')
+  state.capacity=async()=>{throw Error('登录已过期，请重新登录')}
+  assert.equal(await refresh(true),Presence.Check)
+  assert.equal(store.expired('xunlei'),true)
+  assert.equal(store.active('xunlei'),undefined)
+  assert.equal(quotas.length,1)
+  const resumed=await setup(storage)
+  assert.equal(resumed.store.expired('xunlei'),true)
+  assert.equal(await resumed.DriveLogin.presence('xunlei',Presence.Check,undefined,true),Presence.Check)
+  assert.equal(resumed.state.connects,0)
+  await resumed.add(login('xunlei','fresh-B','B'))
+  assert.deepEqual(await resumed.store.list('xunlei'),first)
+  assert.equal(resumed.store.active('xunlei').access,'fresh-B')
+  await resumed.store.select('xunlei',first[0].id)
+  assert.equal(resumed.store.active('xunlei').access,'valid-A')
+})
+
+test('late quota replies and expired events cannot update the new active account, including legacy browser changes',async()=>{
+  for (const expired of [true,false]) {
+    for (const legacy of [true,false]) {
+      const {store,state,DriveLogin,Presence,add,accountCookie}=await setup()
+      const a='__pus=first; __puus=test'
+      const b='__pus=second; __puus=next'
+      if(legacy) state.legacy.set(quark,a)
+      else await add(login('quark',a))
+      state.connect=async()=>{
+        if(legacy) state.legacy.set(quark,b)
+        else await add(login('quark',b))
+        if(expired) throw Error('登录已过期，请重新登录')
+      }
+      const values=[]
+      const result=await DriveLogin.presence('quark',Presence.Active,(...args)=>values.push(args),true)
+      assert.equal(result,legacy?Presence.Check:undefined)
+      assert.equal(await accountCookie(quark),b)
+      assert.equal(store.expired('quark'),false)
+      assert.deepEqual(values,[])
+      assert.equal(state.connects,1)
+    }
+  }
+})
+
+test('a new login without a subject never inherits an expired profile or its alias',async()=>{
+  const {store,add,accountCookie,storage}=await setup()
+  const old=login('quark','__pus=old; __puus=a')
+  await add(old,'Original')
+  const [row]=await store.list('quark')
+  await store.expire('quark')
+  assert.doesNotMatch(storage.get('quark'),/__pus|test-device/)
+  await add(login('quark','__pus=new; __puus=b'))
+  const [expired,live]=await store.list('quark')
+  assert.equal(expired.id,row.id)
+  assert.equal(expired.expired,true)
+  assert.ok(live.selected && live.id!==row.id && live.title!=='Original')
+  await store.forget('quark',row.id)
+  assert.equal(await accountCookie(quark),'__pus=new; __puus=b')
+})
+
+test('an account switch cancels a pending private login before it can replace the new selection',async()=>{
+  const {store,add,accountCookie,storage}=await setup()
+  const a=login('quark','__pus=A; __puus=initial')
+  const b=login('quark','__pus=B; __puus=next')
+  const c=login('quark','__pus=C; __puus=pending')
+  await add(a)
+  await add(b)
+  const [first]=await store.list('quark')
+  await store.prepareLogin()
+  const req=store.begin(c)
+  assert.equal(await accountCookie(quark,c.access),c.access)
+  await store.select('quark',first.id)
+  assert.equal(store.valid(c),false)
+  await assert.rejects(accountCookie(quark,c.access))
+  await assert.rejects(store.accept(req,c,'stale'))
+  assert.equal((await store.list('quark')).length,2)
+  assert.equal(await accountCookie(quark),a.access)
+  assert.equal(await (await setup(storage)).accountCookie(quark),a.access)
+})
+
+test('an idle private login watcher cannot switch back after a user changes their selection',async()=>{
+  const {state,store,add,DriveLogin,accountCookie}=await setup()
+  const account=login('quark','__pus=A; __puus=initial')
+  await add(account)
+  await add(login('quark','__pus=B; __puus=next'))
+  const [first]=await store.list('quark')
+  await store.prepareLogin()
+  const watch=new DriveLogin()
+  let opened=false
+  watch.start('quark',()=>{opened=true},undefined,true)
+  await flush()
+  await store.select('quark',first.id)
+  state.isolated.set(quark,'__pus=stale; __puus=late')
+  state.tick()
+  await flush()
+  watch.stop()
+  assert.equal(opened,false)
+  assert.equal(await accountCookie(quark),account.access)
+})
+
+test('opening another private sign-in page invalidates the previous poller even on the same provider',async()=>{
+  const {state,store,DriveLogin,accountCookie}=await setup()
+  await store.prepareLogin()
+  const old=new DriveLogin()
+  let opened=false
+  old.start('quark',()=>{opened=true},undefined,true)
+  await flush()
+  await store.prepareLogin()
+  state.isolated.set(quark,'__pus=another; __puus=private')
+  state.tick()
+  await flush()
+  old.stop()
+  assert.equal(opened,false)
+  assert.equal(state.connects,0)
+  assert.equal(await accountCookie(quark),'')
+})
+
+test('conflicting identity claims never merge two saved account profiles',async()=>{
+  const {store,add,storage}=await setup()
+  await add(login('aliyun','A','alice'),'Home')
+  await add(login('aliyun','B','bob'),'Work')
+  const before=await store.list('aliyun')
+  await assert.rejects(add(login('aliyun','A','bob')))
+  const restored=await setup(storage)
+  assert.deepEqual(await restored.store.list('aliyun'),before)
+  assert.equal(restored.store.active('aliyun').access,'B')
+  await restored.store.select('aliyun',before[0].id)
+  assert.equal(restored.store.active('aliyun').subject,'alice')
+})
+
+test('closing while a login is being committed rolls back that login; a failed encrypted write keeps the old identity',async()=>{
+  const {state,add,store,storage,accountCookie}=await setup()
+  const old=login('quark','__pus=first; __puus=a')
+  await add(old)
+  const next=login('quark','__pus=second; __puus=b')
+  state.beforeSave=async()=>{state.beforeSave=undefined;store.finishLogin()}
+  await assert.rejects(add(next))
+  assert.equal(await accountCookie(quark),old.access)
+  assert.equal(await (await setup(storage)).accountCookie(quark),old.access)
+  state.beforeSave=async()=>{throw new Error('write failed')}
+  await assert.rejects(add(next))
+  assert.equal(await accountCookie(quark),old.access)
+})

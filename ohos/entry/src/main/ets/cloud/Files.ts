@@ -3,8 +3,10 @@ export interface DriveFile {
   id: string
   folder: boolean
   bytes: number
+  exactBytes?: boolean
   download: string
   modified?: number
+  thumbnail?: string
   grant?: string
   space?: boolean
 }

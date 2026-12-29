@@ -1,1 +1,4 @@
 entry/src/main/ets/cloud/drives/vendor/secp256k1.js -text linguist-vendored
+
+# Preserve the original upstream notice, including Markdown line endings.
+entry/src/main/resources/rawfile/115driver.txt whitespace=-blank-at-eol

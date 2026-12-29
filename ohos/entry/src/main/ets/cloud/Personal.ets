@@ -4,9 +4,10 @@ import { Login, Adapter } from './drives/Protocol'
 import { createAdapter } from './drives/Factory'
 import { WebDisk } from './WebDisk'
 import { CookieDrive } from './CookieDrive'
-import { webview } from '@kit.ArkWeb'
+import { accountCookie } from './AccountStore'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { DriveFile, fileTime } from './Files'
+import { providerContent, thumbnailUrl } from './ContentLinks'
 import { hostOf } from '../core/Links'
 
 interface CloudRow {
@@ -17,6 +18,9 @@ interface CloudRow {
   dir: boolean | number
   isdir: number
   size: number
+  thumbnail?: string
+  thumb_url?: string
+  thumbnail_url?: string
   download_url?: string
   url?: string
 }
@@ -66,6 +70,7 @@ interface Mutation {
 }
 
 export class Personal {
+  private readonly pinned?: string
   private readonly extra?: Adapter
   private readonly other?: CookieDrive
   private readonly disk?: WebDisk
@@ -80,12 +85,13 @@ export class Personal {
   used: number = 0
   total: number = 0
 
-  constructor(platform: string, login?: Login) {
+  constructor(platform: string, login?: Login, cookie?: string) {
+    this.pinned = cookie
     if (login) {
       if (!login.access || login.platform !== platform) throw new Error('登录信息不匹配')
       this.extra = createAdapter(login)
-    } else if (platform === 'baidu' || platform === 'pan115') this.other = new CookieDrive(platform)
-    else if (platform === 'lanzou' || platform === 'ctfile') this.disk = new WebDisk(platform)
+    } else if (platform === 'baidu' || platform === 'pan115') this.other = new CookieDrive(platform, cookie)
+    else if (platform === 'lanzou' || platform === 'ctfile') this.disk = new WebDisk(platform, cookie)
     else if (platform !== 'quark' && platform !== 'uc') throw new Error('未接入该网盘')
     this.quark = platform === 'quark'
     this.base = this.quark ? 'https://drive-pc.quark.cn/1/clouddrive/' : 'https://pc-api.uc.cn/1/clouddrive/'
@@ -102,25 +108,41 @@ export class Personal {
     try { this.client?.cancel() } catch {}
   }
 
+  async capacity(): Promise<void> {
+    if (!this.extra || this.closed) return
+    const q = await this.extra.capacity()
+    if (q && !this.closed) {
+      this.used = q.used
+      this.total = q.total
+    }
+  }
+
+  private agent(): string {
+    return 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+      (this.quark ? 'Chrome/130.0.0.0 Safari/537.36 quark-cloud-drive/2.5.20' : 'Chrome/120.0.0.0 Safari/537.36')
+  }
+
   private async send(path: string, more: string = '', body?: Mutation): Promise<Result> {
     if (this.closed) throw new Error('操作已取消')
     if (this.extra || this.other || this.disk) throw new Error('此网盘不支持该操作')
-    const cookie = await webview.WebCookieManager.fetchCookie(this.base)
+    const cookie = await accountCookie(this.base, this.pinned)
     if (!cookie || this.closed) throw new Error('请先在该网盘的官方网页登录')
     if (this.session && this.session !== cookie) throw new Error('登录状态已变更，请重新打开网盘')
     this.session = cookie
     const address = this.base + path + this.query + more
     const headers: Record<string, string> = { 'Origin': this.origin, 'Referer': this.origin + '/',
-      'Content-Type': 'application/json;charset=UTF-8', 'Cookie': cookie }
+      'User-Agent': this.agent(), 'Content-Type': 'application/json;charset=UTF-8', 'Cookie': cookie }
     const session = rcp.createSession({ requestConfiguration: {
       transfer: { autoRedirect: false, timeout: { connectMs: 8000, transferMs: 18000 } }
     } })
     this.client = session
     let raw = ''
+    let status = 0
     try {
       const response = await session.fetch(new rcp.Request(address, body ? 'POST' : 'GET', headers,
         body ? JSON.stringify(body) : undefined))
-      if (response.statusCode === 200) raw = response.toString() ?? ''
+      status = response.statusCode
+      if (status === 200) raw = response.toString() ?? ''
     } catch {
       throw new Error('连接网盘失败，请检查操作结果后再试')
     } finally {
@@ -128,8 +150,10 @@ export class Personal {
       session.close()
     }
     if (this.closed) throw new Error('操作已取消')
-    if (!raw || raw.length > 8 * 1024 * 1024) throw new Error('网盘未返回有效信息，请重新登录')
+    if (status === 401) throw new Error('登录已过期，请重新登录')
+    if (!raw || raw.length > 8 * 1024 * 1024) throw new Error('网盘未返回有效信息，请稍后重试')
     const response = JSON.parse(raw) as Envelope
+    if (response.status === 401 || response.code === 401) throw new Error('登录已过期，请重新登录')
     if ((response.status ?? (response.code === 0 ? 200 : 0)) !== 200) throw new Error('网盘拒绝了请求，请检查登录状态和账号权限')
     return response.data ?? {}
   }
@@ -165,8 +189,12 @@ export class Personal {
       for (const row of data.list) {
         if (!row.fid || ids.has(row.fid)) continue
         ids.add(row.fid)
-        files.push({ name: row.file_name, id: row.fid, bytes: row.size || 0, download: '',
-          modified: fileTime(row.updated_at ?? row.mtime), folder: row.dir === true || row.dir === 1 || row.isdir === 1 })
+        const folder = row.dir === true || row.dir === 1 || row.isdir === 1
+        const file: DriveFile = { name: row.file_name, id: row.fid, bytes: row.size || 0, download: '',
+          modified: fileTime(row.updated_at ?? row.mtime), folder }
+        if (!folder) file.thumbnail = thumbnailUrl(this.quark ? 'quark' : 'uc',
+          [row.thumbnail ?? '', row.thumb_url ?? '', row.thumbnail_url ?? ''])
+        files.push(file)
       }
       if (data.list.length < count || before === ids.size) return files
     }
@@ -241,18 +269,29 @@ export class Personal {
   }
 
   downloadHeaders(url: string): Record<string, string> {
-    return this.extra?.downloadHeaders(url) ?? {}
+    if (this.closed) return {}
+    if (this.other) return this.other.downloadHeaders(url)
+    if (this.extra) return this.extra.downloadHeaders(url)
+    if (this.disk) return this.disk.downloadHeaders(url)
+    if (!this.session || !providerContent(url, [this.quark ? 'quark.cn' : 'uc.cn'])) return {}
+    const headers: Record<string, string> = { 'User-Agent': this.agent(), 'Origin': this.origin, 'Referer': this.origin + '/' }
+    const cookies = this.session.split(';').map((pair: string) => pair.trim())
+      .filter((pair: string) => /^__(?:pus|puus|pugs)=[!-~]+$/.test(pair)).join('; ')
+    if (cookies) headers['Cookie'] = cookies
+    return headers
   }
 
   async direct(item: DriveFile): Promise<string> {
     if (item.folder) throw new Error('请选择文件')
     if (this.extra) return this.extra.direct(item)
     if (this.disk) return this.disk.direct(item)
+    if (this.other) return this.other.direct(item)
     const data = await this.send('file/download', '&sys=win32&ve=' + (this.quark ? '3.23.2' : '1.6.1'), { fids: [item.id] })
     const rows = (Array.isArray(data) ? data : [data]) as CloudRow[]
     const row = rows.find((entry: CloudRow) => entry.fid === item.id) ?? (rows.length === 1 && !rows[0].fid ? rows[0] : undefined)
     const url = row?.download_url || row?.url || ''
-    if (!url.startsWith('https://') || !hostOf(url)) throw new Error('网盘未返回可用的 HTTPS 直链')
+    if (!url.startsWith('https://') || !hostOf(url) || (row?.size !== undefined && item.bytes > 0 &&
+      Number(row.size) !== item.bytes)) throw new Error('网盘未返回匹配的 HTTPS 直链')
     return url
   }
 

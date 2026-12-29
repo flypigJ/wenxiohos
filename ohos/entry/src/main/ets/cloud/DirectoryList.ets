@@ -1,6 +1,8 @@
 import { pressLight } from '../core/TouchLight'
+import { touchFeedback } from '../core/Feedback'
 import { SymbolGlyphModifier } from '@kit.ArkUI'
 import { DriveFile } from './Files'
+import { DirectoryRows } from './DirectoryRows'
 import { fileIcon } from './FileIcons'
 import { ActionTile, fileSummary } from './FileControls'
 import { kind } from '../core/Links'
@@ -12,7 +14,11 @@ export function fileKey(item: DriveFile): string {
 
 @Component
 export struct DirectoryList {
-  @Prop rows: DriveFile[]
+  @Link @Watch('changed') rows: DriveFile[]
+  private data: DirectoryRows = new DirectoryRows()
+
+  aboutToAppear(): void { this.changed() }
+  private changed(): void { this.data.replace(this.rows) }
   @Prop grid: boolean
   @Prop picking: boolean
   @Prop chosen: string[]
@@ -72,7 +78,7 @@ export struct DirectoryList {
     Menu() {
       MenuItem(this.shortcuts(item))
       MenuItemGroup() {
-        if (!item.folder && this.direct(item) && kind(item.name) !== 'file' && (this.drive || item.download)) {
+        if (!item.folder && this.direct(item) && kind(item.name) !== 'file') {
           this.command(kind(item.name) === 'media' ? '播放' : '预览', $r('sys.symbol.eye'), item)
         }
         if (this.selectable) {
@@ -111,8 +117,14 @@ export struct DirectoryList {
 
   @Builder
   private icon(item: DriveFile, size: number) {
-    Image(fileIcon(item.name, item.folder)).width(size).height(size).objectFit(ImageFit.Contain)
-      .accessibilityLevel('no').draggable(false)
+    if (!item.folder && item.thumbnail) {
+      Image(item.thumbnail).alt(fileIcon(item.name, false)).width(size).height(size)
+        .sourceSize({ width: size * 3, height: size * 3 }).objectFit(ImageFit.Cover)
+        .borderRadius(this.grid ? 12 : 7).accessibilityLevel('no').draggable(false)
+    } else {
+      Image(fileIcon(item.name, item.folder)).width(size).height(size).objectFit(ImageFit.Contain)
+        .accessibilityLevel('no').draggable(false)
+    }
   }
 
   @Builder
@@ -162,7 +174,7 @@ export struct DirectoryList {
     Column() {
       if (this.grid) { this.tile(item) }
       else { this.line(item) }
-    }.width('100%').borderRadius(16).accessibilityGroup(this.picking)
+    }.width('100%').borderRadius(16).attributeModifier(pressLight).accessibilityGroup(this.picking)
       .accessibilitySelected(this.picking && this.chosen.includes(fileKey(item)))
       .onClick(() => this.action('打开', item))
   }
@@ -172,16 +184,17 @@ export struct DirectoryList {
       if (!this.rows.length) {
         ListItem() { EmptyList({ label: this.searched ? '没有匹配的文件' : '目录为空' }) }
       }
-      ForEach(this.rows, (item: DriveFile) => {
+      LazyForEach(this.data, (item: DriveFile) => {
         ListItem() {
           if (this.picking) { this.entry(item) }
           else {
             Column() { this.entry(item) }.width('100%').borderRadius(16)
-              .bindContextMenu(this.fileMenu(item), ResponseType.LongPress, { preview: MenuPreviewMode.IMAGE })
+              .bindContextMenu(this.fileMenu(item), ResponseType.LongPress, { preview: MenuPreviewMode.IMAGE,
+                onAppear: () => touchFeedback() })
           }
         }
-      }, (item: DriveFile) => fileKey(item) + ':' + item.name + ':' + item.bytes + ':' + item.modified)
-    }.lanes(this.grid && this.rows.length ? this.lanes : 1)
+      }, (_item: DriveFile, index: number) => this.data.key(index))
+    }.lanes(this.grid && this.rows.length ? this.lanes : 1).cachedCount(4)
       .divider(this.grid ? undefined : { strokeWidth: 0.5, color: $r('app.color.files_divider'), startMargin: 62, endMargin: 8 })
       .padding({ left: 8, right: 8 }).contentEndOffset(76).height('100%').width('100%')
       .onAppear(() => {

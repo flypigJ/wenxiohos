@@ -1,0 +1,348 @@
+import { preferences, relationalStore } from '@kit.ArkData'
+import { common } from '@kit.AbilityKit'
+import { webview } from '@kit.ArkWeb'
+import { util } from '@kit.ArkTS'
+import { providers, Provider } from '../core/Providers'
+import { accountFields, browserCookie, checkFor, cookieOwner, forgetWeb } from './AccountCookies'
+import { cookieSignal, loginSites } from './drives/Session'
+import { Login } from './drives/Protocol'
+
+// The pre-multi-account browser stays separate. Selecting or removing a new
+// account must never import its authorization into that browser.
+const LEGACY = 'web'
+
+interface StoredAccount {
+  id: string
+  label: string
+  login: Login
+}
+
+export interface AccountRow {
+  id: string
+  title: string
+  selected: boolean
+  expired: boolean
+}
+
+class Book {
+  active: string = LEGACY
+  webRemoved: boolean = false
+  webKnown: boolean = false
+  webExpired: boolean = false
+  entries: StoredAccount[] = []
+}
+
+function cloneLogin(login: Login): Login {
+  return { platform: login.platform, cookie: login.cookie, client: login.client,
+    subject: login.subject, device: login.device, access: login.access, verification: login.verification }
+}
+
+function supported(id: string): boolean {
+  return providers.some((p: Provider) => p.id === id && p.id !== 'github')
+}
+
+function decode(id: string, data: string): Book {
+  const book = JSON.parse(data) as Book
+  if (!book || !Array.isArray(book.entries) || book.entries.some((a: StoredAccount) =>
+    !a || !a.id || typeof a.label !== 'string' || !a.login || a.login.platform !== id ||
+    typeof a.login.access !== 'string' || typeof a.login.cookie !== 'boolean') ||
+    (book.active === LEGACY && book.webRemoved)) throw new Error('本机账号信息不可用')
+  return book
+}
+
+function caption(name: string, platform: string, count: number): string {
+  const display = name.trim().replace(/[\x00-\x1f\x7f]/g, '').slice(0, 60)
+  const p = providers.find((v: Provider) => v.id === platform)
+  if (!display || display.replace(/\s/g, '') === p?.label.replace(/\s/g, '')) return '账号 ' + count
+  return display
+}
+
+export class AccountStore {
+  private static db?: relationalStore.RdbStore
+  private static books: Map<string, Book> = new Map()
+  private static queue: Promise<void> = Promise.resolve()
+  private static request: number = 0
+  private static prepared: boolean = false
+  private static page: number = 0
+  private static candidate?: Login
+  private static candidateBook?: Book
+  private static issued: WeakMap<Login, Book> = new WeakMap()
+
+  static async init(context: common.UIAbilityContext): Promise<void> {
+    if (AccountStore.db) return
+    const config: relationalStore.StoreConfig = {
+      name: 'wenxi_accounts.db', encrypt: true, securityLevel: relationalStore.SecurityLevel.S4, allowRebuild: false
+    }
+    const db = await relationalStore.getRdbStore(context, config)
+    await db.executeSql('CREATE TABLE IF NOT EXISTS sessions (provider TEXT PRIMARY KEY, state TEXT NOT NULL)')
+    const old = preferences.getPreferencesSync(context, { name: 'wenxi_library' })
+    const books: Map<string, Book> = new Map()
+    for (const p of providers) {
+      if (p.id === 'github') continue
+      const item = new Book()
+      item.webKnown = old.getSync('signedIn.' + p.id, false) === true
+      books.set(p.id, item)
+    }
+    const rows = await db.querySql('SELECT provider, state FROM sessions')
+    try {
+      while (rows.goToNextRow()) {
+        const id = rows.getString(0)
+        if (supported(id)) books.set(id, decode(id, rows.getString(1)))
+      }
+    } finally { rows.close() }
+    AccountStore.books = books
+    AccountStore.db = db
+  }
+
+  private static book(id: string): Book {
+    const value = AccountStore.books.get(id)
+    if (!value || !AccountStore.db) throw new Error('请解锁设备后重试')
+    return value
+  }
+
+  // One atomic encrypted row per provider. A cancelled login may not become
+  // current just because a database write finished after the Web was dismissed.
+  private static async edit(id: string, change: (next: Book) => void, active: () => boolean = () => true): Promise<void> {
+    const result = AccountStore.queue.then(async () => {
+      const db = AccountStore.db
+      if (!db || !active()) throw new Error('登录已取消')
+      const current = AccountStore.book(id)
+      const saved = JSON.stringify(current)
+      const next = decode(id, saved)
+      change(next)
+      const sql = 'INSERT OR REPLACE INTO sessions (provider,state) VALUES (?,?)'
+      const encoded = JSON.stringify(next)
+      if (encoded.length > 460000) throw new Error('本机账号过多，请移除不用的账号')
+      await db.executeSql(sql, [id, encoded])
+      if (!active()) {
+        await db.executeSql(sql, [id, saved])
+        throw new Error('登录已取消')
+      }
+      AccountStore.books.set(id, next)
+    })
+    AccountStore.queue = result.catch(() => {})
+    await result
+  }
+
+  static async prepareLogin(): Promise<void> {
+    AccountStore.finishLogin()
+    if (!AccountStore.db) throw new Error('请解锁设备后重试')
+    // Incognito is a separate, ephemeral jar. Do not alter the normal jar.
+    webview.WebCookieManager.clearAllCookiesSync(true)
+    webview.WebStorage.deleteAllData(true)
+    AccountStore.prepared = true
+  }
+
+  static finishLogin(): void {
+    AccountStore.page++
+    AccountStore.request++
+    AccountStore.prepared = false
+    AccountStore.candidate = undefined
+    AccountStore.candidateBook = undefined
+  }
+
+  static watchingLogin(platform: string): () => boolean {
+    const current = AccountStore.watching(platform)
+    const page = AccountStore.page
+    return (): boolean => AccountStore.prepared && AccountStore.page === page && current()
+  }
+
+  static begin(login: Login): number {
+    if (!AccountStore.prepared || !login.access || !supported(login.platform)) throw new Error('登录已取消')
+    // A late result from a login page must not supersede a later choice.
+    AccountStore.candidateBook = AccountStore.book(login.platform)
+    AccountStore.candidate = login
+    return ++AccountStore.request
+  }
+
+  static end(request: number): void {
+    if (request === AccountStore.request) {
+      AccountStore.candidate = undefined
+      AccountStore.candidateBook = undefined
+      AccountStore.request++
+    }
+  }
+
+  static async accept(request: number, login: Login, name: string): Promise<void> {
+    const platform = login.platform
+    const alive = (): boolean => AccountStore.request === request && AccountStore.candidate === login && AccountStore.valid(login)
+    await AccountStore.edit(platform, (next: Book) => {
+      const auth = cloneLogin(login)
+      if (auth.cookie) auth.access = accountFields(platform, auth.access)
+      if (!auth.access || auth.access !== login.access) throw new Error('登录信息不匹配')
+      const matching = next.entries.find((e: StoredAccount) => e.login.access === auth.access)
+      if (matching && matching.login.subject !== auth.subject) throw new Error('登录信息不匹配')
+      const known = matching ?? next.entries.find((e: StoredAccount) => !!auth.subject && auth.subject === e.login.subject)
+      if (known) {
+        known.login = auth
+        next.active = known.id
+      } else {
+        const id = util.generateRandomUUID(true)
+        let label = caption(name, platform, next.entries.length + 1)
+        let n = 1
+        const base = label
+        while (next.entries.some((entry: StoredAccount) => entry.label === label)) label = base + ' (' + (++n) + ')'
+        next.entries.push({ id, label, login: auth })
+        next.active = id
+      }
+    }, alive)
+    AccountStore.issued.set(login, AccountStore.book(platform))
+    AccountStore.end(request)
+  }
+
+  static watching(platform: string): () => boolean {
+    const value = AccountStore.books.get(platform)
+    return (): boolean => !!value && AccountStore.books.get(platform) === value
+  }
+
+  static legacy(platform: string): boolean {
+    const book = AccountStore.books.get(platform)
+    return !!book && book.active === LEGACY && !book.webRemoved && !book.webExpired
+  }
+
+  static knownWeb(platform: string): boolean {
+    return AccountStore.legacy(platform) && AccountStore.book(platform).webKnown
+  }
+
+  static active(platform: string): Login | undefined {
+    const book = AccountStore.book(platform)
+    const entry = book.entries.find((e: StoredAccount) => e.id === book.active)
+    if (!entry?.login.access) return undefined
+    const login = cloneLogin(entry.login)
+    AccountStore.issued.set(login, book)
+    return login
+  }
+
+  static expired(platform: string): boolean {
+    const book = AccountStore.books.get(platform)
+    if (!book) return false
+    if (book.active === LEGACY) return book.webExpired && !book.webRemoved
+    return book.entries.some((e: StoredAccount) => e.id === book.active && !e.login.access)
+  }
+
+  static bindWeb(login: Login): void {
+    if (!AccountStore.legacy(login.platform)) throw new Error('登录状态已变更，请重新打开')
+    AccountStore.issued.set(login, AccountStore.book(login.platform))
+  }
+
+  static async confirm(login: Login): Promise<boolean> {
+    if (!AccountStore.valid(login)) return false
+    if (AccountStore.candidate === login || !login.cookie || !AccountStore.legacy(login.platform)) return true
+    return login.access === await browserCookie(login.platform, false) && AccountStore.valid(login)
+  }
+
+  static valid(login: Login): boolean {
+    const issued = AccountStore.candidate === login ? AccountStore.candidateBook : AccountStore.issued.get(login)
+    return !!issued && issued === AccountStore.books.get(login.platform)
+  }
+
+  static async cookie(origin: string, pinned?: string): Promise<string> {
+    const id = cookieOwner(origin)
+    if (!id) throw new Error('网盘来源不匹配')
+    const pending = AccountStore.candidate
+    if (pinned && pending?.platform === id && pending.cookie && pending.access === pinned) {
+      if (!AccountStore.valid(pending)) throw new Error('登录状态已变更，请重新打开')
+      return pinned
+    }
+    const before = AccountStore.book(id)
+    const stored = AccountStore.active(id)
+    const value = AccountStore.legacy(id) ? await browserCookie(id, false) : stored?.cookie ? stored.access : ''
+    if (before !== AccountStore.book(id) || (pinned && pinned !== value)) throw new Error('登录状态已变更，请重新打开')
+    return value
+  }
+
+  static async list(platform: string): Promise<AccountRow[]> {
+    const book = AccountStore.book(platform)
+    const rows: AccountRow[] = []
+    if (!book.webRemoved) {
+      let present = book.webKnown || book.webExpired
+      try {
+        if (checkFor(platform)) present = !!await browserCookie(platform, false) || book.webExpired
+        else present = (await cookieSignal(platform)) ?? present
+      } catch {}
+      if (present) rows.push({ id: LEGACY, title: '原网页登录账号', selected: book.active === LEGACY, expired: book.webExpired })
+    }
+    for (const entry of book.entries) {
+      rows.push({ id: entry.id, title: entry.label, selected: entry.id === book.active, expired: !entry.login.access })
+    }
+    return rows
+  }
+
+  static async rename(platform: string, id: string, label: string): Promise<void> {
+    const name = label.trim()
+    await AccountStore.edit(platform, (book: Book) => {
+      const row = book.entries.find((e: StoredAccount) => e.id === id)
+      if (!row || !name || name.length > 32 || /[\x00-\x1f\x7f]/.test(name) ||
+        book.entries.some((e: StoredAccount) => e.id !== id && e.label === name)) throw new Error('备注重复或无效')
+      row.label = name
+    })
+  }
+
+  static async select(platform: string, id: string): Promise<void> {
+    await AccountStore.edit(platform, (book: Book) => {
+      if (id === LEGACY ? book.webRemoved : !book.entries.some((e: StoredAccount) => e.id === id)) {
+        throw new Error('账号已移除')
+      }
+      book.active = id
+      if (id === LEGACY) book.webKnown = true
+    })
+  }
+
+  static async expire(platform: string): Promise<void> {
+    const current = AccountStore.book(platform)
+    if (!current.active || AccountStore.expired(platform)) return
+    await AccountStore.edit(platform, (book: Book) => {
+      if (book.active === LEGACY) book.webExpired = true
+      else {
+        const entry = book.entries.find((e: StoredAccount) => e.id === book.active)
+        if (entry) {
+          // A subject is the only safe basis for restoring an old profile.
+          // Never transfer its label, directory, or session to an unknown user.
+          entry.login = { platform, cookie: entry.login.cookie, subject: entry.login.subject,
+            client: '', device: '', access: '' }
+        }
+      }
+    }, () => AccountStore.book(platform) === current)
+  }
+
+  static async forget(platform: string, id: string): Promise<void> {
+    await AccountStore.edit(platform, (next: Book) => {
+      if (id === LEGACY) {
+        next.webRemoved = true
+        next.webKnown = false
+        next.webExpired = false
+      } else next.entries = next.entries.filter((e: StoredAccount) => e.id !== id)
+      // Do not silently switch a share operation to another signed-in account.
+      if (next.active === id) next.active = ''
+    })
+    if (id === LEGACY) forgetWeb(platform, loginSites(platform))
+  }
+
+  static async clear(): Promise<void> {
+    AccountStore.finishLogin()
+    const result = AccountStore.queue.then(async () => {
+      const db = AccountStore.db
+      if (!db) throw new Error('请解锁设备后重试')
+      // Persist an explicit sign-out for every provider. If ArkWeb fails to
+      // clear a cookie, a later app launch still cannot silently use it.
+      const empty = new Book()
+      empty.active = ''
+      empty.webRemoved = true
+      const value = JSON.stringify(empty)
+      const args: string[] = []
+      const rows: string[] = []
+      AccountStore.books.forEach((_old: Book, id: string) => {
+        args.push(id, value)
+        rows.push('(?,?)')
+      })
+      await db.executeSql('INSERT OR REPLACE INTO sessions (provider,state) VALUES ' + rows.join(','), args)
+      AccountStore.books.forEach((_old: Book, id: string) => { AccountStore.books.set(id, decode(id, value)) })
+    })
+    AccountStore.queue = result.catch(() => {})
+    await result
+  }
+}
+
+export async function accountCookie(origin: string, pinned?: string): Promise<string> {
+  return AccountStore.cookie(origin, pinned)
+}

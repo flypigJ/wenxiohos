@@ -1,11 +1,13 @@
 import { pressLight } from '../core/TouchLight'
+import { CloudPlayback } from './CloudPlayback'
+import { privateSource, previewError } from './OnlineReader'
 import { avSession } from '@kit.AVSessionKit'
 import { saveFrame } from './Capture'
 import { Renderer } from './CastProtocol'
 import { CastPanel } from './CastPanel'
 import { media } from '@kit.MediaKit'
 import { fileIo as fs, picker } from '@kit.CoreFileKit'
-import { common } from '@kit.AbilityKit'
+import { common, ApplicationStateChangeCallback } from '@kit.AbilityKit'
 import { preferences } from '@kit.ArkData'
 import { PiPWindow, window, LengthMetrics } from '@kit.ArkUI'
 import { BusinessError } from '@kit.BasicServicesKit'
@@ -31,6 +33,9 @@ export struct MediaPanel {
   @Prop title: string
   @Prop preview: boolean
   @Prop playlist: MediaItem[] = []
+  headers: Record<string, string> = {}
+  bytes: number = 0
+  cloud: boolean = false
   onClose: () => void = () => {}
   @State private currentUrl: string = ''
   @State private currentTitle: string = ''
@@ -56,6 +61,7 @@ export struct MediaPanel {
   @State private scrubbing: boolean = false
   private surface: XComponentController = new XComponentController()
   private player?: media.AVPlayer
+  private stream?: CloudPlayback
   private session?: avSession.AVSession
   private capturing: boolean = false
   private pip?: PiPWindow.PiPController
@@ -71,6 +77,50 @@ export struct MediaPanel {
   private startZoom: number = 1
   private startTime: number = 0
   private resetSpeed: boolean = false
+  private foreground: boolean = true
+  private resumeOnShow: boolean = false
+  private pipStarting: boolean = false
+  private lifecycle: ApplicationStateChangeCallback = {
+    onApplicationBackground: () => {
+      this.foreground = false
+      this.pauseHidden()
+    },
+    onApplicationForeground: () => {
+      this.foreground = true
+      this.resumeVisible()
+    }
+  }
+
+  private hidden(): boolean {
+    return !this.foreground && !this.pipActive && !this.pipStarting
+  }
+
+  private pauseHidden(): void {
+    if (this.gone || !this.hidden()) return
+    if (this.playing || (!this.ready && !this.error)) this.resumeOnShow = true
+    this.stream?.suspend()
+    this.keepOn(false)
+    if (this.playing) this.player?.pause().catch(() => {})
+  }
+
+  private resumeVisible(): void {
+    if (this.gone || this.hidden() || !this.resumeOnShow || this.error) return
+    this.stream?.resume()
+    if (!this.ready || this.playing || !this.player) return
+    this.resumeOnShow = false
+    this.playCurrent()
+  }
+
+  private playCurrent(): void {
+    if (this.gone || this.hidden() || !this.player) return
+    const serial = this.generation
+    this.stream?.resume()
+    this.player.play().catch(() => {
+      if (serial !== this.generation) return
+      this.stream?.suspend()
+      this.tip('播放失败，请重试')
+    })
+  }
 
   aboutToAppear(): void {
     this.currentUrl = this.url
@@ -78,6 +128,7 @@ export struct MediaPanel {
     if (this.preview) {
       return
     }
+    try { this.context().getApplicationContext().on('applicationStateChange', this.lifecycle) } catch {}
     try {
       this.prefs = preferences.getPreferencesSync(this.context(), { name: 'wenxi_media' })
       this.intro = Number(this.prefs.getSync('intro', 0))
@@ -94,6 +145,9 @@ export struct MediaPanel {
 
   aboutToDisappear(): void {
     this.gone = true
+    if (!this.preview) {
+      try { this.context().getApplicationContext().off('applicationStateChange', this.lifecycle) } catch {}
+    }
     this.generation++
     this.persist(this.playhead)
     this.keepOn(false)
@@ -122,8 +176,13 @@ export struct MediaPanel {
     this.activeWindow?.setWindowKeepScreenOn(enabled).catch(() => {})
   }
 
+  private protectedMedia(): boolean {
+    return online(this.currentUrl) && privateSource(this.currentUrl, this.headers, this.cloud)
+  }
+
   // A preference key must never contain address parameters or a user's playback token.
   private progressKey(): string {
+    if (this.protectedMedia()) return 'private-media'
     const source = this.currentTitle + '|' + this.currentUrl.split('?')[0].split('#')[0]
     let hash: number = 0
     for (let i = 0; i < source.length; i++) {
@@ -137,7 +196,7 @@ export struct MediaPanel {
       return
     }
     try {
-      this.prefs.putSync(this.progressKey(), this.duration - value > 3000 ? value : 0)
+      if (!this.protectedMedia()) this.prefs.putSync(this.progressKey(), this.duration - value > 3000 ? value : 0)
       this.prefs.putSync('speed', this.speed)
       this.prefs.putSync('intro', this.intro)
       this.prefs.putSync('outro', this.outro)
@@ -228,6 +287,8 @@ export struct MediaPanel {
   private async release(): Promise<void> {
     const previousSession = this.session
     this.session = undefined
+    this.stream?.close()
+    this.stream = undefined
     const old = this.player
     const handle = this.file
     this.player = undefined
@@ -249,6 +310,7 @@ export struct MediaPanel {
     this.ready = false
     this.playing = false
     this.keepOn(false)
+    this.resumeOnShow = this.hidden()
     this.currentUrl = path
     this.currentTitle = name
     this.isAudio = mimeOf(extension(name, path)).startsWith('audio/')
@@ -277,7 +339,10 @@ export struct MediaPanel {
       this.player = p
       p.on('error', (e: BusinessError) => {
         if (serial === this.generation) {
-          this.error = '无法播放，请检查链接和格式（' + e.code.toString() + '）'
+          if (!this.error) this.error = this.protectedMedia() ? '播放失败，请重新打开文件或检查媒体格式' :
+            '无法播放，请检查链接和格式（' + e.code.toString() + '）'
+          this.stream?.close()
+          this.playing = false
           this.ready = false
           this.keepOn(false)
         }
@@ -286,7 +351,11 @@ export struct MediaPanel {
         if (serial === this.generation) {
           this.onState(p, state, serial).catch(() => {
             if (serial === this.generation) {
-              this.error = '无法准备媒体，请重试或换用其他播放器'
+              if (!this.error) this.error = '无法准备媒体，请重试'
+              this.stream?.close()
+              this.playing = false
+              this.ready = false
+              this.keepOn(false)
             }
           })
         }
@@ -308,13 +377,31 @@ export struct MediaPanel {
           this.finish()
         }
       })
+      p.on('seekDone', () => {
+        if (serial === this.generation && p.state === 'paused') this.stream?.suspend()
+      })
       p.on('subtitleUpdate', (item: media.SubtitleInfo) => {
         if (serial === this.generation && this.integratedSubtitles) {
           this.caption = item.text ?? ''
         }
       })
       if (online(path)) {
-        p.url = path
+        if (this.protectedMedia()) {
+          if (this.url !== path && (this.cloud || Object.keys(this.headers).length)) throw new Error('denied')
+          const stream = new CloudPlayback(path, this.headers, this.bytes, extension(name, path), (reason: string) => {
+            if (serial === this.generation) {
+              this.error = reason
+              this.ready = false
+              this.playing = false
+              this.keepOn(false)
+            }
+          })
+          this.stream = stream
+          if (this.hidden()) stream.suspend()
+          await p.setMediaSource(stream.source())
+        } else {
+          p.url = path
+        }
       } else {
         const handle = await fs.open(path, fs.OpenMode.READ_ONLY)
         if (serial !== this.generation) {
@@ -324,9 +411,11 @@ export struct MediaPanel {
         this.file = handle
         p.fdSrc = { fd: handle.fd }
       }
-    } catch (_) {
+    } catch (error) {
       if (serial === this.generation) {
-        this.error = '媒体无法打开，请检查文件或访问权限'
+        this.stream?.close()
+        if (!this.error) this.error = this.protectedMedia() ? previewError((error as Error).message) :
+          '媒体无法打开，请检查文件或访问权限'
       }
     }
   }
@@ -340,16 +429,32 @@ export struct MediaPanel {
     } else if (state === 'prepared') {
       this.duration = Math.max(0, p.duration)
       this.ready = true
-      const saved = Number(this.prefs?.getSync(this.progressKey(), 0) ?? 0)
+      const saved = this.protectedMedia() ? 0 : Number(this.prefs?.getSync(this.progressKey(), 0) ?? 0)
       const start = Math.max(this.intro * 1000, saved)
       if (start > 0 && start < this.duration - 2000) {
         this.seek(start)
       }
       this.readTracks(p, serial)
       this.bindSession(serial)
-      await p.play()
+      if (this.hidden()) {
+        this.resumeOnShow = true
+        this.stream?.suspend()
+      } else {
+        this.resumeOnShow = false
+        await p.play()
+      }
     } else if (state === 'playing' || state === 'paused' || state === 'completed') {
       this.playing = state === 'playing'
+      if (this.hidden() && this.playing) {
+        this.pauseHidden()
+        return
+      }
+      if (this.playing) {
+        this.resumeOnShow = false
+        this.stream?.resume()
+      } else {
+        this.stream?.suspend()
+      }
       this.keepOn(this.playing)
       this.syncSession()
       if (this.playing && this.speed !== 2) {
@@ -363,6 +468,7 @@ export struct MediaPanel {
         this.finish()
       } else if (state === 'paused') {
         this.persist(this.playhead)
+        this.resumeVisible()
       }
     }
   }
@@ -401,18 +507,22 @@ export struct MediaPanel {
   }
 
   private toggle(): void {
-    if (!this.ready || !this.player) {
-      return
-    }
+    if (!this.ready || !this.player || this.hidden()) return
+    this.resumeOnShow = false
     if (this.playing) {
-      this.player.pause().catch(() => this.tip('暂停失败'))
-    } else {
-      this.player.play().catch(() => this.tip('播放失败'))
-    }
+      const serial = this.generation
+      this.stream?.suspend()
+      this.player.pause().catch(() => {
+        if (serial !== this.generation) return
+        if (!this.hidden()) this.stream?.resume()
+        this.tip('暂停失败')
+      })
+    } else this.playCurrent()
   }
 
   private seek(ms: number): void {
-    if (this.duration > 0 && this.ready) {
+    if (this.duration > 0 && this.ready && !this.hidden()) {
+      this.stream?.resume()
       this.playhead = Math.max(0, Math.min(this.duration, Math.floor(ms)))
       this.syncSession()
       try { this.player?.seek(this.playhead) } catch (_) { this.tip('当前媒体不支持跳转') }
@@ -478,7 +588,9 @@ export struct MediaPanel {
         }
         this.pip = instance
         instance.on('stateChange', (state: PiPWindow.PiPState) => {
+          this.pipStarting = state === PiPWindow.PiPState.ABOUT_TO_START
           this.pipActive = state === PiPWindow.PiPState.STARTED
+          if (state === PiPWindow.PiPState.STOPPED) this.pauseHidden()
         })
         instance.on('controlPanelActionEvent', (action: PiPWindow.PiPActionEventType) => {
           if (action === 'playbackStateChanged') {
@@ -491,9 +603,12 @@ export struct MediaPanel {
       if (this.pipActive) {
         await this.pip.stopPiP()
       } else {
+        this.pipStarting = true
         await this.pip.startPiP()
       }
     } catch (_) {
+      this.pipStarting = false
+      this.pauseHidden()
       this.tip('画中画切换失败，请检查系统权限')
     }
   }
@@ -523,6 +638,14 @@ export struct MediaPanel {
   }
 
   @Builder
+  private icon(label: string, glyph: Resource, selected: boolean, action: () => void) {
+    Button({ type: ButtonType.Circle }) {
+      SymbolGlyph(glyph).fontSize(22).fontColor([Color.White])
+    }.attributeModifier(pressLight).width(40).height(40).accessibilityText(label)
+      .backgroundColor(selected ? '#0A59F7' : Color.Transparent).onClick(action)
+  }
+
+  @Builder
   private bar() {
     Column({ space: 8 }) {
       Row({ space: 10 }) {
@@ -540,32 +663,32 @@ export struct MediaPanel {
         Text(clock(this.duration)).fontSize(12).fontColor('#D6DDEA')
       }.width('100%')
       Row({ space: 10 }) {
-        this.chip('后退 10 秒', false, () => this.seek(this.playhead - 10000))
+        this.icon('后退 10 秒', $r('sys.symbol.gobackward_10'), false, () => this.seek(this.playhead - 10000))
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph(this.playing ? $r('sys.symbol.pause') : $r('sys.symbol.play_fill')).fontSize(24).fontColor([Color.Black])
         }.attributeModifier(pressLight).height(52).width(52).backgroundColor(Color.White).accessibilityText(this.playing ? '暂停' : '播放')
           .onClick(() => this.toggle())
-        this.chip('前进 10 秒', false, () => this.seek(this.playhead + 10000))
+        this.icon('前进 10 秒', $r('sys.symbol.goforward_10'), false, () => this.seek(this.playhead + 10000))
       }.width('100%').justifyContent(FlexAlign.Center).enabled(this.ready)
       Scroll() {
-        Row({ space: 8 }) {
+        Row({ space: 10 }) {
           this.chip(SPEED_NAMES[this.speed] + '×', this.panel === '速度', () => this.flip('速度'))
           if (this.playlist.length > 1) {
-            this.chip('选集', this.panel === '选集', () => this.flip('选集'))
+            this.icon('选集', $r('sys.symbol.list_bullet'), this.panel === '选集', () => this.flip('选集'))
           }
-          this.chip('音轨与字幕', this.panel === '字幕', () => this.flip('字幕'))
-          if (online(this.currentUrl)) {
-            this.chip('投屏', this.panel === '投屏', () => this.flip('投屏'))
+          this.icon('音轨与字幕', $r('sys.symbol.speaker_wave_2'), this.panel === '字幕', () => this.flip('字幕'))
+          if (online(this.currentUrl) && !this.protectedMedia()) {
+            this.icon('投屏', $r('sys.symbol.waveform_tv'), this.panel === '投屏', () => this.flip('投屏'))
           }
-          this.chip('设置', this.panel === '设置', () => this.flip('设置'))
+          this.icon('设置', $r('sys.symbol.gearshape'), this.panel === '设置', () => this.flip('设置'))
           if (!this.isAudio && this.ready) {
             if (!online(this.currentUrl)) {
-              this.chip('截图', false, () => { this.captureFrame() })
+              this.icon('截图', $r('sys.symbol.camera'), false, () => { this.captureFrame() })
             }
-            this.chip(this.pipActive ? '回到应用' : '画中画', this.pipActive, () => { this.pictureInPicture() })
+            this.icon(this.pipActive ? '回到应用' : '画中画', $r('sys.symbol.rectangle_on_rectangle'), this.pipActive, () => { this.pictureInPicture() })
           }
         }
-      }.scrollable(ScrollDirection.Horizontal).width('100%').scrollBar(BarState.Off)
+      }.scrollable(ScrollDirection.Horizontal).align(Alignment.Center).width('100%').scrollBar(BarState.Off)
     }.padding({ top: 8, left: 12, right: 12, bottom: 12 }).backgroundColor('#0E1522')
   }
 
@@ -579,7 +702,7 @@ export struct MediaPanel {
               .fontColor(item.url === this.currentUrl ? '#90B4FF' : Color.White).fontSize(16)
               .width('100%').padding(6).onClick(() => { this.load(item.url, item.title) })
           })
-        } else if (this.panel === '投屏') {
+        } else if (this.panel === '投屏' && !this.protectedMedia()) {
           CastPanel({ source: this.currentUrl, selected: this.$casting, onPlaying: () => {
             if (this.playing) {
               this.toggle()
@@ -722,7 +845,8 @@ export struct MediaPanel {
 
   build() {
     if (this.preview) {
-      DocumentPreview({ title: this.title, url: this.url, onClose: this.onClose })
+      DocumentPreview({ title: this.title, url: this.url, headers: this.headers, bytes: this.bytes, cloud: this.cloud,
+        onClose: this.onClose })
     } else {
       Column() {
         if (this.showControls || this.error.length > 0) {
@@ -732,14 +856,13 @@ export struct MediaPanel {
             }.attributeModifier(pressLight).backgroundColor('#6638383C').width(40).height(40).accessibilityText('返回').onClick(() => this.onClose())
             Text(this.currentTitle).layoutWeight(1).fontSize(15).fontWeight(FontWeight.Medium)
               .fontColor(Color.White).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-            this.chip('外部播放', false, () => {
-              openOutside(this.context(), this.currentUrl, mimeOf(extension(this.currentTitle, this.currentUrl)))
-                .then(() => {
-                  if (this.playing) {
-                    this.toggle()
-                  }
-                }).catch(() => this.tip('没有可打开该地址的播放器'))
-            })
+            if (!this.protectedMedia()) {
+              this.icon('外部播放', $r('sys.symbol.share'), false, () => {
+                openOutside(this.context(), this.currentUrl, mimeOf(extension(this.currentTitle, this.currentUrl)))
+                  .then(() => { if (this.playing) this.toggle() })
+                  .catch(() => this.tip('没有可打开该地址的播放器'))
+              })
+            }
           }.width('100%').padding(12)
         }
         this.screen()

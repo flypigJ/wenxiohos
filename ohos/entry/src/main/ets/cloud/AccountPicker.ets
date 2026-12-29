@@ -1,0 +1,152 @@
+import { IconAction } from '../core/Controls'
+import { pressLight } from '../core/TouchLight'
+import { touchFeedback } from '../core/Feedback'
+import { Presence } from './AccountGroups'
+import { AccountRow, AccountStore } from './AccountStore'
+
+@Component
+export struct AccountPicker {
+  @Prop platform: string
+  @Prop label: string
+  onAdd: () => void = () => {}
+  onSelect: () => void = () => {}
+  onChanged: (status: Presence) => void = () => {}
+  onClose: () => void = () => {}
+  @State private rows: AccountRow[] = []
+  @State private loading: boolean = true
+  @State private working: boolean = false
+  @State private editing: string = ''
+  @State private draft: string = ''
+  @State private error: string = ''
+  private closed: boolean = false
+
+  aboutToAppear(): void { this.closed = false; this.refresh() }
+  aboutToDisappear(): void { this.closed = true }
+
+  private async refresh(): Promise<void> {
+    try {
+      const rows = await AccountStore.list(this.platform)
+      if (!this.closed) this.rows = rows
+    } catch { this.error = '暂时无法读取本机账号' }
+    finally { this.loading = false }
+  }
+
+  private async select(row: AccountRow): Promise<void> {
+    if (this.closed || this.working) return
+    this.working = true
+    this.error = ''
+    try {
+      if (!row.selected) {
+        await AccountStore.select(this.platform, row.id)
+        this.onChanged(Presence.Check)
+        touchFeedback()
+      }
+      if (!this.closed) this.onSelect()
+    } catch { this.error = '切换失败，请重试' }
+    finally { this.working = false }
+  }
+
+  private async rename(row: AccountRow): Promise<void> {
+    if (this.closed || this.working || !this.draft.trim()) return
+    this.working = true
+    this.error = ''
+    try {
+      await AccountStore.rename(this.platform, row.id, this.draft.trim())
+      this.editing = ''
+      await this.refresh()
+    } catch { this.error = '请输入不同的账号备注' }
+    finally { this.working = false }
+  }
+
+  private async forget(row: AccountRow): Promise<void> {
+    if (this.closed || this.working) return
+    this.working = true
+    this.error = ''
+    try {
+      await AccountStore.forget(this.platform, row.id)
+      if (row.selected) this.onChanged(Presence.Off)
+      touchFeedback()
+      if (!this.closed) await this.refresh()
+    } catch { this.error = '未能退出账号，请重试' }
+    finally { this.working = false }
+  }
+
+  private confirm(row: AccountRow): void {
+    this.getUIContext().showAlertDialog({
+      title: '退出“' + row.title + '”？',
+      message: '将从本机移除这个账号的登录信息。其他账号和已下载的文件会保留。',
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: { value: '退出', fontColor: $r('app.color.warning'), action: () => { this.forget(row) } }
+    })
+  }
+
+  @Builder
+  private account(row: AccountRow) {
+    Row({ space: 6 }) {
+      if (this.editing === row.id) {
+        TextInput({ text: this.draft, placeholder: '账号备注' }).layoutWeight(1).maxLength(32)
+          .onChange((v: string) => { this.draft = v }).onSubmit(() => this.rename(row))
+        IconAction({ glyph: $r('sys.symbol.xmark'), label: '取消', action: () => { this.editing = '' } })
+        IconAction({ glyph: $r('sys.symbol.checkmark'), label: '保存备注', action: () => this.rename(row) })
+      } else {
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 10 }) {
+            SymbolGlyph(row.selected ? $r('sys.symbol.checkmark_circle') : $r('sys.symbol.person'))
+              .fontSize(22).fontColor([row.selected ? $r('app.color.link') : $r('app.color.muted')])
+            Column({ space: 2 }) {
+              Text(row.title).fontSize(16).fontColor($r('app.color.ink')).maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              if (row.expired || row.selected) {
+                Text(row.expired ? '已过期，点按重新登录' : '当前账号')
+                  .fontColor(row.expired ? $r('app.color.warning') : $r('app.color.link')).fontSize(13)
+              }
+            }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          }.width('100%')
+        }.attributeModifier(pressLight).layoutWeight(1).height(60).padding({ left: 6, right: 2 })
+          .borderRadius(16).backgroundColor(Color.Transparent).onClick(() => this.select(row))
+        if (row.id !== 'web') {
+          IconAction({ glyph: $r('sys.symbol.square_and_pencil'), label: '账号备注', action: () => {
+            this.draft = row.title
+            this.editing = row.id
+            this.error = ''
+          } })
+        }
+        Button('退出').attributeModifier(pressLight).fontSize(14).fontColor($r('app.color.warning'))
+          .backgroundColor(Color.Transparent).height(40).padding({ left: 12, right: 12 })
+          .accessibilityText('退出' + row.title).onClick(() => this.confirm(row))
+      }
+    }.width('100%').constraintSize({ minHeight: 64 }).enabled(!this.working)
+  }
+
+  build() {
+    Column({ space: 12 }) {
+      Row() {
+        Text(this.label + '账号').fontSize(20).fontColor($r('app.color.ink')).fontWeight(FontWeight.Bold)
+          .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        IconAction({ glyph: $r('sys.symbol.xmark'), label: '关闭', action: () => this.onClose() })
+      }.width('100%')
+      if (this.loading) {
+        LoadingProgress().width(32).height(32)
+      } else if (this.rows.length) {
+        List() {
+          ForEach(this.rows, (row: AccountRow) => {
+            ListItem() { this.account(row) }
+          }, (row: AccountRow) => row.id + row.title + row.selected + row.expired)
+        }.width('100%').height(Math.min(this.rows.length, 4) * 64 + 4)
+          .divider({ strokeWidth: 0.5, color: $r('app.color.files_divider'), startMargin: 38 })
+      } else if (!this.error) {
+        Text('未登录').fontColor($r('app.color.muted')).fontSize(15).padding(12)
+      }
+      if (this.error) {
+        Text(this.error).fontSize(14).fontColor($r('app.color.warning'))
+      }
+      Button() {
+        Row({ space: 6 }) {
+          SymbolGlyph($r('sys.symbol.plus')).fontSize(18).fontColor([Color.White])
+          Text('添加账号').fontColor(Color.White).fontWeight(FontWeight.Medium).fontSize(16)
+        }
+      }.attributeModifier(pressLight).width('100%').height(44).backgroundColor('#0A59F7')
+        .enabled(!this.working && !this.loading).onClick(() => this.onAdd())
+    }.width('100%').padding({ top: 8, bottom: 24, left: 16, right: 16 })
+  }
+}

@@ -1,4 +1,5 @@
 import { webview } from '@kit.ArkWeb'
+import { accountFields } from '../AccountCookies'
 import { Login, Json, field, record } from './Protocol'
 
 // Only the dedicated, user-opened sign-in view may supply a session. Do not
@@ -31,6 +32,10 @@ const pages: Record<string, LoginPage> = {
 export function loginUrl(platform: string, original: string): string {
   if (platform === 'ctfile') return 'https://my.ctfile.com/login'
   return pages[platform]?.start ?? original
+}
+
+export function loginSites(platform: string): string[] {
+  return pages[platform]?.sites.slice() ?? []
 }
 
 export function needsPage(platform: string): boolean {
@@ -120,12 +125,13 @@ export async function cookieSignal(platform: string): Promise<boolean | undefine
   return signedIn(platform, await webview.WebCookieManager.fetchCookie(address))
 }
 
-export async function activeSession(platform: string, page: webview.WebviewController): Promise<Login | undefined> {
+export async function activeSession(platform: string, page: webview.WebviewController,
+  isolated: boolean = false): Promise<Login | undefined> {
   const provider = pages[platform]
   const origin = pageOrigin(page.getUrl())
   if (!provider || !provider.sites.includes(origin)) return undefined
   if (provider.cookie) {
-    const raw = await webview.WebCookieManager.fetchCookie(provider.cookie)
+    const raw = accountFields(platform, await webview.WebCookieManager.fetchCookie(provider.cookie, isolated))
     if (!signedIn(platform, raw) || pageOrigin(page.getUrl()) !== origin) return undefined
     return { platform, access: raw, device: '', subject: '', client: '', cookie: true }
   }

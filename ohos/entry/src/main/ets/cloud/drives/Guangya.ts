@@ -1,15 +1,20 @@
 import { DriveFile } from '../Files'
-import { Adapter, Json, Listing, checkLink, dataRows, field, record } from './Protocol'
+import { Adapter, Capacity, capacityOf, thumbnail, Json, Listing, checkLink, dataRows, field, record } from './Protocol'
 
 export class Guangya extends Adapter {
-  private async request(route: string, body: Json): Promise<Json> {
-    const response = await this.http.send({ method: 'POST', path: '/userres/v1/' + route,
+  private async request(route: string, body: Json, assets: boolean = false): Promise<Json> {
+    const response = await this.http.send({ method: 'POST', path: (assets ? '/assets/v1/' : '/userres/v1/') + route,
       headers: { 'Authorization': 'Bearer ' + this.login.access, 'did': this.login.device, 'dt': '4' },
       body: JSON.stringify(body) })
     if (response['error'] || response['success'] === false || Number(response['code'] ?? 0) !== 0) {
       throw new Error('光鸭云盘拒绝请求，请检查授权和文件状态')
     }
     return response['data'] ? record(response['data']) : response
+  }
+
+  async capacity(): Promise<Capacity | undefined> {
+    const data = await this.request('get_assets', {}, true)
+    return capacityOf(field(data, ['usedSpaceSize']), field(data, ['totalSpaceSize']))
   }
 
   async list(parent: string): Promise<DriveFile[]> {
@@ -25,7 +30,7 @@ export class Guangya extends Adapter {
           ['isDir', 'isdir', 'dir', 'isFolder', 'folder'].some((key: string) => row[key] === true || Number(row[key]) === 1)))
         result.add(field(row, ['fileId', 'file_id', 'id', 'resId', 'resourceId']),
           field(row, ['fileName', 'name', 'filename', 'dirName', 'title']), folder,
-          field(row, ['fileSize', 'size', 'file_size']), field(row, ['updatedAt', 'updateAt', 'updated_at', 'updateTime', 'mtime']))
+          field(row, ['fileSize', 'size', 'file_size']), field(row, ['updatedAt', 'updateAt', 'updated_at', 'updateTime', 'mtime']), thumbnail(this.login.platform, row))
       }
       const total = Number(data['total'] ?? data['totalCount'] ?? 0)
       if (total > 0 ? result.files.length >= total : rows.length < 100) return result.files

@@ -1,6 +1,6 @@
 // The Xunlei and PikPak web clients share the drive/v1 file contract.
 import { DriveFile } from '../Files'
-import { Adapter, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
+import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
 
 const FILES = '/drive/v1/files'
 
@@ -22,6 +22,11 @@ export class DriveV1 extends Adapter {
     return result
   }
 
+  async capacity(): Promise<Capacity | undefined> {
+    const data = record((await this.call('GET', '/drive/v1/about'))['quota'])
+    return capacityOf(field(data, ['usage']), field(data, ['limit']))
+  }
+
   async list(parent: string): Promise<DriveFile[]> {
     const result = new Listing()
     const xunlei = this.login.platform === 'xunlei'
@@ -29,14 +34,14 @@ export class DriveV1 extends Adapter {
     do {
       const params: Fields = { 'parent_id': parent === '0' ? '' : parent, 'page_token': cursor,
         'limit': xunlei ? '100' : '500', 'with_audit': String(xunlei), 'filters': '{"trashed":{"eq":false}}' }
-      if (!xunlei) params['thumbnail_size'] = 'SIZE_SMALL'
+      params['thumbnail_size'] = xunlei ? 'SIZE_LARGE' : 'SIZE_SMALL'
       const response = await this.call('GET', FILES + '?' + query(params))
       for (const row of dataRows(response['files'])) {
         const kind = field(row, ['kind'])
         if (kind !== 'drive#file' && kind !== 'drive#folder') throw new Error('无法确认项目类型')
         if (row['trashed'] === true) continue
         result.add(field(row, ['id']), field(row, ['name']), kind === 'drive#folder',
-          field(row, ['size']), field(row, ['modified_time', 'updated_time', 'created_time']))
+          field(row, ['size']), field(row, ['modified_time', 'updated_time', 'created_time']), thumbnail(this.login.platform, row))
       }
       cursor = field(response, ['next_page_token'])
       if (cursor) result.next(cursor)

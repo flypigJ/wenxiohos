@@ -1,24 +1,28 @@
 import {test} from 'node:test'
+import {createHash} from 'node:crypto'
 import assert from 'node:assert/strict'
 import {stripTypeScriptTypes} from 'node:module'
 import {readFileSync} from 'node:fs'
 
-const source = ['Files.ts','CookieDrive.ets'].map(f => readFileSync(new URL('../entry/src/main/ets/cloud/'+f,import.meta.url),'utf8')).join('\n')
+const source = ['Files.ts','ContentLinks.ts','BaiduContent.ets','CookieDrive.ets'].map(f => readFileSync(new URL('../entry/src/main/ets/cloud/'+f,import.meta.url),'utf8')).join('\n')
   .replace(/^import .+$/gm,'').replace(/^export /gm,'')
-const build = new Function('webview','rcp',stripTypeScriptTypes(source,{mode:'transform'})+'\nreturn CookieDrive')
-function fixture(platform,replies){
-  const state={cookie:'mock',calls:[]}
-  const Drive=build({WebCookieManager:{fetchCookie: async()=>state.cookie}},{
+const build = new Function('accountCookie','rcp','hash','util',stripTypeScriptTypes(source,{mode:'transform'})+'\nreturn CookieDrive')
+function fixture(platform,replies,pinned){
+  const state={cookie:'mock',calls:[],checks:[]}
+  const Drive=build(async (url,source)=>{state.checks.push({url,source});return source ?? state.cookie},{
     Request:class{constructor(url,method,headers,body){Object.assign(this,{url:new URL(url),method,headers,body:new URLSearchParams(body)})}},
     createSession(opts){
       assert.equal(opts.requestConfiguration.transfer.autoRedirect,false)
       return {close(){},async fetch(req){
         state.calls.push(req)
-        return {statusCode:200,toString:()=>JSON.stringify(replies.shift())}
+        const answer=replies.shift()
+        assert.ok(answer,'unexpected exchange')
+        return {statusCode:answer.http ?? 200, headers:answer.headers ?? {}, toString:()=>typeof answer==='string'?answer:JSON.stringify(answer)}
       }}
     }
-  })
-  state.drive=new Drive(platform)
+  }, {createHash:name=>{const h=createHash(name);return{update:a=>h.update(Buffer.from(a)),digest:()=>h.digest('hex')}}},
+    {generateRandomUUID:()=> 'e99a367c-f3ff-4e82-8f80-7def97c3d020', TextEncoder:class {encodeInto(s){return new TextEncoder().encode(s)}}})
+  state.drive=new Drive(platform,pinned)
   return state
 }
 test('Baidu uses exact parent and refuses a changed identity before mutation',async()=>{
@@ -70,4 +74,61 @@ test('Batch actions keep the full list and the destination for 115 and Baidu',as
   await baidu.drive.remove(paths)
   assert.deepEqual(JSON.parse(baidu.calls[0].body.get('filelist')),paths.map(f=>({path:f.id,newname:f.name,dest:'/target'})))
   assert.deepEqual(JSON.parse(baidu.calls[1].body.get('filelist')),paths.map(f=>f.id))
+})
+
+const diskFixture=Object.freeze({fs_id:'90071992547409937',path:'/photo.jpg',server_filename:'photo.jpg',isdir:0,size:41})
+const fileCdn='https://file.baidupcs.com/direct?ticket=fixture'
+const diskLogin='BDUSS=guest-fixture; STOKEN=token-fixture; unrelated=omit'
+test('Baidu resolves a personal 64-bit ID to the exact file and follows only scoped HTTPS redirects',async()=>{
+  const s=fixture('baidu',[
+    '{"errno":0,"list":[{"fs_id":90071992547409937,"server_filename":"photo.jpg","size":41,"path":"/photo.jpg","isdir":0,"thumbs":{"url3":"https://example.org/a","url1":"https://thumbnail.baidupcs.com/preview"}}]}',
+    {errno:0,info:[{...diskFixture,dlink:'https://d.pcs.baidu.com/start'}]},
+    {http:302,headers:{Location:[fileCdn]}},
+    {http:200,headers:{'Content-Length':'41'}}
+  ],diskLogin)
+  const [item]=await s.drive.list('0')
+  assert.equal(item.thumbnail,'https://thumbnail.baidupcs.com/preview')
+  const direct=await s.drive.direct(item)
+  assert.equal(direct,fileCdn)
+  assert.ok(s.checks.every(x=>x.source===diskLogin && x.url==='https://pan.baidu.com/api/'))
+  assert.equal(s.calls[1].url.pathname,'/api/filemetas')
+  assert.deepEqual(JSON.parse(s.calls[1].url.searchParams.get('fsids')),[diskFixture.fs_id])
+  assert.equal(s.calls[1].url.searchParams.get('dlink'),'1')
+  assert.equal(s.calls[1].url.searchParams.get('clienttype'),'1')
+  assert.equal(s.calls[1].url.searchParams.get('bdstoken'),createHash('md5').update('guest-fixture').digest('hex'))
+  assert.deepEqual(s.calls.map(r=>r.method),['GET','GET','HEAD','HEAD'])
+  assert.equal(s.drive.downloadHeaders(direct).Cookie,'BDUSS=guest-fixture; STOKEN=token-fixture')
+  assert.equal(s.drive.downloadHeaders(direct)['Accept-Encoding'],'identity')
+  assert.deepEqual(s.drive.downloadHeaders('https://file.baidupcs.com/arbitrary'),{})
+  assert.deepEqual(s.drive.downloadHeaders('https://example.org/'),{})
+  s.drive.close()
+  assert.deepEqual(s.drive.downloadHeaders(direct),{})
+})
+
+test('Baidu ignores unsupported transfer locations and rejects stale IDs, changed sizes or off-site redirects',async()=>{
+  const base={errno:0,list:[diskFixture]}
+  const good={...diskFixture,dlink:fileCdn}
+  const s=fixture('baidu',[base,{errno:0,info:[diskFixture]},
+    {urls:[{url:'https://cdn.baidupcs.com/encrypted',encrypt:'1'},{url:'https://foreign.invalid/'},{url:fileCdn}]},
+    {http:405}],diskLogin)
+  const [item]=await s.drive.list('0')
+  assert.equal(await s.drive.direct(item),fileCdn)
+  assert.equal(s.calls[2].url.origin,'https://d.pcs.baidu.com')
+  assert.equal(s.calls[2].url.searchParams.get('path'),diskFixture.path)
+  for(const replacement of [{fs_id:'1'},{size:40},{path:'/other'},{isdir:1},
+    {dlink:'https://file.baidupcs.com.evil.invalid/x'},{dlink:'https://a@d.pcs.baidu.com/file'}]){
+    const x=fixture('baidu',[base,{errno:0,info:[{...good,...replacement}]}],diskLogin)
+    await assert.rejects(x.drive.direct((await x.drive.list('0'))[0]))
+    assert.equal(x.calls.length,2)
+  }
+  for(const reply of [{http:302,headers:{Location:'https://example.org/wrong'}},
+    {http:200,headers:{'content-length':'500'}},{http:401},{http:429}]){
+    const x=fixture('baidu',[base,{errno:0,info:[good]},reply],diskLogin)
+    await assert.rejects(x.drive.direct((await x.drive.list('0'))[0]))
+    assert.equal(x.calls.length,3)
+    assert.deepEqual(x.drive.downloadHeaders(fileCdn),{})
+  }
+  for(const [platform,code] of [['baidu',-6],['pan115',99]]){
+    await assert.rejects(fixture(platform,[{errno:code}]).drive.connect(),/已过期/)
+  }
 })

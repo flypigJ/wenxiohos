@@ -1,0 +1,153 @@
+import { rcp } from '@kit.RemoteCommunicationKit'
+
+export function privateSource(url: string, headers: Record<string, string>, cloud: boolean): boolean {
+  return cloud || Object.keys(headers).length > 0 || /^https?:\/\/.*[?#]/i.test(url)
+}
+
+export function previewError(reason: string): string {
+  if (reason === 'denied') return '无权读取文件或登录已过期，请返回网盘重新打开'
+  if (reason === 'changed') return '文件已变化，请刷新目录后重新打开'
+  if (reason === 'limit') return '文件超过在线预览上限，请下载后打开'
+  if (reason === 'redirect') return '网盘返回了跳转地址，请刷新目录后重试'
+  if (reason === 'range') return '该地址不支持分段播放，请下载后打开'
+  if (reason === 'manifest') return '该网盘提供的是播放列表，请使用独立音视频文件'
+  if (reason === 'office') return '此设备暂不支持预览该文档'
+  return '无法读取文件，请检查网络和访问权限'
+}
+
+function field(headers: rcp.ResponseHeaders, name: string): string {
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() !== name) continue
+    const value = headers[key]
+    if (typeof value === 'string') return value.trim()
+    if (Array.isArray(value) && value.length === 1) return value[0].trim()
+    throw new Error('changed')
+  }
+  return ''
+}
+
+export interface MediaBlock {
+  data: ArrayBuffer
+  total: number
+  type: string
+  version: string
+}
+
+// Each reader is pinned to one URL and a snapshot of the provider's request
+// headers. Neither the player nor a remote document can supply a different URL.
+export class OnlineReader {
+  private session: rcp.Session
+  private source: string
+  private authorization: Record<string, string> = {}
+  private request?: rcp.Request
+  private stopped: boolean = false
+  private generation: number = 0
+
+  constructor(url: string, headers: Record<string, string>, cloud: boolean) {
+    const fixed = privateSource(url, headers, cloud)
+    if (!/^https?:\/\/[^@\/?#\s\\]+(?:[/?#]|$)/i.test(url) || /[\s\\\x00-\x1f\x7f]/.test(url) ||
+      ((cloud || Object.keys(headers).length > 0) && !/^https:\/\//i.test(url))) throw new Error('denied')
+    this.source = url.split('#')[0]
+    for (const key of Object.keys(headers)) {
+      if (!/^(?:user-agent|referer|origin|cookie|authorization|sec-ch-ua|accept|accept-language|x-[\w-]+)$/i.test(key)) continue
+      if (/[\r\n\x00]/.test(headers[key])) throw new Error('denied')
+      this.authorization[key] = headers[key]
+    }
+    this.session = rcp.createSession({ requestConfiguration: {
+      transfer: { autoRedirect: !fixed, timeout: { connectMs: 9000, transferMs: 45000 } }
+    } })
+  }
+
+  cancel(): void {
+    this.generation++
+    if (this.request) {
+      try { this.session.cancel(this.request) } catch {}
+      this.request = undefined
+    }
+  }
+
+  close(): void {
+    if (this.stopped) return
+    this.stopped = true
+    this.cancel()
+    this.authorization = {}
+    this.source = ''
+    try { this.session.close() } catch {}
+  }
+
+  async read(cap: number, expected: number, offset: number = -1, version: string = ''): Promise<MediaBlock> {
+    if (this.stopped) throw new Error('cancelled')
+    if (!Number.isSafeInteger(cap) || cap < 1 || cap > 32 * 1024 * 1024 || !Number.isSafeInteger(offset) ||
+      offset < -1 || !Number.isSafeInteger(expected) || expected < 0) throw new Error('limit')
+    const range = offset >= 0
+    if (!range && expected > cap) throw new Error('limit')
+    if (range && expected && offset >= expected) throw new Error('range')
+    this.cancel()
+    const serial = this.generation
+    const headers: Record<string, string> = { 'Accept-Encoding': 'identity' }
+    for (const key of Object.keys(this.authorization)) headers[key] = this.authorization[key]
+    const end = Math.min(offset + cap, expected || Number.MAX_SAFE_INTEGER) - 1
+    if (range) headers['Range'] = 'bytes=' + offset + '-' + end
+    if (range && version) headers['If-Range'] = version
+    const request = new rcp.Request(this.source, 'GET', headers)
+    this.request = request
+    const parts: ArrayBuffer[] = []
+    let count = 0
+    let excess = false
+    request.destination = (part: ArrayBuffer): void => {
+      if (excess || this.generation !== serial || !part.byteLength) return
+      if (count + part.byteLength > cap) {
+        excess = true
+        try { this.session.cancel(request) } catch {}
+        return
+      }
+      parts.push(part)
+      count += part.byteLength
+    }
+    let response: rcp.Response
+    try {
+      response = await this.session.fetch(request)
+    } catch {
+      if (this.generation !== serial) throw new Error('cancelled')
+      if (excess) throw new Error(range ? 'range' : 'limit')
+      throw new Error('network')
+    } finally {
+      if (this.request === request) this.request = undefined
+    }
+    if (this.generation !== serial) throw new Error('cancelled')
+    const code = response.statusCode
+    if (code === 401 || code === 403) throw new Error('denied')
+    if (code >= 300 && code < 400) throw new Error('redirect')
+    if (code !== 200 && code !== 206) throw new Error('network')
+    if (excess) throw new Error(range ? 'range' : 'limit')
+    const h = response.headers
+    const type = field(h, 'content-type').split(';')[0].toLowerCase().trim()
+    const encoding = field(h, 'content-encoding').toLowerCase()
+    const length = field(h, 'content-length')
+    if (encoding && encoding !== 'identity') throw new Error('changed')
+    if (length && Number(length) !== count) throw new Error('changed')
+    const tag = field(h, 'etag')
+    const modified = field(h, 'last-modified')
+    const stamp = /^"[^"\r\n]{1,254}"$/.test(tag) ? tag :
+      (/^[A-Za-z]{3}, \d\d [A-Za-z]{3} \d{4} \d\d:\d\d:\d\d GMT$/.test(modified) ? modified : '')
+    if (version && stamp !== version) throw new Error('changed')
+    let total = count
+    if (code === 206) {
+      const match = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(field(h, 'content-range'))
+      if (!match || Number(match[1]) !== Math.max(0, offset) ||
+        Number(match[2]) !== Number(match[1]) + count - 1) throw new Error('changed')
+      total = Number(match[3])
+      if (!Number.isSafeInteger(total) || total <= Number(match[2]) || !count ||
+        (!range && total !== count) || (range && Number(match[2]) > end)) throw new Error('changed')
+    } else if (offset > 0) throw new Error('range')
+    if (expected > 0 && expected !== total) throw new Error('changed')
+    const data = new ArrayBuffer(count)
+    const bytes = new Uint8Array(data)
+    let pos = 0
+    for (const part of parts) {
+      bytes.set(new Uint8Array(part), pos)
+      pos += part.byteLength
+    }
+    return { data, total, type, version: stamp }
+  }
+}

@@ -1,7 +1,7 @@
 import { util } from '@kit.ArkTS'
 import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { DriveFile } from '../Files'
-import { Adapter, Json, Fields, Listing, checkLink, dataRows, field, idNumber, query, record } from './Protocol'
+import { Adapter, Capacity, capacityOf, thumbnail, Json, Fields, Listing, checkLink, dataRows, field, idNumber, query, record } from './Protocol'
 
 // Compatibility with the upstream 123 web request checksum. All inputs are ASCII.
 function checksum(text: string): string {
@@ -53,6 +53,11 @@ export class Pan123 extends Adapter {
     return response['data'] ? record(response['data']) : {}
   }
 
+  async capacity(): Promise<Capacity | undefined> {
+    const data = await this.call('/b/api/user/info')
+    return capacityOf(field(data, ['SpaceUsed']), field(data, ['SpacePermanent']), 1, [field(data, ['SpaceTemp']) || '0'])
+  }
+
   async list(parent: string): Promise<DriveFile[]> {
     const result = new Listing()
     let cursor = '0'
@@ -70,7 +75,7 @@ export class Pan123 extends Adapter {
         const name = field(row, ['FileName'])
         const owner = field(row, ['ParentFileId'])
         if (owner && owner !== parent) throw new Error('123 网盘返回了其他目录')
-        result.add(id, name, Number(row['Type']) === 1, field(row, ['Size']), field(row, ['UpdateAt']))
+        result.add(id, name, Number(row['Type']) === 1, field(row, ['Size']), field(row, ['UpdateAt']), thumbnail(this.login.platform, row))
         this.metadata.set(id, { name, etag: field(row, ['Etag']), s3: field(row, ['S3KeyFlag']) })
       }
       cursor = field(data, ['Next'])

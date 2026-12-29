@@ -1,7 +1,7 @@
 import { util } from '@kit.ArkTS'
 import { DriveFile } from '../Files'
 import { signDevice } from './AliDevice'
-import { Adapter, Fields, Json, Listing, checkLink, dataRows, field, record } from './Protocol'
+import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, record } from './Protocol'
 
 interface Location {
   drive: string
@@ -103,6 +103,13 @@ export class Aliyun extends Adapter {
     return { drive: parts[0], file: parts[1] }
   }
 
+  async capacity(): Promise<Capacity | undefined> {
+    await this.connect()
+    const info = await this.api('/v2/databox/get_personal_info', {})
+    const data = record(info['personal_space_info'])
+    return capacityOf(field(data, ['used_size']), field(data, ['total_size']))
+  }
+
   async list(parent: string): Promise<DriveFile[]> {
     await this.connect()
     if (parent === '0' && this.spaces.length > 1) return this.spaces.slice()
@@ -124,7 +131,7 @@ export class Aliyun extends Adapter {
         if (!id || id === 'root' || id.includes(':') || (space && space !== location.drive) ||
           !['file', 'folder'].includes(type)) throw new Error('阿里云盘目录项目不完整')
         listing.add(location.drive + ':' + id, field(item, ['name']), type === 'folder', field(item, ['size']),
-          field(item, ['updated_at', 'created_at']))
+          field(item, ['updated_at', 'created_at']), thumbnail(this.login.platform, item))
       }
       marker = field(data, ['next_marker'])
       if (marker) listing.next(marker)

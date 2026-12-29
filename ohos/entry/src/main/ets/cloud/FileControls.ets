@@ -33,9 +33,9 @@ export struct FileAction {
       } else {
         SymbolGlyph(this.icon).fontSize(24).fontColor([$r('app.color.ink')])
       }
-    }.constraintSize({ minWidth: this.pill ? 60 : 40 }).height(40).padding(0)
+    }.attributeModifier(pressLight).constraintSize({ minWidth: this.pill ? 60 : 40 }).height(40).padding(0)
       .backgroundBlurStyle(BlurStyle.COMPONENT_THIN).backgroundColor($r('app.color.files_glass'))
-      .border({ width: 0.5, color: $r('app.color.files_edge'), radius: 20 })
+      .borderRadius(20)
       .accessibilityText(this.title).enabled(this.active).onClick(() => this.action())
   }
 }
@@ -54,7 +54,7 @@ export struct ActionTile {
         Text(this.title).fontSize(10).maxFontScale(1.2).fontWeight(FontWeight.Medium).maxLines(1)
           .fontColor($r('app.color.ink'))
       }.justifyContent(FlexAlign.Center)
-    }.padding(0).borderRadius(18).height(52).backgroundColor(Color.Transparent).width('100%')
+    }.attributeModifier(pressLight).padding(0).borderRadius(18).height(52).backgroundColor(Color.Transparent).width('100%')
       .accessibilityText(this.title).enabled(this.active).onClick(() => this.action())
   }
 }

@@ -7,7 +7,7 @@ const domains = {
   pan123:'yun.123pan.cn', aliyun:'www.alipan.com', ilanzou:'www.ilanzou.com',
   feijipan:'www.feijipan.com', wopan:'panservice.mail.wo.cn'
 }
-const {activeSession,loginUrl} = loadDrive(['drives/Session.ets'],['activeSession','loginUrl'])
+const {activeSession,loginUrl} = loadDrive(['AccountCookies.ets','drives/Session.ets'],['activeSession','loginUrl'])
 
 function web(platform, local, session={}) {
   let origin='https://'+domains[platform]
@@ -57,7 +57,7 @@ test('a document transition or a mismatched account cannot switch the active ses
 
 test('the cookie targets reject incomplete official sign-in data',async()=>{
   let cookie=''
-  const {activeSession:check}=loadDrive(['drives/Session.ets'],['activeSession'],{
+  const {activeSession:check}=loadDrive(['AccountCookies.ets','drives/Session.ets'],['activeSession'],{
     webview:{WebCookieManager:{fetchCookie:async()=>cookie}}
   })
   for (const [id,site,valid] of [

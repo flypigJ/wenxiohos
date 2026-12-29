@@ -1,0 +1,159 @@
+// AGPL-3.0-only. Keep the read-only picker descriptor open throughout both
+// passes. No local path, grant, content hash or retry ticket is persisted.
+import { fileIo as fs, hash } from '@kit.CoreFileKit'
+import { extension, mimeOf } from '../../media/MediaFormat'
+
+export interface UploadProgress {
+  name: string
+  phase: string
+  done: number
+  total: number
+}
+
+export interface FileHashes {
+  md5: string
+  sha1: string
+  slice: string
+  blocks: string[]
+}
+
+export const BAIDU_BLOCK = 4 * 1024 * 1024
+const READ_SIZE = 512 * 1024
+export const MAX_PART = 16 * 1024 * 1024
+// Core File Kit declares LocationType outside the fileIo namespace. Its
+// LOCAL bit is also set when a synced file is present on both ends.
+const LOCATION_LOCAL = 1 << 0
+
+export function validName(name: string): boolean {
+  return !!name && name.length <= 255 && name.trim() === name && name !== '.' && name !== '..' &&
+    !/[\\/:*?"<>|\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(name) &&
+    !/%(?:2f|5c|2e|00)/i.test(name)
+}
+
+export function validParent(platform: string, parent: string): boolean {
+  if (parent === '0') return true
+  if (platform !== 'baidu') return /^[a-zA-Z0-9_-]{1,128}$/.test(parent)
+  return parent === '/' || (parent.startsWith('/') && parent.length <= 8192 &&
+    parent.slice(1).split('/').every((part: string) => validName(part)))
+}
+
+// MD5 and SHA-1 are required upload protocol fields, not security decisions.
+export function wireMd5(data: ArrayBuffer): string {
+  const digest = hash.createHash('md5')
+  digest.update(data)
+  return digest.digest().toLowerCase()
+}
+
+export class UploadFile {
+  readonly name: string
+  readonly size: number
+  readonly modified: number
+  readonly mime: string
+  private file: fs.File
+  private initial: fs.Stat
+  private guard: () => void
+  private progress: (value: UploadProgress) => void
+  private lastUpdate: number = 0
+  private lastPhase: string = ''
+  private lastDone: number = -1
+
+  constructor(file: fs.File, initial: fs.Stat, guard: () => void, progress: (value: UploadProgress) => void) {
+    if (!validName(file.name)) throw new Error('name')
+    if (!initial.isFile() || (initial.location & LOCATION_LOCAL) === 0) throw new Error('local')
+    if (!Number.isSafeInteger(initial.size) || initial.size <= 0) throw new Error('empty')
+    if (initial.size > MAX_PART * 10000) throw new Error('large')
+    this.file = file
+    this.initial = initial
+    this.size = initial.size
+    this.modified = Math.floor(initial.mtime * 1000)
+    this.name = file.name
+    const mime = mimeOf(extension(file.name, ''))
+    this.mime = typeof mime === 'string' && mime.includes('/') ? mime : 'application/octet-stream'
+    this.guard = guard
+    this.progress = progress
+  }
+
+  private report(phase: string, done: number): void {
+    const now = Date.now()
+    if (phase === this.lastPhase && (done <= this.lastDone || (done !== this.size && now - this.lastUpdate < 150))) return
+    this.lastUpdate = now
+    this.lastPhase = phase
+    this.lastDone = done
+    this.progress({ phase, done, total: this.size, name: this.name })
+  }
+
+  checking(): void {
+    this.report('检查文件', 0)
+    this.guard()
+  }
+
+  uploading(done: number): void {
+    this.report('正在上传', done)
+  }
+
+  confirming(): void {
+    this.report('正在确认', this.size)
+    this.guard()
+  }
+
+  async unchanged(): Promise<void> {
+    this.guard()
+    const stat = await fs.stat(this.file.fd)
+    this.guard()
+    if (!stat.isFile() || stat.size !== this.size || stat.ino !== this.initial.ino ||
+      stat.mtime !== this.initial.mtime || stat.mtimeNs !== this.initial.mtimeNs ||
+      stat.ctimeNs !== this.initial.ctimeNs) throw new Error('changed')
+  }
+
+  async read(offset: number, length: number): Promise<ArrayBuffer> {
+    if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 ||
+      length < 1 || length > MAX_PART || offset + length > this.size) throw new Error('range')
+    this.guard()
+    const bytes = new ArrayBuffer(length)
+    let buffer = bytes
+    let done = 0
+    while (done < length) {
+      const remainder = Math.min(buffer.byteLength, length - done)
+      const count = await fs.read(this.file.fd, buffer, { offset: offset + done, length: remainder })
+      this.guard()
+      if (!Number.isInteger(count) || count < 1 || count > remainder) throw new Error('changed')
+      if (done) new Uint8Array(bytes).set(new Uint8Array(buffer, 0, count), done)
+      done += count
+      if (done < length && buffer === bytes) buffer = new ArrayBuffer(Math.min(READ_SIZE, length - done))
+    }
+    return bytes
+  }
+
+  async readPart(offset: number, length: number): Promise<ArrayBuffer> {
+    await this.unchanged()
+    const bytes = await this.read(offset, length)
+    await this.unchanged()
+    return bytes
+  }
+
+  async hashes(baidu: boolean): Promise<FileHashes> {
+    if (baidu && this.size > BAIDU_BLOCK * 10000) throw new Error('large')
+    const full = hash.createHash('md5')
+    const sha1 = baidu ? undefined : hash.createHash('sha1')
+    let part = baidu ? hash.createHash('md5') : undefined
+    const blocks: string[] = []
+    let slice = ''
+    for (let offset = 0; offset < this.size; offset += READ_SIZE) {
+      const data = await this.read(offset, Math.min(READ_SIZE, this.size - offset))
+      full.update(data)
+      sha1?.update(data)
+      if (baidu && !offset) slice = wireMd5(data.slice(0, 256 * 1024))
+      const end = offset + data.byteLength
+      if (part) {
+        part.update(data)
+        if (end % BAIDU_BLOCK === 0 || end === this.size) {
+          blocks.push(part.digest().toLowerCase())
+          part = end === this.size ? undefined : hash.createHash('md5')
+        }
+      }
+      this.report('检查文件', end)
+    }
+    await this.unchanged()
+    return { md5: full.digest().toLowerCase(), sha1: sha1?.digest().toLowerCase() ?? '', slice, blocks }
+  }
+}

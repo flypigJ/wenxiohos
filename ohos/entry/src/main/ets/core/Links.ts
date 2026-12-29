@@ -26,8 +26,9 @@ export function leaf(url: string): string {
   try { return decodeURIComponent(raw).replace(/[\\\/]/g, '_') } catch { return raw }
 }
 export function kind(name: string): string {
-  if (/\.(mp4|mkv|mov|avi|ts|flv|m3u8|m4a|mp3|aac|ogg|flac|wav|webm|m4v)$/i.test(name)) return 'media'
-  if (/\.(txt|json|md|log|csv|srt|vtt|xml|yml|yaml|png|bmp|gif|jpe?g|webp|pdf|tsv)$/i.test(name)) return 'preview'
+  if (/\.(mp4|mkv|mov|avi|ts|flv|m3u8|m4a|mp3|aac|ogg|flac|wav|webm|m4v|ape|opus|amr|3gp)$/i.test(name)) return 'media'
+  if (/\.(txt|json|md|log|csv|srt|vtt|xml|yml|yaml|tsv|ini|m3u|js|ets|nfo|ass|html|css|py|dart|java|c|cpp)$/i.test(name)) return 'preview'
+  if (/\.(png|bmp|gif|jpe?g|webp|heic|heif|avif|pdf|docx?|xlsx?|pptx?|ofd)$/i.test(name)) return 'preview'
   return 'file'
 }
 export function parseLinks(raw: string): Link[] {

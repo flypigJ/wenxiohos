@@ -28,14 +28,20 @@ export function extension(title: string, url: string): string {
   return ''
 }
 
+export function officeFormat(ext: string): boolean {
+  return /^(docx?|xlsx?|pptx?|ofd)$/.test(ext)
+}
+
 export function mimeOf(ext: string): string {
   const types: Record<string, string> = {
     'mp3': 'audio/mpeg', 'aac': 'audio/aac', 'flac': 'audio/flac', 'wav': 'audio/wav',
     'm4a': 'audio/mp4', 'ogg': 'audio/ogg', 'ape': 'audio/ape', 'opus': 'audio/opus',
+    'amr': 'audio/amr', 'avi': 'video/x-msvideo', '3gp': 'video/3gpp', 'm4v': 'video/mp4', 'flv': 'video/x-flv',
     'mp4': 'video/mp4', 'mkv': 'video/x-matroska', 'mov': 'video/quicktime',
     'm3u8': 'application/vnd.apple.mpegurl', 'webm': 'video/webm', 'ts': 'video/mp2t',
     'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'png': 'image/png', 'webp': 'image/webp',
     'bmp': 'image/bmp', 'gif': 'image/gif', 'heic': 'image/heic', 'avif': 'image/avif',
+    'heif': 'image/heif', 'ofd': 'general.ofd',
     'pdf': 'application/pdf', 'doc': 'application/msword', 'xls': 'application/vnd.ms-excel',
     'ppt': 'application/vnd.ms-powerpoint',
     'docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',

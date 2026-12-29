@@ -1,8 +1,10 @@
 // Personal file operations from ctfile_web.dart, ctfile.dart and uploads/lanzou_upload.dart.
 // The session belongs to one provider and one account for the lifetime of a directory tree.
 import { rcp } from '@kit.RemoteCommunicationKit'
-import { webview } from '@kit.ArkWeb'
+import { accountCookie } from './AccountStore'
 import { DriveFile, fileTime } from './Files'
+import { thumbnailUrl } from './ContentLinks'
+import { LanzouContent, LanzouTicket } from './LanzouContent'
 import { hostOf } from '../core/Links'
 
 type Fields = Record<string, Object>
@@ -32,6 +34,7 @@ function sizeOf(size: string): number {
 }
 
 export class WebDisk {
+  private readonly pinned?: string
   private ct: boolean
   private endpoint: string
   private cookie: string = ''
@@ -39,11 +42,14 @@ export class WebDisk {
   private workspace: string = ''
   private closed: boolean = false
   private client?: rcp.Session
+  private lanContent?: LanzouContent
+  private issued?: LanzouTicket
   name: string
   used: number = 0
   total: number = 0
 
-  constructor(id: string) {
+  constructor(id: string, cookie?: string) {
+    this.pinned = cookie
     if (id !== 'lanzou' && id !== 'ctfile') throw new Error('未接入该网盘')
     this.ct = id === 'ctfile'
     this.name = this.ct ? '城通网盘' : '蓝奏云'
@@ -52,13 +58,15 @@ export class WebDisk {
 
   close(): void {
     this.closed = true
+    this.lanContent?.cancel()
+    this.issued = undefined
     this.token = ''
     this.cookie = ''
     try { this.client?.cancel() } catch {}
   }
 
   private async call(path: string, fields: Fields): Promise<Fields> {
-    const cookie = await webview.WebCookieManager.fetchCookie(this.endpoint)
+    const cookie = await accountCookie(this.endpoint, this.pinned)
     if (this.closed || !cookie || (this.cookie && this.cookie !== cookie)) throw new Error('请重新登录网盘')
     this.cookie = cookie
     const headers: Record<string, string> = { 'Accept': 'application/json', 'Accept-Language': 'zh-CN',
@@ -91,12 +99,14 @@ export class WebDisk {
     this.client = client
     try {
       const reply = await client.fetch(new rcp.Request(this.endpoint + path, 'POST', headers, body))
+      if (reply.statusCode === 401) throw new Error('登录已过期，请重新登录')
       if (this.closed || reply.statusCode !== 200) throw new Error('请求未完成，请回到官网核对')
       const text = reply.toString() ?? ''
       if (text.length > 8 * 1024 * 1024) throw new Error('目录响应过大')
       const data = JSON.parse(text.replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
         (s: string) => /^\d{16,}$/.test(s) ? '"' + s + '"' : s)) as Fields
       if (this.ct) {
+        if (Number(data['code']) === 401) throw new Error('登录已过期，请重新登录')
         if (Number(data['code']) !== 200) throw new Error('城通请求失败，请检查登录与空间权限')
         const content = data['data'] as Fields
         if (content) for (const k of Object.keys(content)) data[k] = content[k]
@@ -126,6 +136,13 @@ export class WebDisk {
     this.workspace = field(selected, 'id')
     if (!/^[1-9]\d*$/.test(this.workspace)) throw new Error('城通空间标识无效')
     this.name = field(selected, 'name') || '城通网盘'
+    const user = field(auth, 'userid') || field((auth['user'] as Fields) ?? {}, 'userid')
+    const owned = spaces.filter((space: Fields) => field(space, 'owner_id') === user)
+    if (!data['has_more'] && owned.length && owned.every((space: Fields) =>
+      /^\d+$/.test(field(space, 'space_used')) && /^\d+$/.test(field(space, 'space_quota')))) {
+      this.used = owned.reduce((sum: number, space: Fields) => sum + Number(space['space_used']), 0)
+      this.total = owned.reduce((sum: number, space: Fields) => sum + Number(space['space_quota']), 0)
+    }
   }
 
   async list(parent: string): Promise<DriveFile[]> {
@@ -151,6 +168,9 @@ export class WebDisk {
         const name = (!this.ct && page > 0 ? field(row, 'name_all') : '') || field(row, 'name')
         const item: DriveFile = { id, name, folder: id.startsWith('d'), download: '', bytes: sizeOf(field(row, 'size')),
           modified: fileTime(field(row, 'mtime') || field(row, 'time')) }
+        if (!item.folder && (!this.ct || !/^\d+$/.test(field(row, 'size')))) item.exactBytes = false
+        if (!item.folder) item.thumbnail = thumbnailUrl(this.ct ? 'ctfile' : 'lanzou',
+          [field(row, 'imgsrc'), field(row, 'thumbnail'), field(row, 'thumb_url'), field(row, 'thumb')])
         fileId(item, this.ct)
         if (!name || seen.has(id) || /[\/\\\x00-\x1f]/.test(name)) throw new Error('网盘目录异常，请刷新')
         seen.add(id)
@@ -221,8 +241,34 @@ export class WebDisk {
     } else await this.call('', { 'task': 6, 'file_id': id })
   }
 
+  downloadHeaders(url: string): Record<string, string> {
+    const ticket = this.issued
+    return !this.closed && ticket && ticket.url === url ? ticket.headers : {}
+  }
+
+  // Task 22 reads the file's existing link. No share is created or changed.
+  private async lanzouDownload(item: DriveFile): Promise<string> {
+    const data = await this.call('', { 'task': 22, 'file_id': fileId(item, false) })
+    const info = (data['info'] as Fields) ?? {}
+    const raw = field(info, 'f_id')
+    if (!raw) throw new Error('蓝奏未返回文件访问链接')
+    let base = field(info, 'is_newd') || 'https://pan.lanzoui.com'
+    if (!base.includes('://')) base = 'https://' + base
+    const url = /^https?:\/\//.test(raw) ? raw : base.replace(/\/$/, '') + '/' + raw.replace(/^\//, '')
+    const lan = new LanzouContent()
+    this.lanContent = lan
+    try {
+      const issued = await lan.direct(url, field(info, 'pwd'), item.name)
+      const cookie = await accountCookie(this.endpoint, this.pinned)
+      if (this.closed || this.cookie !== cookie) throw new Error('登录状态已变更，请重新打开网盘')
+      this.issued = issued
+      return issued.url
+    } finally { this.lanContent = undefined }
+  }
+
   async direct(item: DriveFile): Promise<string> {
-    if (!this.ct || item.folder) throw new Error('请通过官网获取文件')
+    if (this.closed || item.folder) throw new Error('请选择文件')
+    if (!this.ct) return this.lanzouDownload(item)
     const response = await this.call('file/browse/fetch-url', { 'file_id': fileId(item, true) })
     const url = field(response, 'download_url')
     if (!url.startsWith('https://') || !hostOf(url)) throw new Error('未获得有效下载地址')

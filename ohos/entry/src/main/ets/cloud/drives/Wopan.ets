@@ -1,6 +1,6 @@
 import { DriveFile, fileType } from '../Files'
 import { woHeader, woEnvelope } from '../ShareCodec'
-import { Adapter, Fields, Json, Listing, checkLink, dataRows, field, record } from './Protocol'
+import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, record } from './Protocol'
 
 const CLIENT = '1001000035'
 
@@ -31,6 +31,14 @@ export class Wopan extends Adapter {
     return record(value)
   }
 
+  async capacity(): Promise<Capacity | undefined> {
+    const user = this.login.subject
+    if (!user || user.length > 128 || /[\x00-\x20]/.test(user)) return undefined
+    const result = await this.dispatch('QueryCloudUsageInfo', { 'phoneNum': user })
+    const data = record(result['usageInfo'])
+    return capacityOf(field(data, ['byteUsedSize']), field(data, ['byteTotalSize']))
+  }
+
   async list(parent: string): Promise<DriveFile[]> {
     const listing = new Listing()
     for (let page = 0; page < 200; page++) {
@@ -42,7 +50,7 @@ export class Wopan extends Adapter {
         const type = field(entry, ['type'])
         if (type !== '0' && type !== '1') throw new Error('联通网盘项目类型无效')
         listing.add(id, field(entry, ['name', 'fileName']), type === '0', field(entry, ['size', 'fileSize']),
-          field(entry, ['createTime']))
+          field(entry, ['createTime']), thumbnail(this.login.platform, entry))
         if (type === '1') this.downloadIds.set(id, field(entry, ['fid']))
       }
       if (rows.length < 100) return listing.files

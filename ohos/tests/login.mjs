@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {stripTypeScriptTypes} from 'node:module'
 
-const src=readFileSync(new URL('../entry/src/main/ets/cloud/DriveLogin.ets',import.meta.url),'utf8')
+const src=['AccountCookies.ets','DriveLogin.ets'].map(file=>
+  readFileSync(new URL('../entry/src/main/ets/cloud/'+file,import.meta.url),'utf8')).join('\n')
   .replace(/^import .+$/gm,'').replace(/^export /gm,'')
 const load=new Function('webview','Personal','setInterval','clearInterval',
   stripTypeScriptTypes(src,{mode:'transform'})+'\nreturn DriveLogin')

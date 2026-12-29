@@ -4,10 +4,10 @@ import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 import { createHash } from 'node:crypto'
-const source = 'function canList(id) {return false}\n' + ['core/Providers.ts', 'core/Links.ts', 'cloud/Files.ts', 'cloud/ShareSession.ets','core/Library.ets']
+const source = 'function canList(id) {return false}\n' + ['core/Providers.ts', 'core/Links.ts', 'cloud/Files.ts', 'cloud/ContentLinks.ts', 'cloud/ShareSession.ets','core/Library.ets']
   .map(f => readFileSync(new URL('../entry/src/main/ets/'+f,import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
-const load = new Function('http','fs','picker','preferences','hash','util','rcp','webview','Secrets',
+const load = new Function('http','fs','picker','preferences','hash','util','rcp','accountCookie','Secrets',
   stripTypeScriptTypes(source,{ mode: 'transform' }) + '\nreturn { parseLinks, publicHistory, libraryLink, providers, githubRoute, filterFiles, fileTime, ShareSession, Library }')
 const {parseLinks,publicHistory,providers,githubRoute,filterFiles} = load()
 test('domain boundaries, aliases, mixed pasted shares and distinct passcodes', () => {
@@ -62,7 +62,7 @@ function mock(values,webview) {
       }}
     }
   }
-  return {...load(http,null,null,null,null,null,rcp,webview),calls}
+  return {...load(http,null,null,null,null,null,rcp,webview?.WebCookieManager?.fetchCookie ?? (async()=>'')),calls}
 }
 test('Quark and UC use different origins, support nested directory and never attach account cookies',async()=>{
   for(const [host,endpoint] of [['pan.quark.cn','share/sharepage/detail'],['drive.uc.cn','transfer_share/detail']]){

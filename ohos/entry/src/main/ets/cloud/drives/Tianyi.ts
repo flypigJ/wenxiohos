@@ -1,5 +1,5 @@
 import { DriveFile } from '../Files'
-import { Adapter, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
+import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
 
 const ROOT = '-11'
 
@@ -23,6 +23,12 @@ export class Tianyi extends Adapter {
     return data
   }
 
+  async capacity(): Promise<Capacity | undefined> {
+    const info = await this.api('portal/getUserSizeInfo', { 'needClassification': 'true' })
+    const data = record(info['cloudCapacityInfo'])
+    return capacityOf(field(data, ['usedSize']), field(data, ['totalSize']))
+  }
+
   async list(parent: string): Promise<DriveFile[]> {
     const listing = new Listing()
     for (let i = 1; i <= 200; i++) {
@@ -39,7 +45,7 @@ export class Tianyi extends Adapter {
           const size = field(row, ['size', 'fileSize'])
           if (key === 'fileList' && !/^\d+$/.test(size)) throw new Error('天翼未返回完整文件信息')
           listing.add(field(row, ['id', 'fileId']), field(row, ['name', 'fileName']), key === 'folderList',
-            size, field(row, ['lastOpTime', 'createDate']))
+            size, field(row, ['lastOpTime', 'createDate']), thumbnail(this.login.platform, row))
         }
       }
       const count = listing.files.length - before

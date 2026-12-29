@@ -2,7 +2,7 @@ import { util } from '@kit.ArkTS'
 import { cryptoFramework as crypto } from '@kit.CryptoArchitectureKit'
 import { DriveFile } from '../Files'
 import { cookieValue } from './Session'
-import { Adapter, Fields, Json, Listing, checkLink, dataRows, field, record } from './Protocol'
+import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, record } from './Protocol'
 
 function bytes(text: string): Uint8Array {
   return new util.TextEncoder().encodeInto(text)
@@ -39,7 +39,7 @@ async function signature(body: string): Promise<string> {
 }
 
 export class Mobile extends Adapter {
-  private async api(action: string, params: Json): Promise<Json> {
+  private async api(action: string, params: Json, quota: boolean = false): Promise<Json> {
     const body = JSON.stringify(params)
     const headers: Fields = { 'Authorization': auth(this.login.access), 'mcloud-sign': await signature(body),
       'x-yun-channel-source': '10000034', 'x-yun-app-channel': '10000034', 'x-huawei-channelSrc': '10000034',
@@ -47,10 +47,43 @@ export class Mobile extends Adapter {
       'x-yun-module-type': '100', 'x-yun-api-version': 'v1', 'x-yun-svc-type': '1', 'x-SvcType': '1',
       'caller': 'web', 'x-inner-ntwk': '2', 'CMS-DEVICE': 'default', 'x-m4c-src': '10002', 'x-m4c-caller': 'PC',
       'INNER-HCY-ROUTER-HTTPS': '1' }
-    const reply = await this.http.send({ method: 'POST', path: '/hcy/' + action, body, headers })
+    if (quota) {
+      headers['Cookie'] = this.login.access
+      const key = cookieValue(this.login.access, 'skey')
+      if (key) headers['mcloud-skey'] = key
+    }
+    const reply = await this.http.send({ method: 'POST', path: (quota ? '/user/disk/' : '/hcy/') + action, body, headers })
     const code = field(reply, ['resultCode', 'code'])
     if (reply['success'] === false || !['', '0', '0000', '200'].includes(code)) throw new Error('移动云盘拒绝操作')
     return record(reply['data'])
+  }
+
+  async capacity(): Promise<Capacity | undefined> {
+    const id = cookieValue(this.login.access, 'ud_id') || this.login.subject
+    const params: Json = { 'userDomainId': id }
+    let info = await this.api('quota/detail', params, true)
+    let result = this.storage(info)
+    if (!result) {
+      info = await this.api('getPersonalDiskInfo', params, true)
+      result = this.storage(info)
+    }
+    return result
+  }
+
+  private storage(info: Json): Capacity | undefined {
+    const data = info['diskInfo'] ? record(info['diskInfo']) : info
+    const total = field(data, ['diskSize'])
+    const free = field(data, ['freeDiskSize'])
+    let used = field(data, ['usedSize'])
+    if (free && Number(free) >= 0 && Number(free) <= Number(total)) used = String(Number(total) - Number(free))
+    if (!used && Array.isArray(data['quotaList'])) {
+      const rows = dataRows(data['quotaList'])
+      const values = rows.map((row: Json) => field(row, ['usedSize']))
+      if (values.length && values.every((n: string) => n.length > 0 && Number(n) >= 0)) {
+        used = String(values.reduce((sum: number, n: string) => sum + Number(n), 0))
+      }
+    }
+    return capacityOf(used, total, 1024 * 1024)
   }
 
   async list(parent: string): Promise<DriveFile[]> {
@@ -63,7 +96,7 @@ export class Mobile extends Adapter {
         'parentFileId': parent === '0' ? 'root' : parent, 'imageThumbnailStyleList': ['Small', 'Large'] })
       for (const row of dataRows(data['items'])) {
         listing.add(field(row, ['fileId']), field(row, ['name']), row['type'] === 'folder' ||
-          row['isFolder'] === true || Number(row['isFolder']) === 1, field(row, ['size']), field(row, ['updatedAt']))
+          row['isFolder'] === true || Number(row['isFolder']) === 1, field(row, ['size']), field(row, ['updatedAt']), thumbnail(this.login.platform, row))
       }
       cursor = field(data, ['nextPageCursor'])
       if (cursor.toLowerCase() === 'null') cursor = ''

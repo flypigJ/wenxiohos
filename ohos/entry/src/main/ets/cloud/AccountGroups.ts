@@ -67,7 +67,9 @@ export class DriveStatus {
       const previous = this.state(p.id)
       try {
         const next = await probe(p, previous)
-        if (revision === this.sequence && next !== undefined && next !== previous) this.set(p.id, next)
+        // Only an actual, successful probe returns Active. It renews the TTL
+        // even when the displayed status hasn't changed.
+        if (revision === this.sequence && next !== undefined) this.set(p.id, next)
       } catch {
         if (revision === this.sequence && previous === Presence.Active) this.set(p.id, Presence.Check)
       }

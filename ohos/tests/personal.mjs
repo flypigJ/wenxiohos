@@ -4,10 +4,10 @@ import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
-const source = ['core/Links.ts', 'cloud/Files.ts', 'cloud/Personal.ets'].map(file =>
+const source = ['core/Links.ts', 'cloud/Files.ts', 'cloud/ContentLinks.ts', 'cloud/Personal.ets'].map(file =>
   readFileSync(new URL('../entry/src/main/ets/' + file, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
-const build = new Function('webview', 'rcp', 'setTimeout',
+const build = new Function('accountCookie', 'rcp', 'setTimeout',
   stripTypeScriptTypes(source, { mode: 'transform' }) + '\nreturn Personal')
 const file = { id: '42', name: 'demo.txt', folder: false, bytes: 10, grant: 'file-grant' }
 
@@ -37,7 +37,7 @@ function fixture(platform, data) {
       }
     }
   }
-  const Personal = build(webview, rcp, fn => fn())
+  const Personal = build(webview.WebCookieManager.fetchCookie, rcp, fn => fn())
   return { account: new Personal(platform), calls, state }
 }
 
@@ -162,4 +162,26 @@ test('Explicit transfer uses a selected directory without requesting a direct do
   assert.equal(calls[0].body.to_pdir_fid,'target')
   assert.equal(calls[0].body.pdir_fid,'source')
   assert.equal(calls.length,2)
+})
+
+test('Personal media gets only the provider-specific headers and sanitized thumbnails', async () => {
+  for(const [platform,domain,origin] of [['quark','quark.cn','https://pan.quark.cn'],['uc','uc.cn','https://drive.uc.cn']]){
+    const cdn='https://cdn.'+domain+'/media'
+    const {account,state}=fixture(platform,[{list:[{fid:'42',file_name:'image.jpg',thumbnail:cdn,dir:0,size:10},
+      {fid:'43',file_name:'invalid.jpg',thumbnail:'https://cdn.'+domain+'/thumb?access_token=fixture',dir:0,size:1}]},
+      [{fid:'42',download_url:cdn,size:10}], [{fid:'42',download_url:cdn,size:11}]])
+    state.value='__pus=fixture; __puus=other; unneeded=omit'
+    const [file,other]=await account.list('0')
+    assert.equal(file.thumbnail,cdn)
+    assert.equal(other.thumbnail,undefined)
+    assert.equal(await account.direct(file),cdn)
+    const headers=account.downloadHeaders(cdn)
+    assert.equal(headers.Cookie,'__pus=fixture; __puus=other')
+    assert.equal(headers.Origin,origin)
+    assert.equal(headers.Referer,origin+'/')
+    assert.deepEqual(account.downloadHeaders('https://cdn.'+domain+'.example.org/media'),{})
+    await assert.rejects(account.direct(file),/匹配/)
+    account.close()
+    assert.deepEqual(account.downloadHeaders(cdn),{})
+  }
 })

@@ -99,6 +99,9 @@ for(const platform of ['ilanzou','feijipan']) {
     assert.equal(dir.id,'d:10')
     assert.equal(item.id,'f:10')
     assert.equal(item.bytes,2048)
+    assert.equal(item.exactBytes,false)
+    assert.equal(dir.exactBytes,undefined)
+    assert.equal(item.bytes,2048)
     assert.equal(calls[0].params.get('folderId'),'0')
     await drive.change([dir,item],'d:42')
     assert.deepEqual(calls[1].payload,{fileIds:'10',folderIds:'10',targetId:'42'})
@@ -281,4 +284,55 @@ test('Aliyun production device session signs the expected message via the shippe
   const compact=Buffer.from(proof.signature.slice(-2)+proof.signature.slice(0,-2),'hex')
   const digest=createHash('sha256').update('5dde4e1bdf9e4966b387ba58f4b3fdc3:test-installation:fixture:0').digest()
   assert.ok(secp.verify(compact,digest,Buffer.from(proof.publicKey,'hex'),{prehash:false,format:'recovered'}))
+})
+
+test('capacity is validated in bytes, preserving a legitimate zero or an overfull subscription', async()=>{
+  const {capacityOf}=loadDrive([],['capacityOf'])
+  assert.deepEqual(capacityOf('0','1024'),{used:0,total:1024})
+  assert.deepEqual(capacityOf('5120','1024'),{used:5120,total:1024})
+  for (const fields of [['','1024'],['2','0'],['1','NaN'],['1',' -1'],['-10','2'],['1','3',1,['-2']]]) {
+    assert.equal(capacityOf(...fields),undefined)
+  }
+  for(const platform of ['xunlei','pikpak']){
+    const {drive,calls}=driveFixture(DriveV1,platform,[{quota:{usage:'42',limit:'987'}}])
+    assert.deepEqual(await drive.capacity(),{used:42,total:987})
+    assert.equal(calls[0].path,'/drive/v1/about')
+  }
+  const {Tianyi}=loadDrive(['drives/Tianyi.ts'],['Tianyi'])
+  assert.deepEqual(await driveFixture(Tianyi,'tianyi',[{cloudCapacityInfo:{usedSize:'3',totalSize:'7'}}]).drive.capacity(),
+    {used:3,total:7})
+  assert.deepEqual(await driveFixture(Guangya,'guangya',[{data:{totalSpaceSize:'37',usedSpaceSize:'9'}}]).drive.capacity(),
+    {used:9,total:37})
+  assert.deepEqual(await driveFixture(Pan123,'pan123',[{code:0,data:{SpaceUsed:4,SpacePermanent:10,SpaceTemp:96}}]).drive.capacity(),
+    {used:4,total:106})
+  const {RecordDisk}=loadDrive(['drives/RecordDisk.ets'],['RecordDisk'],{recordField:async()=>''})
+  for (const platform of ['ilanzou','feijipan']) {
+    const body={code:200,map:{userId:'12',usedSize:'8',totalSize:'40',vipSize:2,rewardSize:3,contractSize:7}}
+    const {drive}=driveFixture(RecordDisk,platform,[body,body])
+    assert.deepEqual(await drive.capacity(),{used:8192,total:(platform==='feijipan'?52:45)*1024})
+  }
+  const {Mobile}=loadDrive(['drives/Session.ets','drives/Mobile.ets'],['Mobile'])
+  const {drive}=driveFixture(Mobile,'c139',[])
+  assert.deepEqual(drive.storage({diskInfo:{usedSize:'5',freeDiskSize:'0.25',diskSize:'5'}}),{used:4980736,total:5242880})
+  assert.deepEqual(drive.storage({diskSize:3,quotaList:[{usedSize:1},{usedSize:0.5}]}),{used:1572864,total:3145728})
+  assert.equal(drive.storage({diskSize:3,quotaList:[{}]}),undefined)
+})
+
+test('file rows accept only the matching service’s preview metadata, never an original or a foreign URL',async()=>{
+  const {thumbnail}=loadDrive([],['thumbnail'])
+  const small='https://pic.yun.139.com/thumb.jpg'
+  const full='https://example.invalid/original.jpg'
+  assert.equal(thumbnail('c139',{thumbnailUrls:[{style:'Large',url:full},{style:'Small',url:small}]}),small)
+  const tianyi='https://cloud.189.cn/thumb'
+  assert.equal(thumbnail('tianyi',{icon:{smallUrl:tianyi}}),tianyi)
+  assert.equal(thumbnail('weiyun',{ext_info:{thumb_url:'https://weiyun.com.evil.test/x'}}),undefined)
+  assert.equal(thumbnail('pan123',{DownloadUrl:'https://yun.123pan.cn/actual'}),undefined)
+  assert.equal(thumbnail('pan123',{DownloadUrl:'https://yun.123pan.cn/file_24_24'}),'https://yun.123pan.cn/file_24_24')
+  const {drive}=driveFixture(DriveV1,'xunlei',[{files:[
+    {kind:'drive#file',name:'i.jpg',id:'f',size:314,thumbnail_link:'https://img.xunlei.com/small'},
+    {kind:'drive#folder',name:'d',id:'d',thumbnail_link:'https://img.xunlei.com/d'}
+  ]}])
+  const [item,folder]=await drive.list('0')
+  assert.equal(item.thumbnail,'https://img.xunlei.com/small')
+  assert.equal(folder.thumbnail,undefined)
 })

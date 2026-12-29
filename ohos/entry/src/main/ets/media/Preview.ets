@@ -1,11 +1,12 @@
 import { pressLight } from '../core/TouchLight'
 import { fileIo as fs, fileUri } from '@kit.CoreFileKit'
 import { IconAction } from '../core/Controls'
-import { common, wantConstant } from '@kit.AbilityKit'
-import { http } from '@kit.NetworkKit'
+import { common, wantConstant, ApplicationStateChangeCallback } from '@kit.AbilityKit'
+import { filePreview } from '@kit.PreviewKit'
+import { OnlineReader, privateSource, previewError } from './OnlineReader'
 import { util } from '@kit.ArkTS'
 import { pdfViewManager, PdfView, pdfService } from '@kit.PDFKit'
-import { mimeOf, extension } from './MediaFormat'
+import { mimeOf, extension, officeFormat } from './MediaFormat'
 
 export function online(path: string): boolean {
   return path.startsWith('https://') || path.startsWith('http://')
@@ -53,26 +54,55 @@ export async function readBytes(path: string, cap: number): Promise<Uint8Array> 
 export struct DocumentPreview {
   @Prop url: string
   @Prop title: string
+  headers: Record<string, string> = {}
+  bytes: number = 0
+  cloud: boolean = false
   onClose: () => void = () => {}
   @State private mime: string = ''
   @State private text: string = ''
   @State private status: string = ''
+  @State private imagePath: string = ''
+  @State private passwordRequired: boolean = false
+  @State private password: string = ''
   @State private imageZoom: number = 1
+  @State private shiftX: number = 0
+  @State private shiftY: number = 0
+  private imageWidth: number = 0
+  private imageHeight: number = 0
+  private startX: number = 0
+  private startY: number = 0
   @State private loading: boolean = false
   @State private font: number = 16
   private startScale: number = 1
   private pdf: pdfViewManager.PdfController = new pdfViewManager.PdfController()
-  private request?: http.HttpRequest
+  private pdfStarted: boolean = false
+  private reader?: OnlineReader
+  private office: boolean = false
+  private officeOpen: boolean = false
+  private officeTimer: number = -1
   private tmp: string = ''
   private disposed: boolean = false
+  private lifecycle: ApplicationStateChangeCallback = {
+    onApplicationForeground: () => {},
+    onApplicationBackground: () => { this.reader?.cancel() }
+  }
 
   aboutToAppear(): void {
-    this.mime = mimeOf(extension(this.title, this.url))
+    const ext = extension(this.title, this.url)
+    this.mime = mimeOf(ext)
+    this.office = officeFormat(ext)
+    if (online(this.url)) {
+      try { this.context().getApplicationContext().on('applicationStateChange', this.lifecycle) } catch {}
+    }
   }
 
   aboutToDisappear(): void {
     this.disposed = true
-    this.request?.destroy()
+    try { this.context().getApplicationContext().off('applicationStateChange', this.lifecycle) } catch {}
+    this.reader?.close()
+    clearTimeout(this.officeTimer)
+    this.password = ''
+    if (this.officeOpen) filePreview.closePreview(this.context()).catch(() => {})
     if (this.mime === 'application/pdf') {
       try { this.pdf.releaseDocument() } catch (_) {}
     }
@@ -86,84 +116,151 @@ export struct DocumentPreview {
     }
   }
 
-  private async load(): Promise<void> {
-    if (this.mime !== 'text/plain' && this.mime !== 'application/pdf') {
+  private context(): common.UIAbilityContext {
+    return this.getUIContext().getHostContext() as common.UIAbilityContext
+  }
+
+  private async temporary(data?: ArrayBuffer): Promise<string> {
+    const ext = extension(this.title, this.url)
+    if (!/^[a-z0-9]{1,8}$/.test(ext)) throw new Error('format')
+    const path = this.context().cacheDir + '/wenxi-preview-' + util.generateRandomUUID(true) + '.' + ext
+    try {
+      if (data !== undefined) {
+        const file = await fs.open(path, fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.TRUNC)
+        try {
+          if (await fs.write(file.fd, data) !== data.byteLength) throw new Error('storage')
+        } finally { await fs.close(file) }
+      } else {
+        const src = await fs.open(this.url, fs.OpenMode.READ_ONLY)
+        try {
+          const limit = (this.office ? 32 : 256) * 1024 * 1024
+          if ((await fs.stat(src.fd)).size > limit) throw new Error('limit')
+          await fs.copyFile(src.fd, path)
+        } finally { await fs.close(src) }
+      }
+      if (this.disposed) throw new Error('cancelled')
+      this.tmp = path
+      return path
+    } catch (err) {
+      await fs.unlink(path).catch(() => {})
+      throw new Error((err as Error).message)
+    }
+  }
+
+  private watchOffice(context: common.UIAbilityContext, shown: boolean, attempts: number): void {
+    if (this.disposed) return
+    this.officeTimer = setTimeout(() => {
+      if (this.disposed) return
+      filePreview.hasDisplayed(context).then((visible: boolean) => {
+        if (this.disposed) return
+        if (visible) this.watchOffice(context, true, 0)
+        else if (!shown && attempts < 3) this.watchOffice(context, false, attempts + 1)
+        else {
+          this.officeOpen = false
+          if (shown) this.onClose()
+          else this.status = previewError('office')
+        }
+      }).catch(() => {
+        if (!this.disposed) {
+          this.officeOpen = false
+          this.status = previewError('office')
+        }
+      })
+    }, 500)
+  }
+
+  private async openOffice(path: string): Promise<void> {
+    const context = this.context()
+    const uri = displayUri(path)
+    if (!await filePreview.canPreview(context, uri)) throw new Error('office')
+    if (this.disposed) return
+    await filePreview.openPreview(context, { uri, title: this.title, mimeType: this.mime })
+    if (this.disposed) {
+      await filePreview.closePreview(context).catch(() => {})
       return
     }
-    this.loading = true
+    this.officeOpen = true
+    this.watchOffice(context, false, 0)
+  }
+
+  private async loadPdf(path: string): Promise<void> {
+    const password = this.password
+    this.password = ''
+    this.passwordRequired = false
+    if (this.pdfStarted) {
+      try { this.pdf.releaseDocument() } catch {}
+    }
+    this.pdfStarted = true
+    const result = await this.pdf.loadDocument(path, password)
+    if (this.disposed) {
+      try { this.pdf.releaseDocument() } catch {}
+      return
+    }
+    if (result === pdfService.ParseResult.PARSE_ERROR_PASSWORD) {
+      this.passwordRequired = true
+      this.status = password ? '密码不正确，请重试' : '请输入文档密码'
+    } else if (result !== pdfService.ParseResult.PARSE_SUCCESS) this.status = '无法打开此 PDF'
+  }
+
+  private async load(): Promise<void> {
+    if (this.loading || this.disposed || this.officeOpen) return
     const asText = this.mime === 'text/plain'
-    const limit = asText ? 1024 * 1024 : 24 * 1024 * 1024
+    const asPdf = this.mime === 'application/pdf'
+    const asImage = this.mime.startsWith('image/')
+    if (!asText && !asPdf && !asImage && !this.office) return
+    this.loading = true
+    this.status = ''
+    const limit = (asText ? 1 : 32) * 1024 * 1024
     try {
-      let path = this.url
-      let data: Uint8Array | undefined
-      if (online(this.url)) {
-        const client = http.createHttp()
-        this.request = client
-        const headers: Record<string, string> = {}
-        if (asText) {
-          headers['Range'] = 'bytes=0-1048575'
-        }
-        const reply = await client.request(this.url, {
-          expectDataType: http.HttpDataType.ARRAY_BUFFER,
-          maxLimit: limit,
-          header: headers,
-          connectTimeout: 10000,
-          readTimeout: 30000
-        })
-        if (reply.responseCode !== 200 && reply.responseCode !== 206) {
-          throw new Error('HTTP ' + reply.responseCode.toString())
-        }
-        data = new Uint8Array(reply.result as ArrayBuffer)
-      } else if (asText) {
-        data = await readBytes(path, limit)
-      }
-      if (this.disposed) {
+      if (this.office && !canIUse('SystemCapability.FileManagement.FilePreview.Core')) throw new Error('office')
+      if (asPdf && this.passwordRequired) {
+        await this.loadPdf(this.tmp || this.url)
         return
       }
-      if (asText && data !== undefined) {
-        this.text = decodeBytes(data) + (data.length === limit ? '\n\n仅显示前 1 MiB' : '')
-      } else if (!asText) {
-        if (data !== undefined || path.startsWith('file://')) {
-          this.tmp = (this.getUIContext().getHostContext() as common.UIAbilityContext).cacheDir +
-            '/wenxi_' + Date.now().toString() + '.pdf'
-          if (data !== undefined) {
-            const file = await fs.open(this.tmp, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC)
-            try {
-              await fs.write(file.fd, data.buffer)
-            } finally {
-              await fs.close(file)
-            }
-          } else {
-            const src = await fs.open(path, fs.OpenMode.READ_ONLY)
-            try {
-              await fs.copyFile(src.fd, this.tmp)
-            } finally {
-              await fs.close(src)
-            }
-          }
-          path = this.tmp
+      this.clearTemporary()
+      let path = this.url
+      if (online(this.url)) {
+        const reader = new OnlineReader(this.url, this.headers, this.cloud)
+        this.reader = reader
+        const block = await reader.read(limit, this.bytes, asText ? 0 : -1)
+        if (this.disposed) return
+        if (block.type === 'text/html' && extension(this.title, this.url) !== 'html') throw new Error('denied')
+        if (asText) {
+          this.text = decodeBytes(new Uint8Array(block.data)) +
+            (block.total > block.data.byteLength ? '\n\n仅显示前 1 MiB' : '')
+          return
         }
-        if (!this.disposed) {
-          const result = await this.pdf.loadDocument(path)
-          if (result !== pdfService.ParseResult.PARSE_SUCCESS) {
-            this.status = result === pdfService.ParseResult.PARSE_ERROR_PASSWORD ?
-              '此文档需要密码，请用其他应用打开' : 'PDF 载入失败'
-          }
-        }
-      }
-    } catch (_) {
+        if (!block.data.byteLength) throw new Error('empty')
+        path = await this.temporary(block.data)
+      } else if (asText) {
+        const bytes = await readBytes(path, limit + 1)
+        if (!this.disposed) this.text = decodeBytes(bytes.subarray(0, limit)) +
+          (bytes.byteLength > limit ? '\n\n仅显示前 1 MiB' : '')
+        return
+      } else if (!asImage && path.startsWith('file://')) path = await this.temporary()
+      if (this.disposed) return
+      if (asImage) this.imagePath = displayUri(path)
+      else if (asPdf) await this.loadPdf(path)
+      else if (this.office) await this.openOffice(path)
+    } catch (err) {
       if (!this.disposed) {
-        this.status = online(this.url) ? '在线预览失败，请下载后打开' : '无法读取文件，请检查访问权限'
+        const reason = (err as Error).message
+        this.status = reason === 'cancelled' ? '预览已暂停' : previewError(reason)
       }
     } finally {
-      if (!this.disposed) {
-        this.request?.destroy()
-        this.request = undefined
-        this.loading = false
-      } else {
-        this.clearTemporary()
-      }
+      this.reader?.close()
+      this.reader = undefined
+      if (!this.disposed) this.loading = false
+      else this.clearTemporary()
     }
+  }
+
+  private zoomTo(scale: number, left: number, top: number): void {
+    this.imageZoom = Math.max(1, Math.min(5, scale))
+    const dx = this.imageWidth * (this.imageZoom - 1) / 2
+    const dy = this.imageHeight * (this.imageZoom - 1) / 2
+    this.shiftX = Math.max(-dx, Math.min(dx, left))
+    this.shiftY = Math.max(-dy, Math.min(dy, top))
   }
 
   build() {
@@ -172,29 +269,36 @@ export struct DocumentPreview {
         IconAction({ action: () => this.onClose() })
         Text(this.title).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           .fontWeight(FontWeight.Bold).fontSize(20).fontColor($r('app.color.ink')).layoutWeight(1)
-        Button('其他应用').attributeModifier(pressLight).fontSize(14).fontColor($r('app.color.link')).backgroundColor($r('app.color.soft'))
-          .onClick(() => {
+        if (!privateSource(this.url, this.headers, this.cloud) || !online(this.url)) {
+          IconAction({ glyph: $r('sys.symbol.share'), label: '其他应用', action: () => {
             this.getUIContext().showAlertDialog({ title: '允许其他应用读取此文件？', message: this.title,
               primaryButton: { value: '取消', action: () => {} },
               secondaryButton: { value: '打开', action: () => {
                 openOutside(this.getUIContext().getHostContext() as common.UIAbilityContext, this.url, this.mime)
                   .catch(() => this.getUIContext().getPromptAction().showToast({ message: '未找到可打开该文件的应用' }))
               } } })
-          })
-      }.width('100%').padding(12)
+          } })
+        }
+      }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 8 })
       Stack() {
         if (this.mime === 'application/pdf') {
           PdfView({ controller: this.pdf, pageLayout: pdfService.PageLayout.LAYOUT_SINGLE,
             isContinuous: true, pageFit: pdfService.PageFit.FIT_WIDTH, showScroll: true })
             .width('100%').height('100%')
-        } else if (this.mime.startsWith('image/')) {
-          Image(displayUri(this.url)).width('100%').height('100%').objectFit(ImageFit.Contain)
-            .scale({ x: this.imageZoom, y: this.imageZoom })
+        } else if (this.mime.startsWith('image/') && this.imagePath) {
+          Image(this.imagePath).width('100%').height('100%').objectFit(ImageFit.Contain).draggable(false)
+            .scale({ x: this.imageZoom, y: this.imageZoom }).translate({ x: this.shiftX, y: this.shiftY })
+            .onAreaChange((_old: Area, area: Area) => {
+              this.imageWidth = Number(area.width)
+              this.imageHeight = Number(area.height)
+            })
             .onError(() => { this.status = '图片读取失败' })
             .gesture(GestureGroup(GestureMode.Exclusive,
               PinchGesture().onActionStart(() => { this.startScale = this.imageZoom })
-                .onActionUpdate((e: GestureEvent) => { this.imageZoom = Math.max(1, Math.min(5, e.scale * this.startScale)) }),
-              TapGesture({ count: 2 }).onAction(() => { this.imageZoom = this.imageZoom > 1 ? 1 : 2 })
+                .onActionUpdate((e: GestureEvent) => this.zoomTo(e.scale * this.startScale, this.shiftX, this.shiftY)),
+              PanGesture().onActionStart(() => { this.startX = this.shiftX; this.startY = this.shiftY })
+                .onActionUpdate((e: GestureEvent) => this.zoomTo(this.imageZoom, this.startX + e.offsetX, this.startY + e.offsetY)),
+              TapGesture({ count: 2 }).onAction(() => this.zoomTo(this.imageZoom > 1 ? 1 : 2, 0, 0))
             ))
         } else if (this.mime === 'text/plain') {
           Column() {
@@ -203,22 +307,28 @@ export struct DocumentPreview {
                 .lineHeight(this.font * 1.65).copyOption(CopyOptions.LocalDevice)
             }.layoutWeight(1).align(Alignment.TopStart)
             Row({ space: 14 }) {
-              Button('缩小').attributeModifier(pressLight).fontColor($r('app.color.link')).backgroundColor($r('app.color.soft')).onClick(() => {
-                this.font = Math.max(12, this.font - 2)
-              })
+              IconAction({ glyph: $r('sys.symbol.minus'), label: '缩小字号', action: () => { this.font = Math.max(12, this.font - 2) } })
               Text(this.font.toString()).fontColor($r('app.color.ink'))
-              Button('放大').attributeModifier(pressLight).fontColor($r('app.color.link')).backgroundColor($r('app.color.soft')).onClick(() => {
-                this.font = Math.min(32, this.font + 2)
-              })
+              IconAction({ glyph: $r('sys.symbol.plus'), label: '放大字号', action: () => { this.font = Math.min(32, this.font + 2) } })
             }.padding(12)
           }.height('100%')
-        } else {
+        } else if (!this.office && !this.mime.startsWith('image/')) {
           Text('该格式请用其他应用打开').fontColor($r('app.color.muted'))
         }
-        if (this.loading) {
-          LoadingProgress().width(38).height(38).color('#0A59F7')
+        if (this.loading || (this.officeOpen && !this.status)) {
+          LoadingProgress().width(38).height(38).color($r('app.color.link'))
         } else if (this.status.length > 0) {
-          Text(this.status).padding(18).fontColor($r('app.color.ink')).backgroundColor($r('app.color.start_window_background')).borderRadius(16)
+          Column({ space: 12 }) {
+            Text(this.status).fontColor($r('app.color.ink')).textAlign(TextAlign.Center)
+            if (this.passwordRequired) {
+              TextInput({ text: this.password, placeholder: '文档密码' }).type(InputType.Password)
+                .maxLength(512).enableAutoFill(false).onChange((text: string) => { this.password = text })
+                .onSubmit(() => { this.load() })
+            }
+            Button(this.passwordRequired ? '打开' : '重试').attributeModifier(pressLight)
+              .onClick(() => { this.load() })
+          }.padding(18).margin(16).constraintSize({ maxWidth: 400 })
+            .backgroundColor($r('app.color.start_window_background')).borderRadius(16)
         }
       }.layoutWeight(1).width('100%').clip(true).backgroundColor($r('app.color.surface'))
     }.width('100%').height('100%').backgroundColor($r('app.color.start_window_background'))

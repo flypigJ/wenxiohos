@@ -1,6 +1,6 @@
 import { DriveFile } from '../Files'
 import { cookieValue } from './Session'
-import { Adapter, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
+import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
 
 function unpack(value: Object | undefined): Json {
   return record(typeof value === 'string' ? JSON.parse(value) as Object : value)
@@ -64,15 +64,19 @@ export class Weiyun extends Adapter {
     return parent
   }
 
+  async capacity(): Promise<Capacity | undefined> {
+    const user = await this.call('DiskUserInfoGet', 2201, { 'is_get_upload_flow_flag': false,
+      'is_get_high_speed_flow_info': false, 'is_get_weiyun_flag': false, 'is_get_space_clean_info': false,
+      'is_get_user_reward_info': false })
+    const root = field(user, ['main_dir_key'])
+    if (!(Number(user['uin']) > 0) || !root) throw new Error('微云未确认当前用户')
+    if (this.root && this.root !== root) throw new Error('账号已变更，请重新登录')
+    this.root = root
+    return capacityOf(field(user, ['used_space']), field(user, ['total_space']))
+  }
+
   async list(parent: string): Promise<DriveFile[]> {
-    if (!this.root) {
-      const user = await this.call('DiskUserInfoGet', 2201, { 'is_get_upload_flow_flag': false,
-        'is_get_high_speed_flow_info': false, 'is_get_weiyun_flag': false, 'is_get_space_clean_info': false,
-        'is_get_user_reward_info': false })
-      const root = field(user, ['main_dir_key'])
-      if (!(Number(user['uin']) > 0) || !root) throw new Error('微云未确认当前用户')
-      this.root = root
-    }
+    if (!this.root) await this.capacity()
     const directory = this.folder(parent)
     const listing = new Listing()
     for (let page = 0; page < 100; page++) {
@@ -86,7 +90,7 @@ export class Weiyun extends Adapter {
         for (const row of dataRows(data[kind + '_list'] ?? [])) {
           const id = field(row, [folder ? 'dir_key' : 'file_id'])
           listing.add(id, field(row, [folder ? 'dir_name' : 'filename']), folder, field(row, ['file_size']),
-            field(row, [kind + '_mtime']))
+            field(row, [kind + '_mtime']), thumbnail(this.login.platform, row))
           this.parents.set((folder ? 'd:' : 'f:') + id, directory)
         }
         const all = Number(data['total_' + kind + '_count'] ?? 0)

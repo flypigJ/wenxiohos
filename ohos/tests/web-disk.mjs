@@ -3,13 +3,13 @@ import assert from 'node:assert/strict'
 import {stripTypeScriptTypes} from 'node:module'
 import {readFileSync} from 'node:fs'
 
-const src=['Files.ts','WebDisk.ets'].map(f => readFileSync(new URL('../entry/src/main/ets/cloud/'+f,import.meta.url),'utf8')).join('\n')
+const src=['Files.ts','ContentLinks.ts','LanzouContent.ets','WebDisk.ets'].map(f => readFileSync(new URL('../entry/src/main/ets/cloud/'+f,import.meta.url),'utf8')).join('\n')
   .replace(/^import .+$/gm,'').replace(/^export /gm,'')
-const load=new Function('webview','rcp','hostOf',stripTypeScriptTypes(src,{mode:'transform'})+'\nreturn WebDisk')
+const load=new Function('accountCookie','rcp','hostOf','util',stripTypeScriptTypes(src,{mode:'transform'})+'\nreturn WebDisk')
 function open(platform,replies) {
   const ct=platform==='ctfile'
   const state={cookie:ct?'ctfile_session=demo':'ylogin=123; phpdisk_info=sample',calls:[]}
-  const Disk=load({WebCookieManager:{fetchCookie:async()=>state.cookie}},{
+  const Disk=load(async()=>state.cookie,{
     Request:class{constructor(url,method,headers,body){
       Object.assign(this,{url:new URL(url),method,headers,body:ct?JSON.parse(body):Object.fromEntries(new URLSearchParams(body))})
     }},
@@ -17,10 +17,13 @@ function open(platform,replies) {
       assert.equal(options.requestConfiguration.transfer.autoRedirect,false)
       return {close(){},async fetch(req){
         state.calls.push(req)
-        return {statusCode:200,toString:()=>JSON.stringify(replies.shift())}
+        const data=replies.shift()
+      assert.ok(data,'unexpected request')
+      if(req.destination) req.destination(new TextEncoder().encode(typeof data==='string'?data:JSON.stringify(data)).buffer)
+      return {statusCode:200,headers:{},toString:()=>JSON.stringify(data)}
       }}
     }
-  },url=>new URL(url).hostname)
+  },url=>new URL(url).hostname,{TextDecoder:{create:()=>({decodeToString:v=>new TextDecoder().decode(v)})}})
   state.drive=new Disk(platform)
   return state
 }
@@ -28,7 +31,8 @@ function open(platform,replies) {
 test('CTFile default workspace, token isolation, exact object and checked asynchronous status',async()=>{
   const s=open('ctfile',[
     {token:'token',userid:'123'},
-    {workspaces:[{id:2},{id:1,name:'Default',is_default:1}]},
+    {workspaces:[{id:2,owner_id:999,space_used:20,space_quota:30},
+      {id:1,name:'Default',is_default:1,owner_id:'123',space_used:50,space_quota:100}]},
     {results:[{fid:'d4',name:'root'},{fid:'f5',name:'file',size:900}],totalNum:2},
     {download_url:'https://example.org/item'},
     {job_id:'42'},{status:'completed',errors:[]},
@@ -37,6 +41,7 @@ test('CTFile default workspace, token isolation, exact object and checked asynch
   await s.drive.connect()
   const [dir,file]=await s.drive.list('0')
   assert.equal(dir.folder,true)
+  assert.deepEqual([s.drive.used,s.drive.total],[50,100])
   assert.equal(await s.drive.direct(file),'https://example.org/item')
   await s.drive.move([file],dir.id)
   await assert.rejects(s.drive.remove([file]),/未成功/)
@@ -55,6 +60,7 @@ test('Lanzou separates file and folder IDs and preserves folder description when
     {zt:1,info:{des:'saved'}},{zt:1},{zt:1}])
   await s.drive.connect()
   const [dir,file]=await s.drive.list('0')
+  assert.equal(file.exactBytes,false)
   assert.deepEqual([dir.id,file.id,file.bytes],['d:4','f:4',1572864])
   await s.drive.writeName('0','new',dir)
   await s.drive.move([file],dir.id)
@@ -65,4 +71,23 @@ test('Lanzou separates file and folder IDs and preserves folder description when
   await assert.rejects(s.drive.list('f:4'),/标识/)
   s.drive.close()
   await assert.rejects(s.drive.remove([file]))
+})
+
+test('Lanzou uses the existing file link, sends no account cookie to its web form or CDN',async()=>{
+  const page='<input type="password"><script>$.ajax({url:"/ajaxm.php?file=42",'+
+    'data:{action:"downprocess",sign:"ticket"}});</script>'
+  const s=open('lanzou',[
+    {zt:1,info:{is_newd:'pan.lanzoui.com',f_id:'i123',pwd:'code'}},page,
+    {zt:1,dom:'https://download.lanzouu.com',url:'file-ticket',inf:'file.zip'},{}
+  ])
+  const url=await s.drive.direct({id:'f:42',name:'file.zip',folder:false})
+  assert.equal(url,'https://download.lanzouu.com/file/file-ticket')
+  assert.deepEqual(s.calls[0].body,{task:'22',file_id:'42'})
+  assert.equal(s.calls[0].headers.Cookie,s.cookie)
+  assert.deepEqual(s.calls[2].body,{action:'downprocess',sign:'ticket',kd:'1',p:'code'})
+  assert.ok(s.calls.slice(1).every(c=>!c.headers.Cookie))
+  assert.deepEqual(s.drive.downloadHeaders('https://invalid.example/file'),{})
+  assert.equal(s.drive.downloadHeaders(url).Referer,'https://pan.lanzoui.com/')
+  s.drive.close()
+  assert.deepEqual(s.drive.downloadHeaders(url),{})
 })

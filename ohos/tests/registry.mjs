@@ -21,7 +21,7 @@ test('every upstream drive, except public GitHub repositories, has its own nativ
     constructor(login,http){this.id=id;this.login=login;this.http=http}
   }]))
   const {providers,nativeManagement,checkFor,loginUrl,needsPage,createAdapter,sites,pages}=load([
-    'core/Providers.ts','cloud/Capabilities.ts','cloud/DriveLogin.ets','cloud/drives/Session.ets',
+    'core/Providers.ts','cloud/Capabilities.ts','cloud/AccountCookies.ets','cloud/DriveLogin.ets','cloud/drives/Session.ets',
     'cloud/drives/Transport.ets','cloud/drives/Factory.ets'
   ],['providers','nativeManagement','checkFor','loginUrl','needsPage','createAdapter','sites','pages'],classes)
   for(const p of providers) {
@@ -60,7 +60,7 @@ test('drive transport denies external paths, redirects, stale cookie and header 
     },close(){}}
   }}
   const {DriveTransport}=load(['cloud/drives/Protocol.ts','cloud/drives/Transport.ets'],['DriveTransport'],
-    {rcp,webview:{WebCookieManager:{fetchCookie:async()=>cookie}}})
+    {rcp,AccountStore:{valid:()=>true,confirm:async login=>!login.cookie || login.access===cookie}})
   const transport=new DriveTransport({platform:'weiyun',access:cookie,cookie:true})
   const req=(path,headers={})=>({method:'POST',path,headers})
   for(const path of ['//a.com','/a/../other','/a#x','/a\\b','/a\nb','https://example.org/']) {
@@ -105,6 +105,21 @@ test('account groups keep the registry order, search across groups, and never eq
   assert.equal(list.groups(providers,'baidu')[0].title,'待验证')
   assert.deepEqual(list.groups(providers,'Nonexistent'),[])
   assert.equal(rows.flatMap(g=>g.rows).length,providers.length-1)
+})
+
+test('an explicit successful refresh renews the active lifetime, while a skipped probe never renews it',async()=>{
+  let now=0
+  const {DriveStatus,Presence}=load(['cloud/AccountGroups.ts'],['DriveStatus','Presence'],{Date:{now:()=>now}})
+  const all=[{id:'baidu'}]
+  const status=new DriveStatus()
+  status.update('baidu',Presence.Active)
+  now=12*60000
+  await status.refresh(all,async()=>Presence.Active)
+  now=20*60000
+  assert.equal(status.state('baidu'),Presence.Active)
+  await status.refresh(all,async()=>undefined)
+  now=28*60000
+  assert.equal(status.state('baidu'),Presence.Check)
 })
 
 test('an earlier account check cannot undo login or restore a cleared account',async()=>{

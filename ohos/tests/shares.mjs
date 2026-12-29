@@ -4,13 +4,14 @@ import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
-const source = ['core/Providers.ts','core/Links.ts','cloud/Files.ts','cloud/ExtraShares.ets'].map(file =>
+const source = ['core/Providers.ts','core/Links.ts','cloud/Files.ts','cloud/ContentLinks.ts','cloud/BaiduContent.ets','cloud/LanzouContent.ets',
+  'cloud/shares/WeiyunShare.ets','cloud/ExtraShares.ets','cloud/ShareSession.ets'].map(file =>
   readFileSync(new URL('../entry/src/main/ets/' + file, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
-const build = new Function('rcp', 'util', 'planeTime', 'packShare', 'unpackShare', 'woHeader', stripTypeScriptTypes(source, { mode: 'transform' }) +
-  '\nreturn { ExtraShares, parseLinks, canList }')
+const build = new Function('rcp', 'util', 'planeTime', 'packShare', 'unpackShare', 'woHeader', 'accountCookie', 'recordField', stripTypeScriptTypes(source, { mode: 'transform' }) +
+  '\nreturn { ExtraShares, ShareSession, parseLinks, canList }')
 
-function browse(address, fixtures, code = '') {
+function browse(address, fixtures, code = '', read = async()=>'') {
   const calls = []
   const rcp = {
     Request: class {
@@ -28,19 +29,21 @@ function browse(address, fixtures, code = '') {
           calls.push(req)
           const payload = fixtures.shift()
           assert.ok(payload, 'unexpected request')
+          if (req.method === 'HEAD') return {statusCode:payload.http??200,headers:payload.headers??{}}
           req.destination(new TextEncoder().encode(typeof payload === 'string' ? payload : JSON.stringify(payload)).buffer)
-          return { statusCode: 200 }
+          return { statusCode: payload.http ?? 200, cookies: payload.cookies ?? [] }
         },
         cancel() {}, close() {}
       }
     }
   }
   const api = build(rcp, { generateRandomUUID: () => 'fixture', TextDecoder: { create: () => ({ decodeToString: value => new TextDecoder().decode(value) }) } },
-    async () => 'fixture', async s => s, async s => s, async () => ({ key: 'ShareFileDetail' }))
+    async () => 'fixture', async s => s, async s => s, async () => ({ key: 'ShareFileDetail' }), read,
+    async (ts,plane) => { assert.match(ts, /^\d+$/); assert.equal(plane,false); return 'premium-time' })
   const [link] = api.parseLinks(address)
   assert.ok(api.canList(link.platform))
   if (code) link.code = code
-  return { calls, session: new api.ExtraShares(link) }
+  return { calls, session: new api.ExtraShares(link), share: new api.ShareSession(link) }
 }
 
 test('123 nested listing retains long integer IDs, page cursor and passcode', async () => {
@@ -152,6 +155,7 @@ test('Lanzou reads public page form fields, nested folders and sizes', async () 
   assert.equal(files[0].name, 'Sub')
   assert.equal(files[0].id, '/subname')
   assert.equal(files[1].bytes, 1572864)
+  assert.equal(files[1].exactBytes, false)
   assert.equal(new URLSearchParams(calls[1].body).get('k'), 'b')
   assert.equal(new URLSearchParams(calls[1].body).get('pwd'), 'p2')
   assert.equal(new URLSearchParams(calls[2].body).get('pg'), '2')
@@ -214,4 +218,236 @@ test('115 shares carry code and parent across pages, stop at counts and reject m
     c.url.searchParams.get('receive_code')==='Q2w3' && !c.headers.Cookie))
   await assert.rejects(browse(address,[{state:true,data:{count:1,list:[]}}]).session.list(''))
   await assert.rejects(browse(address,[{state:false}]).session.list(''))
+})
+
+test('Baidu only accepts the requested file, keeps anonymous listings anonymous and uses explicit grants, never transfers',async()=>{
+  const row={fs_id:'9753100000123456789',server_filename:'photo.jpg',size:321,
+    thumbs:{url3:'https://thumbnail.baidupcs.com/thumb',url2:'https://evil.invalid/file'}}
+  const auth='BDUSS=mock; STOKEN=fixture; BDCLND=old; unrelated=ignore'
+  const verify={errno:0,randsk:'key%2Btest'}
+  const listing={errno:0,share_id:'9100',uk:'12345',list:[row]}
+  const dlink='https://sample.baidupcs.com/photo.jpg'
+  const {share,calls}=browse('https://pan.baidu.com/s/1test',[verify,listing,verify,
+    {...listing,sign:'issued',timestamp:'111222333'}, {errno:0,list:[{...row,dlink}]},{http:200}],
+    'ABcd',async()=>auth)
+  const [initial]=await share.list('')
+  assert.equal(initial.thumbnail,row.thumbs.url3)
+  assert.equal(calls[0].headers.Cookie,undefined)
+  assert.equal(calls[1].headers.Cookie,'BDCLND=key%2Btest')
+  const job=share.fork()
+  const [selected]=await job.prepareDownload('',[initial],false)
+  const result=await job.direct(selected)
+  assert.equal(result.url,dlink)
+  assert.equal(calls[4].url.pathname,'/api/sharedownload')
+  assert.equal(calls[4].url.searchParams.get('sign'),'issued')
+  assert.equal(new URLSearchParams(calls[4].body).get('fid_list'),'['+row.fs_id+']')
+  assert.equal(calls[4].headers.Cookie,'BDUSS=mock; STOKEN=fixture; BDCLND=key%2Btest')
+  assert.equal(calls[5].method,'HEAD')
+  assert.ok(calls.every(c=>!/transfer|save|filemetas/.test(c.url.pathname)))
+  job.cancel()
+  await assert.rejects(job.direct(selected),/已停止/)
+})
+test('Baidu share requires a login only when needed, checks switched accounts and stops without a provider link',async()=>{
+  const row={fs_id:123,server_filename:'report.pdf',size:75}
+  const listing={errno:0,list:[row]}
+  const url='https://pan.baidu.com/s/1example'
+  const guest=browse(url,[listing])
+  const [initial]=await guest.share.list('')
+  const job=guest.share.fork()
+  await assert.rejects(job.prepareDownload('',[initial],false),/登录/)
+  assert.equal(job.loginRequired,true)
+  assert.equal(guest.calls.length,1)
+  let account='BDUSS=demo'
+  const current=browse(url,[listing],'',async()=>account)
+  const [file]=await current.share.prepareDownload('',[initial],true)
+  await assert.rejects(current.share.direct(file),/未提供直链/)
+  assert.equal(current.share.loginRequired,false)
+  account='BDUSS=changed'
+  await assert.rejects(current.share.direct(file),/登录状态已变更/)
+  assert.equal(current.calls.length,1)
+  const direct=browse(url,[{errno:0,list:[{...row,dlink:'https://fixture.baidupcs.com/file'}]},{http:200}])
+  const publicFiles=await direct.share.list('')
+  const scan=direct.share.fork()
+  const [publicFile]=await scan.prepareDownload('',publicFiles,false)
+  const spec=await scan.direct(publicFile)
+  assert.equal(spec.headers.Cookie,undefined)
+  assert.equal(direct.calls[1].headers.Cookie,undefined)
+  assert.equal(direct.calls.length,2)
+})
+
+test('Lanzou single files use only static form values and approved HTTPS redirects',async()=>{
+  const page='<div class="n_box_3fn">Example &amp; 1.zip</div><div>大小：1.5 M</div>'+
+    '<iframe name="download" src="/fn?ticket=fixture&amp;version=2"></iframe>'
+  const frame='<script>var wp_sign="opaque-sign"; var ajaxdata="a&b+=?"; '+
+    '$.ajax({url:"/ajaxm.php?file=42", data:{"action":"downprocess","sign":wp_sign,"websignkey":ajaxdata,'+
+    '"signs":ajaxdata,"websign":"","kd":1,"ves":1}});</script>'
+  const url='https://cdn.example/file?key=1&key=2'
+  const {share,calls}=browse('https://author.lanzouu.com/iExample123',[
+    page,page,frame,{zt:1,dom:'https://download.lanzouj.com',url:'ticket',inf:0},
+    {http:302,headers:{location:[url]}},{http:200}
+  ])
+  const [file]=await share.list('')
+  assert.deepEqual([file.id,file.name,file.bytes,file.exactBytes],['iExample123','Example & 1.zip',1572864,false])
+  const spec=await share.fork().direct(file)
+  assert.equal(spec.url,url)
+  assert.equal(spec.headers.Cookie,undefined)
+  assert.deepEqual(calls.map(c=>c.method),['GET','GET','GET','POST','HEAD','HEAD'])
+  assert.equal(calls[2].url.searchParams.get('version'),'2')
+  assert.equal(calls[3].url.href,'https://author.lanzouu.com/ajaxm.php?file=42')
+  assert.deepEqual(Object.fromEntries(new URLSearchParams(calls[3].body)),{
+    sign:'opaque-sign',signs:'a&b+=?',websignkey:'a&b+=?',websign:'',kd:'1',ves:'1',action:'downprocess'
+  })
+  assert.ok(calls.every(c=>!c.headers.Cookie))
+})
+
+test('Lanzou refuses external frames, passcode collection, mismatched files and unsafe redirects',async()=>{
+  const address='https://author.lanzouu.com/iExample123'
+  const item={folder:false,id:'iExample123',name:'test.zip'}
+  const frame='<iframe src="https://foreign.example/page"></iframe>'
+  const page='<input type="password"><script>$.ajax({url:"/ajaxm.php?file=42",'+
+    'data:{action:"downprocess",sign:"ticket"}});</script>'
+  const good={zt:1,dom:'https://download.lanzouj.com',url:'ticket',inf:'test.zip'}
+  for(const replies of [[frame],[page.replace('/ajaxm','https://foreign.example/ajaxm')],
+    [page,{...good,dom:'https://foreign.example'}],[page,{...good,inf:'changed.zip'}],
+    [page,good,{http:302,headers:{Location:'https://127.0.0.1/secret'}}],
+    [page,good,{http:200,headers:{'content-type':'text/html'}}]]){
+    const {share,calls}=browse(address,replies,'code')
+    await assert.rejects(share.direct(item),/蓝奏|文件名/)
+    assert.ok(calls.every(c=>['author.lanzouu.com','download.lanzouj.com'].includes(c.url.hostname)))
+  }
+})
+
+test('Baidu rechecks a public link with the signed-in session and reports only explicit login expiry',async()=>{
+  const row={fs_id:45,server_filename:'photo.jpg',size:25,dlink:'https://sample.baidupcs.com/photo'}
+  const listing={errno:0,list:[row]}
+  const link='https://pan.baidu.com/s/1example'
+  const signed=browse(link,[listing,listing,{http:200}],'',async()=>'BDUSS=fixture')
+  const files=await signed.share.list('')
+  const job=signed.share.fork()
+  const [selected]=await job.prepareDownload('',files,false)
+  await job.direct(selected)
+  assert.equal(signed.calls[0].headers.Cookie,undefined)
+  assert.equal(signed.calls[2].headers.Cookie,'BDUSS=fixture')
+  const expired=browse(link,[{errno:-6}],'code',async()=>'BDUSS=expired')
+  await assert.rejects(expired.share.prepareDownload('',files,false),/登录已过期/)
+  assert.equal(expired.share.loginRequired,true)
+})
+
+const weiyunPage = (value, command='WeiyunShareView')=>({
+  ret:0, data:{rsp_header:{retcode:0},rsp_body:{RspMsg_body:{['.weiyun.'+command+'MsgRsp_body']:value}}}
+})
+
+test('Weiyun uses a guest share RPC, preserves directory keys, never forwards account cookies',async()=>{
+  const id='ExampleShare'
+  const link='https://share.weiyun.com/s/'+id+'?pwd=PP1122'
+  const landing={cookies:[{name:'wyctoken',value:'23123'},{name:'p_skey',value:'unsafe'}]}
+  const root={share_key:id,dir_list:[{dir_key:'sub_01',dir_name:'照片'}],
+    file_list:[{file_id:'pic123',file_name:'x.jpg',file_size:'25',abstract_url:'https://img.weiyun.com/thumb',
+      download_url:'https://share.weiyun.com/download/ticket'}]}
+  const next={file_list:[{file_id:'f2',filename:'test.jpg',file_size:25,download_url:'https://cdn.example/file'}],
+    total_count:2}
+  const last={file_list:[{file_id:'f3',filename:'another.mp4',file_size:321,
+    download_url:'https://share.weiyun.com/file',cookie_name:'secret'}],total_count:2}
+  const {share,calls}=browse(link,[landing,weiyunPage(root),landing,
+    weiyunPage(next,'WeiyunShareDirList'),weiyunPage(last,'WeiyunShareDirList')],'',async()=>assert.fail('accessed personal login'))
+  const [folder,file]=await share.list('')
+  assert.deepEqual([folder.id,folder.name,folder.folder],['sub_01','照片',true])
+  assert.deepEqual([file.name,file.bytes,file.thumbnail,file.download],['x.jpg',25,root.file_list[0].abstract_url,
+    root.file_list[0].download_url])
+  const sub=await share.list(folder.id)
+  assert.deepEqual(sub.map(item=>[item.name,item.download]),[['test.jpg',''],['another.mp4','']])
+  assert.deepEqual(calls.map(c=>c.method),['GET','POST','GET','POST','POST'])
+  assert.ok(calls.every(c=>c.url.origin==='https://share.weiyun.com' && !c.url.searchParams.has('pwd')))
+  for(const index of [1,3,4]){
+    const call=calls[index]
+    assert.equal(call.headers.Cookie,'wyctoken=23123')
+    assert.equal(call.url.searchParams.get('g_tk'),'23123')
+    const name=index===1?'WeiyunShareView':'WeiyunShareDirList'
+    assert.equal(call.url.pathname,'/webapp/json/weiyunShareNoLogin/'+name)
+    const inner=JSON.parse(call.body.req_body).ReqMsg_body['.weiyun.'+name+'MsgReq_body']
+    assert.equal(JSON.parse(call.body.req_header).cmd,index===1?12002:12031)
+    assert.equal(inner.share_key,id)
+    assert.equal(inner.share_pwd,'PP1122')
+    if(index!==1) assert.deepEqual([inner.start,inner.dir_key],[index-3,folder.id])
+  }
+})
+
+test('Weiyun rejects unrelated account URLs, invalid confirmation, changed share and repeated pages',async()=>{
+  const other=browse('https://www.weiyun.com/disk',[])
+  await assert.rejects(other.session.list(''),/完整分享/)
+  assert.equal(other.calls.length,0)
+  const link='https://share.weiyun.com/ShareExample'
+  const truncated=weiyunPage({file_list:[{file_id:'f2',file_name:'first'}],has_more:true})
+  const unverified=weiyunPage({file_list:[],need_pwd:1})
+  const rejected=browse(link,[{},unverified])
+  await assert.rejects(rejected.session.list(''),/提取码/)
+  assert.equal(rejected.calls[1].headers.Cookie,undefined)
+  const page=weiyunPage({file_list:[{file_id:'f2',filename:'first'}],has_more:true},'WeiyunShareDirList')
+  await assert.rejects(browse(link,[{},truncated,page,page]).session.list(''),/重复/)
+  await assert.rejects(browse(link,[{},weiyunPage({file_list:[],share_key:'other'})]).session.list(''),/不完整/)
+  const bad=browse(link,[])
+  await assert.rejects(bad.session.list('../private'))
+  assert.equal(bad.calls.length,0)
+})
+
+test('ILanzou share uses only the guest listing and its own timestamp, KiB sizes and folder pages',async()=>{
+  const link='https://www.ilanzou.com/#/s/AbcD-1?code=Test'
+  const root={code:200,list:[{fileList:[{fileType:2,folderName:'sub',folderId:42}]}]}
+  const item={fileType:1,fileName:'movie.mkv',fileId:34,fileSize:'1.75',thumbnail:'https://static.ilanzou.com/thumb'}
+  const file1={...item,downloadUrl:'https://download.ilanzou.com/file?ticket=test'}
+  const file2={...item,fileName:'other.bin',fileId:35,downloadUrl:'https://apis.ilanzou.com/private?appToken=invalid'}
+  const {share,calls}=browse(link,[root,root,{code:200,totalPage:2,list:[file1]},
+    {code:200,totalPage:2,list:[{fileList:[file2]}]}])
+  const [folder]=await share.list('')
+  assert.deepEqual([folder.id,folder.name,folder.folder],['42','sub',true])
+  const rows=await share.list(folder.id)
+  assert.deepEqual(rows.map(f=>[f.id,f.bytes,f.exactBytes,f.download]),[
+    ['34',1792,false,file1.downloadUrl],['35',1792,false,'']])
+  assert.equal(rows[0].thumbnail,item.thumbnail)
+  assert.ok(calls.every(c=>c.url.origin==='https://api.ilanzou.com' && c.method==='POST' &&
+    c.url.searchParams.get('shareId')==='AbcD-1' && c.url.searchParams.get('code')==='Test' &&
+    c.url.searchParams.get('timestamp')==='premium-time' && !c.headers.Cookie && !c.headers.Authorization))
+  assert.deepEqual(calls.map(c=>[c.url.pathname,c.url.searchParams.get('offset'),c.url.searchParams.get('folderId')]),[
+    ['/unproved/recommend/list','1',null],['/unproved/recommend/list','1',null],
+    ['/unproved/share/list','1','42'],['/unproved/share/list','2','42']])
+})
+
+test('ILanzou rejects unknown root, missing access, repeated pages and invalid folder IDs',async()=>{
+  const address='https://www.ilanzou.com/s/ABCd'
+  const empty=browse('https://www.ilanzou.com/main',[])
+  await assert.rejects(empty.share.list(''),/分享地址/)
+  assert.equal(empty.calls.length,0)
+  const invalid=browse(address,[])
+  await assert.rejects(invalid.share.list('../folder'))
+  assert.equal(invalid.calls.length,0)
+  await assert.rejects(browse(address,[{code:403,list:[]}]).session.list(''),/验证/)
+  const row={code:200,totalPage:2,list:[{fileId:23,fileType:1,fileName:'x'}]}
+  await assert.rejects(browse(address,[row,row]).session.list(''),/重复/)
+})
+
+test('PikPak retains nested ancestry, checks cursors and uses explicit file links only',async()=>{
+  const link='https://mypikpak.net/s/TEST_ID?pass_code=xy8Z'
+  const opening={pass_code_token:'grant&1',share_status:'OK'}
+  const v1={id:'v1',kind:'drive#file',name:'demo.mov',size:'16',thumbnail_link:'https://thumb.mypikpak.com/item'}
+  const file={...v1,links:{'application/octet-stream':{url:'https://cdn.mypikpak.net/file?sig=1'}}}
+  const other={...v1,id:'v2',name:'readme',web_content_link:'https://www.mypikpak.com.evil.invalid/data'}
+  const {share,calls}=browse(link,[opening,
+    {files:[{id:'cd',name:'child',kind:'drive#folder'},file],next_page_token:'page&2'},
+    {files:[other],share_status:'OK'}])
+  const rows=await share.list('root/ab')
+  assert.deepEqual(rows.map(f=>[f.id,f.download]),[['root/ab/cd',''],['v1','https://cdn.mypikpak.net/file?sig=1'],['v2','']])
+  assert.equal(rows[1].thumbnail,v1.thumbnail_link)
+  assert.equal(calls[0].url.searchParams.get('pass_code'),'xy8Z')
+  assert.ok(calls.every(c=>c.method==='GET' && c.url.origin==='https://api-drive.mypikpak.com' &&
+    !c.headers.Cookie && !c.headers.Authorization && c.headers['X-Client-Id']))
+  assert.ok(calls.slice(1).every(c=>c.url.searchParams.get('parent_id')==='ab' &&
+    c.url.searchParams.get('pass_code_token')==='grant&1' && !c.url.searchParams.has('pass_code')))
+  assert.equal(calls[2].url.searchParams.get('page_token'),'page&2')
+  const page={files:[],next_page_token:'same'}
+  await assert.rejects(browse(link,[opening,page,page]).session.list(''),/完整目录/)
+  await assert.rejects(browse(link,[{share_status:'PASS_CODE_ERROR'}]).session.list(''),/提取码错误/)
+  await assert.rejects(browse(link,[opening,{share_status:'DELETED'}]).session.list(''),/失效/)
+  const bad=browse(link,[])
+  await assert.rejects(bad.share.list('root/root'),/路径/)
+  assert.equal(bad.calls.length,0)
 })

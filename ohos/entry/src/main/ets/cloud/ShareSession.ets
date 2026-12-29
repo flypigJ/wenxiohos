@@ -1,9 +1,14 @@
 // Browse anonymously. A download tap can use the provider's current ArkWeb session.
+import { XunleiShare } from './shares/XunleiShare'
 import { ExtraShares, canList } from './ExtraShares'
-import { webview } from '@kit.ArkWeb'
+import { accountCookie } from './AccountStore'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { http } from '@kit.NetworkKit'
 import { Link, hostOf } from '../core/Links'
+import { Pan115Content } from './Pan115Content'
+import { LanzouContent } from './LanzouContent'
+import { BaiduContent, baiduHeaders } from './BaiduContent'
+import { baiduMedia, thumbnailUrl } from './ContentLinks'
 import { DriveFile, githubRoute, fileTime } from './Files'
 
 interface HubItem {
@@ -19,6 +24,9 @@ interface Release {
   assets: HubItem[]
 }
 interface QuarkFile {
+  thumbnail?: string
+  thumb_url?: string
+  thumbnail_url?: string
   updated_at?: number
   mtime?: number
   share_fid_token?: string
@@ -39,6 +47,7 @@ interface QuarkData {
 }
 interface QuarkResponse { data: QuarkData }
 interface AliFile {
+  thumbnail?: string
   updated_at?: string
   file_id: string
   name: string
@@ -84,7 +93,11 @@ interface QuarkRequest {
 }
 
 export class ShareSession {
+  private xunlei?: XunleiShare
   private extra?: ExtraShares
+  private baiduContent?: BaiduContent
+  private panContent?: Pan115Content
+  private lanContent?: LanzouContent
   private link: Link
   private token: string = ''
   private identity: string = ''
@@ -97,10 +110,17 @@ export class ShareSession {
   private home: string = ''
   private request?: http.HttpRequest
   private disposed: boolean = false
-  constructor(link: Link) { this.link = link }
+  constructor(link: Link) {
+    this.link = link
+    if (link.platform === 'xunlei') {
+      this.xunlei = new XunleiShare(link)
+      this.shareId = this.xunlei.shareId
+    }
+  }
   // Directory scans must not change the parent used for a later save.
   fork(): ShareSession {
     const copy = new ShareSession(this.link)
+    if (this.xunlei) copy.xunlei = this.xunlei.fork()
     copy.token = this.token
     this.sessionCookies.forEach((v: string, k: string) => copy.sessionCookies.set(k, v))
     copy.shareId = this.shareId
@@ -108,7 +128,11 @@ export class ShareSession {
     return copy
   }
   cancel(): void {
+    this.xunlei?.cancel()
     this.extra?.cancel()
+    this.baiduContent?.cancel()
+    this.panContent?.cancel()
+    this.lanContent?.cancel()
     this.disposed = true
     this.sessionCookies.clear()
     this.identity = ''
@@ -127,7 +151,7 @@ export class ShareSession {
   private async loginPair(optional: boolean = false): Promise<string> {
     if (this.link.platform !== 'quark' && this.link.platform !== 'uc') throw new Error('该网盘不支持账号直下')
     const base = this.link.platform === 'quark' ? 'https://drive-pc.quark.cn/' : 'https://pc-api.uc.cn/'
-    const raw = await webview.WebCookieManager.fetchCookie(base + '1/clouddrive/')
+    const raw = await accountCookie(base + '1/clouddrive/')
     if (this.disposed) throw new Error('已停止')
     const pus = /(?:^|;\s*)__pus=([^;\s]+)/.exec(raw)?.[1] ?? ''
     const puus = /(?:^|;\s*)__puus=([^;\s]+)/.exec(raw)?.[1] ?? ''
@@ -138,6 +162,37 @@ export class ShareSession {
 
   async prepareDownload(parent: string, selected: DriveFile[], afterLogin: boolean): Promise<DriveFile[]> {
     if (this.disposed) throw new Error('已停止')
+    if (this.xunlei) {
+      try { return await this.xunlei.prepareDownload(parent, selected, afterLogin) }
+      finally { this.loginRequired = this.xunlei.loginRequired }
+    }
+    if (this.link.platform === 'pan115') {
+      const cookie = await accountCookie('https://webapi.115.com/')
+      if (this.disposed) throw new Error('已停止')
+      if (!cookie) {
+        this.loginRequired = !afterLogin
+        throw new Error('请先登录网盘')
+      }
+      this.identity = cookie
+      return selected
+    }
+    if (this.link.platform === 'baidu') {
+      const session = await accountCookie('https://pan.baidu.com/api/')
+      if (this.disposed) throw new Error('已停止')
+      if (/(?:^|;\s*)BDUSS=[^;\s]+/.test(session)) this.identity = session
+      else if (!afterLogin && !this.link.code && selected.every((f: DriveFile) => !f.folder && baiduMedia(f.download))) return selected
+      else if (selected.some((f: DriveFile) => !f.folder && !baiduMedia(f.download))) {
+        this.loginRequired = !afterLogin
+        throw new Error('请先登录百度网盘')
+      }
+      try {
+        return this.reselect(selected, await this.list(parent))
+      } catch (error) {
+        const message = (error as Error).message
+        this.loginRequired = !afterLogin && message === '登录已过期，请重新登录'
+        throw new Error(message)
+      }
+    }
     if (this.link.platform !== 'quark' && this.link.platform !== 'uc') return selected
     const current = await this.loginPair(!afterLogin)
     if (!current) return selected
@@ -153,7 +208,10 @@ export class ShareSession {
     const pair = this.identity.split(';')
     this.sessionCookies.set('__pus', pair[0])
     this.sessionCookies.set('__puus', pair[1])
-    const refreshed = await this.list(parent)
+    return this.reselect(selected, await this.list(parent))
+  }
+
+  private reselect(selected: DriveFile[], refreshed: DriveFile[]): DriveFile[] {
     return selected.map((original: DriveFile) => {
       const found = refreshed.filter((f: DriveFile) => f.id === original.id && f.folder === original.folder)
       if (found.length !== 1 || found[0].bytes !== original.bytes || found[0].name !== original.name) {
@@ -164,6 +222,11 @@ export class ShareSession {
   }
 
   private async checkLogin(): Promise<void> {
+    if (this.identity && (this.link.platform === 'baidu' || this.link.platform === 'pan115')) {
+      const base = this.link.platform === 'baidu' ? 'https://pan.baidu.com/api/' : 'https://webapi.115.com/'
+      if (this.identity !== await accountCookie(base)) throw new Error('登录状态已变更，请重新打开分享')
+      return
+    }
     if (this.identity && await this.loginPair() !== this.identity) throw new Error('登录状态已变更，请重新打开分享')
   }
 
@@ -229,11 +292,18 @@ export class ShareSession {
   }
   async list(folder: string): Promise<DriveFile[]> {
     if (this.disposed) throw new Error('已停止')
+    if (this.xunlei) {
+      try { return await this.xunlei.list(folder) }
+      finally { this.loginRequired = this.xunlei.loginRequired }
+    }
     if (canList(this.link.platform)) {
       if (this.link.platform === 'pan115') {
         this.shareId = /\/s\/([a-z0-9]+)(?:[/?#]|$)/i.exec(this.link.url)?.[1] ?? ''
       }
-      this.extra = new ExtraShares(this.link)
+      if (this.link.platform === 'baidu') await this.checkLogin()
+      if (this.disposed) throw new Error('已停止')
+      this.extra?.cancel()
+      this.extra = new ExtraShares(this.link, this.link.platform === 'baidu' ? this.identity : '')
       return this.extra.list(folder)
     }
     if (this.link.platform === 'github') return this.github(folder)
@@ -262,7 +332,61 @@ export class ShareSession {
     return out
   }
   // Resolving a download never calls a save API.
+  private async baiduDownload(file: DriveFile): Promise<ShareDownload> {
+    if (file.folder || !/^\d{1,32}$/.test(file.id)) throw new Error('请选择百度分享的文件')
+    if (!this.identity && !baiduMedia(file.download)) {
+      this.loginRequired = true
+      throw new Error('请先登录百度网盘')
+    }
+    const content = new BaiduContent()
+    this.baiduContent = content
+    try {
+      await this.checkLogin()
+      if (this.disposed) throw new Error('已停止')
+      const address = this.extra ? await this.extra.baiduDownload(file) : file.download
+      const headers = this.extra?.baiduTransferHeaders() ?? baiduHeaders('')
+      const url = await content.resolve(address, file.bytes, headers)
+      await this.checkLogin()
+      if (this.disposed) throw new Error('已停止')
+      return { url, headers }
+    } catch (error) {
+      const message = (error as Error).message
+      this.loginRequired = message === '登录已过期，请重新登录' || (!this.identity && message === '百度未允许直接读取该文件')
+      throw new Error(message)
+    } finally { this.baiduContent = undefined }
+  }
+
   async direct(file: DriveFile): Promise<ShareDownload> {
+    if (this.disposed) throw new Error('已停止')
+    if (this.xunlei) {
+      try { return await this.xunlei.direct(file) }
+      finally { this.loginRequired = this.xunlei.loginRequired }
+    }
+    if (this.link.platform === 'lanzou') {
+      if (file.folder || !/^[a-zA-Z0-9_-]{2,128}$/.test(file.id)) throw new Error('请选择蓝奏分享中的文件')
+      const lan = new LanzouContent()
+      this.lanContent = lan
+      try {
+        return await lan.direct('https://' + hostOf(this.link.url) + '/' + file.id, this.link.code, file.name)
+      } finally { this.lanContent = undefined }
+    }
+    if (this.link.platform === 'baidu') return this.baiduDownload(file)
+    if (this.link.platform === 'pan115') {
+      if (!this.identity || !this.shareId) throw new Error('请重新打开分享')
+      const pan = new Pan115Content()
+      this.panContent = pan
+      try {
+        await this.checkLogin()
+        const ticket = await pan.direct(file, this.identity, this.shareId, this.link.code)
+        await this.checkLogin()
+        if (this.disposed) throw new Error('已停止')
+        return ticket
+      } catch (error) {
+        const message = (error as Error).message
+        this.loginRequired = message === '登录已过期，请重新登录'
+        throw new Error(message)
+      } finally { this.panContent = undefined }
+    }
     const q = this.link.platform === 'quark'
     if ((!q && this.link.platform !== 'uc') || file.folder || !file.id || !file.grant || !this.shareId || !this.token) {
       throw new Error('缺少分享凭据，请刷新目录')
@@ -339,9 +463,11 @@ export class ShareSession {
       for (const f of entries) {
         if (!f.fid || seen.has(f.fid)) continue
         seen.add(f.fid)
-        out.push({ id: f.fid, name: f.file_name || f.fname, bytes: f.size || f.fsize || 0,
-          modified: fileTime(f.updated_at ?? f.mtime), grant: f.share_fid_token,
-          folder: f.dir === true || f.dir === 1 || f.isdir === 1, download: '' })
+        const folder = f.dir === true || f.dir === 1 || f.isdir === 1
+        const file: DriveFile = { id: f.fid, name: f.file_name || f.fname, bytes: f.size || f.fsize || 0,
+          modified: fileTime(f.updated_at ?? f.mtime), grant: f.share_fid_token, folder, download: '' }
+        if (!folder) file.thumbnail = thumbnailUrl(this.link.platform, [f.thumbnail ?? '', f.thumb_url ?? '', f.thumbnail_url ?? ''])
+        out.push(file)
       }
       if (entries.length < limit || count === out.length) return out
     }
@@ -369,6 +495,7 @@ export class ShareSession {
       for (const f of result.items) {
         const url = f.url ?? ''
         out.push({ id: f.file_id, name: f.name, folder: f.type === 'folder', bytes: f.size || 0,
+          thumbnail: f.type === 'folder' ? undefined : thumbnailUrl('aliyun', [f.thumbnail ?? '']),
           modified: fileTime(f.updated_at), download: hostOf(url) && url.startsWith('https://') ? url : '' })
       }
       marker = result.next_marker

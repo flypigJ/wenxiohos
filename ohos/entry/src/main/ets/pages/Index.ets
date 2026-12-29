@@ -7,6 +7,9 @@ import { SymbolGlyphModifier } from '@kit.ArkUI'
 import { HdsTabs, hdsMaterial } from '@kit.UIDesignKit'
 import { driveIcon } from '../core/DriveIcons'
 import { touchFeedback } from '../core/Feedback'
+import { AccountStore } from '../cloud/AccountStore'
+import { AccountPicker } from '../cloud/AccountPicker'
+import { Capacity } from '../cloud/drives/Protocol'
 import { DriveLogin } from '../cloud/DriveLogin'
 import { DriveGroup, DriveStatus, Presence } from '../cloud/AccountGroups'
 import { nativeManagement } from '../cloud/Capabilities'
@@ -22,7 +25,7 @@ import { CloudPanel } from '../cloud/CloudPanel'
 import { MediaPanel, MediaItem } from '../media/MediaPanel'
 import { TransferPanel } from '../transfers/TransferPanel'
 import { Queue } from '../transfers/Queue'
-import { Phase } from '../transfers/TransferModel'
+import { Phase, displaySize } from '../transfers/TransferModel'
 
 const tabs: string[] = ['解析', '网盘', '传输', '我的']
 const symbols: Resource[] = [$r('sys.symbol.doc_text_badge_magnifyingglass'), $r('sys.symbol.icloud'),
@@ -44,10 +47,14 @@ struct Index {
   @State private page: string = ''
   @State private raw: string = ''
   @State private links: Link[] = []
+  private parseRevision: number = 0
   @State private selected: Link = emptyLink
   @State private personal: boolean = false
   @State private web: boolean = false
   @State private mediaUrl: string = ''
+  private mediaHeaders: Record<string, string> = {}
+  private mediaSize: number = 0
+  private mediaCloud: boolean = false
   @State private mediaTitle: string = ''
   @State private preview: boolean = false
   @State private playlist: MediaItem[] = []
@@ -64,8 +71,15 @@ struct Index {
   @State private history: Link[] = []
   @State @Watch('makeGroups') private filter: string = ''
   @State private driveGroups: DriveGroup[] = []
+  @State private managing: boolean = false
+  @State private accountSheet: boolean = false
+  @State private accountProvider: Provider = providers[0]
+  @State private quotas: Map<string, Capacity> = new Map()
+  @State private adding: boolean = false
+  private afterSheet?: () => void
   private loginState: DriveStatus = new DriveStatus()
   private refreshingAccounts: boolean = false
+  @State private pullingAccounts: boolean = false
   @StorageLink('sharedText') @Watch('receive') received: string = ''
   private cloudBack?: () => boolean
   private searchBack?: () => boolean
@@ -125,6 +139,7 @@ struct Index {
   private async start(): Promise<void> {
     try {
       this.library = new Library(this.context())
+      try { await AccountStore.init(this.context()) } catch { this.toast('未能打开本机账号库，请稍后重试') }
       const seen = providers.filter((p: Provider) => this.library?.option('signedIn.' + p.id, false))
       this.loginState.reset(seen.map((p: Provider) => p.id))
       this.makeGroups()
@@ -141,7 +156,10 @@ struct Index {
     this.favorites = this.library.read('favorites')
     const revision = ++this.favoriteRevision
     this.library.favoriteCodes(this.favorites).then((items: Link[]) => {
-      if (revision === this.favoriteRevision) this.favorites = items
+      if (revision === this.favoriteRevision) {
+        this.favoriteRevision++
+        this.favorites = items
+      }
     })
     this.history = this.library.read('history')
     this.remember = this.library.option('remember', true)
@@ -195,13 +213,21 @@ struct Index {
 
   private syncRoute(): void {
     const names = this.routes.getAllPathName()
-    if (!names.includes('media')) this.mediaUrl = ''
+    if (!names.includes('media')) {
+      this.mediaUrl = ''
+      this.mediaTitle = ''
+      this.mediaHeaders = {}
+      this.mediaSize = 0
+      this.mediaCloud = false
+      this.playlist = []
+    }
     this.page = names.includes('cloud') ? 'cloud' : names.includes('search') ? 'search' : ''
     if (!this.page && !this.mediaUrl && this.tab === 1) this.refreshAccounts()
   }
 
   onBackPress(): boolean {
     if (this.routes.size()) return false
+    if (this.managing) { this.managing = false; return true }
     if (this.tab !== 0) { this.tab = 0; return true }
     return false
   }
@@ -224,6 +250,7 @@ struct Index {
     this.page = ''
     this.tab = 0
     this.raw = text.slice(0, 32768)
+    this.parseRevision++
     this.links = parseLinks(this.raw)
   }
 
@@ -265,9 +292,13 @@ struct Index {
     this.toast('已加入 ' + done + ' / ' + direct.length + ' 个下载任务')
   }
 
-  private play(url: string, title: string, preview: boolean): void {
+  private play(url: string, title: string, preview: boolean, headers?: Record<string, string>, bytes: number = 0): void {
+    if (this.mediaUrl) return
+    this.mediaHeaders = headers ?? {}
+    this.mediaSize = bytes
+    this.mediaCloud = headers !== undefined
     const items: MediaItem[] = []
-    if (!preview) {
+    if (!preview && !this.mediaCloud) {
       if (/^https?:/i.test(url)) {
         for (const v of this.links) {
           if (v.platform === 'direct' && kind(v.name) === 'media') items.push({ url: v.url, title: v.name })
@@ -349,7 +380,8 @@ struct Index {
     }
     this.selected = link.code ? link : this.saved(link) ?? link
     this.personal = false
-    this.web = !canList(link.platform) && !['aliyun', 'quark', 'uc', 'github'].includes(link.platform)
+    this.adding = false
+    this.web = !canList(link.platform) && !['aliyun', 'quark', 'uc', 'github', 'xunlei'].includes(link.platform)
     this.go('cloud')
   }
 
@@ -357,8 +389,9 @@ struct Index {
     if (this.page || this.mediaUrl) return
     if (p.id === 'github') { this.drive(p); return }
     if (!nativeManagement(p.id)) return
+    if (this.managing) { this.accounts(p); return }
     const status = this.loginState.state(p.id)
-    if (status === Presence.Active) { this.drive(p, true); return }
+    if (status === Presence.Active || AccountStore.expired(p.id)) { this.drive(p, true); return }
     this.getUIContext().showAlertDialog({
       title: '登录' + p.label + '？',
       message: status === Presence.Check ? '将打开官网验证登录状态。' : '登录后可以浏览和管理网盘文件。',
@@ -369,7 +402,32 @@ struct Index {
     })
   }
 
-  private drive(provider: Provider, manage: boolean = false): void {
+  private accounts(provider: Provider): void {
+    if (this.page || this.mediaUrl || !nativeManagement(provider.id)) return
+    this.accountProvider = provider
+    this.accountSheet = true
+  }
+
+  private chooseAccount(add: boolean): void {
+    const provider = this.accountProvider
+    this.quotas.delete(provider.id)
+    this.managing = false
+    this.afterSheet = () => this.drive(provider, true, add)
+    this.accountSheet = false
+  }
+
+  @Builder
+  private accountChooser() {
+    AccountPicker({ platform: this.accountProvider.id, label: this.accountProvider.label,
+      onAdd: () => this.chooseAccount(true), onSelect: () => this.chooseAccount(false),
+      onChanged: (state: Presence) => {
+        this.quotas.delete(this.accountProvider.id)
+        this.noteLogin(this.accountProvider.id, state)
+      }, onClose: () => { this.accountSheet = false } })
+  }
+
+  private drive(provider: Provider, manage: boolean = false, adding: boolean = false): void {
+    this.adding = adding
     const link: Link = { url: provider.home, name: provider.label, label: provider.label, platform: provider.id, code: '' }
     this.selected = link
     this.personal = manage
@@ -394,16 +452,20 @@ struct Index {
 
   private clearAccounts(): void {
     this.getUIContext().showAlertDialog({
-      title: '清除网盘网页登录状态？', message: '所有网盘网页的 Cookie 和站点存储都将清除。已下载的文件会保留。',
+      title: '退出所有网盘账号？', message: '将从本机移除所有网盘账号和网页登录数据，保留收藏和已下载的文件。',
       primaryButton: { value: '取消', action: () => {} },
-      secondaryButton: { value: '清除', action: () => {
+      secondaryButton: { value: '全部退出', fontColor: $r('app.color.danger'), action: async () => {
         try {
+          await AccountStore.clear()
+          this.quotas.clear()
           this.loginState.reset()
           this.makeGroups()
           for (const p of providers) this.library?.setOption('signedIn.' + p.id, false)
           webview.WebCookieManager.clearAllCookiesSync()
           webview.WebStorage.deleteAllData()
-          this.toast('已请求清除网页数据')
+          webview.WebCookieManager.clearAllCookiesSync(true)
+          webview.WebStorage.deleteAllData(true)
+          this.toast('已退出所有网盘账号')
         } catch { this.toast('未能清除全部网页登录数据') }
       } }
     })
@@ -412,7 +474,11 @@ struct Index {
   @Builder
   private title(text: string) {
     Row() {
-      Text(text).fontSize(30).fontWeight(FontWeight.Bold).fontColor(ink).layoutWeight(1)
+      Text(text === '网盘' && this.managing ? '账号管理' : text).fontSize(30).fontWeight(FontWeight.Bold).fontColor(ink).layoutWeight(1)
+      if (text === '网盘') {
+        if (this.managing) { this.action('完成', () => { this.managing = false }) }
+        else { this.action('账号管理', () => { this.managing = true }) }
+      }
       if (text === '解析') {
         IconAction({ glyph: $r('sys.symbol.barcode_viewfinder'), label: '扫码', action: () => { this.scan() } })
       }
@@ -467,11 +533,6 @@ struct Index {
   }
 
   @Builder
-  private linkList(list: Link[]) {
-    ForEach(list, (item: Link) => { this.linkCard(item) }, (item: Link) => item.url + '|' + item.code)
-  }
-
-  @Builder
   private shortcut(icon: Resource, label: string, action: () => void) {
     Column({ space: 8 }) {
       SymbolGlyph(icon).fontSize(26).fontColor([$r('app.color.link')])
@@ -513,7 +574,10 @@ struct Index {
               this.action('下载全部直链', () => { this.batch() })
             }
           }.width('100%')
-          this.linkList(this.links)
+          // Bind the state directly. A by-value @Builder argument would keep the
+          // first card and its click handler on the next same-length share.
+          ForEach(this.links, (item: Link) => { this.linkCard(item) },
+            (_item: Link, i: number) => 'parse:' + this.parseRevision + ':' + i)
         } else if (this.raw.trim().length > 0) {
           Text('未识别到链接').fontColor(sub).fontSize(14)
           if (this.resolving) {
@@ -532,7 +596,7 @@ struct Index {
               Blank()
               IconAction({ glyph: $r('sys.symbol.trash'), label: '清除记录', action: () => this.clearRecent() })
             }.width('100%').margin({ top: 10 })
-            this.linkList(this.history)
+            ForEach(this.history, (item: Link) => { this.linkCard(item) }, (item: Link) => item.url)
           }
         }
       }.alignItems(HorizontalAlign.Start).padding({ top: 16, left: 16, right: 16, bottom: this.floating() ? 92 + this.edgeBottom : 20 })
@@ -544,11 +608,12 @@ struct Index {
     this.driveGroups = this.loginState.groups(providers, this.filter)
   }
 
-  private async refreshAccounts(): Promise<void> {
+  private async refreshAccounts(force: boolean = false): Promise<void> {
     if (this.refreshingAccounts || this.page || this.tab !== 1) return
     this.refreshingAccounts = true
     try {
-      if (await this.loginState.refresh(providers, (p: Provider, last: Presence) => DriveLogin.presence(p.id, last))) {
+      if (await this.loginState.refresh(providers, (p: Provider, last: Presence) => DriveLogin.presence(p.id, last,
+        (id: string, used: number, total: number) => this.setCapacity(id, used, total), force))) {
         this.makeGroups()
       }
     } finally {
@@ -558,6 +623,7 @@ struct Index {
 
   private noteLogin(id: string, status: Presence): void {
     if (!nativeManagement(id)) return
+    if (status !== Presence.Active) this.quotas.delete(id)
     this.loginState.update(id, status)
     if (status !== Presence.Check) {
       try { this.library?.setOption('signedIn.' + id, status === Presence.Active) } catch {}
@@ -572,22 +638,53 @@ struct Index {
       .backgroundColor(paper).accessibilityLevel('yes')
   }
 
+  private setCapacity(id: string, used: number, total: number): void {
+    if (!Number.isSafeInteger(total) || total <= 0 || !Number.isSafeInteger(used) || used < 0) {
+      this.quotas.delete(id)
+      return
+    }
+    this.quotas.set(id, { used, total })
+  }
+
+  private usageText(id: string): string {
+    const q = this.quotas.get(id)
+    if (!q || this.loginState.state(id) !== Presence.Active) return ''
+    return displaySize(q.used) + ' / ' + displaySize(q.total)
+  }
+
+  private percent(id: string): number {
+    const q = this.quotas.get(id)
+    return q ? Math.min(100, q.used * 100 / q.total) : 0
+  }
+
   @Builder
   private driveRow(p: Provider, first: boolean, last: boolean) {
     ListItem() {
       Row({ space: 14 }) {
         Image(driveIcon(p.id)).width(this.compact ? 32 : 38).height(this.compact ? 32 : 38).borderRadius(9)
           .objectFit(ImageFit.Contain).draggable(false).accessibilityLevel('no')
-        Text(p.label).fontSize(16).fontColor(ink).maxLines(2).layoutWeight(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Column({ space: 5 }) {
+          Text(p.label).fontSize(16).fontColor(ink).maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (this.usageText(p.id)) {
+            Text(this.usageText(p.id)).fontColor(sub).fontSize(12).maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Progress({ value: this.percent(p.id), total: 100, type: ProgressType.Linear }).width('100%')
+              .color(this.percent(p.id) >= 95 ? $r('app.color.warning') : $r('app.color.link'))
+              .backgroundColor($r('app.color.segment_track')).style({ strokeWidth: 4 })
+          }
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(16).fontColor([$r('app.color.files_chevron')])
           .accessibilityLevel('no')
       }.width('100%').constraintSize({ minHeight: this.compact ? 54 : 66 })
         .padding({ left: 16, right: 16, top: 8, bottom: 8 })
     }.backgroundColor($r('app.color.surface')).borderRadius({
       topLeft: first ? 20 : 0, topRight: first ? 20 : 0, bottomLeft: last ? 20 : 0, bottomRight: last ? 20 : 0
-    }).attributeModifier(pressLight).accessibilityGroup(true).accessibilityText(p.label)
+    }).attributeModifier(pressLight).accessibilityGroup(true).accessibilityText(p.label + ' ' + this.usageText(p.id))
       .onClick(() => this.chooseDrive(p))
+      .gesture(LongPressGesture().onAction(() => {
+        if (nativeManagement(p.id)) { touchFeedback(); this.accounts(p) }
+      }))
   }
 
   @Builder
@@ -596,25 +693,39 @@ struct Index {
       this.title('网盘')
       Search({ value: this.filter, placeholder: '搜索网盘' }).height(40).backgroundColor($r('app.color.surface'))
         .onChange((value: string) => { this.filter = value })
-      List({ space: 6 }) {
-        ForEach(this.driveGroups, (group: DriveGroup) => {
-          ListItemGroup({ header: this.groupHeading(group.title) }) {
-            ForEach(group.rows, (p: Provider, i: number) => {
-              this.driveRow(p, i === 0, i === group.rows.length - 1)
-            }, (p: Provider) => p.id)
-          }.divider({ strokeWidth: 0.5, color: $r('app.color.files_divider'), startMargin: 66, endMargin: 16 })
-        }, (group: DriveGroup) => group.title + ':' + group.rows.map((p: Provider) => p.id).join(','))
-        if (!this.driveGroups.length && this.filter.trim() && !'github'.includes(this.filter.trim().toLowerCase())) {
-          ListItem() { EmptyList({ glyph: $r('sys.symbol.magnifyingglass'), label: '没有匹配的网盘' }) }
-        }
-        if ('github'.includes(this.filter.trim().toLowerCase())) {
-          ListItemGroup({ header: this.groupHeading('代码仓库') }) {
-            this.driveRow(providers.find((p: Provider) => p.id === 'github')!, true, true)
-          }
-        }
-      }.width('100%').layoutWeight(1).contentEndOffset(this.floating() ? 92 + this.edgeBottom : 12)
+      Refresh({ refreshing: $$this.pullingAccounts }) {
+        this.providerList()
+      }.width('100%').layoutWeight(1)
+        .onRefreshing(() => { this.refreshAccounts(true).finally(() => { this.pullingAccounts = false }) })
     }.alignItems(HorizontalAlign.Start).padding({ left: 16, right: 16, top: 16 })
       .height('100%').width('100%').constraintSize({ maxWidth: 900 })
+      .bindSheet($$this.accountSheet, this.accountChooser(), { height: SheetSize.FIT_CONTENT, showClose: false,
+        dragBar: true, onDisappear: () => {
+          const next = this.afterSheet
+          this.afterSheet = undefined
+          if (next && this.tab === 1 && !this.page) next()
+        } })
+  }
+
+  @Builder
+  private providerList() {
+    List({ space: 6 }) {
+      ForEach(this.driveGroups, (group: DriveGroup) => {
+        ListItemGroup({ header: this.groupHeading(group.title) }) {
+          ForEach(group.rows, (p: Provider, i: number) => {
+            this.driveRow(p, i === 0, i === group.rows.length - 1)
+          }, (p: Provider) => p.id)
+        }.divider({ strokeWidth: 0.5, color: $r('app.color.files_divider'), startMargin: 66, endMargin: 16 })
+      }, (group: DriveGroup) => group.title + ':' + group.rows.map((p: Provider) => p.id).join(','))
+      if (!this.driveGroups.length && this.filter.trim() && !'github'.includes(this.filter.trim().toLowerCase())) {
+        ListItem() { EmptyList({ glyph: $r('sys.symbol.magnifyingglass'), label: '没有匹配的网盘' }) }
+      }
+      if (!this.managing && 'github'.includes(this.filter.trim().toLowerCase())) {
+        ListItemGroup({ header: this.groupHeading('代码仓库') }) {
+          this.driveRow(providers.find((p: Provider) => p.id === 'github')!, true, true)
+        }
+      }
+    }.width('100%').height('100%').contentEndOffset(this.floating() ? 92 + this.edgeBottom : 12)
   }
 
   @Builder
@@ -673,13 +784,15 @@ struct Index {
           })
           this.option('导出备份', () => { this.backup(true) })
           this.option('导入备份', () => { this.backup(false) })
-          this.option('清除网页登录', () => this.clearAccounts())
+          this.option('退出所有网盘账号', () => this.clearAccounts())
         }.width('100%').backgroundColor($r('app.color.surface')).padding({ left: 16, right: 16 }).borderRadius(20)
-        this.groupTitle('我的收藏  ' + this.favorites.length)
+        Text('我的收藏  ' + this.favorites.length).fontSize(15).fontWeight(FontWeight.Medium).fontColor(sub)
+          .margin({ left: 12, top: 6 })
         if (this.favorites.length === 0) {
           EmptyList({ glyph: $r('sys.symbol.star'), label: '暂无收藏' })
         }
-        this.linkList(this.favorites)
+        ForEach(this.favorites, (item: Link) => { this.linkCard(item) },
+          (_item: Link, i: number) => 'favorite:' + this.favoriteRevision + ':' + i)
       }.alignItems(HorizontalAlign.Start).width('100%')
         .padding({ top: 16, left: 16, right: 16, bottom: this.floating() ? 92 + this.edgeBottom : 16 }).constraintSize({ maxWidth: 850 })
     }.width('100%').height('100%').align(Alignment.Top)
@@ -701,6 +814,7 @@ struct Index {
     if (index === this.tab) return
     this.stopCommand()
     this.tab = index
+    this.managing = false
     if (index === 1) this.refreshAccounts()
   }
 
@@ -751,17 +865,20 @@ struct Index {
     NavDestination() {
       Column() {
         if (name === 'cloud') {
-          CloudPanel({ link: this.selected, web: this.web, personal: this.personal, onClose: () => this.routeBack('cloud'),
+          CloudPanel({ link: this.selected, web: this.web, personal: this.personal, adding: this.adding, onClose: () => this.routeBack('cloud'),
+            onCapacity: (id: string, used: number, total: number) => this.setCapacity(id, used, total),
             onPresence: (id: string, state: Presence) => this.noteLogin(id, state),
             onBackReady: (handler: (() => boolean) | undefined) => { this.cloudBack = handler },
             onCopy: (value: string) => { this.copy(value) },
             onDownload: (url: string, title: string) => { this.add(url, title) },
-            onMedia: (url: string, title: string, preview: boolean) => this.play(url, title, preview) })
+            onMedia: (url: string, title: string, preview: boolean, headers: Record<string, string>, bytes: number) =>
+              this.play(url, title, preview, headers, bytes) })
         } else if (name === 'search') {
           SearchPanel({ onClose: () => this.routeBack('search'), onLink: (value: string) => this.searchResult(value),
             onBackReady: (handler: (() => boolean) | undefined) => { this.searchBack = handler } })
         } else if (name === 'media') {
           MediaPanel({ url: this.mediaUrl, title: this.mediaTitle, preview: this.preview, playlist: this.playlist,
+            headers: this.mediaHeaders, bytes: this.mediaSize, cloud: this.mediaCloud,
             onClose: () => this.routeBack('media') })
         }
       }.width('100%').height('100%')

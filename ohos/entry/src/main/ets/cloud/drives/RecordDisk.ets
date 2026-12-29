@@ -3,7 +3,7 @@
 import { util } from '@kit.ArkTS'
 import { DriveFile } from '../Files'
 import { recordField } from '../ShareCodec'
-import { Adapter, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
+import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
 
 function numericPart(id: string): string {
   if (!/^(?:0|[df]:[1-9]\d*)$/.test(id)) throw new Error('目录标识已变更，请重新打开')
@@ -32,6 +32,20 @@ export class RecordDisk extends Adapter {
     return data
   }
 
+  async capacity(): Promise<Capacity | undefined> {
+    const data = record((await this.call('/user/account/map', {}))['map'])
+    const user = field(data, ['userId'])
+    if (!/^\d+$/.test(user) || this.user && this.user !== user) throw new Error('账号已变更，请重新登录')
+    const extras = [field(data, ['vipSize']) || '0', field(data, ['rewardSize']) || '0']
+    if (this.login.platform === 'feijipan') {
+      const info = record((await this.call('/user/info/map', {}))['map'])
+      if (user !== field(info, ['userId'])) throw new Error('账号已切换，请重新打开网盘')
+      extras.push(field(data, ['contractSize']) || '0')
+    }
+    this.user = user
+    return capacityOf(field(data, ['usedSize']), field(data, ['totalSize']), 1024, extras)
+  }
+
   async list(parent: string): Promise<DriveFile[]> {
     const result = new Listing()
     for (let page = 1; page <= 334; page++) {
@@ -44,7 +58,7 @@ export class RecordDisk extends Adapter {
         const id = (folder ? 'd:' : 'f:') + field(row, [folder ? 'folderId' : 'fileId'])
         numericPart(id)
         result.add(id, field(row, [folder ? 'folderName' : 'fileName']), folder,
-          String(Math.round(Number(row['fileSize']) * 1024)), field(row, ['updTime', 'addTime']))
+          String(Math.round(Number(row['fileSize']) * 1024)), field(row, ['updTime', 'addTime']), thumbnail(this.login.platform, row), false)
       }
       const count = Number(data['totalPage'])
       if (count > 0 ? page >= count : rows.length < 60) return result.files
@@ -80,16 +94,7 @@ export class RecordDisk extends Adapter {
 
   async direct(item: DriveFile): Promise<string> {
     const plane = this.login.platform === 'feijipan'
-    if (!this.user) {
-      const data = await this.call('/user/account/map', {})
-      const user = field(record(data['map']), ['userId'])
-      if (!/^\d+$/.test(user)) throw new Error('无法确认账号状态')
-      if (plane) {
-        const info = await this.call('/user/info/map', {})
-        if (user !== field(record(info['map']), ['userId'])) throw new Error('账号已切换，请重新打开网盘')
-      }
-      this.user = user
-    }
+    if (!this.user) await this.capacity()
     const time = Date.now()
     const id = numericPart(item.id)
     const data = await this.call('/file/redirect', { 'enable': '1',
