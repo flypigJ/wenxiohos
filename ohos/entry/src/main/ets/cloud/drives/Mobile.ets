@@ -227,6 +227,33 @@ export class Mobile extends Adapter {
     return this.spaces.children(listing.files)
   }
 
+  async beginUpload(parent: string, name: string, size: number, digest: string, parts: Json[]): Promise<Json> {
+    this.spaces.writable([], parent)
+    if (!name || /[\/\\\x00-\x1f]/.test(name) || !Number.isSafeInteger(size) || size < 0) throw new Error('range')
+    const destination = parent === '0' ? 'root' : parent
+    if (!size) {
+      return this.api('file/create', { 'parentFileId': destination, 'name': name, 'description': '',
+        'type': 'folder', 'fileRenameMode': 'force_rename' })
+    }
+    if (!/^[a-f0-9]{64}$/.test(digest) || !parts.length || parts.length > 100) throw new Error('reply')
+    return this.api('file/create', { 'contentHash': digest, 'contentHashAlgorithm': 'SHA256',
+      'contentType': 'application/octet-stream', 'parallelUpload': false, 'partInfos': parts,
+      'size': size, 'parentFileId': destination, 'name': name, 'type': 'file', 'fileRenameMode': 'auto_rename' })
+  }
+
+  async nextUpload(parent: string, fileId: string, uploadId: string, parts: Json[]): Promise<Json> {
+    this.spaces.writable([], parent)
+    if (!fileId || !uploadId || !parts.length || parts.length > 100) throw new Error('reply')
+    return this.api('file/getUploadUrl', { 'fileId': fileId, 'uploadId': uploadId, 'partInfos': parts })
+  }
+
+  async completeUpload(parent: string, fileId: string, uploadId: string, digest: string): Promise<Json> {
+    this.spaces.writable([], parent)
+    if (!fileId || !uploadId || !/^[a-f0-9]{64}$/.test(digest)) throw new Error('reply')
+    return this.api('file/complete', { 'contentHash': digest, 'contentHashAlgorithm': 'SHA256',
+      'fileId': fileId, 'uploadId': uploadId })
+  }
+
   async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {
     this.spaces.writable(target ? [target] : [], parent)
     if (target) await this.api('file/update', { 'fileId': target.id, 'name': name })

@@ -55,9 +55,9 @@ function range(req, input, version = '"first"') {
   } }
 }
 
-function mediaTarget(f, total, accept) {
+function mediaTarget(f, total, accept, valid, headers = auth) {
   const errors = [], replies = [], results = [], output = []
-  const stream = new f.CloudPlayback(title, auth, total, 'mp4', error => errors.push(error))
+  const stream = new f.CloudPlayback(title, headers, total, 'mp4', error => errors.push(error), valid)
   const { url, loader } = stream.source()
   assert.doesNotMatch(url, /cdn|temporary|fixture/)
   assert.equal(loader.open({url: 'https://outside.example.test/d'}), -1)
@@ -76,6 +76,33 @@ function mediaTarget(f, total, accept) {
   assert.ok(id > 0)
   return { loader, id, stream, replies, results, output, errors }
 }
+
+test('account revocation rejects in-flight, queued and cached ranges, and never swaps credentials', async () => {
+  const data = Uint8Array.of(1, 2, 3, 4, 5)
+  for (const mode of ['queued', 'in-flight', 'cached']) {
+    let active = true, answer
+    const headers = { Cookie: 'initial' }
+    const f = fixture(req => {
+      if (mode === 'in-flight') return new Promise(resolve => { answer = () => resolve(range(req, data)) })
+      return range(req, data)
+    })
+    const p = mediaTarget(f, data.length, undefined, () => active, headers)
+    headers.Cookie = 'other'
+    p.loader.read(p.id, 0, 2)
+    if (mode !== 'queued') await flush()
+    active = false
+    if (mode === 'in-flight') answer()
+    if (mode === 'cached') p.loader.read(p.id, 2, 1)
+    await flush()
+    assert.equal(f.requests.length, mode === 'queued' ? 0 : 1)
+    assert.equal(f.requests.every(r => r.headers.Cookie === 'initial'), true)
+    assert.deepEqual(p.results, mode === 'cached' ? [0, 4] : [4])
+    assert.equal(p.output.length, mode === 'cached' ? 1 : 0)
+    assert.equal(p.errors.length, 1)
+    assert.doesNotMatch(p.errors[0], /https:|initial|other|fixture/)
+    assert.equal(f.closed(), 1)
+  }
+})
 
 test('cloud file taps recognize native Office, text, image and audio types without relying on a signed URL suffix', () => {
   const f = fixture()

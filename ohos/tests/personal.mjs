@@ -31,7 +31,8 @@ function fixture(platform, data) {
           calls.push(req)
           const record = data.shift()
           assert.ok(record)
-          return { statusCode: record.http ?? 200, toString: () => JSON.stringify({ status: record.statusCode ?? 200, data: record }) }
+          return { statusCode: record.http ?? 200, toString: () => JSON.stringify(record.envelope ??
+            { status: record.statusCode ?? 200, data: record }) }
         },
         close() { state.closed++ }, cancel() {}
       }
@@ -39,6 +40,39 @@ function fixture(platform, data) {
   }
   const Personal = build(webview.WebCookieManager.fetchCookie, rcp, fn => fn())
   return { account: new Personal(platform), calls, state }
+}
+
+for (const platform of ['quark','uc']) {
+  test(platform+' rejects business errors, incomplete receipts and expired logins without replaying writes',async()=>{
+    for(const envelope of [{status:200,code:41060,data:{}},{status:'200',code:'-1',data:{}},
+      {status:200,code:null,data:{}},{status:200,code:false,data:{}},{status:200},{status:200,data:null},
+      {status:200,code:0,data:'ok'},{status:400,code:0,data:{}},{status:200,code:0,success:false,data:{}}]){
+      const {account,calls}=fixture(platform,[{envelope},{envelope}])
+      await assert.rejects(account.remove([file]),e=>!/过期/.test(e.message))
+      await assert.rejects(account.move([file],'folder'))
+      assert.equal(calls.length,2)
+    }
+    for (const envelope of [{status:200,code:31001},{status:200,code:'31001'},{status:'401',code:0}]){
+      const {account,calls}=fixture(platform,[{envelope}])
+      await assert.rejects(account.list('0'),/登录已过期/)
+      assert.equal(calls.length,1)
+    }
+    const data={list:[]}
+    const {account}=fixture(platform,[{envelope:{status:200,code:41060,data}},{envelope:{code:'0',data}},
+      {envelope:{status:'200',data}},{envelope:{status:200,code:0,data:{task_id:'t'}}},
+      {envelope:{status:200,code:41060,data:{task_status:2}}}])
+    await assert.rejects(account.list('0'))
+    assert.deepEqual(await account.list('0'),[])
+    assert.deepEqual(await account.list('0'),[])
+    await assert.rejects(account.move([file],'folder'))
+    for(const rows of [[{finish:true,task_status:'3'}],[{task_id:'a'},{status:'4',finished_at:12}],
+      [{task_id:'a'},{task_id:'b',task_status:2}]]){
+      const job=fixture(platform,rows)
+      await assert.rejects(job.account.remove([file]))
+      assert.equal(job.calls.filter(req=>req.method==='POST').length,1)
+    }
+    await fixture(platform,[{task_id:'a'},{task_status:'2'}]).account.move([file],'folder')
+  })
 }
 
 test('Quark identifies the account and sends scoped requests even for reserved folder characters', async () => {

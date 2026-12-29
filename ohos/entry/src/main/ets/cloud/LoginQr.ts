@@ -45,7 +45,11 @@ export function frameBox(box: Bounds, width: number, height: number): Bounds | u
 }
 
 export function loginQrScript(origin: string, canOpen: boolean, canScan: boolean): string {
+  const provider = Object.keys(approved).find((key: string) => loginOrigin(key, origin) === origin)
+  if (!provider || !origin) return "('{}')"
+  const hosts = approved[provider]
   return `(() => {
+  const sites = ${JSON.stringify(hosts)};
   if (window !== window.top || location.origin !== ${JSON.stringify(origin)}) return '{}';
   const clean = s => (s || '').trim().replace(/\\s+/g, ' ');
   const visible = el => {
@@ -57,7 +61,7 @@ export function loginQrScript(origin: string, canOpen: boolean, canScan: boolean
   const attrs = e => ['aria-label','title','id','class','alt','data-testid'].map(k=>e.getAttribute(k)||'').join(' ');
   const q = /qr[-_ ]?(code|login)|scan[-_ ]?(code|login)|login[-_ ]?(scan|qr)|扫码|二维码/i;
   const sign = /login|sign[-_ ]?in|passport|登录|扫码验证|安全验证/i;
-  const irrelevant = /下载(客户端|APP|应用)|扫码下载|立即下载|app下载|download[-_ ]?(app|client)|推广|付款|充值|支付|广告|[支微]付码|授权确认/i;
+  const irrelevant = /下载(客户端|APP|应用)|扫码下载|立即下载|app下载|download[-_ ]?(app|client)|推广|付款|充值|支付|广告|[支微]付码|授权确认|公众号|关注|扫码加|扫码分享|分享码|优惠券|邀请|客服|官方社群|follow|subscribe|campaign|promo|share[-_ ]?qr|download/i;
   const walk = (doc, dx, dy) => {
     const all = selector => Array.from(doc.querySelectorAll(selector)).slice(0,300);
     const controls = all('button,a,[role=tab],[role=button],span,[title],[aria-label],[class*=switch],[class*=scan],[class*=qr],[class*=login]');
@@ -74,16 +78,23 @@ export function loginQrScript(origin: string, canOpen: boolean, canScan: boolean
     const frameBox = [];
     for (const frame of all('iframe')) {
       if(!visible(frame) || irrelevant.test(attrs(frame))) continue;
+      const src = (frame.getAttribute('src') || '').trim();
+      if (!src || frame.getAttribute('srcdoc') !== null) continue;
+      let target;
+      try { target = new URL(src, location.origin); } catch (_) { continue; }
+      if (target.protocol !== 'https:' || target.username || target.password || target.port ||
+        !sites.includes(target.hostname) || irrelevant.test(target.pathname)) continue;
       const r=frame.getBoundingClientRect();
       if(r.width<96 || r.height<96) continue;
       try {
         if (frame.contentDocument && frame.contentDocument.location.origin===location.origin && doc===document) {
           const found=walk(frame.contentDocument,dx+r.left,dy+r.top);
           if(found) return found;
+          continue;
         }
       } catch (_) {}
-      const src=frame.getAttribute('src')||'';
-      if((q.test(attrs(frame)) || sign.test(attrs(frame)) || /^(?:https:)?\\/\\/(?:[a-z0-9-]+\\.)*(?:quark\\.cn|uc\\.cn|alipan\\.com|aliyundrive\\.com|aliyun\\.com|qq\\.com|weixin\\.qq\\.com|baidu\\.com|189\\.cn|139\\.com|wo\\.cn|115\\.com|xunlei\\.com|123pan\\.com|123pan\\.cn)\\//i.test(src) && sign.test(src.split('?')[0]))) {
+      if (sign.test(target.pathname) || sign.test(attrs(frame)) && target.origin !== location.origin ||
+        /^(?:pass|passport|login|xui[.]ptlogin2)[.]/i.test(target.hostname)) {
         frameBox.push(region(frame));
       }
     }
@@ -91,19 +102,32 @@ export function loginQrScript(origin: string, canOpen: boolean, canScan: boolean
     for (const el of all('img,canvas,svg,[style*="background-image"],[class*=qrcode],[class*=qr-code]')) {
       if(!visible(el))continue;
       const r=el.getBoundingClientRect(), size=Math.min(r.width,r.height);
-      if(size<64 || Math.max(r.width,r.height)>size*1.25)continue;
+      const original=Math.min(el.naturalWidth||el.width||0,el.naturalHeight||el.height||0);
+      if((size<64 && (size<24 || original<96)) || Math.max(r.width,r.height)>size*1.25)continue;
       const parent=el.parentElement, legend=attrs(el)+' '+(parent?attrs(parent):'');
       const near=clean(parent && parent.textContent).slice(0,256);
       let context=el.closest('[role=dialog],form,[class*=login],[class*=passport],[id*=login],[class*=scan]');
       const source=el.tagName==='IMG'?(el.getAttribute('src')||'').split('?')[0].slice(0,190):'';
-      if(irrelevant.test(legend+' '+near+' '+source)) continue;
-      if(!q.test(legend+' '+near+' '+source) && !(context && sign.test(attrs(context)+' '+clean(context.textContent).slice(0,280)))) continue;
+      const loginArea = context && (attrs(context)+' '+clean(context.textContent).slice(0,280));
+      if (irrelevant.test(legend+' '+near+' '+source)) continue;
       const precise=q.test(legend+' '+source);
-      if(!precise && el.tagName!=='CANVAS' && !q.test(near))continue;
+      const marked=sign.test(legend+' '+source) || /(?:扫码|二维码).{0,10}(?:登录|验证)|(?:登录|验证).{0,10}(?:扫码|二维码)/i.test(near);
+      if (!marked && !(loginArea && sign.test(loginArea))) continue;
+      if (!precise && !q.test(near) && !(loginArea && q.test(loginArea)) && el.tagName!=='CANVAS') continue;
+      if (el.tagName==='IMG' && source && !source.startsWith('data:') && !source.startsWith('blob:')) {
+        try {
+          const src=new URL(el.getAttribute('src'),location.origin);
+          if (src.protocol!=='https:' || src.username || src.password || src.port) continue;
+        } catch (_) { continue; }
+      }
       selected.push({el,score:(precise?4:0)+(context?3:0)+(el.tagName==='CANVAS'?2:el.tagName==='IMG'?1:0)});
     }
     selected.sort((a,b)=>b.score-a.score);
     const candidate=selected[0];
+    if(candidate && selected.slice(1).some(other=>!(
+        (other.el.contains && other.el.contains(candidate.el)) ||
+        (candidate.el.contains && candidate.el.contains(other.el))))) return {};
+    if(candidate && frameBox.length) return {};
     if(candidate) {
       const el=candidate.el;
       let png='';
@@ -127,8 +151,9 @@ export function loginQrScript(origin: string, canOpen: boolean, canScan: boolean
       return {box,png};
     }
     if (${canScan}) {
-      const scan=buttons.find(e=>/^(?:切换(?:到|至)?)?(?:使用)?(?:手机|微信|QQ|客户端|APP)?(?:扫码|二维码)(?:方式)?(?:登[录陆]|验证|登录账号)?$|^(?:QR code|Scan to log in|Sign in with QR code)$/i.test(label(e))) ||
+      const scan=buttons.find(e=>/^(?:切换(?:到|至)?)?(?:使用)?(?:手机|微信|QQ|客户端|APP)?(?:扫码|二维码)(?:方式)?(?:登[录陆]|验证|登录账号)$|^(?:Scan to log in|Sign in with QR code)$/i.test(label(e))) ||
         buttons.find(e=>q.test(attrs(e)) && /tab|switch|toggle|mode|icon|btn/i.test(attrs(e)) &&
+        (sign.test(attrs(e)) || e.closest('[class*=login],[id*=login],[class*=passport]')) && !irrelevant.test(label(e)) &&
           !/password|账号登录|密码登录|短信登录|返回|关闭/.test(label(e)) && e.getBoundingClientRect().width<100);
       if(scan) return click(scan,'scan');
     }

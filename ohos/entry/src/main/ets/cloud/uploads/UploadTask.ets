@@ -2,12 +2,10 @@
 // Only UploadRow snapshots reach ArkUI. Never expose a grant or a session.
 import { fileIo as fs, hash } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
-import { accountCookie } from '../AccountStore'
-import { checkFor } from '../AccountCookies'
 import { UploadFile, UploadProgress } from './UploadFile'
 import { UploadNode, UploadSelection } from './UploadSelection'
 import { sendFile, uploadError } from './PersonalUpload'
-import { UploadSession } from './UploadSession'
+import { UploadSession, uploadAccess } from './UploadSession'
 
 export interface UploadRow {
   id: string
@@ -56,6 +54,7 @@ export class UploadTask {
   private skipped: number = 0
   private verified: number = 0
   private binding: string
+  private workspace: string
   private blocked: Set<string>
   private activeTarget: string = ''
   private owner: () => boolean
@@ -63,7 +62,8 @@ export class UploadTask {
   private session?: UploadSession
 
   constructor(id: string, platform: string, parent: string, selection: UploadSelection,
-    binding: string, owner: () => boolean, blocked: Set<string>) {
+    binding: string, owner: () => boolean, blocked: Set<string>, workspace: string = '') {
+    this.workspace = workspace
     this.id = id
     this.platform = platform
     this.parent = parent
@@ -80,7 +80,7 @@ export class UploadTask {
 
   private targetKey(parent: string, name: string): string {
     const dir = this.platform === 'baidu' && parent === '/' ? '0' : parent
-    return uploadKey(this.binding + '\n' + dir + '\n' + name.normalize('NFC').toLowerCase())
+    return uploadKey(this.binding + '\n' + this.workspace + '\n' + dir + '\n' + name.normalize('NFC').toLowerCase())
   }
 
   snapshot(): UploadRow {
@@ -96,6 +96,7 @@ export class UploadTask {
 
   private forget(): void {
     this.binding = ''
+    this.workspace = ''
     this.selection = undefined
     this.owner = () => false
   }
@@ -138,10 +139,8 @@ export class UploadTask {
 
   private async credentials(): Promise<string> {
     this.check()
-    const origin = checkFor(this.platform)?.origin
-    if (!origin) throw new Error('login')
     let value = ''
-    try { value = await accountCookie(origin) } catch {}
+    try { value = await uploadAccess(this.platform) } catch {}
     this.check()
     if (!value || uploadKey(this.platform + '\n' + value) !== this.binding) throw new Error('account')
     return value
@@ -154,7 +153,7 @@ export class UploadTask {
     this.activeTarget = this.targetKey(parent, node.name)
     if (this.blocked.has(this.activeTarget)) throw new Error('pending')
     this.session?.close()
-    const session = new UploadSession(this.platform, parent, cookie, this.owner)
+    const session = new UploadSession(this.platform, parent, cookie, this.owner, this.workspace)
     this.session = session
     return session
   }

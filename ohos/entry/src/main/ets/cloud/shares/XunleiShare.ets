@@ -88,6 +88,8 @@ export class XunleiShare {
     return copy
   }
 
+  usesAccount(): boolean { return !!this.login }
+
   cancel(): void {
     this.stopped = true
     this.port?.close()

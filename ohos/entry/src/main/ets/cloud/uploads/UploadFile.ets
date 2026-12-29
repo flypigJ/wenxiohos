@@ -41,7 +41,16 @@ export function validName(name: string): boolean {
     !/%(?:2f|5c|2e|00)/i.test(name)
 }
 
+export function uploadSupported(platform: string): boolean {
+  return ['quark', 'uc', 'baidu', 'aliyun', 'pan123', 'ctfile', 'lanzou'].includes(platform)
+}
+
 export function validParent(platform: string, parent: string): boolean {
+  if (!uploadSupported(platform)) return false
+  if (platform === 'ctfile') return parent === '0' || /^d[1-9]\d{0,31}$/.test(parent)
+  if (platform === 'lanzou') return parent === '0' || /^d:[1-9]\d{0,23}$/.test(parent)
+  if (platform === 'aliyun') return parent === '0' || /^[A-Za-z0-9_-]{1,128}:[A-Za-z0-9_-]{1,160}$/.test(parent)
+  if (platform === 'pan123') return /^(0|[1-9]\d{0,15})$/.test(parent) && Number.isSafeInteger(Number(parent))
   if (parent === '0') return true
   if (platform !== 'baidu') return /^[a-zA-Z0-9_-]{1,128}$/.test(parent)
   return parent === '/' || (parent.startsWith('/') && parent.length <= 8192 &&
@@ -138,10 +147,21 @@ export class UploadFile {
     return bytes
   }
 
-  async hashes(baidu: boolean): Promise<FileHashes> {
+  async sha256(): Promise<string> {
+    const digest = hash.createHash('sha256')
+    for (let start = 0; start < this.size; start += READ_SIZE) {
+      const block = await this.read(start, Math.min(READ_SIZE, this.size - start))
+      digest.update(block)
+      this.report('检查文件', start + block.byteLength)
+    }
+    await this.unchanged()
+    return digest.digest().toLowerCase()
+  }
+
+  async hashes(baidu: boolean, md5Only: boolean = false): Promise<FileHashes> {
     if (baidu && this.size > BAIDU_BLOCK * 10000) throw new Error('large')
     const full = hash.createHash('md5')
-    const sha1 = baidu ? undefined : hash.createHash('sha1')
+    const sha1 = baidu || md5Only ? undefined : hash.createHash('sha1')
     let part = baidu ? hash.createHash('md5') : undefined
     const blocks: string[] = []
     let slice = ''
@@ -162,5 +182,37 @@ export class UploadFile {
     }
     await this.unchanged()
     return { md5: full.digest().toLowerCase(), sha1: sha1?.digest().toLowerCase() ?? '', slice, blocks }
+  }
+}
+
+// RCP reads just the selected range of the already-open descriptor. Never
+// reopen a pathname or buffer an entire 100/512 MiB mobile-cloud part.
+export class SelectedBytes {
+  private file: UploadFile
+  private offset: number
+  private end: number
+  private reading: boolean = false
+
+  constructor(file: UploadFile, start: number = 0, size: number = 0) {
+    this.file = file
+    this.offset = start
+    this.end = size ? start + size : file.size
+    if (this.end > file.size || this.end <= start || start < 0) throw new Error('range')
+  }
+
+  async read(max: number): Promise<ArrayBuffer> {
+    if (this.offset === this.end) return new ArrayBuffer(0)
+    if (this.reading || !Number.isSafeInteger(max) || max < 1) throw new Error('range')
+    this.reading = true
+    try {
+      const bytes = await this.file.readPart(this.offset, Math.min(max, MAX_PART, this.end - this.offset))
+      this.offset += bytes.byteLength
+      return bytes
+    } finally { this.reading = false }
+  }
+
+  async complete(): Promise<void> {
+    if (this.offset !== this.end) throw new Error('receipt')
+    await this.file.unchanged()
   }
 }

@@ -46,7 +46,15 @@ interface QuarkData {
   list: QuarkFile[]
   detail_info?: QuarkList
 }
-interface QuarkResponse { data: QuarkData }
+interface QuarkEnvelope { code?: number | string, status?: number | string }
+interface QuarkResponse extends QuarkEnvelope { data: QuarkData }
+
+function providerNumber(value: number | string | undefined, fallback: number): number {
+  if (value === undefined) return fallback
+  if (typeof value === 'number' && Number.isSafeInteger(value)) return value
+  if (typeof value === 'string' && /^\d{1,9}$/.test(value)) return Number(value)
+  throw new Error('网盘返回的状态无效')
+}
 interface AliPermissions {
   can_download?: boolean
   downloadable?: boolean
@@ -99,7 +107,7 @@ interface GuestRequest {
   token?: string
 }
 interface GuestFile { fid: string, size: number, download_url: string }
-interface GuestResponse { data: GuestFile[], code?: number, status?: number }
+interface GuestResponse extends QuarkEnvelope { data: GuestFile[] }
 
 interface QuarkRequest {
   pwd_id: string
@@ -124,7 +132,22 @@ export class ShareSession {
   shareId: string = ""
   parent: string = ""
   grant(): string { return this.token }
+  usesAccount(): boolean {
+    return !!this.identity || !!this.xunlei?.usesAccount() || !!this.content?.usesAccount()
+  }
+
+  async listAfterLogin(folder: string): Promise<DriveFile[]> {
+    if (this.link.platform === 'quark' || this.link.platform === 'uc') {
+      const login = await this.loginPair()
+      this.identity = login
+      const parts = login.split(';')
+      this.sessionCookies.set('__pus', parts[0])
+      this.sessionCookies.set('__puus', parts[1])
+    }
+    return this.list(folder)
+  }
   private home: string = ''
+  private parents: Map<string, string> = new Map()
   private receipts: Map<string, PublicReceipt> = new Map<string, PublicReceipt>()
   private request?: http.HttpRequest
   private disposed: boolean = false
@@ -140,6 +163,9 @@ export class ShareSession {
     const copy = new ShareSession(this.link)
     if (this.xunlei) copy.xunlei = this.xunlei.fork()
     copy.token = this.token
+    copy.identity = this.identity
+    copy.parent = this.parent
+    this.parents.forEach((value: string, key: string) => copy.parents.set(key, value))
     this.sessionCookies.forEach((v: string, k: string) => copy.sessionCookies.set(k, v))
     this.receipts.forEach((value: PublicReceipt, key: string) => copy.receipts.set(key, value))
     copy.shareId = this.shareId
@@ -155,6 +181,7 @@ export class ShareSession {
     this.lanContent?.cancel()
     this.disposed = true
     this.receipts.clear()
+    this.parents.clear()
     this.sessionCookies.clear()
     this.identity = ''
     try { this.shareClient?.cancel() } catch {}
@@ -235,6 +262,7 @@ export class ShareSession {
     }
     if (this.link.platform !== 'quark' && this.link.platform !== 'uc') return selected
     const current = await this.loginPair(!afterLogin)
+    if (this.identity && current !== this.identity) throw new Error('登录状态已变更，请重新打开分享')
     if (!current) return selected
     // A guest token and its per-file grants cannot be reused as account grants.
     this.token = ''
@@ -243,7 +271,7 @@ export class ShareSession {
   }
 
   private async reloadForAccount(parent: string, selected: DriveFile[], current: string): Promise<DriveFile[]> {
-    if (this.token || this.identity || this.disposed) throw new Error('请重新打开分享')
+    if (this.token || (this.identity && this.identity !== current) || this.disposed) throw new Error('请重新打开分享')
     this.identity = current
     const pair = this.identity.split(';')
     this.sessionCookies.set('__pus', pair[0])
@@ -289,6 +317,7 @@ export class ShareSession {
       if (this.disposed) throw new Error('已停止')
       if (response.statusCode === 401 || response.statusCode === 403) {
         this.loginRequired = response.statusCode === 401 || !this.identity
+        if (this.identity && response.statusCode === 401) throw new Error('登录已过期，请重新登录')
         throw new Error(this.identity ? '当前账号没有下载权限，请核对登录或在原网页下载' : '游客无法直接下载此文件，请登录后直下')
       }
       if (response.statusCode === 429) throw new Error('请求过于频繁，请稍后重试')
@@ -476,6 +505,24 @@ export class ShareSession {
         throw new Error(message)
       } finally { this.panContent = undefined }
     }
+    return this.cookieDownload(file, false)
+  }
+
+  private checkReply(reply: QuarkEnvelope): void {
+    const code = providerNumber(reply.code, 0)
+    const status = providerNumber(reply.status, 200)
+    if (code === 23018 && this.identity) throw new Error('当前账号没有直接下载权限')
+    if (code === 401 || status === 401 || code === 31001 || code === 23018 ||
+      (!this.identity && (code === 403 || status === 403))) {
+      this.loginRequired = true
+      throw new Error(this.identity ? '登录已过期，请重新登录' : '请先登录网盘')
+    }
+    if (code === 14001 || code === 41020) throw new Error('分享凭据已失效，请刷新目录')
+    if (code === 429 || status === 429) throw new Error('请求过于频繁，请稍后重试')
+    if (code !== 0 || status !== 200) throw new Error('网盘未批准请求，请核对分享和文件权限')
+  }
+
+  private async cookieDownload(file: DriveFile, renewed: boolean): Promise<ShareDownload> {
     const q = this.link.platform === 'quark'
     if ((!q && this.link.platform !== 'uc') || file.folder || !file.id || !file.grant || !this.shareId || !this.token) {
       throw new Error('缺少分享凭据，请刷新目录')
@@ -497,11 +544,20 @@ export class ShareSession {
     for (const key of Object.keys(headers)) requestHeaders[key] = headers[key]
     const raw = await this.read('https://' + host + '/1/clouddrive/file/download?' + query, requestHeaders, JSON.stringify(body))
     const reply = JSON.parse(raw) as GuestResponse
-    if ((reply.code ?? 0) !== 0 || (reply.status ?? 200) !== 200 || !Array.isArray(reply.data) || reply.data.length !== 1) {
-      const code = Number(reply.code ?? reply.status)
-      this.loginRequired = code === 401 || reply.status === 401 || (!this.identity && (code === 403 || reply.status === 403))
-      const suffix = Number.isInteger(code) ? '，错误码 ' + code : ''
-      throw new Error((this.identity ? '当前账号未获得下载地址' : '网盘未提供游客直链') + suffix)
+    const code = providerNumber(reply.code, 0)
+    const parent = this.parents.get(file.id)
+    if (!renewed && parent !== undefined && providerNumber(reply.status, 200) === 200 &&
+      (code === 14001 || code === 41020)) {
+      // Recover a stale file grant only once, and only from the parent that
+      // issued it. A recursive scan may since have visited a different folder.
+      await this.checkLogin()
+      this.token = ''
+      const fresh = this.reselect([file], await this.quark(this.shareId, parent))[0]
+      return this.cookieDownload(fresh, true)
+    }
+    this.checkReply(reply)
+    if (!Array.isArray(reply.data) || reply.data.length !== 1) {
+      throw new Error(this.identity ? '当前账号未获得下载地址' : '网盘未提供游客直链')
     }
     const row = reply.data[0]
     const url = row.download_url || ''
@@ -526,7 +582,9 @@ export class ShareSession {
       if (q) req.support_visit_limit_private_share = true
       else req.share_for_transfer = true
       const raw = await this.read(base + 'share/sharepage/token' + query, headers, JSON.stringify(req))
-      const auth = (JSON.parse(raw) as QuarkResponse).data
+      const token = JSON.parse(raw) as QuarkResponse
+      this.checkReply(token)
+      const auth = token.data
       if (!auth?.stoken) throw new Error('分享不可用或需要登录，请核对提取码')
       this.token = auth.stoken
       this.home = auth.first_fid || (q ? '' : '0')
@@ -545,7 +603,9 @@ export class ShareSession {
     const out: DriveFile[] = []
     const seen = new Set<string>()
     for (let page = 1; page <= 100; page++) {
-      const data = (JSON.parse(await this.read(url + page, headers)) as QuarkResponse).data
+      const reply = JSON.parse(await this.read(url + page, headers)) as QuarkResponse
+      this.checkReply(reply)
+      const data = reply.data
       const entries = data?.list ?? data?.detail_info?.list
       if (!Array.isArray(entries)) throw new Error('网盘未返回目录，请通过网页核对分享状态')
       const count = out.length
@@ -555,7 +615,10 @@ export class ShareSession {
         const folder = f.dir === true || f.dir === 1 || f.isdir === 1
         const file: DriveFile = { id: f.fid, name: f.file_name || f.fname, bytes: f.size || f.fsize || 0,
           modified: fileTime(f.updated_at ?? f.mtime), grant: f.share_fid_token, folder, download: '' }
-        if (!folder) file.thumbnail = thumbnailUrl(this.link.platform, [f.thumbnail ?? '', f.thumb_url ?? '', f.thumbnail_url ?? ''])
+        if (!folder) {
+          this.parents.set(file.id, this.parent)
+          file.thumbnail = thumbnailUrl(this.link.platform, [f.thumbnail ?? '', f.thumb_url ?? '', f.thumbnail_url ?? ''])
+        }
         out.push(file)
       }
       if (entries.length < limit || count === out.length) return out

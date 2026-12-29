@@ -20,7 +20,7 @@ function open(platform,replies) {
         const data=replies.shift()
       assert.ok(data,'unexpected request')
       if(req.destination) req.destination(new TextEncoder().encode(typeof data==='string'?data:JSON.stringify(data)).buffer)
-      return {statusCode:200,headers:{},toString:()=>JSON.stringify(data)}
+      return {statusCode:200,headers:{},toString:()=>typeof data==='string'?data:JSON.stringify(data)}
       }}
     }
   },url=>new URL(url).hostname,{TextDecoder:{create:()=>({decodeToString:v=>new TextDecoder().decode(v)})}})
@@ -39,6 +39,7 @@ test('CTFile default workspace, token isolation, exact object and checked asynch
     {job_id:'43'},{status:'completed',errors:[1]}
   ].map(data=>({code:200,data})))
   await s.drive.connect()
+  assert.equal(await s.drive.identify(),'123')
   const [dir,file]=await s.drive.list('0')
   assert.equal(dir.folder,true)
   assert.deepEqual([s.drive.used,s.drive.total],[50,100])
@@ -52,6 +53,20 @@ test('CTFile default workspace, token isolation, exact object and checked asynch
   s.cookie='ctfile_session=other'
   await assert.rejects(s.drive.remove([file]),/登录/)
   assert.equal(s.calls.length,8)
+})
+
+test('Lanzou uses the authenticated dashboard configuration, never the ylogin cookie or an arbitrary link',async()=>{
+  const script="<script>var vei='value';var api='/doupload.php?uid=567';</script>"
+  const other=script.replace('567','890')
+  for(const [html,id] of [[script,'567'],[script+other,''],["<a href='/doupload.php?uid=123'>file</a>",''],
+    ["<script>var uploadVei='demo';$.ajax({url:'/doupload.php?uid=473',data:{'vei':uploadVei}});</script>",'473'],
+    ['<html>verify</html>','']]){
+    const s=open('lanzou',[{zt:1,text:[]},{zt:1,text:[]},html])
+    await s.drive.list('0')
+    assert.equal(await s.drive.identify(),id)
+    assert.equal(s.calls.at(-1).method,'GET')
+    assert.equal(s.calls.at(-1).url.href,'https://pc.woozooo.com/mydisk.php?item=files&action=index')
+  }
 })
 
 test('Lanzou separates file and folder IDs and preserves folder description when renamed',async()=>{

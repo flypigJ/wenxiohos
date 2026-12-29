@@ -25,8 +25,9 @@ interface CloudRow {
   url?: string
 }
 interface Result {
-  status?: number
-  task_status?: number
+  uid?: string | number
+  status?: number | string
+  task_status?: number | string
   task_id?: string
   finished_at?: number
   finish?: boolean
@@ -40,8 +41,9 @@ interface Result {
   passcode?: string
 }
 interface Envelope {
-  status?: number
-  code?: number
+  status?: number | string
+  code?: number | string
+  success?: boolean
   data: Result
 }
 interface Mutation {
@@ -108,6 +110,10 @@ export class Personal {
     try { this.client?.cancel() } catch {}
   }
 
+  uploadSpace(): string {
+    return this.closed ? '' : this.disk?.uploadSpace() ?? ''
+  }
+
   async capacity(): Promise<void> {
     if (!this.extra || this.closed) return
     const q = await this.extra.capacity()
@@ -129,9 +135,15 @@ export class Personal {
     if (!cookie || this.closed) throw new Error('请先在该网盘的官方网页登录')
     if (this.session && this.session !== cookie) throw new Error('登录状态已变更，请重新打开网盘')
     this.session = cookie
-    const address = this.base + path + this.query + more
+    // The web profile is on the provider's own site. Never send the
+    // clouddrive host's __puus or device identifiers there.
+    const profile = path === 'account/info'
+    const address = profile ? this.origin + '/account/info' : this.base + path + this.query + more
+    const scoped = profile ? cookie.split(';').map((pair: string) => pair.trim())
+      .find((pair: string) => /^__pus=/i.test(pair)) : cookie
+    if (!scoped || (profile && (more || body))) throw new Error('身份查询无效')
     const headers: Record<string, string> = { 'Origin': this.origin, 'Referer': this.origin + '/',
-      'User-Agent': this.agent(), 'Content-Type': 'application/json;charset=UTF-8', 'Cookie': cookie }
+      'User-Agent': this.agent(), 'Content-Type': 'application/json;charset=UTF-8', 'Cookie': scoped }
     const session = rcp.createSession({ requestConfiguration: {
       transfer: { autoRedirect: false, timeout: { connectMs: 8000, transferMs: 18000 } }
     } })
@@ -142,7 +154,7 @@ export class Personal {
       const response = await session.fetch(new rcp.Request(address, body ? 'POST' : 'GET', headers,
         body ? JSON.stringify(body) : undefined))
       status = response.statusCode
-      if (status === 200) raw = response.toString() ?? ''
+      raw = response.toString() ?? ''
     } catch {
       throw new Error('连接网盘失败，请检查操作结果后再试')
     } finally {
@@ -153,9 +165,34 @@ export class Personal {
     if (status === 401) throw new Error('登录已过期，请重新登录')
     if (!raw || raw.length > 8 * 1024 * 1024) throw new Error('网盘未返回有效信息，请稍后重试')
     const response = JSON.parse(raw) as Envelope
-    if (response.status === 401 || response.code === 401) throw new Error('登录已过期，请重新登录')
-    if ((response.status ?? (response.code === 0 ? 200 : 0)) !== 200) throw new Error('网盘拒绝了请求，请检查登录状态和账号权限')
-    return response.data ?? {}
+    if (!response || typeof response !== 'object') throw new Error('网盘未返回有效信息')
+    const state = response.status
+    const code = response.code
+    if (state === 401 || state === '401' || code === 31001 || code === '31001') {
+      throw new Error('登录已过期，请重新登录')
+    }
+    const ok = code === 0 || code === '0'
+    if (status !== 200) throw new Error('网盘未返回有效信息，请稍后重试')
+    const accepted = profile ? response.success === true && (state === undefined || state === 200 || state === '200') :
+      (state === 200 || state === '200' || (state === undefined && ok)) && response.success !== false
+    if (!accepted || (code !== undefined && !ok)) {
+      throw new Error('网盘拒绝了请求，请检查登录状态和账号权限')
+    }
+    if (!response.data || typeof response.data !== 'object' ||
+      (Array.isArray(response.data) && path !== 'file/download')) throw new Error('网盘未返回有效操作结果')
+    return response.data
+  }
+
+  // Called once for an explicit, isolated login after successfully reading
+  // the native root. Never derive a user ID from a cookie or display name.
+  async identify(): Promise<string> {
+    if (this.closed) throw new Error('操作已取消')
+    if (this.extra) return this.extra.identify()
+    if (this.other) return this.other.identify()
+    if (this.disk) return this.disk.identify()
+    const info = await this.send('account/info')
+    const id = info.uid
+    return typeof id === 'string' || typeof id === 'number' && Number.isSafeInteger(id) ? String(id) : ''
   }
 
   async connect(): Promise<void> {
@@ -202,12 +239,17 @@ export class Personal {
   }
 
   private async finish(result: Result): Promise<Result> {
-    if (result.finish || !result.task_id) return result
-    for (let i = 0; i < 20; i++) {
+    let info = result
+    const id = result.task_id
+    for (let i = 0; i <= 20; i++) {
+      const state = String(info.status)
+      const task = String(info.task_status)
+      if (info.task_id && info.task_id !== id) throw new Error('网盘返回了其他任务的结果')
+      if (['3', '4'].includes(state) || ['3', '4'].includes(task)) throw new Error('网盘操作失败')
+      if (info.finish === true || !id || state === '2' || task === '2' || (info.finished_at ?? 0) > 0) return info
+      if (i === 20) break
       await new Promise<void>((resolve) => setTimeout(resolve, 750))
-      const info = await this.send('task', '&task_id=' + encodeURIComponent(result.task_id) + '&retry_index=0')
-      if ([3, 4].includes(info.status ?? 0) || [3, 4].includes(info.task_status ?? 0)) throw new Error('网盘操作失败')
-      if (info.status === 2 || info.task_status === 2 || (info.finished_at ?? 0) > 0) return info
+      info = await this.send('task', '&task_id=' + encodeURIComponent(id) + '&retry_index=0')
     }
     throw new Error('网盘仍在处理，请稍后刷新，勿重复提交')
   }

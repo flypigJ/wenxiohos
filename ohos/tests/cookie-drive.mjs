@@ -25,6 +25,27 @@ function fixture(platform,replies,pinned){
   state.drive=new Drive(platform,pinned)
   return state
 }
+test('Baidu and 115 read the authenticated user from the fixed profile route, not the request cookie',async()=>{
+  const baidu=fixture('baidu',['{"errno":0,"uk":9223372036854775807}',{errno:0,username:'identical'},{errno:-6}],
+    'BDUSS=synthetic')
+  assert.equal(await baidu.drive.identify(),'9223372036854775807')
+  assert.equal(baidu.calls[0].url.origin,'https://pan.baidu.com')
+  assert.equal(baidu.calls[0].url.pathname,'/rest/2.0/xpan/nas')
+  assert.equal(baidu.calls[0].url.searchParams.get('method'),'uinfo')
+  assert.equal(await baidu.drive.identify(),'')
+  await assert.rejects(baidu.drive.identify(),/登录已过期/)
+  const pan=fixture('pan115',[{state:true,data:{user_id:54}},{state:true,data:{nick_name:'other'}},
+    {state:false,data:{user_id:78}}],'UID=100; CID=synthetic; SEID=test')
+  assert.equal(await pan.drive.identify(),'54')
+  assert.equal(pan.calls[0].url.href,'https://my.115.com/?ct=ajax&ac=nav')
+  assert.equal(await pan.drive.identify(),'')
+  await assert.rejects(pan.drive.identify())
+  for(const req of [...pan.calls,...baidu.calls]){
+    assert.equal(req.method,'GET')
+    assert.doesNotMatch(req.url.href,/synthetic|UID=|BDUSS=/)
+  }
+})
+
 test('Baidu uses exact parent and refuses a changed identity before mutation',async()=>{
   const s=fixture('baidu',[{errno:0,list:[{path:'/a/test',server_filename:'test',isdir:0,size:5}]},{errno:0}])
   const [row]=await s.drive.list('/a')

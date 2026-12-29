@@ -15,8 +15,10 @@ export interface RangeReply {
 // Bound memory and live connections globally, including concurrent folder jobs.
 // Waiters from other files take turns as connections are released.
 interface WaitingRange {
+  owner: RangePool
   size: number
   ready: () => void
+  cancel: () => void
 }
 
 class Slots {
@@ -24,12 +26,21 @@ class Slots {
   private static bytes: number = 0
   private static queue: WaitingRange[] = []
 
-  static async take(size: number): Promise<void> {
+  static async take(owner: RangePool, size: number): Promise<void> {
     if (!Number.isSafeInteger(size) || size < 1 || size > 256 * 1024) throw new Error('invalid')
-    await new Promise<void>((resolve) => {
-      Slots.queue.push({ size, ready: resolve })
+    await new Promise<void>((resolve, reject) => {
+      Slots.queue.push({ owner, size, ready: resolve, cancel: () => reject(new Error('cancelled')) })
       Slots.admit()
     })
+  }
+
+  static cancel(owner: RangePool): void {
+    Slots.queue = Slots.queue.filter((waiting: WaitingRange) => {
+      if (waiting.owner !== owner) return true
+      waiting.cancel()
+      return false
+    })
+    Slots.admit()
   }
 
   private static admit(): void {
@@ -109,7 +120,8 @@ export class RangePool {
   async get(piece: ByteSlice, validator: string, progress: (count: number) => void,
     consume: (reply: RangeReply) => Promise<void>): Promise<void> {
     const size = piece.last - piece.first + 1
-    await Slots.take(size)
+    if (this.stopped || this.rateLimited) throw new Error('cancelled')
+    await Slots.take(this, size)
     try {
       const session = this.session
       if (!session || this.stopped || this.rateLimited) throw new Error('cancelled')
@@ -159,6 +171,7 @@ export class RangePool {
 
   cancel(): void {
     this.stopped = true
+    Slots.cancel(this)
     try { this.session?.cancel() } catch {}
   }
 

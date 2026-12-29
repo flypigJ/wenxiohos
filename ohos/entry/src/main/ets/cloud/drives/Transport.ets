@@ -31,6 +31,13 @@ export class DriveTransport implements Transport {
       /(^|\/)\.\.(\/|$)/.test(call.path.split('?')[0]) || this.closed) throw new Error('操作已失效')
     if (!await AccountStore.confirm(this.login) || this.closed) throw new Error('登录状态已变更，请重新打开')
     const route = call.path.split('?')[0]
+    const profile = route === '/v1/user/me'
+    if (profile && (!['pikpak', 'guangya'].includes(this.login.platform) || this.login.cookie ||
+      call.path !== route || call.method !== 'GET' || call.body !== undefined || call.location ||
+      call.headers['Authorization'] !== 'Bearer ' + this.login.access ||
+      Object.keys(call.headers).some((name: string) => name.toLowerCase() === 'cookie'))) {
+      throw new Error('本人资料请求无效')
+    }
     const sky = route.startsWith('/open/family/')
     const mobile = route.startsWith('/orchestration/familyCloud-rebuild/')
     if (sky && (this.login.platform !== 'tianyi' || !this.login.cookie || call.method !== 'GET' || call.body ||
@@ -66,6 +73,7 @@ export class DriveTransport implements Transport {
     this.client = client
     try {
       let origin = sky ? 'https://api.cloud.189.cn' : mobile ? 'https://yun.139.com' : site[0]
+      if (profile) origin = this.login.platform === 'pikpak' ? 'https://user.mypikpak.com' : 'https://account.guangyapan.com'
       if (this.login.platform === 'aliyun' && call.path === '/v2/user/get') origin = 'https://user.aliyundrive.com'
       if (this.login.platform === 'c139' &&
         ['/user/disk/quota/detail', '/user/disk/getPersonalDiskInfo'].includes(call.path)) {

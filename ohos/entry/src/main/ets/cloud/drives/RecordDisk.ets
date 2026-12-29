@@ -32,6 +32,11 @@ export class RecordDisk extends Adapter {
     return data
   }
 
+  async identify(): Promise<string> {
+    if (!this.user) await this.capacity()
+    return this.user
+  }
+
   async capacity(): Promise<Capacity | undefined> {
     const data = record((await this.call('/user/account/map', {}))['map'])
     const user = field(data, ['userId'])

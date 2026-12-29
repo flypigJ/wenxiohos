@@ -7,11 +7,12 @@ import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
-const code=['core/Providers.ts','cloud/AccountCookies.ets','cloud/AccountStore.ets','cloud/FileFavorites.ets'].map(file=>
+const code=['core/Providers.ts','cloud/AccountCookies.ets','cloud/AccountStore.ets','cloud/FileFavorites.ets',
+  'cloud/Personal.ets','cloud/DriveLogin.ets'].map(file=>
   readFileSync(new URL('../entry/src/main/ets/'+file,import.meta.url),'utf8')
     .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
-const load=new Function('relationalStore','preferences','webview','util','cookieSignal','loginSites',
-  stripTypeScriptTypes(code,{mode:'transform'})+'\nreturn {AccountStore,FileFavorites}')
+const load=new Function('relationalStore','preferences','webview','util','cookieSignal','loginSites','rcp',
+  stripTypeScriptTypes(code,{mode:'transform'})+'\nreturn {AccountStore,FileFavorites,DriveLogin}')
 
 async function setup(database=new DatabaseSync(':memory:')){
   const db={
@@ -34,24 +35,100 @@ async function setup(database=new DatabaseSync(':memory:')){
     return db
   }}
   const preferences={getPreferencesSync:()=>({getSync:()=>false})}
-  const web={WebCookieManager:{fetchCookie:async()=>'',clearAllCookiesSync(){}},WebStorage:{deleteAllData(){}}}
-  const {AccountStore:store,FileFavorites}=load(relationalStore,preferences,web,{generateRandomUUID:()=>randomUUID()},async()=>false,()=>[])
+  const state={cookie:'',uid:'',calls:[]}
+  const web={WebCookieManager:{fetchCookie:async(url,priv)=>priv?state.cookie:'',clearAllCookiesSync(){state.cookie=''}},
+    WebStorage:{deleteAllData(){}}}
+  const rcp={Request:class{constructor(url,method,headers){this.url=new URL(url);this.method=method;this.headers=headers}},
+    createSession(config){return {close(){},async fetch(req){
+      const path=req.url.pathname
+      state.calls.push([req.method,req.url.host,path,req.headers.Cookie,config.requestConfiguration.transfer.autoRedirect])
+      const result=path==='/1/clouddrive/member'?{status:200,data:{nickname:'同名用户',total_capacity:100,use_capacity:10}}:
+        path==='/1/clouddrive/file/sort'?{status:200,data:{list:[]}}:
+        path==='/account/info'?{success:true,data:{uid:state.uid,nickname:'同名用户',mobile:'10000000000'}}:{}
+      if(path==='/account/info' && state.afterIdentity) await state.afterIdentity()
+      return {statusCode:200,toString:()=>JSON.stringify(result)}
+    }}}}
+  const {AccountStore:store,FileFavorites,DriveLogin}=load(relationalStore,preferences,web,
+    {generateRandomUUID:()=>randomUUID()},async()=>false,()=>[],rcp)
   await store.init({})
   const login=async(subject,platform='quark',suffix='one')=>{
     await store.prepareLogin()
     const auth={platform,subject,access:'__pus=synthetic-'+subject+'; __puus='+suffix,cookie:platform!=='aliyun',device:'',client:''}
-    await store.accept(store.begin(auth),auth,subject)
+    await store.accept(store.begin(auth),auth,subject,subject)
     store.finishLogin()
     return FileFavorites.bind(platform)
   }
   const stored=()=>database.prepare('SELECT * FROM file_favorites').all()
-  return {store,login,FileFavorites,stored,database}
+  const webLogin=async(uid,nonce,platform='quark')=>{
+    await store.prepareLogin()
+    state.uid=uid
+    state.cookie='__pus=synthetic-'+nonce+'; __puus=test-'+nonce
+    let opened=false
+    const watch=new DriveLogin()
+    watch.start(platform,account=>{opened=true;account.close()},undefined,true)
+    await new Promise(done=>setImmediate(done))
+    watch.stop()
+    store.finishLogin()
+    return opened
+  }
+  return {store,login,webLogin,state,FileFavorites,stored,database}
 }
 
 const file=(id='file',name='Study.pdf')=>({id,name,folder:false,bytes:123,modified:10000,
   grant:'private-grant',download:'https://dl.example.org/signed',thumbnail:'https://img.example.org/preview',
   cookie:'secret-cookie'})
 const folder=(id='parent')=>({...file(id,'Folder'),folder:true,bytes:0})
+
+test('actual DriveLogin.check restores the same user after expiry, distinct cookies and a restart',async()=>{
+  const s=await setup()
+  assert.equal(s.store.ownerId('quark'),'')
+  assert.equal(await s.webLogin('user-A','first'),true)
+  const a=s.store.ownerId('quark')
+  assert.match(a,/^[a-f0-9-]{36}$/)
+  await s.store.rename('quark',a,'工作')
+  const [favorite]=await s.FileFavorites.bind('quark').save([],file(),'复习')
+  await s.store.expire('quark')
+  assert.equal(s.store.ownerId('quark'),'')
+  assert.equal(s.store.ownerTitle('quark',a),'工作')
+  assert.equal(s.store.ownerTitle('uc',a),'')
+  const r=await setup(s.database)
+  assert.equal(await r.webLogin('user-B','other'),true)
+  const b=r.store.ownerId('quark')
+  assert.notEqual(a,b)
+  assert.deepEqual(await r.FileFavorites.bind('quark').list(),[])
+  assert.equal(await r.webLogin('user-A','fresh'),true)
+  assert.equal(r.store.ownerId('quark'),a)
+  assert.equal((await r.store.list('quark')).length,2)
+  assert.deepEqual(await r.FileFavorites.bind('quark').list(),[favorite])
+  assert.equal(r.store.ownerTitle('quark',a),'工作')
+  assert.ok(r.state.calls.some(c=>c[1]==='pan.quark.cn' && c[2]==='/account/info'))
+  assert.ok(r.state.calls.every(c=>c[0]==='GET' && c[4]===false))
+  assert.doesNotMatch(s.database.prepare('SELECT state FROM sessions').get().state,/10000000000|synthetic-first/)
+  await r.store.forget('quark',a)
+  assert.equal(r.store.ownerId('quark'),'')
+  assert.equal(r.store.ownerTitle('quark',a),'')
+  assert.equal(r.store.ownerTitle('quark',b),'同名用户')
+})
+
+test('missing subject, browser changes and cross-provider IDs cannot silently reclaim a local collection',async()=>{
+  const s=await setup()
+  assert.equal(await s.webLogin('','first'),true)
+  const original=s.store.ownerId('quark')
+  await s.FileFavorites.bind('quark').save([],file(),'local note')
+  await s.store.expire('quark')
+  assert.equal(await s.webLogin('user-A','first'),true)
+  const active=s.store.ownerId('quark')
+  assert.notEqual(active,original)
+  assert.deepEqual(await s.FileFavorites.bind('quark').list(),[])
+  assert.equal(await s.webLogin('user-A','other','uc'),true)
+  assert.notEqual(s.store.ownerId('uc'),active)
+  assert.ok(s.state.calls.some(c=>c[1]==='drive.uc.cn' && c[2]==='/account/info'))
+  s.state.afterIdentity=async()=>{s.state.cookie='__pus=changed; __puus=test'}
+  assert.equal(await s.webLogin('user-B','late'),false)
+  assert.equal(s.store.ownerId('quark'),active)
+  assert.equal((await s.store.list('quark')).length,2)
+  assert.equal(s.stored()[0].owner,original)
+})
 
 test('only an active isolated login may bind; favorite storage is separate and never invalidates a transport',async()=>{
   const {store,login,FileFavorites,stored,database}=await setup()

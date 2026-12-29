@@ -73,7 +73,8 @@ export struct MediaPanel {
   @State private localSubtitle: boolean = false
   @State private integratedSubtitles: boolean = true
   private episodeScroller: Scroller = new Scroller()
-  private ordered: number[] = []
+  @State private ordered: number[] = []
+  private listMounted: boolean = false
   private boost: BoostControl = new BoostControl()
   private rates: RateQueue = new RateQueue()
   private rateTimer: number = -1
@@ -131,7 +132,6 @@ export struct MediaPanel {
     try { if (this.checkAccount()) return true } catch {}
     this.expired = true
     clearInterval(this.accountTimer)
-    this.stream?.close()
     this.keepOn(false)
     this.generation++
     this.release()
@@ -312,7 +312,7 @@ export struct MediaPanel {
     const key = value.trim().toLowerCase()
     this.episodeRows = key.length ? this.ordered.filter((i: number) =>
       this.playlist[i].title.toLowerCase().includes(key)) : this.ordered.slice()
-    if (this.panel === '选集') this.focusEpisode()
+    if (this.listMounted) this.focusEpisode()
   }
 
   private focusEpisode(): void {
@@ -509,7 +509,7 @@ export struct MediaPanel {
         }
       })
       p.on('timeUpdate', (ms: number) => {
-        if (serial !== this.generation || this.scrubbing || !this.ready) {
+        if (serial !== this.generation || this.scrubbing || !this.ready || !this.authorized()) {
           return
         }
         this.playhead = Math.max(0, ms)
@@ -541,7 +541,6 @@ export struct MediaPanel {
       })
       if (online(path)) {
         if (this.protectedMedia()) {
-          if (this.url !== path && (this.cloud || Object.keys(this.headers).length)) throw new Error('denied')
           const stream = new CloudPlayback(path, this.headers, this.bytes, extension(name, path), (reason: string) => {
             if (serial === this.generation) {
               this.error = reason
@@ -607,6 +606,7 @@ export struct MediaPanel {
         return
       }
       if (this.playing) {
+        if (!this.authorized()) return
         this.resumeOnShow = false
         this.stream?.resume()
       } else {
@@ -720,7 +720,7 @@ export struct MediaPanel {
   private updateRate(): void {
     this.locked = this.boost.locked
     this.activeRate = this.boost.rate || this.speed
-    if (!this.ready || !this.player || this.player.state === 'completed') return
+    if (!this.ready || !this.player) return
     this.submitRate(this.rates.request(this.activeRate))
   }
 
@@ -730,23 +730,48 @@ export struct MediaPanel {
     try {
       clearTimeout(this.rateTimer)
       // Certain decoders don't emit speedDone for an unchanged rate.
-      this.rateTimer = setTimeout(() => { this.acknowledgeRate(serial, rate) }, 700)
+      this.rateTimer = setTimeout(() => { this.verifyRate(serial, rate) }, 700)
       if (deviceInfo.sdkApiVersion >= 20) this.player.setPlaybackRate(rate)
       else this.player.setSpeed(SPEEDS[FIXED_RATES.indexOf(rate)])
       this.syncSession()
     } catch {
-      clearTimeout(this.rateTimer)
-      this.rates.reset()
-      this.boost.reset()
-      this.activeRate = this.speed
-      this.locked = false
-      this.hideHint()
-      this.tip('当前媒体不支持调速')
+      this.rejectRate(this.rates.applied)
     }
   }
 
+  private rejectRate(actual: number): void {
+    clearTimeout(this.rateTimer)
+    this.rates.reset(actual)
+    this.boost.reset()
+    this.locked = false
+    this.hideHint()
+    this.activeRate = actual
+    this.syncSession()
+    this.tip('当前媒体不支持此倍速')
+  }
+
+  private async verifyRate(serial: number, rate: number): Promise<void> {
+    if (serial !== this.generation || !this.ready || !this.player || !this.rates.waitingFor(rate)) return
+    if (deviceInfo.sdkApiVersion >= 23) {
+      try {
+        const actual = await this.player.getPlaybackRate()
+        if (serial !== this.generation || !this.ready || !this.rates.waitingFor(rate)) return
+        if (actual > 0 && actual !== rate) {
+          if (this.activeRate === rate) this.rejectRate(actual)
+          else {
+            this.rates.reset(actual)
+            this.updateRate()
+          }
+          return
+        }
+      } catch {}
+    }
+    this.acknowledgeRate(serial, rate)
+  }
+
   private acknowledgeRate(serial: number, rate: number): void {
-    if (serial !== this.generation || !this.ready) return
+    if (serial !== this.generation || !this.ready || !this.rates.waitingFor(rate)) return
+    clearTimeout(this.rateTimer)
     this.submitRate(this.rates.acknowledge(rate))
   }
 
@@ -776,6 +801,7 @@ export struct MediaPanel {
     this.holding = true
     this.boost.begin(this.fingerX, this.fingerY, this.holdRate, PRECISE)
     this.updateRate()
+    if (!this.boost.active) return
     this.showHint(this.locked ? '已锁定，下滑取消' : '横滑调速，上滑锁定')
     touchFeedback()
   }
@@ -812,7 +838,7 @@ export struct MediaPanel {
     const change = this.boost.move(this.fingerX, this.fingerY)
     if (!change) return
     this.updateRate()
-    if (change === 'cancel') this.showHint('已恢复 ' + this.speed + '×')
+    if (change === 'cancel') this.showHint('已恢复 ' + this.activeRate + '×')
     else this.showHint(this.locked ? '已锁定，下滑取消' : '横滑调速，上滑锁定')
     if (change !== 'rate') touchFeedback()
   }
@@ -1016,7 +1042,12 @@ export struct MediaPanel {
                 .padding({ left: 10, right: 10 }).onClick(() => this.chooseEpisode(index))
             }
           }, (index: number) => index.toString())
-        }.layoutWeight(1).width('100%').onAppear(() => this.focusEpisode())
+        }.layoutWeight(1).width('100%')
+          .onAppear(() => {
+            this.listMounted = true
+            this.focusEpisode()
+          })
+          .onDisAppear(() => { this.listMounted = false })
       } else {
         Text('没有匹配的选集').fontColor('#AEAEBA').fontSize(14).layoutWeight(1)
       }

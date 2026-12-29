@@ -73,6 +73,8 @@ export class ShareContent {
     if (this.login && link.platform === 'wopan') this.unicom = new Wopan(this.login, new DriveTransport(this.login))
   }
 
+  usesAccount(): boolean { return !!this.login }
+
   cancel(): void {
     this.stopped = true
     this.release?.()

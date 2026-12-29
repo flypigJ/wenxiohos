@@ -53,6 +53,11 @@ export class Pan123 extends Adapter {
     return response['data'] ? record(response['data']) : {}
   }
 
+  async identify(): Promise<string> {
+    const data = await this.call('/b/api/user/info')
+    return field(data, ['UID', 'Uid', 'uid', 'UserId', 'userId'])
+  }
+
   async capacity(): Promise<Capacity | undefined> {
     const data = await this.call('/b/api/user/info')
     return capacityOf(field(data, ['SpaceUsed']), field(data, ['SpacePermanent']), 1, [field(data, ['SpaceTemp']) || '0'])
@@ -82,6 +87,32 @@ export class Pan123 extends Adapter {
       if (!rows.length || !cursor || cursor === '-1') return result.files
       await new Promise<void>((resolve) => setTimeout(resolve, 200))
     } while (true)
+  }
+
+  async beginUpload(parent: string, name: string, size: number, md5: string): Promise<Json> {
+    if (!name || /[\/\\\x00-\x1f]/.test(name) || !Number.isSafeInteger(size) || size < 0 ||
+      (size > 0 && !/^[a-f0-9]{32}$/.test(md5))) throw new Error('range')
+    const body: Json = { 'driveId': 0, 'duplicate': 1, 'parentFileId': idNumber(parent),
+      'fileName': name, 'size': size, 'type': size ? 0 : 1, 'etag': md5 }
+    if (!size) body['NotReuse'] = true
+    return this.call('/b/api/file/upload_request', body)
+  }
+
+  // The signed web session never receives a caller-selected path or host.
+  async uploadStep(operation: string, body: Json): Promise<Json> {
+    switch (operation) {
+      case 'single': return this.call('/b/api/file/s3_upload_object/auth', body)
+      case 'part': return this.call('/b/api/file/s3_repare_upload_parts_batch', body)
+      case 'complete': return this.call('/b/api/file/upload_complete/v2', body)
+      case 'result': {
+        const params: Fields = {}
+        for (const key of ['StorageNode', 'bucket', 'key', 'uploadId', 'fileId', 'fileSize', 'isMultipart']) {
+          if (body[key] !== undefined) params[key] = String(body[key])
+        }
+        return this.call('/b/api/file/upload_complete/result', undefined, params)
+      }
+      default: throw new Error('refused')
+    }
   }
 
   async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {

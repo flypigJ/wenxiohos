@@ -3,9 +3,9 @@
 import { ApplicationStateChangeCallback, common } from '@kit.AbilityKit'
 import { picker } from '@kit.CoreFileKit'
 import { deviceInfo } from '@kit.BasicServicesKit'
-import { accountCookie, AccountStore } from '../AccountStore'
-import { checkFor } from '../AccountCookies'
-import { validParent } from './UploadFile'
+import { AccountStore } from '../AccountStore'
+import { uploadAccess, uploadParent } from './UploadSession'
+import { uploadSupported, validParent } from './UploadFile'
 import { UploadSelection } from './UploadSelection'
 import { uploadError } from './PersonalUpload'
 import { UploadRow, UploadTask, uploadKey } from './UploadTask'
@@ -44,7 +44,7 @@ export class UploadQueue {
   }
 
   static supports(platform: string): boolean {
-    return platform === 'quark' || platform === 'uc' || platform === 'baidu'
+    return uploadSupported(platform)
   }
 
   static supportsFolder(platform: string): boolean {
@@ -116,9 +116,9 @@ export class UploadQueue {
   }
 
   static async pick(context: common.UIAbilityContext, platform: string, parent: string,
-    folder: boolean = false): Promise<number> {
-    const check = checkFor(platform)
-    if (!check || !UploadQueue.supports(platform) || !validParent(platform, parent)) throw new Error('请重新进入个人网盘')
+    folder: boolean = false, workspace: string = ''): Promise<number> {
+    if (platform === 'ctfile' && !/^[1-9]\d{0,31}$/.test(workspace)) throw new Error(uploadError('space', false))
+    if (!UploadQueue.supports(platform) || !validParent(platform, parent)) throw new Error('请重新进入个人网盘')
     if (folder && !UploadQueue.supportsFolder(platform)) throw new Error(uploadError('capability', false))
     if (UploadQueue.picking) throw new Error('正在选择文件')
     const current = AccountStore.watching(platform)
@@ -130,10 +130,12 @@ export class UploadQueue {
     try {
       UploadQueue.observe(context)
       guard()
-      const cookie = await accountCookie(check.origin)
+      const secret = await uploadAccess(platform)
       guard()
-      if (!cookie) throw new Error('login')
-      const binding = uploadKey(platform + '\n' + cookie)
+      if (!secret) throw new Error('login')
+      const destination = await uploadParent(platform, parent, secret)
+      guard()
+      const binding = uploadKey(platform + '\n' + secret)
       const options = new picker.DocumentSelectOptions()
       options.maxSelectNumber = folder ? 1 : MAX_SELECTION
       if (folder) options.selectMode = picker.DocumentSelectMode.FOLDER
@@ -144,14 +146,14 @@ export class UploadQueue {
         await new Promise<void>((resolve) => setTimeout(resolve, 50))
       }
       guard()
-      if (await accountCookie(check.origin, cookie) !== cookie) throw new Error('account')
+      if (await uploadAccess(platform, secret) !== secret) throw new Error('account')
       const pending: UploadTask[] = []
       const targets = new Set<string>()
       for (const uri of new Set<string>(picked)) {
         guard()
         const selection = await UploadSelection.inspect(uri, folder, guard)
         const id = 'upload-' + (++UploadQueue.serial)
-        const task = new UploadTask(id, platform, parent, selection, binding, current, UploadQueue.unconfirmed)
+        const task = new UploadTask(id, platform, destination, selection, binding, current, UploadQueue.unconfirmed, workspace)
         if (UploadQueue.unconfirmed.has(task.target)) throw new Error('pending')
         if (targets.has(task.target) || UploadQueue.jobs.some((item: UploadTask) =>
           item.target === task.target && (item.pending() || item.running))) throw new Error('repeat')
@@ -159,7 +161,7 @@ export class UploadQueue {
         pending.push(task)
       }
       guard()
-      if (await accountCookie(check.origin, cookie) !== cookie) throw new Error('account')
+      if (await uploadAccess(platform, secret) !== secret) throw new Error('account')
       guard()
       UploadQueue.jobs = UploadQueue.jobs.concat(pending)
       UploadQueue.publish()

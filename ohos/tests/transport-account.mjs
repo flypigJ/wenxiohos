@@ -82,6 +82,7 @@ async function setup(storage=new Map()) {
       if(state.error) throw new Error(state.error)
       if(state.connect) await state.connect()
     }
+    async identify() {return state.verifiedSubject??''}
     async capacity() {state.queried=true; if(state.capacity) await state.capacity(this)}
     async list() {
       if(typeof state.root==='function') return state.root(this)
@@ -95,7 +96,7 @@ async function setup(storage=new Map()) {
   await store.init({})
   const add=async (auth,label='')=>{
     await store.prepareLogin()
-    await store.accept(store.begin(auth),auth,label)
+    await store.accept(store.begin(auth),auth,label,auth.subject)
     store.finishLogin()
   }
   return {state,store,storage,add,...api}
@@ -179,6 +180,24 @@ test('stale transports cannot read a response or mutate after switching, session
   await add(login('pan123','token-C','b'))
   assert.equal((await store.list('pan123')).length,2)
   assert.equal(store.active('pan123').access,'token-C')
+})
+
+test('profile hosts are bound to GET /v1/user/me, the exact session and the two supported drives',async()=>{
+  for(const [platform,host] of [['pikpak','user.mypikpak.com'],['guangya','account.guangyapan.com']]){
+    const {store,add,state,DriveTransport}=await setup()
+    await add(login(platform,'active','owner'))
+    const drive=new DriveTransport(store.active(platform))
+    const req=()=>({path:'/v1/user/me',method:'GET',headers:{'Authorization':'Bearer active'}})
+    await drive.send(req())
+    assert.equal(state.calls[0].url.host,host)
+    for(const overrides of [{method:'POST'},{path:'/v1/user/me?id=other'},{body:'{}'},{location:true},
+      {headers:{Authorization:'Bearer stale'}},{headers:{Authorization:'Bearer active',Cookie:'unrelated'}}]){
+      await assert.rejects(drive.send({...req(),...overrides}))
+    }
+    assert.equal(state.calls.length,1)
+    await drive.send({...req(),path:'/v1/user/me/other'})
+    assert.notEqual(state.calls[1].url.host,host)
+  }
 })
 
 test('the additional mobile quota origin is reachable only for the two exact paths',async()=>{
@@ -278,6 +297,66 @@ test('late quota replies and expired events cannot update the new active account
   }
 })
 
+test('only committed expiry or removal revokes the exact owner, even when another account is selected',async()=>{
+  const {store,state,add}=await setup()
+  const events=[]
+  store.onRevoked(()=>events.push('old'))
+  store.onRevoked((platform,id)=>events.push([platform,id,store.ownerAvailable(platform,id)]))
+  state.legacy.set(quark,'__pus=old; __puus=test')
+  assert.equal(store.ownerId('quark'),'')
+  assert.equal(store.ownerAvailable('quark','web'),false)
+  await store.expire('quark')
+  await store.forget('quark','web')
+  await add(login('quark','__pus=first; __puus=a','A'),'First')
+  const first=store.ownerId('quark')
+  await add(login('quark','__pus=second; __puus=b','B'),'Second')
+  const second=store.ownerId('quark')
+  assert.equal(store.ownerAvailable('quark',first),true)
+  assert.equal(store.ownerAvailable('quark',second),true)
+  assert.equal(store.ownerAvailable('uc',first),false)
+  assert.equal(store.ownerAvailable('quark',''),false)
+  assert.deepEqual(events,[])
+  state.beforeSave=async()=>{throw Error('failed')}
+  await assert.rejects(store.expire('quark'))
+  await assert.rejects(store.forget('quark',first))
+  await assert.rejects(store.clear())
+  assert.equal(store.ownerId('quark'),second)
+  assert.deepEqual(events,[])
+  state.beforeSave=undefined
+  await store.forget('quark',first)
+  await store.expire('quark')
+  await store.expire('quark')
+  assert.equal(store.ownerId('quark'),'')
+  assert.equal(store.ownerTitle('quark',first),'')
+  assert.equal(store.ownerTitle('quark',second),'Second')
+  assert.deepEqual(events,[['quark',first,false],['quark',second,false]])
+  await add(login('quark','__pus=refreshed; __puus=b','B'))
+  assert.equal(store.ownerAvailable('quark',second),true)
+  await store.clear()
+  assert.deepEqual(events.at(-1),['','',false])
+  assert.equal(store.ownerAvailable('quark',second),false)
+  assert.equal(store.ownerTitle('quark',second),'')
+})
+
+test('a Wopan protocol hint survives a cold start but cannot claim a previous owner',async()=>{
+  const {store,storage}=await setup()
+  const addHint=async access=>{
+    await store.prepareLogin()
+    const auth=login('wopan',access,'fixture-phone')
+    await store.accept(store.begin(auth),auth,'未验证','')
+    store.finishLogin()
+  }
+  await addHint('one')
+  const first=store.ownerId('wopan')
+  const restored=await setup(storage)
+  assert.equal(restored.store.active('wopan').subject,'')
+  assert.equal(restored.store.active('wopan').quotaUser,'fixture-phone')
+  await store.expire('wopan')
+  assert.doesNotMatch(storage.get('wopan'),/fixture-phone/)
+  await addHint('two')
+  assert.notEqual(store.ownerId('wopan'),first)
+})
+
 test('a new login without a subject never inherits an expired profile or its alias',async()=>{
   const {store,add,accountCookie,storage}=await setup()
   const old=login('quark','__pus=old; __puus=a')
@@ -308,7 +387,7 @@ test('an account switch cancels a pending private login before it can replace th
   await store.select('quark',first.id)
   assert.equal(store.valid(c),false)
   await assert.rejects(accountCookie(quark,c.access))
-  await assert.rejects(store.accept(req,c,'stale'))
+  await assert.rejects(store.accept(req,c,'stale',''))
   assert.equal((await store.list('quark')).length,2)
   assert.equal(await accountCookie(quark),a.access)
   assert.equal(await (await setup(storage)).accountCookie(quark),a.access)

@@ -12,6 +12,9 @@ import { Queue } from './Queue'
 import { UploadList } from './UploadList'
 import { connectionChoices, active, canPause, canResume, displaySize, Download, isMedia, Phase } from './TransferModel'
 
+interface TaskView { item: Download }
+interface GroupView { group: TransferSection }
+
 @Component
 struct TransferChoice {
   @Prop title: string = ''
@@ -34,10 +37,11 @@ export struct TransferPanel {
   onPlay: (url: string, title: string) => void = () => {}
   onPreview: (path: string, title: string) => void = () => {}
   @State private rows: Download[] = []
+  @State private buckets: TransferSection[] = []
   @State private expanded: string[] = []
   @State private selected: string[] = []
   @State private settings: boolean = false
-  @State private tab: number = 0
+  @State @Watch('groupDownloads') private tab: number = 0
   @State private uploads: boolean = false
   @State private concurrent: number = 3
   @State private limit: number = 0
@@ -90,11 +94,21 @@ export struct TransferPanel {
     this.lanes = config.driveConnections
     this.warning = Queue.warning
     this.rows = Queue.all()
+    this.groupDownloads()
     let total = 0
     for (const item of this.rows) {
       if (item.phase === Phase.Running) total += item.rate
     }
     this.throughput = total
+  }
+
+  private groupDownloads(): void {
+    const rows = this.matching()
+    this.buckets = sections(rows)
+    if (this.selected.length) {
+      const visible = new Set(rows.map((item: Download) => item.tid))
+      this.selected = this.selected.filter((id: string) => visible.has(id))
+    }
   }
 
   private matching(): Download[] {
@@ -148,16 +162,19 @@ export struct TransferPanel {
     if (items.length === 0) return
     touchFeedback()
     let errors = 0
+    let needsLogin = false
     for (const item of items) {
       try {
         if (action === 'remove') await Queue.remove(item)
         else if (action === 'pause' && canPause(item.phase)) await Queue.pause(item)
         else if (action === 'resume' && canResume(item.phase)) await Queue.resume(item)
-      } catch (_) {
+      } catch (err) {
         errors++
+        if ((err as Error).message === '请先登录下载时使用的账号') needsLogin = true
       }
     }
-    if (errors > 0) this.toast(errors.toString() + ' 项操作未完成，请稍后重试')
+    if (needsLogin) this.toast('请先登录下载时使用的账号')
+    else if (errors > 0) this.toast(errors.toString() + ' 项操作未完成，请稍后重试')
     this.selected = []
     this.refresh()
   }
@@ -263,75 +280,80 @@ export struct TransferPanel {
   }
 
   @Builder
-  task(item: Download) {
+  private task(view: TaskView) {
     Row({ space: 10 }) {
       if (this.selected.length) {
-        Checkbox({ name: item.tid }).select(this.selected.includes(item.tid)).selectedColor('#0A59F7')
+        Checkbox({ name: view.item.tid }).select(this.selected.includes(view.item.tid)).selectedColor('#0A59F7')
           .width(20).height(20).onChange((checked: boolean) => {
-            if (checked !== this.selected.includes(item.tid)) this.toggle(item.tid)
+            if (checked !== this.selected.includes(view.item.tid)) this.toggle(view.item.tid)
           })
       } else {
-        Image(fileIcon(item.name, false)).width(36).height(36).objectFit(ImageFit.Contain).accessibilityLevel('no')
+        Image(fileIcon(view.item.name, false)).width(36).height(36).objectFit(ImageFit.Contain).accessibilityLevel('no')
       }
       Column({ space: 7 }) {
-        Text(item.relativePath || item.name).fontWeight(FontWeight.Medium).fontSize(16)
+        Text(view.item.relativePath || view.item.name).fontWeight(FontWeight.Medium).fontSize(16)
           .fontColor($r('app.color.ink')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-        if (active(item.phase) || item.phase === Phase.Paused) {
-          Progress({ value: item.total ? Math.min(100, item.received * 100 / item.total) : 0, total: 100 })
+        if (active(view.item.phase) || view.item.phase === Phase.Paused) {
+          Progress({ value: view.item.total ? Math.min(100, view.item.received * 100 / view.item.total) : 0, total: 100 })
             .color($r('app.color.link')).backgroundColor($r('app.color.track')).width('100%')
         }
         Row({ space: 4 }) {
-          Text(displaySize(item.received) + (item.total > 0 && item.phase !== Phase.Done ?
-            ' / ' + displaySize(item.total) : '')).fontSize(12).fontColor($r('app.color.muted'))
+          Text(displaySize(view.item.received) + (view.item.total > 0 && view.item.phase !== Phase.Done ?
+            ' / ' + displaySize(view.item.total) : '')).fontSize(12).fontColor($r('app.color.muted'))
+          if (view.item.owner) {
+            Text(Queue.ownerTitle(view.item)).fontSize(12).fontColor($r('app.color.muted'))
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: '32%' })
+          }
           Blank()
-          if (item.phase === Phase.Running && item.rate > 0) {
-            Text(displaySize(item.rate) + '/s').fontColor($r('app.color.link')).fontSize(13)
-          } else if (item.phase === Phase.Done) {
+          if (view.item.phase === Phase.Running && view.item.rate > 0) {
+            Text(displaySize(view.item.rate) + '/s').fontColor($r('app.color.link')).fontSize(13)
+          } else if (view.item.phase === Phase.Done) {
             SymbolGlyph($r('sys.symbol.checkmark')).fontColor([$r('app.color.done')]).fontSize(15)
           }
         }.width('100%')
-        if (item.phase === Phase.Failed || item.phase === Phase.Invalid || item.phase === Phase.Lost) {
-          Text(item.phase + (item.detail ? '  ' + item.detail : '')).fontSize(12)
+        if (view.item.phase === Phase.Failed || view.item.phase === Phase.Invalid || view.item.phase === Phase.Lost) {
+          Text(view.item.phase + (view.item.detail ? '  ' + view.item.detail : '')).fontSize(12)
             .fontColor($r('app.color.danger')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      if (!this.selected.length) { this.transferActions(() => [item]) }
+      if (!this.selected.length) { this.transferActions(() => [view.item]) }
     }.padding({ top: 16, bottom: 16, left: 16, right: 10 }).width('100%').borderRadius(20)
       .backgroundColor($r('app.color.surface'))
       .onClick(() => {
-        if (this.selected.length) this.toggle(item.tid)
-        else if (item.phase === Phase.Done) this.open(item, kind(item.name) === 'file')
+        if (this.selected.length) this.toggle(view.item.tid)
+        else if (view.item.phase === Phase.Done) this.open(view.item, kind(view.item.name) === 'file')
       })
-      .attributeModifier(pressLight).gesture(LongPressGesture().onAction(() => { this.hold(item) }))
+      .attributeModifier(pressLight).gesture(LongPressGesture().onAction(() => { this.hold(view.item) }))
   }
 
   @Builder
-  private section(group: TransferSection) {
-    if (group.title) {
+  private section(view: GroupView) {
+    if (view.group.title) {
       Column({ space: 10 }) {
         Row({ space: 8 }) {
-          Image(fileIcon(group.title, true)).width(32).height(32).objectFit(ImageFit.Contain)
-          Text(group.title).fontColor($r('app.color.ink')).fontSize(16).fontWeight(FontWeight.Medium)
+          Image(fileIcon(view.group.title, true)).width(32).height(32).objectFit(ImageFit.Contain)
+          Text(view.group.title).fontColor($r('app.color.ink')).fontSize(16).fontWeight(FontWeight.Medium)
             .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-          IconAction({ glyph: this.expanded.includes(group.id) ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'),
-            label: this.expanded.includes(group.id) ? '收起' : '展开', action: () => {
-              this.expanded = this.expanded.includes(group.id) ?
-                this.expanded.filter((id: string) => id !== group.id) : this.expanded.concat([group.id])
+          IconAction({ glyph: this.expanded.includes(view.group.id) ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'),
+            label: this.expanded.includes(view.group.id) ? '收起' : '展开', action: () => {
+              this.expanded = this.expanded.includes(view.group.id) ?
+                this.expanded.filter((id: string) => id !== view.group.id) : this.expanded.concat([view.group.id])
             } })
         }.width('100%')
-        Progress({ value: group.done, total: group.items.length }).width('100%').color('#0A59F7')
-        Text('完成 ' + group.done + ' / ' + group.items.length + '  ·  已下载 ' + displaySize(group.received) +
-          (group.failed ? '  ·  异常 ' + group.failed : '')).fontSize(13).fontColor($r('app.color.muted'))
+        Progress({ value: view.group.done, total: view.group.items.length }).width('100%').color('#0A59F7')
+        Text('完成 ' + view.group.done + ' / ' + view.group.items.length + '  ·  已下载 ' + displaySize(view.group.received) +
+          (view.group.failed ? '  ·  异常 ' + view.group.failed : '')).fontSize(13).fontColor($r('app.color.muted'))
         Row({ space: 8 }) {
-          this.transferActions(() => group.items)
+          this.transferActions(() => view.group.items)
         }
-        if (this.expanded.includes(group.id)) {
-          ForEach(group.items, (item: Download) => { this.task(item) },
-            (item: Download) => item.tid + ':' + item.phase + ':' + item.received + ':' + item.rate)
+        if (this.expanded.includes(view.group.id)) {
+          ForEach(view.group.items, (childTask: Download, index: number) => {
+            this.task({ item: view.group.items[index] })
+          }, (item: Download, index: number) => item.tid + ':' + index)
         }
       }.padding(14).borderRadius(18).alignItems(HorizontalAlign.Start).width('100%').backgroundColor($r('app.color.surface'))
     } else {
-      this.task(group.items[0])
+      this.task({ item: view.group.items[0] })
     }
   }
 
@@ -394,15 +416,15 @@ export struct TransferPanel {
       Text(this.warning).fontSize(13).fontColor($r('app.color.danger'))
     }
     List({ space: 12 }) {
-      if (this.matching().length === 0) {
+      if (this.buckets.length === 0) {
         ListItem() {
           EmptyList({ glyph: $r('sys.symbol.arrow_down_circle'),
             label: this.tab === 2 ? '还没有已完成的下载' : '暂无下载任务' })
         }
       }
-      ForEach(sections(this.matching()), (group: TransferSection) => {
-        ListItem() { this.section(group) }
-      }, (group: TransferSection) => group.id + ':' + JSON.stringify(group.items))
+      ForEach(this.buckets, (bucket: TransferSection, i: number) => {
+        ListItem() { this.section({ group: this.buckets[i] }) }
+      }, (group: TransferSection, i: number) => group.id + ':' + i)
     }.width('100%').layoutWeight(1).scrollBar(BarState.Off).contentEndOffset(this.bottomInset)
   }
 }

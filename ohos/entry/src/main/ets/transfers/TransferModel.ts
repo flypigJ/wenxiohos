@@ -11,7 +11,10 @@ export enum Phase {
 
 export class Download {
   tid: string = ''
+  platform: string = ''
+  owner: string = ''
   rangeLanes: number = 0
+  publishing: boolean = false
   peakLanes: number = 0
   retries: number = 0
   transport: string = ''

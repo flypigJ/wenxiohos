@@ -89,9 +89,12 @@ export class CookieDrive {
     this.client = client
     try {
       const locate = this.baidu && endpoint === 'locatedownload'
-      const media = locate || this.baidu && endpoint === 'filemetas'
+      const profile = this.baidu && endpoint === 'uinfo'
+      const navigation = !this.baidu && endpoint === 'nav'
+      const media = locate || profile || this.baidu && endpoint === 'filemetas'
       if (media) headers['User-Agent'] = netdiskAgent
-      const path = locate ? 'https://d.pcs.baidu.com/rest/2.0/pcs/file' : this.base + endpoint
+      const path = locate ? 'https://d.pcs.baidu.com/rest/2.0/pcs/file' : profile ?
+        'https://pan.baidu.com/rest/2.0/xpan/nas' : navigation ? 'https://my.115.com/' : this.base + endpoint
       const url = path + '?' + (media ? form(this.mediaParams(session)) + '&' : this.query) + form(params)
       const response = await client.fetch(new rcp.Request(url, body ? 'POST' : 'GET', headers, body ? form(body) : undefined))
       if (response.statusCode === 401) throw new Error('登录已过期，请重新登录')
@@ -111,6 +114,20 @@ export class CookieDrive {
       }
       return data
     } finally { this.client = undefined; client.close() }
+  }
+
+  async identify(): Promise<string> {
+    // These authenticated profile routes identify the user, unlike the
+    // quota, a shared file owner or a numeric field in a browser cookie.
+    let user = ''
+    if (this.baidu) {
+      const info = await this.send('uinfo', { 'method': 'uinfo' })
+      user = value(info, 'uk')
+    } else {
+      const info = await this.send('nav', { 'ct': 'ajax', 'ac': 'nav' })
+      if (info['data']) user = value(info['data'] as Result, 'user_id')
+    }
+    return /^[1-9]\d{0,31}$/.test(user) ? user : ''
   }
 
   async connect(): Promise<void> {
@@ -234,6 +251,16 @@ export class CookieDrive {
     const args: Params = { 'opera': op, 'async': '0', 'onnest': 'fail' }
     if (op === 'delete') args['newVerify'] = '1'
     await this.send('filemanager', args, { 'filelist': list })
+  }
+
+  async createUploadFolder(parent: string, name: string): Promise<string> {
+    if (this.baidu || !/^(0|[1-9]\d{0,31})$/.test(parent) || !name || /[\/\\\x00-\x1f]/.test(name)) {
+      throw new Error('replaced')
+    }
+    const result = await this.send('files/add', {}, { 'pid': parent, 'cname': name })
+    const id = value(result, 'cid') || value((result['data'] as Result) ?? {}, 'cid')
+    if (!/^[1-9]\d{0,31}$/.test(id) || id === parent) throw new Error('receipt')
+    return id
   }
 
   async writeName(parent: string, name: string, file?: DriveFile): Promise<void> {

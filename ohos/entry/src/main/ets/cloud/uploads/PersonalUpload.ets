@@ -3,6 +3,8 @@ import { UploadFile } from './UploadFile'
 import { UploadSession } from './UploadSession'
 import { uploadBaidu } from './BaiduUpload'
 import { QuarkUpload } from './QuarkUpload'
+import { uploadAliyun, uploadPan123 } from './TokenUpload'
+import { uploadCT, uploadLanzou } from './WebUpload'
 
 export function uploadError(reason: string, submitted: boolean): string {
   if (reason === 'login') return '登录已过期，请重新登录网盘'
@@ -12,6 +14,8 @@ export function uploadError(reason: string, submitted: boolean): string {
   if (submitted || reason === 'receipt' || reason === 'pending') return '上传结果未确认，请先刷新网盘目录核对'
   if (reason === 'cancel') return '已取消上传'
   if (reason === 'background') return '应用已切至后台，上传已停止'
+  if (reason === 'space') return '请先进入有写入权限的网盘空间'
+  if (reason === 'unsupported') return '此文件需要网盘其他上传方式，请在官网上传'
   if (reason === 'name') return '文件名无效，请重命名后重试'
   if (reason === 'replaced') return '已上传的文件或目录已变化，请核对后重新选择'
   if (reason === 'tree') return '文件夹过大或层级过深，请分批选择'
@@ -43,10 +47,23 @@ export async function sendFile(session: UploadSession, file: UploadFile, cookie:
   file.checking()
   await session.vacant(file)
   const start = Date.now()
-  const baidu = session.platform === 'baidu'
-  const sums = await file.hashes(baidu)
-  if (Date.now() - start > 1000) await session.vacant(file)
-  const id = baidu ? await uploadBaidu(session, file, sums, cookie) :
-    await new QuarkUpload(session).upload(file, sums)
+  let id = ''
+  if (session.platform === 'ctfile') {
+    id = await uploadCT(session, file)
+  } else if (session.platform === 'lanzou') {
+    id = await uploadLanzou(session, file)
+  } else if (session.platform === 'aliyun') {
+    id = await uploadAliyun(session, file)
+  } else if (['baidu', 'quark', 'uc', 'pan123'].includes(session.platform)) {
+    const sums = await file.hashes(session.platform === 'baidu', session.platform === 'pan123')
+    if (Date.now() - start > 1000) await session.vacant(file)
+    switch (session.platform) {
+      case 'pan123': id = await uploadPan123(session, file, sums.md5); break
+      case 'baidu': id = await uploadBaidu(session, file, sums, cookie); break
+      case 'uc':
+      case 'quark': id = await new QuarkUpload(session).upload(file, sums); break
+      default: throw new Error('unsupported')
+    }
+  } else throw new Error('unsupported')
   return session.confirm(file, id)
 }

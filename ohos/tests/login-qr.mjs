@@ -69,7 +69,38 @@ test('uses the original rendered QR even when the page is shrunk and ignores the
   assert.deepEqual(frameBox(target.box,1000,900),{left:242,top:92,right:450,bottom:300})
   assert.equal(frameBox({...target.box,right:2},1000,900),undefined)
   assert.equal(frameBox({...target.box,top:NaN},1000,900),undefined)
-  const frame=element('IFRAME',{title:'登录',width:330,height:420})
+  const frame=element('IFRAME',{title:'登录',src:'https://pass.quark.cn/login/qr',width:330,height:420})
   assert.equal(run({frames:[frame]}).frame,true)
   assert.deepEqual(run({frames:[frame,frame]}),{})
+})
+
+test('a login label never authorizes another platform, a blank page or injected QR frame',()=>{
+  for (const src of ['', 'about:blank','javascript:void(0)','data:text/html,login','http://pass.quark.cn/login',
+    'https://passport.baidu.com/login','https://pass.quark.cn@unrelated.example/login',
+    'https://pass.quark.cn.unrelated.example/login','https://pass.quark.cn:444/login','https://pan.quark.cn/download/']) {
+    const frame=element('IFRAME',{title:'登录',src,width:330,height:420})
+    assert.deepEqual(run({frames:[frame]}),{},src)
+  }
+})
+
+test('a public QR, follow or download banner cannot win over the actual sign-in control',()=>{
+  for(const alt of ['关注公众号','扫码关注','扫码加群','下载客户端','扫码分享','获取优惠券','']) {
+    const banner=element('CANVAS',{class:'qrcode',alt})
+    const open=element('BUTTON',{textContent:'立即登录'})
+    assert.equal(run({images:[banner],buttons:[open]}).action,'open',alt)
+    assert.equal(open.clicked,1)
+  }
+  const ordinary=element('SPAN',{textContent:'二维码'})
+  assert.deepEqual(run({buttons:[ordinary]}),{})
+  assert.equal(ordinary.clicked,0)
+})
+
+test('a login dialog qualifies its own QR, but independent candidates are ambiguous',()=>{
+  const parent=element('DIV',{class:'login-dialog',textContent:'请扫码登录'})
+  const login=element('CANVAS',{class:'qrcode',parentElement:parent})
+  const other=element('IMG',{class:'login-qr',top:300})
+  assert.match(run({images:[login]}).png,/^data:image\/png/)
+  assert.deepEqual(run({images:[login,other]}),{})
+  const small=element('IMG',{width:42,height:42,naturalWidth:192,naturalHeight:192,alt:'扫码登录'})
+  assert.match(run({images:[small]}).png,/^data:image\/png/)
 })

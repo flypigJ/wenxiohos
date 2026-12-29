@@ -7,10 +7,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
-const source = ['TransferModel.ts', 'Parallel.ets', 'WifiAccess.ets', 'RangePool.ets', 'DriveRanges.ets', 'Queue.ets'].map(name =>
+const source = ['TransferModel.ts', 'Parallel.ets', 'WifiAccess.ets', 'RangePool.ets', 'RangeCheckpoint.ts', 'DriveRanges.ets', 'Queue.ets'].map(name =>
   sys.readFileSync(new URL('../entry/src/main/ets/transfers/' + name, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
-const factory = new Function('request', 'http', 'fs', 'util', 'setTimeout', 'clearTimeout', 'picker', 'rcp', 'connection', 'deviceInfo', 'setInterval', 'clearInterval',
+const factory = new Function('AccountStore', 'request', 'http', 'fs', 'util', 'setTimeout', 'clearTimeout', 'picker', 'rcp', 'connection', 'deviceInfo', 'setInterval', 'clearInterval',
   stripTypeScriptTypes(source, { mode: 'transform' }) +
   '\nreturn { checkedUrl, safeName, sliceAt, validResponse, rangeTotal, Queue, Phase, Download, sample, Parallel, DriveRanges, WifiAccess, RangePool }')
 const fs = {
@@ -28,6 +28,7 @@ const fs = {
     return { fd }
   },
   open: (p, mode) => fs.openSync(p, mode),
+  writeSync: (fd, bytes) => sys.writeSync(fd, bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : bytes),
   write: (fd, bytes, options) => sys.writeSync(fd, new Uint8Array(bytes), 0, options.length ?? bytes.byteLength, options.offset),
   read: (fd, bytes, options) => sys.readSync(fd, new Uint8Array(bytes), 0, options.length, options.offset),
   copyFile: (src, dst) => sys.writeFileSync(dst, sys.readFileSync(src)),
@@ -42,7 +43,11 @@ function load(agent, http, picker, rcp, connection, timers = {}) {
     if (rcp && ms >= 200 && ms < 1000) setImmediate(fn)
     return 1
   }
-  return factory({ agent }, http, fs, { generateRandomUUID: () => randomUUID() }, wait, () => {}, picker,
+  const accounts = timers.accounts ?? {onRevoked(){},ownerId(){return ''},ownerAvailable(){return false}}
+  const util = {generateRandomUUID: () => randomUUID(), TextEncoder: class {
+    encodeInto(value) {return new TextEncoder().encode(value)}
+  }}
+  return factory(accounts, { agent }, http, fs, util, wait, () => {}, picker,
     rcp, connection, {sdkApiVersion:26}, (fn) => { timers.check = fn; return 42 }, () => { timers.check = null })
 }
 const pure = load()
@@ -544,4 +549,188 @@ test('new Quark jobs use a small serialized probe and a bounded desktop-size Wi-
     assert.equal(Queue.all()[0].phase,Phase.Done)
     assert.ok(sys.readFileSync(task.path).equals(input))
   }
+})
+
+test('cancelling a queued pool does not wait for another download to release its slots', async () => {
+  let unblock
+  const gate=new Promise(resolve=>{unblock=resolve})
+  let called=0
+  const service={Request:class {},createSession:()=>({
+    cancel(){},close(){},async fetch(){called++;await gate;return {statusCode:503}}
+  })}
+  const {RangePool}=load(null,null,null,service)
+  const first=new RangePool('https://cdn.test/a',{},false,512)
+  const next=new RangePool('https://cdn.test/b',{},false,512)
+  await first.open()
+  await next.open()
+  const get=pool=>pool.get({first:0,last:0},'',()=>{},async()=>{}).catch(e=>e.message)
+  const ahead=Array.from({length:512},()=>get(first))
+  const pending=get(next)
+  await new Promise(resolve=>setImmediate(resolve))
+  try{
+    assert.equal(called,512)
+    next.cancel()
+    const status=await Promise.race([pending,new Promise(resolve=>setImmediate(()=>resolve('blocked')))])
+    assert.equal(status,'cancelled')
+    assert.equal(called,512)
+  }finally{
+    unblock()
+    await Promise.all(ahead.concat(pending))
+    await first.close()
+    await next.close()
+  }
+})
+
+test('a transient system range failure preserves completed blocks across restart and publication failure', async t => {
+  const root=sys.mkdtempSync(join(tmpdir(),'wenxi-publish-'))
+  t.after(()=>sys.rmSync(root,{recursive:true,force:true}))
+  const input=Buffer.alloc(18*1024*1024+17,0x5a)
+  const block=8*1024*1024
+  const probe=8192
+  const file='task_example.bin'
+  const path=join(root,'transfers',file)
+  const ctx={filesDir:root,cacheDir:root}
+  sys.mkdirSync(join(root,'transfers'))
+  const taskFile=join(root,'transfers','queue.json')
+  sys.writeFileSync(taskFile,JSON.stringify({items:[{
+    tid:'one',phase:'已暂停',file,name:'example.bin',rangeLanes:4,received:probe+block,expectedSize:input.length,limit:0,wifi:false
+  }],options:{concurrency:1}}))
+  const part=path+'.part'
+  sys.writeFileSync(part,input.subarray(0,probe+block))
+  sys.writeFileSync(part+'.ranges',JSON.stringify({task:'one',version:'"first"',expected:input.length,probe,block,pieces:[-1,0]}))
+  const {agent,task}=singleTask()
+  task.config={url:'https://cdn.test/file',action:0,headers:{}}
+  agent.Mode.FOREGROUND=1
+  let transient=true,removal=true
+  const requests=[]
+  agent.remove=async tid=>{if(tid==='one' && removal) throw {code:21900002}}
+  agent.create=async(_ctx,config)=>{
+    const {begins,ends}=config
+    requests.push([begins,ends])
+    const handlers={}
+    return {tid:'p'+requests.length,on:(k,fn)=>{handlers[k]=fn},async start(){
+      if(transient){handlers.failed();return}
+      const headers=new Map([['Content-Range',['bytes '+begins+'-'+ends+'/'+input.length]],['ETag',['"first"']]])
+      sys.writeFileSync(config.saveas,input.subarray(begins,ends+1))
+      handlers.response({statusCode:206,headers})
+      handlers.completed({processed:ends-begins+1})
+    }}
+  }
+  const {Queue,Phase}=load(agent)
+  await Queue.init(ctx)
+  const row=Queue.all()[0]
+  const job=Queue.fast.get('one')
+  await Queue.resume(row)
+  await job.work
+  await new Promise(done=>setImmediate(done))
+  assert.equal(row.received,probe+block)
+  assert.ok(sys.existsSync(part+'.ranges'))
+  assert.ok(sys.existsSync(part))
+  assert.equal(row.phase,Phase.Failed)
+  transient=false
+  const {Queue:retry}=load(agent)
+  await retry.init(ctx)
+  const again=retry.all()[0]
+  const next=retry.fast.get('one')
+  await retry.resume(again)
+  await next.work
+  await new Promise(done=>setImmediate(done))
+  assert.equal(again.phase,Phase.Failed)
+  assert.equal(again.received,input.length)
+  assert.ok(sys.existsSync(part))
+  assert.ok(sys.existsSync(part+'.ranges'))
+  assert.ok(requests.every(([start])=>start>=probe+block))
+  const count=requests.length
+  removal=false
+  const {Queue:finish}=load(agent)
+  await finish.init(ctx)
+  const complete=finish.all()[0]
+  if(complete.phase===Phase.Failed) await finish.resume(complete)
+  assert.equal(complete.phase,Phase.Done)
+  assert.equal(sys.existsSync(part+'.ranges'),false)
+  assert.equal(sys.existsSync(part),false)
+  assert.ok(sys.readFileSync(path).equals(input))
+  assert.equal(requests.length,count)
+  assert.equal(task.started,0)
+})
+
+test('cloud drives and repositories download the original manifest without fetching media segments', async t => {
+  const root=sys.mkdtempSync(join(tmpdir(),'wenxi-manifest-'))
+  t.after(()=>sys.rmSync(root,{recursive:true,force:true}))
+  for (const platform of ['github','baidu','aliyun']) {
+    const filesDir=join(root,platform)
+    sys.mkdirSync(filesDir)
+    const {task,agent}=singleTask()
+    const {Queue}=load(agent)
+    await Queue.init({filesDir})
+    await Queue.add('https://cdn.test/list.m3u8','original.m3u8',{},undefined,89,platform)
+    assert.equal(task.started,1)
+    assert.equal(Queue.hls.size,0)
+    assert.equal(Queue.all()[0].expectedSize,89)
+  }
+})
+
+test('revoking an account pauses only its unfinished transfers and never starts them from an unrelated account',async t=>{
+  const filesDir=sys.mkdtempSync(join(tmpdir(),'wenxi-scope-'))
+  t.after(()=>sys.rmSync(filesDir,{recursive:true,force:true}))
+  const local='14850064-76e0-44f1-abff-000000000001'
+  const {task,agent}=singleTask()
+  const accounts={live:true, ownerId:()=>local, ownerAvailable:(platform,owner)=>
+    platform==='quark'&&owner===local&&accounts.live,
+    onRevoked:cb=>{accounts.revoke=cb}}
+  const {Queue,Phase}=load(agent,null,null,null,null,{accounts})
+  await Queue.init({filesDir})
+  await Queue.add('https://cdn.test/demo','owned.bin',{Cookie:'private'},undefined,12,'quark',local)
+  const row=Queue.all()[0]
+  assert.equal(row.owner,local)
+  assert.equal(task.started,1)
+  accounts.revoke('quark','other')
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(task.status,1)
+  accounts.live=false
+  accounts.revoke('quark',local)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(task.status,2)
+  assert.equal(row.phase,Phase.Paused)
+  await assert.rejects(Queue.resume(row),/账号/)
+  const restart=load(agent,null,null,null,null,{accounts}).Queue
+  await restart.init({filesDir})
+  await assert.rejects(restart.resume(restart.all()[0]),/账号/)
+  assert.equal(task.status,2)
+  const raw=sys.readFileSync(join(filesDir,'transfers/queue.json'),'utf8')
+  assert.doesNotMatch(raw,/Cookie|private|https:|account-name/)
+})
+
+test('a revoked login during agent creation cannot publish a new task',async t=>{
+  const filesDir=sys.mkdtempSync(join(tmpdir(),'wenxi-owner-'))
+  t.after(()=>sys.rmSync(filesDir,{recursive:true,force:true}))
+  let current=true
+  const {task,agent}=singleTask()
+  let removed=0
+  const create=agent.create
+  agent.remove=async()=>{removed++}
+  agent.create=async(...args)=>{current=false;return create(...args)}
+  const {Queue}=load(agent)
+  await Queue.init({filesDir})
+  await assert.rejects(Queue.add('https://cdn.test/item','item.bin',{},undefined,81,'quark','',()=>current),/停止|账号/)
+  assert.equal(removed,1)
+  assert.equal(task.started,0)
+  assert.equal(Queue.all().length,0)
+})
+
+test('a short UTF-8 index write never replaces the last complete queue', async t=>{
+  const filesDir=sys.mkdtempSync(join(tmpdir(),'wenxi-index-'))
+  t.after(()=>sys.rmSync(filesDir,{recursive:true,force:true}))
+  const {agent}=singleTask()
+  const {Queue}=load(agent)
+  await Queue.init({filesDir})
+  await Queue.add('https://cdn.test/item','示例文件.bin',{},undefined,81,'quark')
+  const path=join(filesDir,'transfers','queue.json')
+  const original=sys.readFileSync(path)
+  const prior=fs.writeSync
+  try {
+    fs.writeSync=(fd,bytes)=>sys.writeSync(fd,Buffer.from(bytes).subarray(0,6))
+    assert.equal(Queue.save(),false)
+    assert.deepEqual(sys.readFileSync(path),original)
+  }finally{fs.writeSync=prior}
 })

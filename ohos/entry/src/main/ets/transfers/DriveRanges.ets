@@ -1,12 +1,10 @@
 import { RangePool, RangeReply } from './RangePool'
+import { VerifiedRanges, PROBE_SIZE, BLOCK_SIZE, CHECKPOINT_LIMIT, encodeRanges, decodeRanges } from './RangeCheckpoint'
+import { util } from '@kit.ArkTS'
 import { common } from '@kit.AbilityKit'
 import { request } from '@kit.BasicServicesKit'
 import { fileIo as fs } from '@kit.CoreFileKit'
 import { ByteSlice, Download, Phase, sample, validResponse } from './TransferModel'
-
-const PROBE_SIZE = 8 * 1024
-const LEGACY_PROBE_SIZE = 64 * 1024
-const BLOCK_SIZE = 8 * 1024 * 1024
 
 function headerValue(response: request.agent.HttpResponse, key: string): string {
   let result = ''
@@ -14,15 +12,6 @@ function headerValue(response: request.agent.HttpResponse, key: string): string 
     if (name.toLowerCase() === key && values.length === 1) result = values[0].trim()
   })
   return result
-}
-
-class PartialRanges {
-  task: string = ''
-  version: string = ''
-  expected: number = 0
-  probe?: number
-  block: number = 0
-  pieces: number[] = []
 }
 
 // Range requests inherit the original Wi-Fi and redirect restrictions. Each response
@@ -37,7 +26,7 @@ export class DriveRanges {
   private lastProgress: Map<string, number> = new Map<string, number>()
   private validator: string = ''
   private cursor: number = 0
-  private complete: Set<number> = new Set<number>()
+  private complete: VerifiedRanges = new VerifiedRanges()
   private done: number = 0
   private progress: Map<string, number> = new Map<string, number>()
   private abort: Map<string, () => void> = new Map<string, () => void>()
@@ -76,16 +65,9 @@ export class DriveRanges {
     if (this.block <= preferred) return
     // A resumed system download may now have a streaming pool. Split only
     // verified ranges, so no 8 MiB buffers are multiplied by the stream count.
-    const verified = new Set<number>()
     const factor = this.block / preferred
     const count = Math.ceil((this.item.total - this.probe) / preferred)
-    this.complete.forEach((n: number) => {
-      if (n < 0) verified.add(n)
-      else {
-        for (let p = n * factor; p < Math.min(count, (n + 1) * factor); p++) verified.add(p)
-      }
-    })
-    this.complete = verified
+    this.complete = this.complete.split(factor, count)
     this.block = preferred
   }
 
@@ -166,13 +148,13 @@ export class DriveRanges {
       let accepted = false
       let settled = false
       let timer = -1
-      const finish = (ok: boolean): void => {
+      const finish = (ok: boolean, reason: string = 'transient'): void => {
         if (settled) return
         settled = true
         clearTimeout(timer)
         this.abort.delete(task.tid)
         if (ok) resolve()
-        else reject(new Error('分片传输失败'))
+        else reject(new Error(reason))
       }
       const watch = (): void => {
         clearTimeout(timer)
@@ -182,7 +164,11 @@ export class DriveRanges {
       task.on('response', (response: request.agent.HttpResponse) => {
         if (settled) return
         try { accepted = this.accepts(response, piece) } catch { accepted = false }
-        if (!accepted) finish(false)
+        if (!accepted) {
+          const code = response.statusCode
+          finish(false, code === 401 || code === 403 ? 'denied' : code === 429 ? 'limited' :
+            code === 408 || code >= 500 ? 'transient' : 'invalid')
+        }
       })
       task.on('progress', (value: request.agent.Progress) => {
         if (settled || !accepted) return
@@ -253,27 +239,26 @@ export class DriveRanges {
   private async worker(fd: number): Promise<void> {
     try {
       while (!this.stopped && !this.failed) {
-        const index = this.cursor++
+        const index = this.complete.nextMissing(this.cursor)
+        this.cursor = index + 1
         const start = this.probe + index * this.block
         if (start >= this.item.total) return
-        if (!this.complete.has(index)) {
-          // Keep the checkpoint's fine-grained bitmap. Reserve the entire run
-          // before awaiting so a second worker cannot request the same bytes.
-          if (!this.pool) {
-            const end = Math.min(this.item.total, start + BLOCK_SIZE)
-            while (this.probe + this.cursor * this.block < end && !this.complete.has(this.cursor)) this.cursor++
-          }
-          const end = Math.min(this.item.total, this.probe + this.cursor * this.block)
-          await this.fetch(fd, index, new ByteSlice(start, end - 1))
-          if (!this.failed && !this.stopped) await this.save(fd, false)
+        // Reserve the entire missing run before awaiting so a second worker
+        // cannot request the same bytes.
+        if (!this.pool) {
+          const end = Math.min(this.item.total, start + BLOCK_SIZE)
+          while (this.probe + this.cursor * this.block < end && !this.complete.has(this.cursor)) this.cursor++
         }
+        const end = Math.min(this.item.total, this.probe + this.cursor * this.block)
+        await this.fetch(fd, index, new ByteSlice(start, end - 1))
+        if (!this.failed && !this.stopped) await this.save(fd, false)
       }
     } catch (error) {
       if (this.stopped || this.failed) return
       this.failed = true
-      if (this.pool && this.done > 0) {
+      const message = (error as Error).message
+      if (this.done > this.probe || !!this.pool || message === 'denied' || message === 'limited') {
         this.retained = true
-        const message = (error as Error).message
         this.item.detail = message === 'denied' ? '下载地址已失效，请重新解析' : message === 'invalid' ? '文件已变化，请重新解析' : message === 'limited' ?
           '网盘限制了并发请求，请稍后重试' : '传输中断，可继续下载'
       }
@@ -287,24 +272,21 @@ export class DriveRanges {
   private async save(fd: number, force: boolean): Promise<void> {
     if (this.flushing || !this.checkpoint || !this.done || this.done === this.saved || !this.complete.has(-1)) return
     if (!force && (Date.now() - this.lastSave < 8000 || this.done - this.saved < 1024 * 1024)) return
-    if (this.complete.size > 131072 || this.validator.length > 256) return
     this.lastSave = Date.now()
     const bytes = this.done
-    const state = new PartialRanges()
-    state.task = this.item.tid
-    state.version = this.validator
-    state.expected = this.item.total
-    state.block = this.block
-    state.probe = this.probe
-    this.complete.forEach((n: number) => { state.pieces.push(n) })
     const temp = this.checkpoint + '.tmp'
     this.flushing = true
     try {
+      // Snapshot before yielding: another worker can finish during either fsync.
+      const text = encodeRanges(this.complete, this.item.tid, this.validator, this.item.total,
+        this.probe, this.block, bytes)
+      if (!text) return
+      const data = new util.TextEncoder().encodeInto(text)
+      if (data.byteLength > CHECKPOINT_LIMIT) return
       await fs.fsync(fd)
       const file = await fs.open(temp, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC)
       try {
-        const text = JSON.stringify(state)
-        if (fs.writeSync(file.fd, text) < text.length) throw new Error('checkpoint')
+        if (fs.writeSync(file.fd, data.buffer as ArrayBuffer) !== data.byteLength) throw new Error('checkpoint')
         await fs.fsync(file.fd)
       } finally { await fs.close(file.fd) }
       await fs.rename(temp, this.checkpoint)
@@ -319,29 +301,16 @@ export class DriveRanges {
     if (this.restored || this.done || !size || size > this.item.total) return
     this.restored = true
     try {
-      if (!fs.accessSync(this.checkpoint) || fs.statSync(this.checkpoint).size > 2 * 1024 * 1024) return
-      const state = JSON.parse(fs.readTextSync(this.checkpoint)) as PartialRanges
-      const probe = state.probe ?? LEGACY_PROBE_SIZE
-      if ((probe !== PROBE_SIZE && probe !== LEGACY_PROBE_SIZE) || state.task !== this.item.tid || state.expected !== this.item.total ||
-        (state.block !== this.streamingBlock() && state.block !== BLOCK_SIZE) ||
-        typeof state.version !== 'string' || !state.version || state.version.length > 256 || /[\r\n]/.test(state.version) ||
-        !Array.isArray(state.pieces) || !state.pieces.includes(-1) || state.pieces.length > 131072) return
-      const accepted = new Set<number>()
-      let verified = 0
-      for (const n of state.pieces) {
-        if (!Number.isSafeInteger(n) || n < -1 || accepted.has(n)) return
-        const start = n < 0 ? 0 : probe + state.block * n
-        const end = n < 0 ? probe : Math.min(this.item.total, start + state.block)
-        if (start >= end || end > size) return
-        accepted.add(n)
-        verified += end - start
-      }
-      this.probe = probe
+      if (!fs.accessSync(this.checkpoint) || fs.statSync(this.checkpoint).size > CHECKPOINT_LIMIT) return
+      const state = decodeRanges(fs.readTextSync(this.checkpoint), this.item.tid,
+        this.item.total, size, this.streamingBlock())
+      if (!state) return
+      this.probe = state.probe
       this.block = state.block
-      this.complete = accepted
+      this.complete = state.complete
       this.validator = state.version
-      this.saved = verified
-      this.done = verified
+      this.saved = state.done
+      this.done = state.done
       this.update(true)
     } catch {}
   }
@@ -386,6 +355,7 @@ export class DriveRanges {
         this.update(true)
         if (this.failed || this.stopped || this.done !== this.item.total) return false
         await fs.fsync(file.fd)
+        await this.save(file.fd, true)
         return (await fs.stat(file.fd)).size === this.item.expectedSize
       } finally {
         if (this.stopped || this.retained) await this.save(file.fd, true)

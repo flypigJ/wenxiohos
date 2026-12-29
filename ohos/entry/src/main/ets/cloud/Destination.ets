@@ -150,7 +150,7 @@ export struct Destination {
         .fontColor([$r('app.color.files_chevron')]).fontSize(16)
     }.padding({ left: 12 + Math.min(line.depth, 6) * 12, right: 12 }).height(56).width('100%')
       .borderRadius(16).backgroundColor(line.item.id === this.parent() ? $r('app.color.files_target') : Color.Transparent)
-      .opacity(line.disabled ? 0.38 : 1).enabled(!line.disabled).accessibilityGroup(true)
+      .attributeModifier(pressLight).opacity(line.disabled ? 0.38 : 1).enabled(!line.disabled).accessibilityGroup(true)
       .onClick(() => this.choose(line))
   }
 
@@ -177,7 +177,7 @@ export struct Destination {
         }
       }.padding({ left: 12, right: 12 }).width('100%').height(56).borderRadius(16)
         .backgroundColor(!this.path.length ? $r('app.color.files_target') : Color.Transparent)
-        .onClick(() => { this.open([]) })
+        .attributeModifier(pressLight).onClick(() => { this.open([]) })
       if (this.error) {
         Text(this.error).fontSize(14).fontColor($r('app.color.muted')).margin(16)
         Button('重新加载').attributeModifier(pressLight).onClick(() => { this.open(this.path) })

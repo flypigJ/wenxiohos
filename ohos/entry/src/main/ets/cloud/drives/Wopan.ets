@@ -4,6 +4,9 @@ import { woHeader, woEnvelope } from '../ShareCodec'
 import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, record } from './Protocol'
 
 const CLIENT = '1001000035'
+// Web protocol parameter from WopanProtocol.webClientSecret. Only the
+// api-user envelope uses it; wohome keeps its existing per-session key.
+const USER_CHANNEL = 'iELf0UL07o6I8eRK'
 
 export class Wopan extends Adapter {
   private downloadIds: Map<string, string> = new Map()
@@ -18,15 +21,20 @@ export class Wopan extends Adapter {
   private async dispatch(key: string, params: Json): Promise<Json> {
     const access = this.login.access
     const classify = key === 'ClassifyRule'
-    if (!classify) params['clientId'] = CLIENT
-    const content: Json = { 'param': await woEnvelope(JSON.stringify(params), access, true) }
+    const profile = key === 'AppQueryUser'
+    const channel = profile ? 'api-user' : 'wohome'
+    const codec = profile ? USER_CHANNEL : access
+    if (profile) params['accessToken'] = access
+    else if (!classify) params['clientId'] = CLIENT
+    const content: Json = { 'param': await woEnvelope(JSON.stringify(params), codec, true) }
+    if (profile) content['clientId'] = CLIENT
     content[classify ? 'key' : 'secret'] = true
-    const request: Json = { 'header': await woHeader(key, 'wohome'), 'body': content }
+    const request: Json = { 'header': await woHeader(key, channel), 'body': content }
     const headers: Fields = { 'Accesstoken': access, 'X-YP-Access-Token': access,
       'X-PATH': '/h5/wocloud_ai/login', 'X-CM-SERVICE': 'PHONE', 'Client-Id': CLIENT,
       'X-YP-Client-Id': CLIENT, 'clientId': CLIENT, 'source-type': 'woapi', 'X-YP-Open-Version': 'v1.0',
       'requestTime': String(Date.now()), 'Referer': 'https://panservice.mail.wo.cn/h5/wocloud_ai/login' }
-    const result = await this.http.send({ method: 'POST', path: '/wohome/dispatcher',
+    const result = await this.http.send({ method: 'POST', path: '/' + channel + '/dispatcher',
       headers, body: JSON.stringify(request) })
     const resp = record(result['RSP'])
     if (String(result['STATUS']) !== '200' || resp['RSP_CODE'] !== '0000') {
@@ -34,12 +42,17 @@ export class Wopan extends Adapter {
     }
     const value = resp['DATA']
     if (!value) return {}
-    if (typeof value === 'string') return record(JSON.parse(await woEnvelope(value, access, false)) as Object)
+    if (typeof value === 'string') return record(JSON.parse(await woEnvelope(value, codec, false)) as Object)
     return record(value)
   }
 
+  async identify(): Promise<string> {
+    const user = await this.dispatch('AppQueryUser', {})
+    return field(user, ['userId'])
+  }
+
   async capacity(): Promise<Capacity | undefined> {
-    const user = this.login.subject
+    const user = this.login.quotaUser || this.login.subject
     if (!user || user.length > 128 || /[\x00-\x20]/.test(user)) return undefined
     const result = await this.dispatch('QueryCloudUsageInfo', { 'phoneNum': user })
     const data = record(result['usageInfo'])

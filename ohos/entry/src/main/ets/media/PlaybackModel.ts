@@ -27,17 +27,21 @@ export class RateQueue {
     return rate
   }
 
+  waitingFor(rate: number): boolean {
+    return rate > 0 && this.pending === rate
+  }
+
   acknowledge(rate: number): number {
-    if (this.pending !== rate) return 0
+    if (!this.waitingFor(rate)) return 0
     this.applied = rate
     this.pending = 0
     return this.request(this.desired)
   }
 
-  reset(): void {
+  reset(rate: number = 1): void {
     this.pending = 0
-    this.desired = 1
-    this.applied = 1
+    this.desired = rate
+    this.applied = rate
   }
 }
 

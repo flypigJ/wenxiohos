@@ -122,6 +122,17 @@ export class DriveLogin {
       if (this.stopped) return
       const files = await account.list('0')
       if (this.stopped || this.pending !== account) return
+      // The account seen by the provider must belong to the very same
+      // credentials as the root listing. Recheck the page after both calls.
+      let subject = ''
+      if (this.isolated) {
+        try { subject = await account.identify() } catch (error) {
+          // A profile outage cannot invalidate a valid directory. Without a
+          // confirmed ID this sign-in will get a fresh, isolated local owner.
+          if (DriveLogin.expired(error as Error)) throw new Error('登录已过期')
+        }
+      }
+      if (this.stopped || this.pending !== account) return
       if (login && this.readLogin) {
         const current = await this.readLogin()
         if (this.stopped) return
@@ -131,7 +142,7 @@ export class DriveLogin {
         throw new Error('登录状态已变更')
       }
       if (this.stopped || this.pending !== account) return
-      if (this.isolated) await AccountStore.accept(this.candidate, auth, account.name)
+      if (this.isolated) await AccountStore.accept(this.candidate, auth, account.name, subject)
       if (this.stopped || this.pending !== account) return
       this.pending = undefined
       this.stop()

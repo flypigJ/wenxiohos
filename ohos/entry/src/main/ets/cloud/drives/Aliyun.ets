@@ -78,6 +78,11 @@ export class Aliyun extends Adapter {
     return this.post(path, body, await this.signature(), canary)
   }
 
+  async identify(): Promise<string> {
+    // list() has already verified the account against /v2/user/get.
+    return this.user
+  }
+
   private async connect(): Promise<void> {
     if (this.user) return
     const info = await this.post('/v2/user/get', {}, '')
@@ -148,6 +153,41 @@ export class Aliyun extends Adapter {
       throw new Error('文件所属空间不匹配，请刷新核对')
     }
     return location
+  }
+
+  // An upload queue opens a fresh adapter, so resolve its exact personal
+  // space again before using a picker grant. Never guess a drive for "0".
+  async uploadTarget(parent: string): Promise<string> {
+    if (parent !== '0' && !/^[A-Za-z0-9_-]{1,128}:[A-Za-z0-9_-]{1,160}$/.test(parent)) throw new Error('replaced')
+    await this.connect()
+    if (parent !== '0' && !this.roots().some((root: DriveFile) => root.id === parent.split(':')[0] + ':root')) {
+      await this.spaceList()
+    }
+    const dst = this.location(parent, false, true)
+    return dst.drive + ':' + dst.file
+  }
+
+  async beginUpload(parent: string, name: string, size: number, parts: number): Promise<Json> {
+    const dst = this.location(parent, false, true)
+    if (!name || /[\/\\\x00-\x1f]/.test(name) || !Number.isSafeInteger(size) || size < 0 ||
+      !Number.isInteger(parts) || parts < 0 || parts > 9000 || (size === 0) !== (parts === 0)) throw new Error('range')
+    const params: Json = { 'drive_id': dst.drive, 'parent_file_id': dst.file, 'check_name_mode': 'refuse',
+      'name': name, 'type': parts ? 'file' : 'folder' }
+    if (parts) {
+      const info: Json[] = []
+      for (let i = 1; i <= parts; i++) info.push({ 'part_number': i })
+      params['part_info_list'] = info
+      params['size'] = size
+      params['content_hash_name'] = 'none'
+      params['proof_version'] = 'v1'
+    }
+    return this.api('/adrive/v2/file/createWithFolders', params)
+  }
+
+  async completeUpload(parent: string, file: string, upload: string): Promise<Json> {
+    const dst = this.location(parent, false, true)
+    if (!/^[A-Za-z0-9_-]{1,160}$/.test(file) || file === 'root' || !upload) throw new Error('reply')
+    return this.api('/v2/file/complete', { 'drive_id': dst.drive, 'file_id': file, 'upload_id': upload })
   }
 
   async capacity(): Promise<Capacity | undefined> {

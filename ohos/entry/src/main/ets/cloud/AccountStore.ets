@@ -24,8 +24,8 @@ export interface AccountRow {
   expired: boolean
 }
 
-// Access is tied to one verified, isolated login. The account ID and database
-// handle stay inside this module; callers cannot supply an arbitrary owner.
+// The account scope is captured here. A task's local owner ID is display
+// metadata and cannot grant access to a different account's favorites.
 export interface FavoriteScope {
   valid: () => boolean
   records: (change?: (saved: string) => string) => Promise<string>
@@ -41,7 +41,7 @@ class Book {
 
 function cloneLogin(login: Login): Login {
   return { platform: login.platform, cookie: login.cookie, client: login.client,
-    subject: login.subject, device: login.device, access: login.access, verification: login.verification }
+    subject: login.subject, device: login.device, access: login.access, verification: login.verification, quotaUser: login.quotaUser }
 }
 
 function supported(id: string): boolean {
@@ -74,6 +74,7 @@ export class AccountStore {
   private static candidate?: Login
   private static candidateBook?: Book
   private static issued: WeakMap<Login, Book> = new WeakMap()
+  private static revoked?: (platform: string, localId: string) => void
 
   static async init(context: common.UIAbilityContext): Promise<void> {
     if (AccountStore.db) return
@@ -109,11 +110,38 @@ export class AccountStore {
     return value
   }
 
-  static favorites(platform: string): FavoriteScope | undefined {
+  // Transfer records may reference this opaque local ID, never a service
+  // subject, access token, browser session or the user's profile details.
+  static ownerId(platform: string): string {
     const book = AccountStore.books.get(platform)
-    if (!book || !AccountStore.db || !book.active || book.active === LEGACY) return undefined
-    const owner = book.active
-    if (!book.entries.some((row: StoredAccount) => row.id === owner && !!row.login.access)) return undefined
+    if (!book || !AccountStore.db || book.active === LEGACY) return ''
+    return book.entries.find((row: StoredAccount) => row.id === book.active && !!row.login.access)?.id ?? ''
+  }
+
+  static ownerTitle(platform: string, localId: string): string {
+    if (!AccountStore.db || !localId || localId === LEGACY) return ''
+    return AccountStore.books.get(platform)?.entries.find((row: StoredAccount) => row.id === localId)?.label ?? ''
+  }
+
+  static ownerAvailable(platform: string, localId: string): boolean {
+    if (!AccountStore.db || !localId || localId === LEGACY) return false
+    return AccountStore.books.get(platform)?.entries.some((row: StoredAccount) =>
+      row.id === localId && !!row.login.access) ?? false
+  }
+
+  static onRevoked(callback: (platform: string, localId: string) => void): void {
+    AccountStore.revoked = callback
+  }
+
+  private static notifyRevoked(platform: string, localId: string): void {
+    // The encrypted transaction has already committed. A listener failure
+    // must not report a successful sign-out as a failed database operation.
+    try { AccountStore.revoked?.(platform, localId) } catch {}
+  }
+
+  static favorites(platform: string): FavoriteScope | undefined {
+    const owner = AccountStore.ownerId(platform)
+    if (!owner) return undefined
     const valid = AccountStore.watching(platform)
     const records = (change?: (saved: string) => string): Promise<string> => {
       const result = AccountStore.queue.then(async (): Promise<string> => {
@@ -216,16 +244,27 @@ export class AccountStore {
     }
   }
 
-  static async accept(request: number, login: Login, name: string): Promise<void> {
+  static async accept(request: number, login: Login, name: string, verifiedSubject: string): Promise<void> {
     const platform = login.platform
     const alive = (): boolean => AccountStore.request === request && AccountStore.candidate === login && AccountStore.valid(login)
     await AccountStore.edit(platform, (next: Book) => {
       const auth = cloneLogin(login)
       if (auth.cookie) auth.access = accountFields(platform, auth.access)
       if (!auth.access || auth.access !== login.access) throw new Error('登录信息不匹配')
+      // The profile endpoint, queried under the same authenticated directory
+      // session, is authoritative. A browser hint can veto but cannot link.
+      const subject = typeof verifiedSubject === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(verifiedSubject) &&
+        !/^(?:0+|-1|null|undefined|unknown|guest|anonymous|true|false)$/i.test(verifiedSubject) ? verifiedSubject : ''
+      if (subject && auth.subject && subject !== auth.subject) throw new Error('网盘账号已变更')
+      // Wopan's quota route needs the login's phoneNum after a restart.
+      // It cannot identify a previous local account on its own.
+      if (platform === 'wopan' && auth.subject) auth.quotaUser = auth.subject
+      auth.subject = subject
       const matching = next.entries.find((e: StoredAccount) => e.login.access === auth.access)
-      if (matching && matching.login.subject !== auth.subject) throw new Error('登录信息不匹配')
-      const known = matching ?? next.entries.find((e: StoredAccount) => !!auth.subject && auth.subject === e.login.subject)
+      if (matching && matching.login.subject && matching.login.subject !== subject) throw new Error('登录信息不匹配')
+      const owners = next.entries.filter((e: StoredAccount) => !!subject && subject === e.login.subject)
+      if (owners.length > 1) throw new Error('本机账号身份冲突')
+      const known = owners[0]
       if (known) {
         known.login = auth
         next.active = known.id
@@ -356,19 +395,26 @@ export class AccountStore {
         }
       }
     }, () => AccountStore.book(platform) === current)
+    if (current.active !== LEGACY) AccountStore.notifyRevoked(platform, current.active)
   }
 
   static async forget(platform: string, id: string): Promise<void> {
+    let removed = false
     await AccountStore.edit(platform, (next: Book) => {
       if (id === LEGACY) {
         next.webRemoved = true
         next.webKnown = false
         next.webExpired = false
-      } else next.entries = next.entries.filter((e: StoredAccount) => e.id !== id)
+      } else {
+        removed = next.entries.some((e: StoredAccount) => e.id === id)
+        if (!removed) throw new Error('账号已移除')
+        next.entries = next.entries.filter((e: StoredAccount) => e.id !== id)
+      }
       // Do not silently switch a share operation to another signed-in account.
       if (next.active === id) next.active = ''
     }, () => true, id === LEGACY ? '' : id)
     if (id === LEGACY) forgetWeb(platform, loginSites(platform))
+    if (removed) AccountStore.notifyRevoked(platform, id)
   }
 
   static async clear(): Promise<void> {
@@ -390,6 +436,7 @@ export class AccountStore {
       })
       await AccountStore.signOut(db, 'INSERT OR REPLACE INTO sessions (provider,state) VALUES ' + rows.join(','), args)
       AccountStore.books.forEach((_old: Book, id: string) => { AccountStore.books.set(id, decode(id, value)) })
+      AccountStore.notifyRevoked('', '')
     })
     AccountStore.queue = result.catch(() => {})
     await result

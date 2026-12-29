@@ -285,3 +285,56 @@ test('favorites keep explicit extraction codes in protected storage only; copyin
   await lib.favorite(saved,true)
   assert.equal(secrets.size,0)
 })
+
+test('Quark and UC reject account and grant errors inside otherwise successful HTTP replies',async()=>{
+  for(const host of ['pan.quark.cn','drive.uc.cn']){
+    const link=parseLinks('https://'+host+'/s/fixture')[0]
+    const row={fid:'1',file_name:'file.bin',size:91,share_fid_token:'fresh'}
+    const data={list:[row]}
+    for (const code of [23018,31001,401,'31001']) {
+      for(const at of ['token','list','download']){
+        const replies=[{data:{stoken:'test'}},{data},{data:[{fid:'1',size:91,download_url:'https://cdn.quark.cn/unsafe'}]}]
+        Object.assign(replies[['token','list','download'].indexOf(at)],{status:200,code})
+        const {ShareSession,calls}=mock(replies)
+        const session=new ShareSession(link)
+        await assert.rejects((async()=>{
+          const [file]=await session.list('')
+          await session.direct(file)
+        })(),/登录/)
+        assert.equal(session.loginRequired,true,host+' '+at+' '+code)
+        assert.equal(calls.length,['token','list','download'].indexOf(at)+1)
+      }
+    }
+    for (const code of [null,'',false,500,'1',{},[]]) {
+      const {ShareSession}=mock([{data:{stoken:'test'}},{status:200,code,data}])
+      const session=new ShareSession(link)
+      await assert.rejects(session.list(''))
+      assert.equal(session.loginRequired,false)
+    }
+  }
+})
+
+test('a stale Quark file grant is refreshed at most once in its original parent without saving or changing files', async()=>{
+  for(const mode of ['ok','changed','stale']) {
+    const link=parseLinks('https://pan.quark.cn/s/fixture')[0]
+    const row={fid:'7',file_name:'file.bin',size:91,share_fid_token:'old'}
+    const fresh={...row,share_fid_token:'fresh',size:mode==='changed'?105:91}
+    const {ShareSession,calls}=mock([
+      {data:{stoken:'old-folder'}},{data:{list:[row]}},{data:{list:[]}},
+      {status:200,code:41020},{code:'0',data:{stoken:'new-folder'}},{status:'200',code:'0',data:{list:[fresh]}},
+      mode==='stale'?{status:200,code:14001}:{code:'0',data:[{fid:'7',size:91,download_url:'https://cdn.quark.cn/result'}]}
+    ])
+    const session=new ShareSession(link)
+    const [file]=await session.list('original')
+    const scan=session.fork()
+    await scan.list('different')
+    if(mode==='ok') assert.equal((await scan.direct(file)).url,'https://cdn.quark.cn/result')
+    else await assert.rejects(scan.direct(file),mode==='changed'?/已变化/:/凭据/)
+    assert.equal(scan.loginRequired,false)
+    assert.equal(calls.length,mode==='changed'?6:7)
+    assert.ok(calls[5].url.includes('pdir_fid=original'))
+    assert.equal(session.grant(),'old-folder')
+    assert.ok(calls.every(c=>!c.url.includes('save')))
+    if(mode!=='changed') assert.equal(JSON.parse(calls[6].options.extraData).fids_token[0],'fresh')
+  }
+})

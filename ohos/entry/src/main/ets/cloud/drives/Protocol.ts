@@ -14,6 +14,7 @@ export interface Login {
   client: string
   cookie: boolean
   verification?: string
+  quotaUser?: string
 }
 
 export interface Call {
@@ -149,6 +150,8 @@ export abstract class Adapter {
     this.http = http
   }
   close(): void { this.http.close() }
+  // Empty keeps a successful login isolated from every older account.
+  async identify(): Promise<string> { return '' }
   abstract capacity(): Promise<Capacity | undefined>
   abstract list(parent: string): Promise<DriveFile[]>
   abstract writeName(parent: string, name: string, target?: DriveFile): Promise<void>

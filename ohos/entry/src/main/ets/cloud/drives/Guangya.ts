@@ -12,6 +12,16 @@ export class Guangya extends Adapter {
     return response['data'] ? record(response['data']) : response
   }
 
+  async identify(): Promise<string> {
+    const reply = await this.http.send({ method: 'GET', path: '/v1/user/me', headers: {
+      'Authorization': 'Bearer ' + this.login.access, 'X-Client-Id': this.login.client, 'X-Client-Version': '0.0.1',
+      'X-Device-Id': encodeURIComponent(this.login.device), 'X-Device-Model': 'chrome%2F131.0.0.0',
+      'X-Device-Name': 'PC-Chrome', 'X-Os-Version': 'Win32', 'X-Platform-Version': '1'
+    } })
+    if (reply['error'] || reply['success'] === false || Number(reply['code'] ?? 0) !== 0) return ''
+    return field(reply['data'] ? record(reply['data']) : reply, ['sub', 'user_id', 'userId'])
+  }
+
   async capacity(): Promise<Capacity | undefined> {
     const data = await this.request('get_assets', {}, true)
     return capacityOf(field(data, ['usedSpaceSize']), field(data, ['totalSpaceSize']))

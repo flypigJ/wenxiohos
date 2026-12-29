@@ -1,3 +1,4 @@
+import { AccountStore } from '../cloud/AccountStore'
 import { Batch } from './Folder'
 import { Hls } from './Hls'
 import { DriveRanges } from './DriveRanges'
@@ -32,6 +33,7 @@ export class Queue {
   static async init(context: common.UIAbilityContext): Promise<void> {
     Queue.ctx = context
     if (Queue.initialized) { await Queue.reconcile(); return }
+    AccountStore.onRevoked((platform: string, localId: string) => { Queue.revoke(platform, localId) })
     Queue.dir = context.filesDir + '/transfers'
     if (!fs.accessSync(Queue.dir)) fs.mkdirSync(Queue.dir)
     const path = Queue.dir + '/queue.json'
@@ -73,7 +75,17 @@ export class Queue {
       }
       for (const item of Queue.index.items) {
         const temp = Queue.path(item) + '.part'
-        if (item.rangeLanes && !terminal(item.phase) && await Queue.restoreRanges(item)) continue
+        if (item.publishing === true) {
+          await Queue.publish(item)
+          continue
+        }
+        if (item.rangeLanes && !terminal(item.phase)) {
+          if (!Queue.allowed(item)) {
+            item.phase = Phase.Paused
+            continue
+          }
+          if (await Queue.restoreRanges(item)) continue
+        }
         item.rangeLanes = 0
         Queue.clearMap(temp)
         if (fs.accessSync(temp)) {
@@ -84,6 +96,31 @@ export class Queue {
     }
     Queue.initialized = true
     await Queue.tick(true)
+  }
+
+  private static allowed(item: Download): boolean {
+    return !item.owner || AccountStore.ownerAvailable(item.platform, item.owner)
+  }
+
+  // Do not rebind an existing ticket to a newly selected account. A switch
+  // alone is fine while the issuing account is still signed in.
+  private static async revoke(platform: string, localId: string): Promise<void> {
+    for (const item of Queue.index.items.slice()) {
+      if (!item.owner || (platform && (item.platform !== platform || item.owner !== localId)) ||
+        item.publishing || terminal(item.phase) || Queue.allowed(item)) continue
+      try {
+        await Queue.pause(item)
+        if (item.rangeLanes && !Queue.allowed(item)) Queue.fast.delete(item.tid)
+      } catch {
+        Queue.warning = '有下载任务未能暂停，请检查传输列表'
+        Queue.schedule(500)
+      }
+    }
+  }
+
+  static ownerTitle(item: Download): string {
+    if (!item.owner) return ''
+    return AccountStore.ownerTitle(item.platform, item.owner) || '已退出账号'
   }
 
   private static clearMap(temp: string): void {
@@ -143,7 +180,8 @@ export class Queue {
     try {
       const file = fs.openSync(temp, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC)
       try {
-        fs.writeSync(file.fd, JSON.stringify(Queue.index))
+        const bytes = new util.TextEncoder().encodeInto(JSON.stringify(Queue.index))
+        if (fs.writeSync(file.fd, bytes.buffer as ArrayBuffer) !== bytes.byteLength) throw new Error('index')
         fs.fsyncSync(file.fd)
       } finally {
         fs.closeSync(file.fd)
@@ -158,10 +196,15 @@ export class Queue {
   }
 
   static async add(url: string, name: string, headers: Record<string, string> = {}, batch?: Batch,
-    expectedSize: number = 0, platform: string = ''): Promise<void> {
+    expectedSize: number = 0, platform: string = '', owner: string = '',
+    valid: () => boolean = () => true): Promise<void> {
     if (!Queue.initialized) throw new Error('下载服务尚未就绪')
+    const current = (): boolean => valid() && (!owner || AccountStore.ownerId(platform) === owner)
+    if (!current()) throw new Error('账号已变更或下载已停止')
     const source = checkedUrl(url)
     const item = new Download()
+    item.platform = platform
+    item.owner = owner
     item.name = safeName(name, source)
     if (Number.isSafeInteger(expectedSize) && expectedSize > 0) item.expectedSize = expectedSize
     if (batch) {
@@ -173,7 +216,7 @@ export class Queue {
     item.limit = Queue.options().limit
     item.wifi = Queue.options().wifi
     // Authenticated files must be saved as-is. Never relay their credentials to child URLs.
-    if (Object.keys(headers).length === 0 &&
+    if (!platform && Object.keys(headers).length === 0 &&
       (/\.m3u8$/i.test(source.split('?')[0]) || /\.m3u8$/i.test(item.name))) {
       item.tid = 'hls-' + util.generateRandomUUID(true)
       const job = new Hls(source, item)
@@ -206,6 +249,10 @@ export class Queue {
     } catch (err) {
       throw new Error('系统无法创建下载任务，错误码 ' + (err as BusinessError).code)
     }
+    if (!current()) {
+      try { await request.agent.remove(item.tid) } catch {}
+      throw new Error('账号已变更或下载已停止')
+    }
     const lanes = lanesFor(platform, Queue.options().driveConnections, item.wifi)
     if (lanes > 1 && item.limit === 0 && item.expectedSize >= 16 * 1024 * 1024 &&
       ['quark', 'uc', 'aliyun', 'baidu', 'ctfile', 'github'].includes(platform) && source.startsWith('https://')) {
@@ -219,7 +266,7 @@ export class Queue {
     }
     if (item.rangeLanes) {
       Queue.fast.set(item.tid, new DriveRanges(Queue.ctx, config, item, lanes))
-    } else if (Queue.options().parallel && !item.wifi && item.limit === 0 && Object.keys(headers).length === 0) {
+    } else if (!owner && Queue.options().parallel && !item.wifi && item.limit === 0 && Object.keys(headers).length === 0) {
       Queue.fast.set(item.tid, new Parallel(source, item))
     }
     // Submit available slots before returning to the UI. A deferred timer can
@@ -256,7 +303,7 @@ export class Queue {
   }
 
   private static async refresh(item: Download): Promise<void> {
-    if (item.busy || terminal(item.phase) || item.rangeLanes || Queue.hls.has(item.tid) || Queue.fast.has(item.tid)) return
+    if (item.busy || item.publishing || terminal(item.phase) || item.rangeLanes || Queue.hls.has(item.tid) || Queue.fast.has(item.tid)) return
     // Polling must never lock out a pause/delete gesture. If the user changed
     // state before show() returned, its snapshot no longer applies.
     const before = item.phase
@@ -328,13 +375,51 @@ export class Queue {
     }
   }
 
+  // Mark a fully verified local file *before* removing the never-started
+  // system reservation. If either step fails, retry only the local publish.
+  private static async publish(item: Download): Promise<void> {
+    const path = Queue.path(item)
+    const temp = path + '.part'
+    const expected = item.expectedSize || item.total
+    item.busy = true
+    item.publishing = true
+    item.rate = 0
+    try {
+      if (!Queue.save() || !(expected > 0)) throw new Error('index')
+      if (fs.accessSync(temp)) {
+        if (fs.statSync(temp).size !== expected) throw new Error('size')
+        try { await request.agent.remove(item.tid) } catch (error) {
+          if ((error as BusinessError).code !== 21900006) throw new Error('reservation')
+        }
+        fs.renameSync(temp, path)
+      }
+      // A restart between the rename and the final index update lands here.
+      if (!fs.accessSync(path) || fs.statSync(path).size !== expected) throw new Error('size')
+      Queue.checkFile(item)
+      if (item.phase !== Phase.Done) throw new Error('size')
+      item.detail = ''
+      item.publishing = false
+      item.rangeLanes = 0
+      Queue.fast.delete(item.tid)
+      Queue.clearMap(temp)
+    } catch {
+      item.phase = Phase.Failed
+      item.detail = '分片文件保存失败，请重试'
+    } finally {
+      item.busy = false
+      Queue.save()
+      if (Queue.initialized) Queue.schedule(0)
+    }
+  }
+
   private static async runParallel(item: Download, job: Parallel | DriveRanges): Promise<void> {
     const path = Queue.path(item)
     const temp = path + '.part'
     const complete = await job.start(temp)
     if (job.paused()) return
+    if (complete) { await Queue.publish(item); return }
     item.busy = true
-    if (!complete && job instanceof DriveRanges && job.preserve()) {
+    if (job instanceof DriveRanges && job.preserve()) {
       item.phase = job.disconnected() ? Phase.Paused : Phase.Failed
       item.rate = 0
       item.busy = false
@@ -342,29 +427,17 @@ export class Queue {
       Queue.schedule(0)
       return
     }
-    Queue.fast.delete(item.tid)
-    item.rangeLanes = 0
-    Queue.clearMap(temp)
     try {
-      if (complete) {
-        // The reserved agent task has never been started. Remove its placeholder
-        // before atomically publishing the verified file.
-        await request.agent.remove(item.tid)
-        fs.renameSync(temp, path)
-        item.detail = ''
-        Queue.checkFile(item)
-      } else {
-        if (fs.accessSync(temp)) {
-          fs.unlinkSync(temp)
-          if (item.phase === Phase.Paused) { item.received = 0; item.detail = '' }
-        }
-        item.received = 0
-        item.detail = ''
-        item.total = 0
-        item.rate = 0
-        item.transport = 'system'
-        item.phase = Phase.Ready
-      }
+      if (fs.accessSync(temp)) fs.unlinkSync(temp)
+      Queue.fast.delete(item.tid)
+      item.rangeLanes = 0
+      Queue.clearMap(temp)
+      item.received = 0
+      item.detail = ''
+      item.total = 0
+      item.rate = 0
+      item.transport = 'system'
+      item.phase = Phase.Ready
     } catch (_) {
       item.phase = Phase.Failed
       item.detail = '分片文件保存失败'
@@ -441,6 +514,9 @@ export class Queue {
           const before = item.phase
           if (restore && before === Phase.Done) Queue.checkFile(item)
           else await Queue.refresh(item)
+          if (canPause(item.phase) && !Queue.allowed(item)) {
+            try { await Queue.pause(item) } catch { Queue.warning = '未能暂停已退出账号的下载' }
+          }
           if (before !== item.phase) changed = true
         }
       }
@@ -448,6 +524,11 @@ export class Queue {
       for (const item of Queue.index.items.slice()) {
         if (count >= Queue.options().concurrency) break
         if (item.busy || item.phase !== Phase.Ready) continue
+        if (!Queue.allowed(item)) {
+          item.phase = Phase.Paused
+          changed = true
+          continue
+        }
         await Queue.start(item)
         changed = true
         if (active(item.phase)) count++
@@ -506,6 +587,8 @@ export class Queue {
   static async resume(item: Download): Promise<void> {
     if (item.busy) await Queue.waitUntilIdle(item)
     if (!canResume(item.phase)) return
+    if (item.publishing) { await Queue.publish(item); return }
+    if (!Queue.allowed(item)) throw new Error('请先登录下载时使用的账号')
     if (item.rangeLanes && !Queue.fast.has(item.tid)) {
       item.busy = true
       try {

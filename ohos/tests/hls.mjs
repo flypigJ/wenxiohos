@@ -48,13 +48,16 @@ test('Live, encrypted and missing segments yield explicit failures', () => {
 const code = ['TransferModel.ts','Playlist.ts','Hls.ets','Queue.ets'].map(name =>
   sys.readFileSync(new URL('../entry/src/main/ets/transfers/' + name, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
-const create = new Function('connection','rcp','fs','util','clearTimeout','setTimeout',
+const accounts = {onRevoked() {}}
+const Encoder = class { encodeInto(value) { return new TextEncoder().encode(value) } }
+const writeSync = (fd, bytes) => sys.writeSync(fd, new Uint8Array(bytes))
+const create = new Function('AccountStore','connection','rcp','fs','util','clearTimeout','setTimeout',
   stripTypeScriptTypes(code, { mode: 'transform' }) + '\nreturn { Queue, Phase }')
 test('VOD queue writes chunks sequentially and retries a failed segment without duplicating bytes', async t => {
   const filesDir = sys.mkdtempSync(join(tmpdir(), 'wenxi-hls-'))
   t.after(() => sys.rmSync(filesDir, {recursive: true,force: true}))
   const fs = {
-    ...sys, accessSync: sys.existsSync, readTextSync: p => sys.readFileSync(p, 'utf8'),
+    ...sys, writeSync, accessSync: sys.existsSync, readTextSync: p => sys.readFileSync(p, 'utf8'),
     OpenMode: { CREATE: sys.constants.O_CREAT, READ_WRITE: sys.constants.O_RDWR,
       WRITE_ONLY: sys.constants.O_WRONLY, TRUNC: sys.constants.O_TRUNC },
     openSync: (p, mode) => ({ fd: sys.openSync(p, mode) }),
@@ -86,8 +89,8 @@ test('VOD queue writes chunks sequentially and retries a failed segment without 
     return {statusCode: 200}
   } }) }
   const connection = { getAddressesByName: async () => [{address:'1.1.1.1'}] }
-  const util = { generateRandomUUID: () => randomUUID(), TextDecoder: {create: () => ({ decodeToString: b => new TextDecoder().decode(b)})} }
-  const {Queue, Phase} = create(connection, rcp, fs, util, () => {}, () => -1)
+  const util = { TextEncoder: Encoder, generateRandomUUID: () => randomUUID(), TextDecoder: {create: () => ({ decodeToString: b => new TextDecoder().decode(b)})} }
+  const {Queue, Phase} = create(accounts, connection, rcp, fs, util, () => {}, () => -1)
   await Queue.init({ filesDir })
   await Queue.add(master, 'v.m3u8')
   const item = Queue.all()[0]
@@ -112,7 +115,7 @@ test('Pause and cancellation interrupt a running playlist request, remove state 
   const filesDir = sys.mkdtempSync(join(tmpdir(), 'wenxi-cancel-'))
   t.after(() => sys.rmSync(filesDir, {recursive: true, force: true}))
   const fs = {
-    ...sys, accessSync: sys.existsSync,
+    ...sys, writeSync, accessSync: sys.existsSync,
     OpenMode: {CREATE: sys.constants.O_CREAT, WRITE_ONLY: sys.constants.O_WRONLY, TRUNC: sys.constants.O_TRUNC},
     openSync: (p, flags) => ({fd: sys.openSync(p, flags)})
   }
@@ -131,7 +134,7 @@ test('Pause and cancellation interrupt a running playlist request, remove state 
       return next.promise
     }
   }) }
-  const { Queue, Phase } = create(connection, rcp, fs, {generateRandomUUID: () => randomUUID()}, () => {}, () => -1)
+  const { Queue, Phase } = create(accounts, connection, rcp, fs, {TextEncoder: Encoder, generateRandomUUID: () => randomUUID()}, () => {}, () => -1)
   await Queue.init({ filesDir })
   await Queue.add(master, 'clip.m3u8')
   const item = Queue.all()[0]

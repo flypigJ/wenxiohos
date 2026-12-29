@@ -40,6 +40,8 @@ export class WebDisk {
   private cookie: string = ''
   private token: string = ''
   private workspace: string = ''
+  private ownsWorkspace: boolean = false
+  private user: string = ''
   private closed: boolean = false
   private client?: rcp.Session
   private lanContent?: LanzouContent
@@ -61,6 +63,7 @@ export class WebDisk {
     this.lanContent?.cancel()
     this.issued = undefined
     this.token = ''
+    this.user = ''
     this.cookie = ''
     try { this.client?.cancel() } catch {}
   }
@@ -122,6 +125,44 @@ export class WebDisk {
     }
   }
 
+  async identify(): Promise<string> {
+    if (this.closed) throw new Error('操作已取消')
+    if (this.ct) return this.user
+    const cookie = await accountCookie(this.endpoint, this.pinned)
+    if (!this.cookie || this.cookie !== cookie || this.closed) throw new Error('登录状态已变更')
+    const client = rcp.createSession({ requestConfiguration: {
+      transfer: { autoRedirect: false, timeout: { connectMs: 4000, transferMs: 6500 } }
+    } })
+    this.client = client
+    try {
+      const response = await client.fetch(new rcp.Request(this.endpoint + 'mydisk.php?item=files&action=index', 'GET',
+        { 'Cookie': cookie, 'Referer': this.endpoint + 'mydisk.php', 'Origin': 'https://pc.woozooo.com' }))
+      if (response.statusCode === 401) throw new Error('登录已过期，请重新登录')
+      if (this.closed || response.statusCode !== 200) return ''
+      const html = response.toString() ?? ''
+      if (html.length > 2 * 1024 * 1024) return ''
+      // Only the dashboard's own upload configuration is an identity
+      // source. Never execute the page, read links/filenames, or fall back
+      // to ylogin when the server asks for interactive verification.
+      const scripts = /<script(?:\s[^>]*)?>([\s\S]*?)<\/script\s*>/ig
+      const ids = new Set<string>()
+      let block = scripts.exec(html)
+      while (block) {
+        const script = block[1]
+        if (/\b(?:var|let|const)\s+(?:uploadVei|vei)\s*=\s*['"][\w-]{1,128}['"]/.test(script)) {
+          const route = /(?:\b(?:var|let|const)\s+api\s*=|\burl\s*:)\s*['"]\/?doupload\.php\?uid=([1-9]\d{0,19})['"]/g
+          let found = route.exec(script)
+          while (found) { ids.add(found[1]); found = route.exec(script) }
+        }
+        block = scripts.exec(html)
+      }
+      return ids.size === 1 ? Array.from(ids)[0] : ''
+    } finally {
+      this.client = undefined
+      client.close()
+    }
+  }
+
   async connect(): Promise<void> {
     if (!this.ct) return
     const auth = await this.call('user/auth/exchange-token', { 'rotate_token': false })
@@ -133,16 +174,43 @@ export class WebDisk {
     const spaces = data['workspaces'] as Fields[]
     if (!Array.isArray(spaces) || !spaces.length) throw new Error('未找到可用存储空间')
     const selected = spaces.find((s: Fields) => s['is_default'] === true || Number(s['is_default']) === 1) ?? spaces[0]
+    this.ownsWorkspace = false
     this.workspace = field(selected, 'id')
     if (!/^[1-9]\d*$/.test(this.workspace)) throw new Error('城通空间标识无效')
     this.name = field(selected, 'name') || '城通网盘'
-    const user = field(auth, 'userid') || field((auth['user'] as Fields) ?? {}, 'userid')
+    const top = field(auth, 'userid')
+    const nested = field((auth['user'] as Fields) ?? {}, 'userid')
+    if (top && nested && top !== nested) throw new Error('城通账号已变更')
+    const user = top || nested
+    this.user = user
+    this.ownsWorkspace = field(selected, 'owner_id') === user &&
+      !['1', 'true'].includes(String(selected['read_only'])) && !['0', 'false'].includes(String(selected['can_write']))
     const owned = spaces.filter((space: Fields) => field(space, 'owner_id') === user)
     if (!data['has_more'] && owned.length && owned.every((space: Fields) =>
       /^\d+$/.test(field(space, 'space_used')) && /^\d+$/.test(field(space, 'space_quota')))) {
       this.used = owned.reduce((sum: number, space: Fields) => sum + Number(space['space_used']), 0)
       this.total = owned.reduce((sum: number, space: Fields) => sum + Number(space['space_quota']), 0)
     }
+  }
+
+  uploadSpace(): string {
+    return !this.closed && this.ct && this.ownsWorkspace && this.user && this.token ? this.workspace : ''
+  }
+
+  async prepareUpload(space: string, parent: string, name: string, size: number, checksum: string): Promise<Fields> {
+    if (!space || this.uploadSpace() !== space) throw new Error('space')
+    if (!Number.isSafeInteger(size) || size <= 0 || !/^[a-f0-9]{32}$/.test(checksum) ||
+      !name || /[\/\\\x00-\x1f]/.test(name)) throw new Error('reply')
+    const id = folderId(parent, true)
+    const data = await this.call('file/manage/upload', {
+      'folder_id': id, 'path': name, 'size': size, 'checksum': checksum, 'carrier': 0
+    })
+    if (this.uploadSpace() !== space || (data['workspace_id'] && field(data, 'workspace_id') !== space) ||
+      (data['folder_id'] && field(data, 'folder_id') !== id) ||
+      (data['file_name'] && data['file_name'] !== name)) throw new Error('receipt')
+    const url = field(data, 'uploadUrl')
+    if (url && (url.includes(this.token) || decodeURIComponent(url).includes(this.token))) throw new Error('host')
+    return data
   }
 
   async list(parent: string): Promise<DriveFile[]> {
@@ -204,12 +272,18 @@ export class WebDisk {
     throw new Error('任务仍在处理中，请稍后刷新')
   }
 
+  async createFolder(parent: string, name: string): Promise<string> {
+    const id = folderId(parent, this.ct)
+    const data = this.ct ? await this.call('file/manage/create-folder', { 'folder_id': id, 'name': name }) :
+      await this.call('', { 'task': 2, 'parent_id': id, 'folder_name': name, 'folder_description': '' })
+    const created = field(data, this.ct ? 'folder_id' : 'text')
+    if (!/^d?[1-9]\d*$/.test(created)) throw new Error('请刷新核对创建结果')
+    return (this.ct ? 'd' : 'd:') + created.replace(/^d/, '')
+  }
+
   async writeName(parent: string, name: string, item?: DriveFile): Promise<void> {
     if (!item) {
-      const id = folderId(parent, this.ct)
-      const data = this.ct ? await this.call('file/manage/create-folder', { 'folder_id': id, 'name': name }) :
-        await this.call('', { 'task': 2, 'parent_id': id, 'folder_name': name, 'folder_description': '' })
-      if (!/^d?\d+$/.test(field(data, this.ct ? 'folder_id' : 'text'))) throw new Error('请刷新核对创建结果')
+      await this.createFolder(parent, name)
       return
     }
     const id = fileId(item, this.ct)

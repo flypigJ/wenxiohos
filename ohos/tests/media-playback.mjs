@@ -155,6 +155,50 @@ test('resume excludes the opening seconds and the final two percent bounded by 5
   assert.equal(resumeAt(9999, 0), 0)
 })
 
+test('completion during a lock restores the base speed, and API 23+ verifies a missing callback', async () => {
+  const { p, speeds, touch, dispose } = setup()
+  try {
+    touch(0, 80, 120)
+    p.beginHold()
+    touch(1, 80, 72)
+    touch(2)
+    p.player.getPlaybackRate = async () => 2
+    await p.verifyRate(0, 2)
+    assert.equal(p.rates.applied, 2)
+    assert.equal(p.locked, true)
+    p.player.state = 'completed'
+    await p.onState(p.player, 'completed', 0)
+    assert.equal(p.locked, false)
+    assert.deepEqual(speeds, [2, 1])
+    assert.equal(p.activeRate, 1)
+    p.acknowledgeRate(0, 1)
+    p.acknowledgeRate(0, 2)
+    assert.equal(p.rates.applied, 1)
+  } finally { await dispose() }
+})
+
+test('rejected speed uses the measured native rate, and late callbacks from the previous file are ignored', async () => {
+  const { p, touch, dispose } = setup()
+  const notices = []
+  p.tip = message => notices.push(message)
+  try {
+    touch(0, 80, 120)
+    p.beginHold()
+    p.player.getPlaybackRate = async () => 1
+    await p.verifyRate(0, 2)
+    assert.equal(p.activeRate, 1)
+    assert.equal(p.boost.active, false)
+    assert.equal(notices.length, 1)
+    p.generation++
+    p.speed = 2
+    p.updateRate()
+    p.acknowledgeRate(0, 2)
+    assert.equal(p.rates.waitingFor(2), true)
+    p.acknowledgeRate(1, 2)
+    assert.equal(p.rates.applied, 2)
+  } finally { await dispose() }
+})
+
 test('playlist search does not alter natural episode order or change stable ties', async () => {
   const names = ['第十一集', '第2集', '第02集', '第一集', '第100集']
   assert.deepEqual(orderedEpisodes(names, 0), [0, 1, 2, 3, 4])

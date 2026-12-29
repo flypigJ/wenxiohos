@@ -43,6 +43,11 @@ export class Tianyi extends Adapter {
     return data
   }
 
+  async identify(): Promise<string> {
+    const info = await this.api('user/getUserInfoForPortal', {})
+    return field(info, ['userId'])
+  }
+
   async capacity(): Promise<Capacity | undefined> {
     const info = await this.api('portal/getUserSizeInfo', { 'needClassification': 'true' })
     const data = record(info['cloudCapacityInfo'])

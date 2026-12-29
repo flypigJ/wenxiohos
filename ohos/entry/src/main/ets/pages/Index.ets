@@ -70,7 +70,7 @@ struct Index {
   private savingFavorite: boolean = false
   private favoriteRevision: number = 0
   private favoriteDialog?: CustomDialogController
-  private openingFavorite: boolean = false
+  private openRevision: number = 0
   @State private history: Link[] = []
   @State @Watch('makeGroups') private filter: string = ''
   @State private driveGroups: DriveGroup[] = []
@@ -96,7 +96,7 @@ struct Index {
     this.resolving = false
   }
 
-  aboutToDisappear(): void { this.stopCommand(); this.favoriteDialog?.close() }
+  aboutToDisappear(): void { this.openRevision++; this.stopCommand(); this.favoriteDialog?.close() }
 
   private async resolveThunder(text: string): Promise<void> {
     if (this.raw !== text || this.resolving || this.tab !== 0) return
@@ -210,13 +210,14 @@ struct Index {
   private go(name: string): void {
     const names = this.routes.getAllPathName()
     if (names.includes(name)) return
+    this.openRevision++
     if (name !== 'media') this.page = name
     this.routes.pushPathByName(name, undefined)
   }
 
   private routeBack(name: string): void {
     const names = this.routes.getAllPathName()
-    if (names[names.length - 1] === name) this.routes.pop()
+    if (names[names.length - 1] === name) { this.openRevision++; this.routes.pop() }
   }
 
   private syncRoute(): void {
@@ -230,7 +231,9 @@ struct Index {
       this.mediaValid = () => true
       this.playlist = []
     }
-    this.page = names.includes('cloud') ? 'cloud' : names.includes('search') ? 'search' : ''
+    const page = names.includes('cloud') ? 'cloud' : names.includes('search') ? 'search' : ''
+    if (page !== this.page) this.openRevision++
+    this.page = page
     if (!this.page && !this.mediaUrl && this.tab === 1) this.refreshAccounts()
   }
 
@@ -254,6 +257,7 @@ struct Index {
   }
 
   private fill(text: string): void {
+    this.openRevision++
     this.stopCommand()
     if (this.routes.size()) this.routes.clear()
     this.page = ''
@@ -345,8 +349,6 @@ struct Index {
     const remove = this.starred(link)
     const other = this.favorites.filter((item: Link) => item.url !== entry.url)
     if (!remove && other.length >= 100) { this.toast('收藏已满，请先移除不再使用的链接'); return }
-    const alias = this.saved(link)?.alias
-    if (alias) entry.alias = alias
     this.savingFavorite = true
     this.favoriteRevision++
     try {
@@ -397,6 +399,8 @@ struct Index {
   }
 
   private async open(link: Link): Promise<void> {
+    if (this.page === 'cloud' || this.mediaUrl) return
+    const revision = ++this.openRevision
     if (link.platform === 'direct') {
       if (kind(link.name) === 'file') await this.add(link.url, link.name)
       else this.play(link.url, link.name, kind(link.name) === 'preview')
@@ -409,20 +413,25 @@ struct Index {
       return
     }
     const entry = libraryLink(link)
-    let target = link.code ? link : this.saved(link) ?? link
-    if (!target.code && this.library && this.saved(link)) {
-      if (this.openingFavorite) return
-      this.openingFavorite = true
+    const stored = link.code ? undefined : this.saved(link)
+    let target = stored ?? link
+    if (stored && !stored.code && this.library) {
       const previous = this.tab
-      try { target = (await this.library.favoriteCodes([target]))[0] ?? target }
-      catch { this.toast('未能读取收藏的提取码'); return }
-      finally { this.openingFavorite = false }
-      if (this.tab !== previous || this.page || this.mediaUrl || !this.saved(link)) return
+      const page = this.page
+      try {
+        const fresh = (await this.library.favoriteCodes([stored]))[0]
+        if (!fresh || fresh.url !== stored.url || revision !== this.openRevision || this.tab !== previous ||
+          this.page !== page || this.mediaUrl || !this.saved(link)) return
+        target = fresh
+      } catch {
+        if (revision === this.openRevision) this.toast('未能读取收藏的提取码')
+        return
+      }
     }
     if (this.remember && entry) {
       const recent: Link = { url: entry.url, name: entry.name, platform: entry.platform, label: entry.label, code: '' }
       this.history = [recent].concat(this.history.filter((item: Link) => item.url !== recent.url)).slice(0, 30)
-      this.library?.persist('history', this.history)
+      try { this.library?.persist('history', this.history) } catch { this.toast('未能保存打开记录') }
     }
     this.selected = target
     this.personal = false
@@ -801,10 +810,10 @@ struct Index {
   }
 
   @Builder
-  private setting(name: string, on: boolean, change: (state: boolean) => void) {
+  private setting(name: string, on: () => boolean, change: (state: boolean) => void) {
     Row() {
       Text(name).fontSize(16).fontColor(ink).layoutWeight(1)
-      Toggle({ type: ToggleType.Switch, isOn: on }).selectedColor(this.accent).onChange(change)
+      Toggle({ type: ToggleType.Switch, isOn: on() }).selectedColor(this.accent).onChange(change)
     }.width('100%').constraintSize({ minHeight: 52 })
   }
 
@@ -831,14 +840,14 @@ struct Index {
           }.width('100%').justifyContent(FlexAlign.SpaceAround).margin({ bottom: 8 })
           Sections({ labels: ['跟随系统', '浅色', '深色'], selected: ['跟随系统', '浅色', '深色'].indexOf(this.appearance),
             choose: (i: number) => this.changeMode(['跟随系统', '浅色', '深色'][i], true) })
-          this.setting('紧凑列表', this.compact, (v: boolean) => {
+          this.setting('紧凑列表', () => this.compact, (v: boolean) => {
             this.compact = v
             this.library?.setOption('compact', v)
           })
         }.width('100%').backgroundColor($r('app.color.surface')).padding(16).borderRadius(20)
         this.groupTitle('数据与隐私')
         Column() {
-          this.setting('保留分享访问历史', this.remember, (v: boolean) => {
+          this.setting('保留分享访问历史', () => this.remember, (v: boolean) => {
             this.remember = v
             this.library?.setOption('remember', v)
             if (!v) {
@@ -879,6 +888,7 @@ struct Index {
 
   private switchTab(index: number): void {
     if (index === this.tab) return
+    this.openRevision++
     this.stopCommand()
     this.tab = index
     this.managing = false

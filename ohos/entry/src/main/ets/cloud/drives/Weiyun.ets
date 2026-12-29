@@ -24,6 +24,7 @@ function identity(cookie: string): Json {
 
 export class Weiyun extends Adapter {
   private root: string = ''
+  private user: string = ''
   private parents: Map<string, string> = new Map()
   private currentUrl: string = ''
   private downloadCookie: string = ''
@@ -64,14 +65,21 @@ export class Weiyun extends Adapter {
     return parent
   }
 
+  async identify(): Promise<string> {
+    return this.user
+  }
+
   async capacity(): Promise<Capacity | undefined> {
     const user = await this.call('DiskUserInfoGet', 2201, { 'is_get_upload_flow_flag': false,
       'is_get_high_speed_flow_info': false, 'is_get_weiyun_flag': false, 'is_get_space_clean_info': false,
       'is_get_user_reward_info': false })
     const root = field(user, ['main_dir_key'])
-    if (!(Number(user['uin']) > 0) || !root) throw new Error('微云未确认当前用户')
-    if (this.root && this.root !== root) throw new Error('账号已变更，请重新登录')
+    const uin = field(user, ['uin'])
+    if (!/^[1-9]\d{0,31}$/.test(uin) || !root ||
+      (typeof user['uin'] === 'number' && !Number.isSafeInteger(Number(uin)))) throw new Error('微云未确认当前用户')
+    if ((this.root && this.root !== root) || (this.user && this.user !== uin)) throw new Error('账号已变更，请重新登录')
     this.root = root
+    this.user = uin
     return capacityOf(field(user, ['used_space']), field(user, ['total_space']))
   }
 

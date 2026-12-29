@@ -139,7 +139,7 @@ export struct DocumentPreview {
           await fs.copyFile(src.fd, path)
         } finally { await fs.close(src) }
       }
-      if (this.disposed) throw new Error('cancelled')
+      if (this.disposed || !this.valid()) throw new Error('cancelled')
       this.tmp = path
       return path
     } catch (err) {
@@ -174,9 +174,9 @@ export struct DocumentPreview {
     const context = this.context()
     const uri = displayUri(path)
     if (!await filePreview.canPreview(context, uri)) throw new Error('office')
-    if (this.disposed) return
+    if (this.disposed || !this.valid()) return
     await filePreview.openPreview(context, { uri, title: this.title, mimeType: this.mime })
-    if (this.disposed) {
+    if (this.disposed || !this.valid()) {
       await filePreview.closePreview(context).catch(() => {})
       return
     }
@@ -193,7 +193,7 @@ export struct DocumentPreview {
     }
     this.pdfStarted = true
     const result = await this.pdf.loadDocument(path, password)
-    if (this.disposed) {
+    if (this.disposed || !this.valid()) {
       try { this.pdf.releaseDocument() } catch {}
       return
     }

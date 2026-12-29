@@ -1,13 +1,23 @@
 // AGPL-3.0-only. One foreground upload, one account snapshot and one parent.
 // Only the API endpoints below can receive a cookie. The object store sees
-// only a temporary per-request authorization issued by Quark or UC.
+// only the provider's temporary per-request grant. Token providers use their
+// existing account-bound adapters for metadata and credential-free PUTs for bytes.
 import { rcp } from '@kit.RemoteCommunicationKit'
+import { deviceInfo } from '@kit.BasicServicesKit'
+import { WebDisk } from '../WebDisk'
+import { CookieDrive } from '../CookieDrive'
+import { Mobile } from '../drives/Mobile'
 import { util } from '@kit.ArkTS'
-import { accountCookie } from '../AccountStore'
+import { accountCookie, AccountStore } from '../AccountStore'
+import { Login } from '../drives/Protocol'
+import { Aliyun } from '../drives/Aliyun'
+import { Pan123 } from '../drives/Pan123'
+import { DriveTransport } from '../drives/Transport'
+import { verifyUploadURL, ctUploadURL } from './UploadGrant'
 import { accountFields, checkFor } from '../AccountCookies'
 import { Personal } from '../Personal'
 import { DriveFile } from '../Files'
-import { UploadFile, validParent } from './UploadFile'
+import { UploadFile, uploadSupported, validParent } from './UploadFile'
 
 export type UploadFields = Record<string, string>
 export type UploadReply = Record<string, Object>
@@ -56,13 +66,53 @@ export function ossOrigin(endpoint: string, bucket: string): string {
   return 'https://' + bucket + '.' + match[2]
 }
 
+function activeUpload(platform: string, expected?: string): Login {
+  const login = AccountStore.active(platform)
+  const mobile = platform === 'c139'
+  if (!login || login.platform !== platform || login.cookie !== mobile || !login.access ||
+    /[\x00-\x1f\x7f]/.test(login.access) || (!mobile && /\s/.test(login.access)) ||
+    !AccountStore.valid(login) || (expected !== undefined && login.access !== expected)) {
+    throw new Error(expected === undefined ? 'login' : 'account')
+  }
+  return login
+}
+
+export async function uploadAccess(platform: string, expected?: string): Promise<string> {
+  if (platform === 'aliyun' || platform === 'pan123' || platform === 'c139') return activeUpload(platform, expected).access
+  const check = checkFor(platform)
+  if (!check || !uploadSupported(platform)) throw new Error('refused')
+  return accountCookie(check.origin, expected)
+}
+
+export async function uploadParent(platform: string, parent: string, access: string): Promise<string> {
+  if (!validParent(platform, parent)) throw new Error('replaced')
+  if (platform !== 'aliyun') return parent
+  const login = activeUpload(platform, access)
+  const ali = new Aliyun(login, new DriveTransport(login))
+  try {
+    const resolved = await ali.uploadTarget(parent)
+    if (!AccountStore.valid(login) || !validParent(platform, resolved) || resolved === '0') throw new Error('replaced')
+    return resolved
+  } catch (err) {
+    if (/已过期|请重新登录/.test((err as Error).message)) throw new Error('login')
+    throw new Error('space')
+  } finally { ali.close() }
+}
+
 export class UploadSession {
   readonly platform: string
   readonly parent: string
   readonly api: string
   private cookie: string
   private current: () => boolean
-  private drive: Personal
+  readonly workspace: string
+  private drive: Personal | Aliyun | Pan123 | WebDisk | CookieDrive | Mobile
+  private disk115?: CookieDrive
+  readonly mobile?: Mobile
+  readonly web?: WebDisk
+  private connected: boolean = false
+  readonly ali?: Aliyun
+  readonly pan?: Pan123
   private client?: rcp.Session
   private stopped: boolean = false
   private changed: boolean = false
@@ -70,15 +120,40 @@ export class UploadSession {
   private verifiedFolder?: Map<string, DriveFile[]>
   submitted: boolean = false
 
-  constructor(platform: string, parent: string, cookie: string, current: () => boolean) {
-    const check = checkFor(platform)
-    if (!check || !cookie || accountFields(platform, cookie) !== cookie) throw new Error('login')
+  constructor(platform: string, parent: string, access: string, current: () => boolean, workspace: string = '') {
+    this.workspace = workspace
+    if (!validParent(platform, parent) || !current()) throw new Error('account')
     this.platform = platform
     this.parent = parent
-    this.api = check.origin
-    this.cookie = cookie
+    this.cookie = access
     this.current = current
-    this.drive = new Personal(platform, undefined, cookie)
+    if (platform === 'aliyun' || platform === 'pan123' || platform === 'c139') {
+      const login = activeUpload(platform, access)
+      this.api = ''
+      if (platform === 'aliyun') {
+        if (parent === '0') throw new Error('space')
+        this.ali = new Aliyun(login, new DriveTransport(login))
+        this.drive = this.ali
+      } else if (platform === 'c139') {
+        this.mobile = new Mobile(login, new DriveTransport(login))
+        this.drive = this.mobile
+      } else {
+        this.pan = new Pan123(login, new DriveTransport(login))
+        this.drive = this.pan
+      }
+    } else {
+      const check = checkFor(platform)
+      if (!check || !access || accountFields(platform, access) !== access) throw new Error('login')
+      this.api = check.origin
+      if (platform === 'ctfile' || platform === 'lanzou') {
+        if (platform === 'ctfile' && !workspace) throw new Error('space')
+        this.web = new WebDisk(platform, access)
+        this.drive = this.web
+      } else if (platform === 'pan115') {
+        this.disk115 = new CookieDrive(platform, access)
+        this.drive = this.disk115
+      } else this.drive = new Personal(platform, undefined, access)
+    }
   }
 
   check(): void {
@@ -89,7 +164,7 @@ export class UploadSession {
   async checkAccount(): Promise<void> {
     this.check()
     let value = ''
-    try { value = await accountCookie(this.api, this.cookie) } catch {}
+    try { value = await uploadAccess(this.platform, this.cookie) } catch {}
     this.check()
     if (!value || value !== this.cookie) throw new Error('account')
   }
@@ -107,6 +182,7 @@ export class UploadSession {
 
   bindStorage(origin: string): void {
     this.check()
+    if (this.ali || this.pan || this.web || this.disk115 || this.mobile) throw new Error('host')
     const baidu = this.platform === 'baidu'
     const expected = baidu ? pcsOrigin(origin) : ossOrigin(origin, origin.slice(8).split('.')[0])
     if (!expected || origin !== expected || (this.storage && this.storage !== origin)) throw new Error('host')
@@ -116,13 +192,26 @@ export class UploadSession {
   private async list(): Promise<DriveFile[]> {
     await this.checkAccount()
     let entries: DriveFile[]
-    try { entries = await this.drive.list(this.parent) } catch (err) {
+    try {
+      if (this.ali && await this.ali.uploadTarget(this.parent) !== this.parent) throw new Error('space')
+      if (this.web && this.platform === 'ctfile') {
+        if (!this.connected) {
+          await this.web.connect()
+          this.connected = true
+        }
+        if (!this.workspace || this.web.uploadSpace() !== this.workspace) throw new Error('space')
+      }
       this.check()
+      entries = await this.drive.list(this.parent)
+    } catch (err) {
+      this.check()
+      if ((err as Error).message === 'space') throw new Error('space')
       if (/登录已过期|请重新登录网盘/.test((err as Error).message)) throw new Error('login')
       throw new Error('list')
     }
     this.check()
-    if (entries.some((row: DriveFile) => !row.id || !row.name)) throw new Error('list')
+    if (entries.some((row: DriveFile) => !row.id || !row.name || row.space || row.readOnly ||
+      (this.platform === 'aliyun' && !row.id.startsWith(this.parent.split(':')[0] + ':')))) throw new Error('list')
     return entries
   }
 
@@ -141,12 +230,47 @@ export class UploadSession {
     return this.platform === 'baidu' ? row.grant ?? '' : row.id
   }
 
+  private async createFolder(name: string): Promise<string> {
+    if (this.web) return this.web.createFolder(this.parent, name)
+    if (this.disk115) return this.disk115.createUploadFolder(this.parent, name)
+    if (this.mobile) {
+      const row = await this.mobile.beginUpload(this.parent, name, 0, '', [])
+      const id = replyValue(row, 'fileId')
+      if (!id || id === 'root' || (row['name'] && row['name'] !== name) ||
+        (row['type'] && row['type'] !== 'folder') || (row['parentFileId'] &&
+        row['parentFileId'] !== (this.parent === '0' ? 'root' : this.parent))) throw new Error('receipt')
+      return id
+    }
+    if (this.ali) {
+      const data = await this.ali.beginUpload(this.parent, name, 0, 0)
+      const drive = this.parent.split(':')[0]
+      const id = replyValue(data, 'file_id')
+      if (!id || id === 'root' || data['exist'] || data['type'] === 'file' ||
+        (data['drive_id'] && replyValue(data, 'drive_id') !== drive) ||
+        (data['parent_file_id'] && replyValue(data, 'parent_file_id') !== this.parent.split(':')[1]) ||
+        (data['name'] && data['name'] !== name)) throw new Error('receipt')
+      return drive + ':' + id
+    }
+    if (this.pan) {
+      const data = await this.pan.beginUpload(this.parent, name, 0, '')
+      const row = data['Info'] ? data['Info'] as UploadReply : data
+      const id = replyValue(row, 'FileId') || replyValue(data, 'FileId') || replyValue(data, 'fileId')
+      if (!id || id === '0' || !validParent('pan123', id) || (row['Type'] !== undefined && Number(row['Type']) !== 1) ||
+        (row['FileName'] && row['FileName'] !== name) ||
+        (row['ParentFileId'] !== undefined && replyValue(row, 'ParentFileId') !== this.parent)) throw new Error('receipt')
+      return id
+    }
+    await this.drive.writeName(this.parent, name)
+    return ''
+  }
+
   async directory(name: string, previous: string): Promise<DriveFile> {
     let matches = await this.matches(name)
+    let created = ''
     if (!matches.length && !previous) {
-      this.check()
+      await this.checkAccount()
       this.submitted = true
-      await this.drive.writeName(this.parent, name)
+      created = await this.createFolder(name)
       for (let trial = 0; trial < 4; trial++) {
         if (trial) await new Promise<void>((resolve) => setTimeout(resolve, 650))
         matches = await this.matches(name)
@@ -158,10 +282,16 @@ export class UploadSession {
     }
     const item = matches[0]
     const key = this.identity(item)
-    if (!key || !validParent(this.platform, item.id) || item.id === this.parent ||
+    if (!key || !validParent(this.platform, item.id) || item.id === this.parent || (created && key !== created) ||
       item.id === '0' || item.id === '/' || (previous && key !== previous)) throw new Error('replaced')
     await this.checkAccount()
     return item
+  }
+
+  private sameSize(entry: DriveFile, size: number): boolean {
+    // Lanzou reports rounded labels, so require an exact provider-issued ID
+    // and name. The opaque ID, not a rounded size, identifies a prior upload.
+    return Number(entry.bytes) === size || (this.platform === 'lanzou' && entry.exactBytes === false)
   }
 
   async verifyCompleted(name: string, size: number, key: string): Promise<void> {
@@ -180,7 +310,7 @@ export class UploadSession {
     }
     const rows = this.verifiedFolder.get(name.normalize('NFC').toLowerCase()) ?? []
     if (rows.length !== 1 || rows[0].folder || rows[0].name !== name ||
-      Number(rows[0].bytes) !== size || this.identity(rows[0]) !== key) throw new Error('replaced')
+      !this.sameSize(rows[0], size) || this.identity(rows[0]) !== key) throw new Error('replaced')
   }
 
   async confirm(file: UploadFile, id: string): Promise<string> {
@@ -191,7 +321,7 @@ export class UploadSession {
       if (!matches.length) continue
       const entry = matches[0]
       const remote = this.identity(entry)
-      if (matches.length !== 1 || entry.folder || entry.name !== file.name || Number(entry.bytes) !== file.size ||
+      if (matches.length !== 1 || entry.folder || entry.name !== file.name || !this.sameSize(entry, file.size) ||
         !remote || (id && id !== remote)) throw new Error('receipt')
       await this.checkAccount()
       return remote
@@ -199,22 +329,106 @@ export class UploadSession {
     throw new Error('pending')
   }
 
+  checkPart(url: string, part: number, upload: string): void {
+    this.check()
+    verifyUploadURL(this.platform, url, this.cookie, part, upload)
+  }
+
+  async putPart(url: string, contentType: string, body: ArrayBuffer,
+    progress: (ratio: number) => void): Promise<UploadResponse> {
+    this.check()
+    if ((!this.pan && !this.ali) || !body.byteLength) throw new Error('host')
+    verifyUploadURL(this.platform, url, this.cookie)
+    const headers: UploadFields = {}
+    if (contentType) {
+      if (!/^[a-zA-Z0-9.+_-]{1,64}\/[a-zA-Z0-9.+_-]{1,100}$/.test(contentType)) throw new Error('host')
+      headers['Content-Type'] = contentType
+    }
+    return this.transmit(true, 'PUT', url, headers, body, progress)
+  }
+
+  async putMobile(address: string, size: number, source: rcp.GetDataCallback,
+    progress: (ratio: number) => void): Promise<UploadResponse> {
+    if (!this.mobile || this.platform !== 'c139') throw new Error('host')
+    verifyUploadURL(this.platform, address, this.cookie)
+    return this.transmit(true, 'PUT', address, { 'Content-Type': 'application/octet-stream',
+      'Content-Length': String(size), 'Origin': 'https://yun.139.com', 'Referer': 'https://yun.139.com/' }, source, progress)
+  }
+
+  async prepare115(file: UploadFile): Promise<UploadReply> {
+    if (!this.disk115 || this.platform !== 'pan115') throw new Error('host')
+    const response = await this.transmit(false, 'POST', 'https://uplb.115.com/3.0/sampleinitupload.php',
+      { 'Content-Type': 'application/x-www-form-urlencoded', 'Referer': 'https://115.com/',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/132.0.0.0 Safari/537.36' },
+      'filename=' + encodeURIComponent(file.name) + '&filesize=' + file.size + '&target=U_1_' + this.parent + '&path=')
+    const result = parseReply(response.raw, true)
+    const code = Number(result['errno'] ?? result['errNo'] ?? result['code'] ?? 0)
+    if ([99, 401, 990001].includes(code)) throw new Error('login')
+    if (code !== 0 || (result['state'] !== undefined && !['true', '1'].includes(String(result['state'])))) {
+      throw new Error('refused')
+    }
+    for (const key of ['object', 'policy', 'accessid', 'signature', 'callback', 'host']) {
+      const value = replyValue(result, key)
+      if (!value || value.length > 32768 || /[\x00-\x1f\x7f]|(?:^|[;&\s])(?:UID|CID|SEID|KID)=/i.test(value)) {
+        throw new Error('reply')
+      }
+    }
+    return result
+  }
+
+  async post115(origin: string, form: rcp.MultipartForm, progress: (ratio: number) => void): Promise<UploadResponse> {
+    if (!this.disk115 || this.platform !== 'pan115' || !origin ||
+      origin !== ossOrigin(origin, origin.slice(8).split('.')[0])) throw new Error('host')
+    return this.transmit(true, 'POST', origin + '/', {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/132.0.0.0 Safari/537.36'
+    }, form, progress)
+  }
+
+  async putCT(address: string, name: string, size: number, hash: string, source: rcp.GetDataCallback,
+    progress: (ratio: number) => void): Promise<UploadResponse> {
+    if (!this.web || this.platform !== 'ctfile' || this.web.uploadSpace() !== this.workspace ||
+      !this.workspace || !/^[a-f0-9]{32}$/.test(hash)) throw new Error('space')
+    const base = ctUploadURL(address, this.cookie)
+    const url = base + (base.includes('?') ? '&' : '?') + 'hash=' + hash +
+      '&path=' + encodeURIComponent(name) + '&contentlength=' + String(size)
+    const headers: UploadFields = { 'Referer': 'https://my.ctfile.com/', 'Accept-Language': 'zh-CN',
+      'Content-Type': 'application/octet-stream', 'Content-Length': String(size) }
+    return this.transmit(true, 'PUT', url, headers, source, progress)
+  }
+
   async send(method: rcp.HttpMethod, url: string, headers: UploadFields, body?: rcp.RequestContent,
     progress?: (ratio: number) => void): Promise<UploadResponse> {
+    if (this.pan || this.ali || this.disk115 || this.mobile || !this.api || this.platform === 'ctfile') throw new Error('host')
+    if (this.platform === 'lanzou' && (method !== 'POST' || url !== 'https://pc.woozooo.com/html5up.php')) {
+      throw new Error('host')
+    }
+    return this.transmit(false, method, url, headers, body, progress)
+  }
+
+  private async transmit(signed: boolean, method: rcp.HttpMethod, url: string, headers: UploadFields,
+    body?: rcp.RequestContent, progress?: (ratio: number) => void): Promise<UploadResponse> {
     await this.checkAccount()
-    const object = !!this.storage && url.startsWith(this.storage + '/')
+    const object = signed || !!this.storage && url.startsWith(this.storage + '/')
     const pcs = this.platform === 'baidu' && url.startsWith('https://d.pcs.baidu.com/rest/2.0/pcs/file?')
-    if (/[\s\\#]/.test(url) || (!url.startsWith(this.api) && !pcs && !object)) throw new Error('host')
+    const initialize115 = this.platform === 'pan115' && method === 'POST' && url === 'https://uplb.115.com/3.0/sampleinitupload.php'
+    if (/[\s\\#]/.test(url) || (!(this.api && url.startsWith(this.api)) && !pcs && !initialize115 && !object)) {
+      throw new Error('host')
+    }
     const requestHeaders: UploadFields = {}
     for (const key of Object.keys(headers)) {
       if (/^(?:cookie|host|proxy-authorization)$/i.test(key) || /[\r\n\x00]/.test(headers[key])) throw new Error('host')
       requestHeaders[key] = headers[key]
     }
     if (!object || this.platform === 'baidu') requestHeaders['Cookie'] = this.cookie
-    else if (!requestHeaders['Authorization']) throw new Error('host')
+    else if (!signed && !requestHeaders['Authorization']) throw new Error('host')
 
+    const transfer: rcp.TransferConfiguration = { autoRedirect: false,
+      timeout: { connectMs: 10000, transferMs: this.web || this.mobile || this.disk115 && object ? 1800000 : object ? 180000 : 25000 } }
+    if ((this.platform === 'lanzou' || this.disk115 && object) && deviceInfo.sdkApiVersion >= 26) {
+      transfer.httpVersionSelectCallback = (_url: rcp.URL): rcp.HttpVersion => '1.1'
+    }
     const session: rcp.Session = rcp.createSession({ requestConfiguration: {
-      transfer: { autoRedirect: false, timeout: { connectMs: 10000, transferMs: object ? 180000 : 25000 } },
+      transfer,
       tracing: { httpEventsHandler: {
         onUploadProgress: (total: number, sent: number) => {
           if (this.client === session && !this.stopped && this.current() && progress && total > 0 && sent >= 0) {

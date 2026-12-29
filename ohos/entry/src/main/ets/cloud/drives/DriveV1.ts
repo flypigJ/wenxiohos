@@ -22,6 +22,12 @@ export class DriveV1 extends Adapter {
     return result
   }
 
+  async identify(): Promise<string> {
+    if (this.login.platform !== 'pikpak') return ''
+    const info = await this.call('GET', '/v1/user/me')
+    return field(info, ['sub'])
+  }
+
   async capacity(): Promise<Capacity | undefined> {
     const data = record((await this.call('GET', '/drive/v1/about'))['quota'])
     return capacityOf(field(data, ['usage']), field(data, ['limit']))
