@@ -1,5 +1,5 @@
 import { webview } from '@kit.ArkWeb'
-import { accountFields } from '../AccountCookies'
+import { browserCookie } from '../AccountCookies'
 import { Login, Json, field, record } from './Protocol'
 
 // Only the dedicated, user-opened sign-in view may supply a session. Do not
@@ -8,11 +8,14 @@ interface LoginPage {
   start: string
   sites: string[]
   client?: string
-  cookie?: string
+  cookie?: boolean
 }
 
 const pages: Record<string, LoginPage> = {
-  'xunlei': { start: 'https://pan.xunlei.com/', sites: ['https://pan.xunlei.com'], client: 'Xqp0kJBXWhwaTpB6' },
+  // The account center redirects to the drive. It must never supply the
+  // credentials for api-pan, even when the user logs in successfully there.
+  'xunlei': { start: 'https://i.xunlei.com/center/account/personal/login/?redirect_url=https%3A%2F%2Fpan.xunlei.com%2F',
+    sites: ['https://pan.xunlei.com'], client: 'Xqp0kJBXWhwaTpB6' },
   'pikpak': { start: 'https://mypikpak.com/drive/all', sites: ['https://mypikpak.com', 'https://www.mypikpak.com'],
     client: 'YUMx5nI8ZU8Ap8pm' },
   'pan123': { start: 'https://yun.123pan.cn/', sites: ['https://yun.123pan.cn'] },
@@ -23,23 +26,29 @@ const pages: Record<string, LoginPage> = {
   'feijipan': { start: 'https://www.feijipan.com/console/files/0', sites: ['https://www.feijipan.com', 'https://feijipan.com'] },
   'wopan': { start: 'https://panservice.mail.wo.cn/h5/wocloud_ai/login',
     sites: ['https://panservice.mail.wo.cn', 'https://pan.wo.cn'] },
-  'c139': { start: 'https://yun.139.com/w/', sites: ['https://yun.139.com'], cookie: 'https://yun.139.com/' },
-  'tianyi': { start: 'https://cloud.189.cn/web/login.html', sites: ['https://cloud.189.cn'],
-    cookie: 'https://cloud.189.cn/' },
-  'weiyun': { start: 'https://www.weiyun.com/disk', sites: ['https://www.weiyun.com'], cookie: 'https://www.weiyun.com/' }
+  'c139': { start: 'https://yun.139.com/w/', sites: ['https://yun.139.com'], cookie: true },
+  'tianyi': { start: 'https://cloud.189.cn/web/login.html', sites: ['https://cloud.189.cn'], cookie: true },
+  'weiyun': { start: 'https://www.weiyun.com/disk', sites: ['https://www.weiyun.com'], cookie: true }
+}
+
+function loginPage(platform: string): LoginPage | undefined {
+  return Object.keys(pages).includes(platform) ? pages[platform] : undefined
 }
 
 export function loginUrl(platform: string, original: string): string {
   if (platform === 'ctfile') return 'https://my.ctfile.com/login'
-  return pages[platform]?.start ?? original
+  if (platform === 'quark') return 'https://pan.quark.cn/?fr=pc&platform=pc'
+  if (platform === 'pan115') return 'https://115.com/?cid=0&offset=0&tab=&mode=wangpan'
+  if (platform === 'lanzou') return 'https://pc.woozooo.com/account.php?action=login'
+  return loginPage(platform)?.start ?? original
 }
 
 export function loginSites(platform: string): string[] {
-  return pages[platform]?.sites.slice() ?? []
+  return loginPage(platform)?.sites.slice() ?? []
 }
 
 export function needsPage(platform: string): boolean {
-  return !!pages[platform]
+  return !!loginPage(platform)
 }
 
 export function cookieValue(raw: string, name: string): string {
@@ -63,18 +72,75 @@ function signedIn(platform: string, raw: string): boolean {
     cookieValue(raw, 'auth_token') && cookieValue(raw, 'ORCHES-I-ACCOUNT-ENCRYPT'))
 }
 
+// Only the three matching cloud clients use this storage shape. PikPak also
+// nests the short-lived credential in token/credentials wrappers, while the
+// other providers have no reason to inspect those keys.
+function driveClient(platform: string, client: string): string {
+  return `const client = ${JSON.stringify(client)}, platform = ${JSON.stringify(platform)};
+    const subOf = value => text(value.sub || value.user_id || value.userId);
+    const clientOk = value => [value.client_id,value.clientId].every(v => v == null || v === client);
+    const current = [from(localStorage,'current_sub'),from(sessionStorage,'current_sub')].filter(Boolean);
+    const sub = text(current[0]);
+    if (current.some(v => !sub || text(v) !== sub)) return '';
+    const prefix = 'credentials_' + client;
+    const keys = sub ? [prefix + '@' + sub, prefix] : [prefix];
+    if (platform === 'pikpak') {
+      if (sub) keys.push('credentials@' + sub);
+      keys.push('credentials','token');
+    }
+    for (const store of [localStorage,sessionStorage]) {
+      for (const key of keys) {
+        let data = from(store,key);
+        if (platform === 'pikpak') {
+          for (let depth=0; data && depth<5 && !data.access_token && !data.accessToken; depth++) {
+            if (!clientOk(data) || sub && subOf(data) && subOf(data) !== sub) return '';
+            data = decode(data.credentials || data.token || data.data);
+          }
+        }
+        if (!data || typeof data !== 'object' || Array.isArray(data)) continue;
+        const value = data.access_token || data.accessToken;
+        if (!value || typeof value !== 'string') continue;
+        subject = subOf(data);
+        if (!clientOk(data) || sub && subject !== sub) return '';
+        access = value;
+        device = text(data.device_id || data.deviceId);
+        if (platform === 'xunlei') {
+          const id = getCookie('deviceid');
+          if (id) device = id.includes('.') && id.length>32 ? id.split('.')[1].slice(0,32) : id;
+        } else if (platform === 'pikpak' && !device) {
+          const id = text(from(store,'deviceid') || from(store,'_deviceid'));
+          device = id.split('.').pop().slice(0,32);
+        } else if (platform === 'guangya') {
+          device = text(from(store,'swangpan_web_device_id')) || device;
+        }
+        const proof = from(store,'captcha_' + client);
+        if (proof && clientOk(proof) && (!subOf(proof) || subOf(proof) === subject) &&
+          Date.parse(proof.expires_at || proof.expiresAt) > Date.now()) {
+          verification = text(proof.captcha_token || proof.token);
+        }
+        break;
+      }
+      if (access) break;
+    }`
+}
+
 // Use just the active, short-lived web session fields of the corresponding
 // upstream login target. Never return a password, refresh token or a whole store.
 function readActive(platform: string, origin: string, client: string): string {
   const prelude = `(() => {
     if (window !== window.top || location.origin !== ${JSON.stringify(origin)}) return '';
-    const read = (key) => {
-      let v = sessionStorage.getItem(key) || localStorage.getItem(key);
-      for (let n=0; typeof v==='string' && n<2; n++) {
+    const text = v => typeof v === 'string' || Number.isSafeInteger(v) ? String(v).trim() : '';
+    const decode = v => {
+      for (let n=0; typeof v==='string' && n<3; n++) {
+        if (!['"','{','['].includes(v.trim().charAt(0))) break;
         try { v = JSON.parse(v); } catch (_) { break; }
       }
       return v;
     };
+    const from = (store,key) => {
+      try { return decode(store.getItem(key)); } catch (_) { return null; }
+    };
+    const read = key => from(sessionStorage,key) || from(localStorage,key);
     const getCookie = key => {
       const e = document.cookie.split(';').map(s=>s.trim()).find(s=>s.startsWith(key+'='));
       return e ? decodeURIComponent(e.slice(key.length+1)) : '';
@@ -85,28 +151,33 @@ function readActive(platform: string, origin: string, client: string): string {
   if (platform === 'pan123') {
     read = "access = read('authorToken');"
   } else if (platform === 'ilanzou' || platform === 'feijipan') {
-    read = `const app = read('${platform === 'ilanzou' ? 'disk-pc-vuex' : 'vuex'}') || read('disk-vuex') || {};
-      const state = app.common || {};
-      access = state.appToken || getCookie('appToken');
-      device = state.uuid || '';`
+    const keys = platform === 'ilanzou' ? ['disk-pc-vuex', 'vuex', 'disk-vuex'] : ['vuex', 'disk-pc-vuex', 'disk-vuex']
+    read = `for (const key of ${JSON.stringify(keys)}) {
+        for (const store of [localStorage,sessionStorage]) {
+          const state = (from(store,key) || {}).common;
+          if (!state) continue;
+          if (!device) device = text(state.uuid);
+          if (!state.appToken) continue;
+          access = state.appToken;
+          device = text(state.uuid);
+          break;
+        }
+        if (access) break;
+      }
+      if (!access) access = getCookie('appToken');`
   } else if (platform === 'aliyun' || platform === 'wopan') {
-    read = `const raw = read('token') || {};
-      const data = raw.data || raw;
-      access = data.access_token || data.accessToken || read('access_token') || read('accessToken') ||
-        (typeof data==='string' ? data : '');
-      subject = data.user_id || data.userId || '';
-      device = data.device_id || read('device_id') || '';`
+    read = `for (const store of [sessionStorage,localStorage]) {
+        const raw = from(store,'token') || {};
+        const data = raw.data || raw;
+        const paired = data.access_token || data.accessToken;
+        access = paired || from(store,'access_token') || from(store,'accessToken') || (typeof data==='string' ? data : '');
+        if (!access) continue;
+        subject = paired ? text(data.user_id || data.userId) : '';
+        device = text((paired && data.device_id) || from(store,'device_id'));
+        break;
+      }`
   } else if (client) {
-    read = `const client = ${JSON.stringify(client)};
-      const sub = read('current_sub');
-      const key = 'credentials_' + client;
-      const data = (sub && read(key + '@' + sub)) || read(key) || {};
-      subject = data.sub || data.user_id || data.userId || '';
-      if (sub && String(subject) !== String(sub)) return '';
-      access = data.access_token || data.accessToken || '';
-      device = data.device_id || read('swangpan_web_device_id') || read('deviceid') || getCookie('deviceid');
-      const current = read('captcha_' + client);
-      if (current && Date.parse(current.expires_at)>Date.now()) verification = current.token || '';`
+    read = driveClient(platform, client)
   } else return ''
   return prelude + read + `
     if (typeof access!=='string' || !access) return '';
@@ -120,18 +191,17 @@ function pageOrigin(url: string): string {
 }
 
 export async function cookieSignal(platform: string): Promise<boolean | undefined> {
-  const address = pages[platform]?.cookie
-  if (!address) return undefined
-  return signedIn(platform, await webview.WebCookieManager.fetchCookie(address))
+  if (!loginPage(platform)?.cookie) return undefined
+  return signedIn(platform, await browserCookie(platform, false))
 }
 
 export async function activeSession(platform: string, page: webview.WebviewController,
   isolated: boolean = false): Promise<Login | undefined> {
-  const provider = pages[platform]
+  const provider = loginPage(platform)
   const origin = pageOrigin(page.getUrl())
   if (!provider || !provider.sites.includes(origin)) return undefined
   if (provider.cookie) {
-    const raw = accountFields(platform, await webview.WebCookieManager.fetchCookie(provider.cookie, isolated))
+    const raw = await browserCookie(platform, isolated)
     if (!signedIn(platform, raw) || pageOrigin(page.getUrl()) !== origin) return undefined
     return { platform, access: raw, device: '', subject: '', client: '', cookie: true }
   }
@@ -145,6 +215,11 @@ export async function activeSession(platform: string, page: webview.WebviewContr
     const payload = JSON.parse(raw) as Object
     values = record(typeof payload === 'string' ? JSON.parse(payload) as Object : payload)
   } catch { return undefined }
+  for (const key of Object.keys(values)) {
+    const value = values[key]
+    if (!['access', 'device', 'subject', 'verification'].includes(key) ||
+      typeof value !== 'string' || /[\x00-\x1f\x7f]/.test(value)) return undefined
+  }
   const access = field(values, ['access']).trim().replace(/^Bearer +/i, '')
   if (!access || /[\s\x00-\x1f]/.test(access)) return undefined
   return { platform, client, access, device: field(values, ['device']), subject: field(values, ['subject']),

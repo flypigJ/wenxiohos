@@ -1,4 +1,4 @@
-import { SearchHit, Source } from './Lookup'
+import { SearchHit, Source, validSharePass } from './Lookup'
 import { nativeShare, SEARCH_BATCH, SearchHealth } from './SearchProbe'
 
 export interface SearchJob {
@@ -38,7 +38,8 @@ export class SearchFlow {
   rows: SearchRow[] = []
   private stamp: number = 0
   private batch: number = 0
-  private opened: Set<string> = new Set()
+  private positions: Map<string, number> = new Map()
+  codeUpdates: number = 0
   private previous: Map<string, Set<string>> = new Map()
   private pending: Set<SearchJob> = new Set()
   private more: SearchJob[] = []
@@ -51,7 +52,8 @@ export class SearchFlow {
     this.batch = 0
     this.keyword = ''
     this.rows = []
-    this.opened.clear()
+    this.positions.clear()
+    this.codeUpdates = 0
     this.previous.clear()
     this.pending.clear()
     this.more = []
@@ -110,15 +112,26 @@ export class SearchFlow {
     let advanced = false
     const first = this.rows.length
     for (const hit of hits) {
-      if (this.rows.length >= 600) break
-      if (seen.has(hit.link)) continue
-      seen.add(hit.link)
-      advanced = true
-      if (this.opened.has(hit.link)) continue
-      this.opened.add(hit.link)
+      if (!seen.has(hit.link)) {
+        seen.add(hit.link)
+        advanced = true
+      }
+      const existing = this.positions.get(hit.link)
+      if (existing !== undefined) {
+        const row = this.rows[existing]
+        // Preserve the exact object held by an in-flight health probe.
+        if (!row.pass && source.kind === 'disk' && validSharePass(hit.pass)) {
+          row.pass = hit.pass
+          this.codeUpdates++
+        }
+        continue
+      }
+      if (this.rows.length >= 600) continue
       const position = this.rows.length
+      this.positions.set(hit.link, position)
       if ((position - first) % SEARCH_BATCH === 0) this.batch++
-      this.rows.push({ stamp: this.stamp, title: hit.title, info: hit.info, link: hit.link, pass: hit.pass, origin: hit.origin,
+      this.rows.push({ stamp: this.stamp, title: hit.title, info: hit.info, link: hit.link,
+        pass: source.kind === 'disk' && validSharePass(hit.pass) ? hit.pass : '', origin: hit.origin,
         position, batch: this.batch, native: source.kind === 'disk' && nativeShare(hit.link),
         health: SearchHealth.Unchecked, rank: 1 })
     }
@@ -153,6 +166,6 @@ export class SearchFlow {
   canOpen(row: SearchRow, term: string, now: number = Date.now()): boolean {
     return !this.scrolling && now >= this.release && this.stamp === row.stamp &&
       this.rows[row.position]?.health === row.health &&
-      this.keyword === searchTerm(term) && this.opened.has(row.link)
+      this.keyword === searchTerm(term) && this.positions.get(row.link) === row.position && this.rows[row.position].pass === row.pass
   }
 }

@@ -1,14 +1,14 @@
 // Personal web endpoints from lib/data/providers/baidu.dart and pan115.dart.
 // Only call after the user explicitly chooses the current sign-in. Never attach
 // these credentials to share links or arbitrary download URLs.
-import { accountCookie } from './AccountStore'
+import { accountCookie, AccountStore } from './AccountStore'
 import { checkShare, shareReceipt, wrongShareItems } from './ShareCapabilities'
 import { hash } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
 import { Pan115Content } from './Pan115Content'
-import { BaiduContent, baiduHeaders, netdiskAgent } from './BaiduContent'
+import { BaiduContent, baiduHeaders, baiduOriginal, netdiskAgent } from './BaiduContent'
 import { rcp } from '@kit.RemoteCommunicationKit'
-import { baiduMedia, baiduThumbnail, thumbnailUrl } from './ContentLinks'
+import { baiduThumbnail, thumbnailUrl } from './ContentLinks'
 import { DriveFile, fileTime } from './Files'
 import { RestoreRequest } from './drives/Protocol'
 
@@ -63,9 +63,11 @@ export class CookieDrive {
   private panHeaders: Params = {}
   private device: string = ''
   private mediaUrl: string = ''
+  private mediaValid?: () => boolean
   private cookie: string = ''
   private closed: boolean = false
-  private client?: rcp.Session
+  private clients: Set<rcp.Session> = new Set()
+  private webListing: boolean = false
   private base: string
   private referer: string
   private query: string
@@ -86,11 +88,13 @@ export class CookieDrive {
   close(): void {
     this.closed = true
     this.mediaUrl = ''
+    this.mediaValid = undefined
     this.content?.cancel()
     this.pan?.cancel()
     this.panHeaders = {}
     this.cookie = ''
-    try { this.client?.cancel() } catch {}
+    this.clients.forEach((client: rcp.Session) => { try { client.cancel() } catch {} })
+    this.clients.clear()
   }
 
   private async current(): Promise<string> {
@@ -118,7 +122,7 @@ export class CookieDrive {
     const client = rcp.createSession({ requestConfiguration: {
       transfer: { autoRedirect: false, timeout: { connectMs: 8000, transferMs: 18000 } }
     } })
-    this.client = client
+    this.clients.add(client)
     try {
       const locate = this.baidu && endpoint === 'locatedownload'
       const profile = this.baidu && endpoint === 'uinfo'
@@ -126,8 +130,10 @@ export class CookieDrive {
       const createShare = this.baidu && endpoint === 'pset'
       const transfer = this.baidu && endpoint === 'transfer'
       const media = locate || profile || createShare || transfer ||
+      this.baidu && endpoint === 'list' && params['start'] !== undefined ||
         this.baidu && (endpoint === 'filemetas' || endpoint === 'filemanager' && params['opera'] === 'copy')
       if (media) headers['User-Agent'] = netdiskAgent
+    else if (this.baidu && endpoint === 'list') headers['User-Agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/132.0.0.0 Safari/537.36'
       if (transfer) {
         headers['Origin'] = 'https://pan.baidu.com'
         headers['Referer'] = 'https://pan.baidu.com/s/'
@@ -156,7 +162,7 @@ export class CookieDrive {
         if (info.some((row: Result) => value(row, 'errno') !== '0')) throw new Error('部分操作失败，请刷新后核对')
       }
       return data
-    } finally { this.client = undefined; client.close() }
+    } finally { this.clients.delete(client); client.close() }
   }
 
   async identify(): Promise<string> {
@@ -187,16 +193,39 @@ export class CookieDrive {
     }
   }
 
-  async list(parent: string): Promise<DriveFile[]> {
+  async list(parent: string, firstPageOnly: boolean = false): Promise<DriveFile[]> {
+    if (!this.baidu) return this.readPages(parent, false, false, (): boolean => !this.closed)
+    const active = AccountStore.watching('baidu')
+    const current = (): boolean => !this.closed && active()
+    const web = this.webListing
+    try {
+      return await this.readPages(parent, web, firstPageOnly, current)
+    } catch (error) {
+      if (!current()) throw new Error('登录状态已改变，请重新进入网盘')
+      const reason = (error as Error).message
+      if (web || reason !== '登录已过期，请重新登录') throw new Error(reason)
+      // The application and web lists use different cursors. Restart from
+      // page one under the pinned cookie, never append to a partial list.
+      const rows = await this.readPages(parent, true, firstPageOnly, current)
+      this.webListing = true
+      return rows
+    }
+  }
+
+  private async readPages(parent: string, web: boolean, firstPageOnly: boolean,
+    current: () => boolean): Promise<DriveFile[]> {
     const out: DriveFile[] = []
     const seen = new Set<string>()
     const limit = this.baidu ? 100 : 500
     const dir = this.baidu && parent === '0' ? '/' : parent
     for (let page = 1; page <= 100; page++) {
-      const data = this.baidu ?
-        await this.send('list', { 'dir': dir, 'order': 'time', 'desc': '1', 'page': String(page), 'num': '100' }) :
+      if (!current()) throw new Error('登录状态已改变，请重新进入网盘')
+      const data = this.baidu ? await this.send('list', web ?
+        { 'dir': dir, 'order': 'time', 'desc': '1', 'page': String(page), 'num': '100' } :
+        { 'dir': dir, 'order': 'time', 'desc': '1', 'start': String((page - 1) * limit), 'limit': String(limit), 'preset': '0' }) :
         await this.send('files', { 'cid': dir, 'offset': String(out.length), 'limit': '500', 'asc': '1',
           'o': 'file_name', 'aid': '1', 'show_dir': '1', 'count_folders': '1', 'cur': '1', 'custom_order': '1' })
+      if (!current()) throw new Error('登录状态已改变，请重新进入网盘')
       if (!this.baidu && value(data, 'cid') && value(data, 'cid') !== dir) throw new Error('网盘返回了其他目录')
       const rows = data[this.baidu ? 'list' : 'data'] as Result[]
       if (!Array.isArray(rows)) throw new Error('目录格式异常')
@@ -226,6 +255,7 @@ export class CookieDrive {
         }
         out.push(entry)
       }
+      if (firstPageOnly) return out
       const count = Number(data['count'])
       if (this.baidu || !Number.isFinite(count) || count < 0) {
         if (rows.length < limit) return out
@@ -238,7 +268,7 @@ export class CookieDrive {
   downloadHeaders(url: string): Params {
     if (this.closed || !url || url !== this.mediaUrl) return {}
     if (!this.baidu) return this.panHeaders
-    return baiduMedia(url) ? baiduHeaders(this.cookie) : {}
+    return this.mediaValid?.() && baiduOriginal(url) ? baiduHeaders(this.cookie) : {}
   }
 
   async direct(item: DriveFile): Promise<string> {
@@ -257,6 +287,11 @@ export class CookieDrive {
     const id = item.grant ?? ''
     if (!/^\d{1,32}$/.test(id) || !item.id.startsWith('/') || item.id.length > 8192 ||
       !item.id.endsWith('/' + item.name) || /[\x00-\x1f\\]/.test(item.id)) throw new Error('请刷新百度目录后重试')
+    const valid = AccountStore.watching('baidu')
+    const check = async (): Promise<void> => {
+      await this.current()
+      if (!valid()) throw new Error('登录状态已改变，请重新进入网盘')
+    }
     const meta = await this.send('filemetas', { 'dlink': '1', 'fsids': JSON.stringify([id]) })
     const rows = (meta['info'] ?? meta['list']) as Result[]
     if (!Array.isArray(rows) || rows.length !== 1) throw new Error('百度未返回文件信息，请刷新目录')
@@ -268,25 +303,27 @@ export class CookieDrive {
     }
     let url = value(row, 'dlink')
     if (!url && path === item.id) {
+      if (!valid()) throw new Error('登录状态已改变，请重新进入网盘')
       const located = await this.send('locatedownload', { 'method': 'locatedownload', 'ver': '2.0', 'check_blue': '1',
         'esl': '1', 'dtype': '0', 'ehps': '1', 'path': path })
       const list = located['urls'] as Result[]
       if (Array.isArray(list)) {
         for (const endpoint of list) {
-          if (Number(endpoint['encrypt'] ?? 0) !== 0 || !baiduMedia(value(endpoint, 'url'))) continue
+          if (Number(endpoint['encrypt'] ?? 0) !== 0 || !baiduOriginal(value(endpoint, 'url'))) continue
           url = value(endpoint, 'url')
           break
         }
       }
     }
-    if (!baiduMedia(url)) throw new Error('百度未提供可用的直链')
-    const headers = baiduHeaders(await this.current())
+    if (!baiduOriginal(url)) throw new Error('百度未提供可用的直链')
+    const headers = baiduHeaders(this.cookie)
     const content = new BaiduContent()
     this.content = content
     try {
-      const direct = await content.resolve(url, item.bytes, headers)
-      await this.current()
+      const direct = await content.resolve(url, item.bytes, headers, item.name, check)
+      await check()
       this.mediaUrl = direct
+      this.mediaValid = valid
       return direct
     } finally { this.content = undefined }
   }

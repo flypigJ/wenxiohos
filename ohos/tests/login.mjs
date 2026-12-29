@@ -60,3 +60,28 @@ test('expired cookies or leaving during validation cannot redirect the user',asy
     state.watch.stop()
   }
 })
+
+test('Baidu requires a valid first directory page, while optional quota is absent from the login path',async()=>{
+  for(const failed of [true,false]) {
+    let directory=0,attempts=0,accepted=0
+    class Drive {
+      async connect(){attempts++; throw Error('quota unavailable')}
+      async list(id,firstOnly) {
+        assert.equal(id,'0')
+        assert.equal(firstOnly,true)
+        directory++
+        if(failed) throw Error('登录已过期')
+        return [{name:'valid'}]
+      }
+      close(){}
+    }
+    const Login=load({WebCookieManager:{fetchCookie:async()=> 'BDUSS=synthetic'}},Drive,()=>1,()=>{})
+    const watch=new Login()
+    watch.start('baidu',()=>{accepted++})
+    await flush()
+    assert.equal(attempts,0)
+    assert.equal(directory,1)
+    assert.equal(accepted,failed?0:1)
+    watch.stop()
+  }
+})

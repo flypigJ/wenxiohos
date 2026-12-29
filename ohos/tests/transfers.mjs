@@ -528,7 +528,7 @@ test('new Quark jobs use a small serialized probe and a bounded desktop-size Wi-
   t.after(()=>sys.rmSync(root,{recursive:true,force:true}))
   const input=Buffer.alloc(16*1024*1024+73,0x4d)
   for (const [platform,wifi,configured,policy,expected] of [
-    ['quark',true,32,2,512],['quark',false,0,4,256],['uc',true,512,4,256],['quark',true,32,3,32]
+    ['quark',true,32,2,512],['quark',false,0,4,512],['uc',true,512,4,512],['quark',true,32,3,32]
   ]) {
     const folder=join(root,platform+'-'+policy+'-'+wifi)
     sys.mkdirSync(join(folder,'transfers'),{recursive:true})

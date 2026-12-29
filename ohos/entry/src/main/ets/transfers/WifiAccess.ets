@@ -27,6 +27,15 @@ export class WifiAccess {
       connection.getNetCapabilitiesSync(net).bearerTypes.includes(connection.NetBearType.BEARER_VPN))
   }
 
+  // Scheduling must never pin a network or treat a user preference as a route.
+  static unmetered(): boolean {
+    try {
+      const net = connection.getDefaultNetSync()
+      const app = connection.getAppNetSync()
+      return (!app.netId || app.netId === net.netId) && WifiAccess.usable(net) && !WifiAccess.hasTunnel()
+    } catch { return false }
+  }
+
   static valid(): boolean {
     try {
       const net = connection.getAppNetSync()

@@ -64,7 +64,7 @@ export class DriveLogin {
       if (!account) return Presence.Off
       if (last === Presence.Active && !force) return undefined
       try {
-        await account.connect()
+        await account.connect(true)
         if (!current()) return undefined
         if (!check) await account.capacity()
       } catch (error) {
@@ -118,9 +118,11 @@ export class DriveLogin {
       if (this.isolated) this.candidate = AccountStore.begin(auth)
       const account = new Personal(platform, login, pinned)
       this.pending = account
-      await account.connect()
+      // Baidu authenticates against the root listing. Quota is optional
+      // and a large root must not keep the browser open until its last page.
+      if (platform !== 'baidu') await account.connect()
       if (this.stopped) return
-      const files = await account.list('0')
+      const files = await account.list('0', platform === 'baidu')
       if (this.stopped || this.pending !== account) return
       // The account seen by the provider must belong to the very same
       // credentials as the root listing. Recheck the page after both calls.

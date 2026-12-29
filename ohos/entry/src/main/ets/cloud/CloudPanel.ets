@@ -632,6 +632,7 @@ export struct CloudPanel {
       const same = this.resumeOwner && this.resumeOwner === AccountStore.ownerId(this.link.platform)
       this.resumeOwner = ''
       if (same && previous.length) this.restorePath(account, previous)
+      else if (this.link.platform === 'baidu' && files.length >= 100) this.loadDrive([])
       else this.capacity(account)
     }, needsPage(this.link.platform) ? () => this.pageLogin() : undefined, this.isolated)
   }

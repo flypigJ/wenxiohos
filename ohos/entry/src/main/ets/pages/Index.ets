@@ -163,6 +163,7 @@ struct Index {
       const seen = providers.filter((p: Provider) => this.library?.option('signedIn.' + p.id, false))
       this.loginState.reset(seen.map((p: Provider) => p.id))
       this.makeGroups()
+      if (this.tab === 1) this.refreshAccounts()
       this.reload()
     } catch { this.toast('未能读取本地收藏和偏好') }
     try {

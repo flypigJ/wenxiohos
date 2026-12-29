@@ -6,9 +6,9 @@ import {readFileSync} from 'node:fs'
 
 const source = ['Files.ts','ContentLinks.ts','ShareCapabilities.ts','BaiduContent.ets','CookieDrive.ets'].map(f => readFileSync(new URL('../entry/src/main/ets/cloud/'+f,import.meta.url),'utf8')).join('\n')
   .replace(/^import .+$/gm,'').replace(/^export /gm,'')
-const build = new Function('accountCookie','rcp','hash','util',stripTypeScriptTypes(source,{mode:'transform'})+'\nreturn CookieDrive')
+const build = new Function('accountCookie','rcp','hash','util','AccountStore',stripTypeScriptTypes(source,{mode:'transform'})+'\nreturn CookieDrive')
 function fixture(platform,replies,pinned){
-  const state={cookie:'mock',calls:[],checks:[]}
+  const state={cookie:platform==='baidu'?'BDUSS=mock':'mock',calls:[],checks:[],version:0}
   const Drive=build(async (url,source)=>{state.checks.push({url,source});return source ?? state.cookie},{
     Request:class{constructor(url,method,headers,body){Object.assign(this,{url:new URL(url),method,headers,body:new URLSearchParams(body)})}},
     createSession(opts){
@@ -22,7 +22,8 @@ function fixture(platform,replies,pinned){
       }}
     }
   }, {createHash:name=>{const h=createHash(name);return{update:a=>h.update(Buffer.from(a)),digest:()=>h.digest('hex')}}},
-    {generateRandomUUID:()=> 'e99a367c-f3ff-4e82-8f80-7def97c3d020', TextEncoder:class {encodeInto(s){return new TextEncoder().encode(s)}}})
+    {generateRandomUUID:()=> 'e99a367c-f3ff-4e82-8f80-7def97c3d020', TextEncoder:class {encodeInto(s){return new TextEncoder().encode(s)}}},
+    {watching(id){ assert.equal(id,'baidu'); const v=state.version; return ()=>v===state.version }})
   state.drive=new Drive(platform,pinned)
   return state
 }
@@ -308,6 +309,65 @@ test('Baidu ignores unsupported transfer locations and rejects stale IDs, change
   }
 })
 
+test('Baidu personal files reject sign-in, captcha and preview links on every hop and HTML/JSON errors',async()=>{
+  const base={errno:0,list:[diskFixture]}
+  const receipt=dlink=>({errno:0,info:[{...diskFixture,dlink}]})
+  for (const bad of ['https://pan.baidu.com/verify','https://file.baidupcs.com/preview?id=2',
+    'https://thumbnail.baidupcs.com/object','https://d.pcs.baidu.com/file?vcode=x',
+    'https://pan.baidu.com/product/%63aptcha','https://file.baidupcs.com/api?bduss=x']) {
+    for (const redirected of [true,false]) {
+      const s=fixture('baidu',[base, receipt(redirected?fileCdn:bad),
+        ...(redirected?[{http:302,headers:{location:bad}}]:[]), {http:200}],diskLogin)
+      await assert.rejects(s.drive.direct((await s.drive.list('0'))[0]))
+      assert.equal(s.calls.length,redirected?3:2)
+      assert.deepEqual(s.drive.downloadHeaders(bad),{})
+    }
+  }
+  for (const mime of ['text/html; charset=UTF-8','application/json','application/problem+json','application/xhtml+xml']) {
+    const s=fixture('baidu',[base, receipt(fileCdn), {http:200,headers:{'Content-Type':mime, 'Content-Length':'41'}}],diskLogin)
+    await assert.rejects(s.drive.direct((await s.drive.list('0'))[0]))
+    assert.deepEqual(s.drive.downloadHeaders(fileCdn),{})
+  }
+})
+
+test('Baidu checks for an account change before following an authorized redirect',async()=>{
+  const s=fixture('baidu',[{errno:0,list:[diskFixture]},
+    {errno:0,info:[{...diskFixture,dlink:fileCdn}]},
+    state=>{state.cookie='BDUSS=other';return {http:302,headers:{Location:'https://d.pcs.baidu.com/next'}}},
+    {http:200}])
+  s.cookie=diskLogin
+  await assert.rejects(s.drive.direct((await s.drive.list('0'))[0]), /登录状态已改变/)
+  assert.equal(s.calls.length,3)
+  assert.deepEqual(s.drive.downloadHeaders('https://d.pcs.baidu.com/next'),{})
+})
+
+test('switching away and back invalidates an earlier Baidu transfer and its headers',async()=>{
+  const base=[{errno:0,list:[diskFixture]},{errno:0,info:[{...diskFixture,dlink:fileCdn}]}]
+  const old=fixture('baidu',[...base,state=>{
+    state.version+=2
+    return {http:302,headers:{location:'https://d.pcs.baidu.com/next'}}
+  },{http:200}],diskLogin)
+  await assert.rejects(old.drive.direct((await old.drive.list('0'))[0]))
+  assert.equal(old.calls.length,3)
+  const fresh=fixture('baidu',[...base,{http:200}],diskLogin)
+  const direct=await fresh.drive.direct((await fresh.drive.list('0'))[0])
+  assert.ok(fresh.drive.downloadHeaders(direct).Cookie)
+  fresh.version+=2
+  assert.deepEqual(fresh.drive.downloadHeaders(direct),{})
+})
+
+test('Baidu keeps matching raw HTML/JSON attachments but never a problem document',async()=>{
+  for (const [name,mime,allowed] of [['doc.html','text/html',true],['item.json','application/json',true],
+    ['doc.html','application/problem+json',false],['item.json','text/html',false]]) {
+    const item={...diskFixture,server_filename:name,path:'/'+name}
+    const s=fixture('baidu',[{errno:0,list:[item]},{errno:0,info:[{...item,dlink:fileCdn}]},
+      {http:200,headers:{'content-type':mime,'content-length':'41','content-disposition':'attachment'}}],diskLogin)
+    const request=s.drive.direct((await s.drive.list('0'))[0])
+    if (allowed) assert.equal(await request,fileCdn)
+    else await assert.rejects(request)
+  }
+})
+
 test('Baidu folder identity survives exact integer parsing for a resumed upload',async()=>{
   const s=fixture('baidu',['{"errno":0,"list":[{"path":"/docs","fs_id":9876543210123456789,"server_filename":"docs","isdir":1}]}'])
   const [folder]=await s.drive.list('0')
@@ -328,4 +388,39 @@ test('Baidu checks the selected destination fs_id, path and directory type on cr
       assert.ok(s.calls.every(c=>c.url.pathname.endsWith('/filemetas')))
     }
   }
+})
+
+test('Baidu uses a bounded native login listing and restarts the entire list in web mode only for an explicit login rejection',async()=>{
+  const first=Array.from({length:100},(_,i)=>({path:'/entry'+i,fs_id:String(i+1),server_filename:'entry'+i,isdir:1}))
+  const fresh={path:'/fresh',fs_id:'101',server_filename:'fresh',size:'42',isdir:0}
+  const boot=fixture('baidu',[{errno:0,list:first}],diskLogin)
+  assert.equal((await boot.drive.list('0',true)).length,100)
+  assert.equal(boot.calls.length,1)
+  for(const rejection of [{errno:-6},{http:401}]){
+    const s=fixture('baidu',[{errno:0,list:first},rejection,{errno:0,list:[fresh]}],diskLogin)
+    const rows=await s.drive.list('0')
+    assert.deepEqual(rows.map(f=>f.id),['/fresh'])
+    const [one,two,fallback]=s.calls
+    assert.equal(one.url.searchParams.get('start'),'0')
+    assert.equal(two.url.searchParams.get('start'),'100')
+    assert.equal(two.url.searchParams.get('limit'),'100')
+    assert.equal(two.url.searchParams.get('clienttype'),'1')
+    assert.ok(two.url.searchParams.has('bdstoken'))
+    assert.equal(fallback.url.searchParams.get('web'),'1')
+    assert.equal(fallback.url.searchParams.get('page'),'1')
+    assert.equal(fallback.url.searchParams.has('bdstoken'),false)
+    assert.equal(fallback.url.searchParams.has('start'),false)
+    assert.ok(s.calls.every(c=>c.url.origin==='https://pan.baidu.com'&&c.url.pathname==='/api/list'&&c.headers.Cookie===diskLogin))
+  }
+})
+
+test('Baidu directory fallback never retries denials, failures or a switched account',async()=>{
+  for(const reply of [{errno:-9},{errno:0},{http:403},{http:429},{http:503},s=>{s.version++;return {errno:-6}}]){
+    const s=fixture('baidu',[reply,{errno:0,list:[]}],diskLogin)
+    await assert.rejects(s.drive.list('0'))
+    assert.equal(s.calls.length,1)
+  }
+  const expired=fixture('baidu',[{errno:-6},{errno:-6}],diskLogin)
+  await assert.rejects(expired.drive.list('0'),/登录已过期/)
+  assert.equal(expired.calls.length,2)
 })

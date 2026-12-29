@@ -1,6 +1,6 @@
 import { deviceInfo } from '@kit.BasicServicesKit'
 import { rcp } from '@kit.RemoteCommunicationKit'
-import { ByteSlice } from './TransferModel'
+import { ByteSlice, rangeHeaders } from './TransferModel'
 import { WifiAccess } from './WifiAccess'
 
 export interface RangeReply {
@@ -9,6 +9,7 @@ export interface RangeReply {
   range: string
   tag: string
   modified: string
+  date: string
   encoding: string
 }
 
@@ -23,6 +24,7 @@ interface WaitingRange {
 
 class Slots {
   private static used: number = 0
+  private static live: Map<RangePool, number> = new Map<RangePool, number>()
   private static bytes: number = 0
   private static queue: WaitingRange[] = []
 
@@ -46,16 +48,22 @@ class Slots {
   private static admit(): void {
     // A 512-lane Quark task uses 128 KiB blocks. Concurrent 256 KiB
     // workers count twice, including buffers still being written to disk.
-    while (Slots.queue.length && Slots.used < 512 && Slots.bytes + Slots.queue[0].size <= 64 * 1024 * 1024) {
-      const next = Slots.queue.shift()
-      if (!next) return
+    while (Slots.queue.length && Slots.used < 512) {
+      const index = Slots.queue.findIndex((w: WaitingRange) =>
+        (Slots.live.get(w.owner) ?? 0) < w.owner.limit() && Slots.bytes + w.size <= 64 * 1024 * 1024)
+      if (index < 0) return
+      const next = Slots.queue.splice(index, 1)[0]
+      Slots.live.set(next.owner, (Slots.live.get(next.owner) ?? 0) + 1)
       Slots.bytes += next.size
       Slots.used++
       next.ready()
     }
   }
 
-  static release(size: number): void {
+  static release(owner: RangePool, size: number): void {
+    const used = Slots.live.get(owner) ?? 0
+    if (used <= 1) Slots.live.delete(owner)
+    else Slots.live.set(owner, used - 1)
     Slots.bytes -= size
     Slots.used--
     Slots.admit()
@@ -63,13 +71,18 @@ class Slots {
 }
 
 function readField(headers: rcp.ResponseHeaders, key: string): string {
+  let result = ''
+  let found = false
   for (const name of Object.keys(headers)) {
     if (name.toLowerCase() !== key) continue
+    if (found) throw new Error('invalid')
     const value = headers[name]
-    if (typeof value === 'string') return value.trim()
-    if (Array.isArray(value) && value.length === 1) return value[0].trim()
+    if (typeof value === 'string') result = value.trim()
+    else if (Array.isArray(value) && value.length === 1) result = value[0].trim()
+    else throw new Error('invalid')
+    found = true
   }
-  return ''
+  return result
 }
 
 export class RangePool {
@@ -81,15 +94,25 @@ export class RangePool {
   private original: Record<string, string>
   private wifi: boolean
   private cap: number
+  private meteredCap: number
+  private activity: (delta: number) => void
+  private transfer: rcp.TransferConfiguration = {
+    autoRedirect: false, timeout: { connectMs: 10000, transferMs: 60000 }
+  }
   private rateLimited: boolean = false
   disconnected: boolean = false
 
-  constructor(source: string, headers: Record<string, string>, wifi: boolean, cap: number) {
+  constructor(source: string, headers: Record<string, string>, wifi: boolean, cap: number,
+    meteredCap: number = 0, activity: (delta: number) => void = () => {}) {
     this.source = source
     this.original = headers
     this.wifi = wifi
     this.cap = cap
+    this.meteredCap = meteredCap
+    this.activity = activity
   }
+
+  limit(): number { return this.cap }
 
   async open(): Promise<boolean> {
     try {
@@ -102,19 +125,33 @@ export class RangePool {
             this.cancel()
           }
         }, 850)
+      } else if (this.meteredCap > 0 && this.meteredCap < this.cap) {
+        // Keep completed intervals and in-flight requests. A route change
+        // limits new admissions, including work queued behind another file.
+        this.networkTimer = setInterval(() => {
+          if (!WifiAccess.unmetered()) this.cap = this.meteredCap
+        }, 850)
       }
       if (this.stopped) return false
-      const transfer: rcp.TransferConfiguration = {
-        autoRedirect: false, timeout: { connectMs: 10000, transferMs: 60000 }
-      }
       // Independent HTTP/1.1 streams match the desktop client's range transport.
-      if (deviceInfo.sdkApiVersion >= 26) transfer.httpVersionSelectCallback = () => '1.1'
+      if (deviceInfo.sdkApiVersion >= 26) this.transfer.httpVersionSelectCallback = () => '1.1'
       this.session = rcp.createSession({
         connectionConfiguration: { maxConnectionsPerHost: this.cap, maxTotalConnections: this.cap },
-        requestConfiguration: { transfer }
+        requestConfiguration: { transfer: this.transfer }
       })
       return true
     } catch { return false }
+  }
+
+  private checkStatus(code: number): void {
+    if (code === 429) {
+      this.rateLimited = true
+      throw new Error('limited')
+    }
+    if (code === 401 || code === 403) throw new Error('denied')
+    if (code === 408 || code >= 500) throw new Error('transient')
+    if (code === 200) throw new Error('range-ignored')
+    if (code !== 206) throw new Error('invalid')
   }
 
   async get(piece: ByteSlice, validator: string, progress: (count: number) => void,
@@ -125,12 +162,16 @@ export class RangePool {
     try {
       const session = this.session
       if (!session || this.stopped || this.rateLimited) throw new Error('cancelled')
-      const headers: Record<string, string> = {}
-      for (const name of Object.keys(this.original)) headers[name] = this.original[name]
-      headers['Accept-Encoding'] = 'identity'
+      const headers = rangeHeaders(this.original, validator)
       headers['Range'] = 'bytes=' + piece.first + '-' + piece.last
-      if (validator) headers['If-Range'] = validator
       const request = new rcp.Request(this.source, 'GET', headers)
+      let status = 0
+      if (deviceInfo.sdkApiVersion >= 20) {
+        const events: rcp.HttpEventsHandler = {
+          onStatusCodeReceive: (value: number) => { status = value }
+        }
+        request.configuration = { transfer: this.transfer, tracing: { httpEventsHandler: events } }
+      }
       const buffer = new ArrayBuffer(size)
       const bytes = new Uint8Array(buffer)
       let length = 0
@@ -147,26 +188,26 @@ export class RangePool {
         progress(length)
       }
       let response: rcp.Response
+      this.activity(1)
       try {
         response = await session.fetch(request)
       } catch {
+        if (this.stopped) throw new Error('cancelled')
+        // An error page may be larger than the probe. Preserve a known
+        // refusal even when we cancelled the response to bound its size.
+        if (status) this.checkStatus(status)
         if (overflow) throw new Error('invalid')
-        throw new Error(this.stopped ? 'cancelled' : 'transient')
-      }
+        throw new Error('transient')
+      } finally { this.activity(-1) }
       if (this.stopped) throw new Error('cancelled')
       const code = response.statusCode
-      if (code === 429) {
-        this.rateLimited = true
-        throw new Error('limited')
-      }
-      if (code === 401 || code === 403) throw new Error('denied')
-    if (code === 408 || code >= 500) throw new Error('transient')
-      if (code !== 206 || overflow) throw new Error('invalid')
+      this.checkStatus(code)
+      if (overflow) throw new Error('invalid')
       if (length !== size) throw new Error('transient')
       const h = response.headers
       await consume({ bytes: buffer, status: code, range: readField(h, 'content-range'), tag: readField(h, 'etag'),
-        encoding: readField(h, 'content-encoding'), modified: readField(h, 'last-modified') })
-    } finally { Slots.release(size) }
+        encoding: readField(h, 'content-encoding'), modified: readField(h, 'last-modified'), date: readField(h, 'date') })
+    } finally { Slots.release(this, size) }
   }
 
   cancel(): void {

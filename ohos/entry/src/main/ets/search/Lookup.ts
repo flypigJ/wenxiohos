@@ -276,6 +276,10 @@ function extractHtml(html: string, nodes: Tag[], parent: number, f: Field | unde
   return fieldOf(value, f, base)
 }
 
+export function validSharePass(pass: string): boolean {
+  return /^[A-Za-z0-9]{1,12}$/.test(pass)
+}
+
 function addHit(results: SearchHit[], source: Source, title: string, link: string, pass: string, info: string): void {
   if (!title || !link || link.length > 4096 || /[\s\\\x00-\x1F]/.test(link)) return
   let url = link
@@ -290,12 +294,16 @@ function addHit(results: SearchHit[], source: Source, title: string, link: strin
     const origin = /^https:\/\/[^/?#]+/.exec(url)
     if (!origin || !originOK(origin[0])) return
   }
-  if (!results.some((r: SearchHit) => r.link === url)) {
-    results.push({
-      title: title.slice(0, 240), link: url, pass: /^[A-Za-z0-9]{1,12}$/.test(pass) ? pass : '',
-      info: info.slice(0, 160), origin: source.name
-    })
+  const existing = results.find((r: SearchHit) => r.link === url)
+  const code = source.kind === 'disk' && validSharePass(pass) ? pass : ''
+  if (existing) {
+    if (code && !existing.pass) existing.pass = code
+    return
   }
+  results.push({
+    title: title.slice(0, 240), link: url, pass: code,
+    info: info.slice(0, 160), origin: source.name
+  })
 }
 
 export function hits(rule: Source, text: string): SearchHit[] {

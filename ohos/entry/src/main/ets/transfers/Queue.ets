@@ -3,6 +3,7 @@ import { Batch } from './Folder'
 import { Hls } from './Hls'
 import { DriveRanges } from './DriveRanges'
 import { Parallel } from './Parallel'
+import { WifiAccess } from './WifiAccess'
 import { common } from '@kit.AbilityKit'
 import { request } from '@kit.BasicServicesKit'
 import { util } from '@kit.ArkTS'
@@ -43,14 +44,16 @@ export class Queue {
       try {
         const restored = JSON.parse(content) as Index
         if (!Array.isArray(restored.items) || !restored.options) throw new Error('损坏的队列')
+        let implicitEight = false
         if ([1, 2, 3, 4, 5, 6].includes(restored.options.concurrency)) {
           clean.options = restored.options
           clean.options.parallel = restored.options.parallel === true
           const previous = clean.options.connectionPolicy || 0
           const lanes = clean.options.driveConnections
-          if (!connectionChoices.includes(lanes) || (previous < 2 && lanes === 8) ||
+          implicitEight = previous < 2 && lanes === undefined
+          if (!connectionChoices.includes(lanes) ||
             (previous < 3 && lanes === 32)) clean.options.driveConnections = 0
-          clean.options.connectionPolicy = 4
+          clean.options.connectionPolicy = 5
         }
         for (let item of restored.items) {
           if (typeof item.file !== 'string' || typeof item.tid !== 'string' ||
@@ -60,6 +63,10 @@ export class Queue {
           item.sampleTime = 0
           item.retries = item.retries || 0
           item.peakLanes = item.peakLanes || 0
+          item.activeLanes = 0
+          // Unmarked jobs are ambiguous once the connection picker existed.
+          if (implicitEight && !item.rangeMode && item.rangeLanes === 8 &&
+            item.phase === Phase.Paused && item.received === 0) item.rangeMode = 'auto'
           if ((item.phase as string).startsWith('等待网络')) item.phase = Phase.Waiting
           if (item.phase === Phase.Done) Queue.checkFile(item)
           else if (item.tid.startsWith('hls-')) {
@@ -87,6 +94,9 @@ export class Queue {
           if (await Queue.restoreRanges(item)) continue
         }
         item.rangeLanes = 0
+        // A detached reservation may still be completing in the system.
+        // Keep verified bytes until completion or explicit user removal.
+        if (item.phase !== Phase.Done && fs.accessSync(temp + '.ranges')) continue
         Queue.clearMap(temp)
         if (fs.accessSync(temp)) {
           fs.unlinkSync(temp)
@@ -130,19 +140,37 @@ export class Queue {
   }
 
   private static async restoreRanges(item: Download): Promise<boolean> {
-    if (item.rangeLanes <= 1 || !connectionChoices.includes(item.rangeLanes) || item.limit || !(item.expectedSize > 0)) return false
     try {
       const progress = (await request.agent.show(item.tid)).progress
-      if (progress.state !== request.agent.State.INITIALIZED) return false
+      // Completed reservations can retire their configuration before the
+      // next launch. Let normal reconciliation check the local file.
+      if (progress.state === request.agent.State.COMPLETED || progress.state === request.agent.State.REMOVED ||
+        progress.state === request.agent.State.STOPPED) return false
       const config = (await request.agent.getTask(Queue.ctx, item.tid)).config
       if (!config || config.action !== request.agent.Action.DOWNLOAD || !config.url.startsWith('https://') ||
-        (item.wifi && config.network !== request.agent.Network.WIFI)) return false
-      Queue.fast.set(item.tid, new DriveRanges(Queue.ctx, config, item, item.rangeLanes))
+        (item.wifi && (config.network !== request.agent.Network.WIFI || config.metered === true))) {
+        // Never resume a reservation that lost the original network policy.
+        item.phase = Phase.Paused
+        item.rangeReason = 'reservation-mismatch'
+        item.detail = '暂时无法恢复下载，请重试'
+        return true
+      }
+      if (progress.state !== request.agent.State.INITIALIZED || item.rangeLanes <= 1 ||
+        !connectionChoices.includes(item.rangeLanes) || item.limit ||
+        !Number.isSafeInteger(item.expectedSize) || item.expectedSize <= 0) {
+        item.rangeReason = 'system-owned'
+        item.transport = 'system'
+        return false
+      }
+      const job = new DriveRanges(Queue.ctx, config, item, item.rangeLanes)
+      if (item.phase === Phase.Paused) job.routeLimit(Queue.path(item) + '.part')
+      Queue.fast.set(item.tid, job)
       if (active(item.phase)) item.phase = Phase.Paused
       return true
     } catch (err) {
       // Keep verified pieces when the service is unavailable. Never restart the
       // single connection in parallel with an unclaimed partial file.
+      item.rangeReason = 'reservation-unavailable'
       item.phase = (err as BusinessError).code === 21900006 ? Phase.Lost : Phase.Paused
       item.detail = item.phase === Phase.Paused ? '暂时无法恢复下载，请重试' : ''
       return true
@@ -215,6 +243,7 @@ export class Queue {
     item.file = util.generateRandomUUID(true) + '_' + item.name
     item.limit = Queue.options().limit
     item.wifi = Queue.options().wifi
+    const configured = Queue.options().driveConnections
     // Authenticated files must be saved as-is. Never relay their credentials to child URLs.
     if (!platform && Object.keys(headers).length === 0 &&
       (/\.m3u8$/i.test(source.split('?')[0]) || /\.m3u8$/i.test(item.name))) {
@@ -253,10 +282,17 @@ export class Queue {
       try { await request.agent.remove(item.tid) } catch {}
       throw new Error('账号已变更或下载已停止')
     }
-    const lanes = lanesFor(platform, Queue.options().driveConnections, item.wifi)
-    if (lanes > 1 && item.limit === 0 && item.expectedSize >= 16 * 1024 * 1024 &&
-      ['quark', 'uc', 'aliyun', 'baidu', 'ctfile', 'github'].includes(platform) && source.startsWith('https://')) {
-      item.rangeLanes = lanes
+    if (platform) {
+      item.rangeMode = configured ? 'manual' : 'auto'
+      const maximum = lanesFor(platform, configured, true)
+      if (configured === 1) item.rangeReason = 'manual-single'
+      else if (maximum <= 1) item.rangeReason = 'unsupported'
+      else if (item.limit) item.rangeReason = 'rate-cap'
+      else if (!item.expectedSize) item.rangeReason = 'unknown-size'
+      else if (item.expectedSize < 16 * 1024 * 1024) item.rangeReason = 'small-file'
+      else if (!source.startsWith('https://')) item.rangeReason = 'insecure-url'
+      else item.rangeLanes = configured ? maximum : lanesFor(platform, 0, WifiAccess.unmetered())
+      if (!item.rangeLanes) item.transport = 'system'
     }
     Queue.index.items.push(item)
     if (!Queue.save()) {
@@ -265,8 +301,8 @@ export class Queue {
       throw new Error(Queue.warning)
     }
     if (item.rangeLanes) {
-      Queue.fast.set(item.tid, new DriveRanges(Queue.ctx, config, item, lanes))
-    } else if (!owner && Queue.options().parallel && !item.wifi && item.limit === 0 && Object.keys(headers).length === 0) {
+      Queue.fast.set(item.tid, new DriveRanges(Queue.ctx, config, item, item.rangeLanes))
+    } else if (!platform && !owner && Queue.options().parallel && !item.wifi && item.limit === 0 && Object.keys(headers).length === 0) {
       Queue.fast.set(item.tid, new Parallel(source, item))
     }
     // Submit available slots before returning to the UI. A deferred timer can

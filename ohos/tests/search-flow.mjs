@@ -353,3 +353,56 @@ test('non-paged, repeated, empty or capped sources stop without a loop; stopping
   }
   assert.equal(job,undefined)
 })
+
+test('a late exact-link code updates a visible result without reordering or exposing an unchecked batch',async()=>{
+  let release
+  const empty={...hit('transfer'),pass:''}
+  const {panel,SearchHealth}=mock(url=>url.hostname.startsWith('alpha.')?
+    {items:[empty]}:new Promise(resolve=>{release=resolve}))
+  panel.rules=[source('alpha'),source('beta')]
+  const opened=[]
+  panel.onLink=value=>opened.push(value)
+  panel.submit('transfer')
+  await flush()
+  const before=panel.found
+  assert.equal(before[0].pass,'')
+  release({items:[{...empty,pass:'Z7jk',title:'other'}]})
+  await flush()
+  assert.equal(panel.found[0].pass,'Z7jk')
+  assert.notEqual(panel.found,before)
+  assert.equal(panel.found.length,1)
+  const [row]=panel.found
+  assert.equal(row.origin,'alpha')
+  assert.equal(row.health,SearchHealth.Unchecked)
+  panel.choose(row)
+  assert.deepEqual(opened,[empty.link+' 提取码: Z7jk'])
+})
+
+test('same-page, later-page and in-flight results preserve the first valid pass and probe identity',async()=>{
+  const empty={...hit('original'),pass:''}
+  const enriched={...empty,title:'duplicate',pass:'Se42'}
+  const {panel,SearchFlow,SearchHealth}=mock(()=>({items:[empty,{...empty,pass:'wrong code'},enriched,hit('original')]}))
+  panel.rules=[source('alpha')]
+  panel.submit('query')
+  await flush()
+  assert.equal(panel.found[0].pass,'Se42')
+  assert.equal(panel.found.length,1)
+  const flow=new SearchFlow()
+  const [a,b]=flow.start('test',[source('a'),source('b')])
+  flow.receive(a,[empty],true)
+  const probe=flow.rows[0]
+  flow.receive(b,[{...empty,pass:'malformed!'}],true)
+  assert.equal(probe.pass,'')
+  const [a2,b2]=flow.take(false)
+  flow.receive(a2,[enriched],true)
+  flow.settle(probe,SearchHealth.Valid,0)
+  flow.receive(b2,[hit('original')],true)
+  const [row]=flow.rows
+  assert.equal(row.pass,'Se42')
+  assert.equal(row.position,probe.position)
+  assert.equal(row.batch,probe.batch)
+  assert.equal(row.health,SearchHealth.Valid)
+  assert.equal(row.title,empty.title)
+  assert.equal(flow.rows.length,1)
+  assert.equal(flow.canLoad(),false)
+})

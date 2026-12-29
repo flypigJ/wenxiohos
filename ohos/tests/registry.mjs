@@ -34,7 +34,11 @@ test('every upstream drive, except public GitHub repositories, has its own nativ
       assert.equal(needsPage(p.id),false)
       continue
     }
-    assert.ok(pages[p.id].sites.includes(home.origin),p.id)
+    if (p.id === 'xunlei') {
+      assert.equal(home.origin,'https://i.xunlei.com')
+      assert.equal(home.searchParams.get('redirect_url'),'https://pan.xunlei.com/')
+      assert.deepEqual(pages[p.id].sites,['https://pan.xunlei.com'])
+    } else assert.ok(pages[p.id].sites.includes(home.origin),p.id)
     assert.equal(needsPage(p.id),true)
     const adapter=createAdapter({platform:p.id,access:'fixture'})
     assert.equal(adapter.id,expected[p.id])

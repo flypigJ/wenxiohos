@@ -128,6 +128,7 @@ export class Personal {
   }
 
   async capacity(): Promise<void> {
+    if (this.platform === 'baidu' && !this.closed) return this.connect(true)
     if (!this.extra || this.closed) return
     const q = await this.extra.capacity()
     if (q && !this.closed) {
@@ -213,8 +214,8 @@ export class Personal {
     return typeof id === 'string' || typeof id === 'number' && Number.isSafeInteger(id) ? String(id) : ''
   }
 
-  async connect(): Promise<void> {
-    if (this.extra) return
+  async connect(includeQuota: boolean = false): Promise<void> {
+    if (this.extra || (this.platform === 'baidu' && !includeQuota)) return
     const adapter = this.disk ?? this.other
     if (adapter) {
       await adapter.connect()
@@ -229,10 +230,10 @@ export class Personal {
     this.total = Number(member.total_capacity) || 0
   }
 
-  async list(parent: string): Promise<DriveFile[]> {
+  async list(parent: string, firstPageOnly: boolean = false): Promise<DriveFile[]> {
     if (this.extra) return this.extra.list(parent)
     if (this.disk) return this.disk.list(parent)
-    if (this.other) return this.other.list(parent)
+    if (this.other) return this.other.list(parent, firstPageOnly)
     const files: DriveFile[] = []
     const ids = new Set<string>()
     const count = this.quark ? 100 : 50

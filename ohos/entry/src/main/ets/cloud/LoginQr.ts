@@ -22,6 +22,11 @@ const approved: Record<string, string[]> = {
   'pikpak': ['mypikpak.com', 'www.mypikpak.com']
 }
 
+// The Xunlei account center is a top-level entry only, never an iframe host.
+const xunleiAccount = 'https://i.xunlei.com'
+const xunleiLogin = xunleiAccount + '/center/account/personal/login/'
+const xunleiPages: string[] = [xunleiLogin, xunleiLogin + '?redirect_url=https%3A%2F%2Fpan.xunlei.com%2F']
+
 export interface ScanTarget {
   action?: string
   png?: string
@@ -30,6 +35,7 @@ export interface ScanTarget {
 }
 
 export function loginOrigin(platform: string, address: string): string {
+  if (platform === 'xunlei' && xunleiPages.includes(address)) return xunleiAccount
   const host = /^https:\/\/([a-z0-9.-]+)(?:[/?#]|$)/.exec(address)?.[1] ?? ''
   return approved[platform]?.includes(host) ? 'https://' + host : ''
 }
@@ -45,12 +51,15 @@ export function frameBox(box: Bounds, width: number, height: number): Bounds | u
 }
 
 export function loginQrScript(origin: string, canOpen: boolean, canScan: boolean): string {
-  const provider = Object.keys(approved).find((key: string) => loginOrigin(key, origin) === origin)
+  const provider = origin === xunleiAccount ? 'xunlei' :
+    Object.keys(approved).find((key: string) => loginOrigin(key, origin) === origin)
   if (!provider || !origin) return "('{}')"
   const hosts = approved[provider]
   return `(() => {
   const sites = ${JSON.stringify(hosts)};
   if (window !== window.top || location.origin !== ${JSON.stringify(origin)}) return '{}';
+  if (${origin === xunleiAccount} && !${JSON.stringify(xunleiPages)}.includes(location.href)) return '{}';
+  const baidu = ${provider === 'baidu'};
   const clean = s => (s || '').trim().replace(/\\s+/g, ' ');
   const visible = el => {
     if (!el || !el.isConnected) return false;
@@ -62,42 +71,55 @@ export function loginQrScript(origin: string, canOpen: boolean, canScan: boolean
   const q = /qr[-_ ]?(code|login)|scan[-_ ]?(code|login)|login[-_ ]?(scan|qr)|扫码|二维码/i;
   const sign = /login|sign[-_ ]?in|passport|登录|扫码验证|安全验证/i;
   const irrelevant = /下载(客户端|APP|应用)|扫码下载|立即下载|app下载|download[-_ ]?(app|client)|推广|付款|充值|支付|广告|[支微]付码|授权确认|公众号|关注|扫码加|扫码分享|分享码|优惠券|邀请|客服|官方社群|follow|subscribe|campaign|promo|share[-_ ]?qr|download/i;
+  const consent = /确认|授权|同意|允许|批准|继续登录|confirm|consent|approv|authoriz|grant|agree/i;
+  const captcha = /验证码|校验码|captcha|verify[-_ ]?code|check[-_ ]?code/i;
+  const safeControl = e => {
+    if(e.disabled || e.form || e.getAttribute('formaction')!==null || e.getAttribute('form')!==null ||
+      e.getAttribute('aria-disabled')==='true' || e.getAttribute('aria-selected')==='true' ||
+      (e.getAttribute('type')||'').toLowerCase()==='submit') return false;
+    const text=attrs(e)+' '+clean(e.textContent);
+    return !irrelevant.test(text) && !consent.test(text) && !captcha.test(text);
+  };
+  const searchField = e => {
+    const type=(e.getAttribute('type')||'text').toLowerCase();
+    if(e.tagName!=='INPUT' || !(type==='search' || type==='text' &&
+      (e.getAttribute('role')==='searchbox' || e.closest('[role=search]') ||
+        /^(?:搜索|Search(?: |$))/i.test(clean(e.getAttribute('placeholder')))))) return false;
+    const hint=attrs(e)+' '+['autocomplete','name','placeholder'].map(k=>e.getAttribute(k)||'').join(' ');
+    return !/密码|验证码|短信|账号|登录|pass(word|wd)|captcha|otp|code|verify|login|username|one[-_ ]?time/i.test(hint);
+  };
+  const blocksOpen = e => {
+    if(!visible(e)) return false;
+    if(e.getAttribute('role')==='dialog') return true;
+    if(e.tagName!=='FORM') return !searchField(e);
+    if(!e.querySelectorAll) return true;
+    const fields=Array.from(e.querySelectorAll('input,textarea,select,[contenteditable=true]')).filter(visible);
+    return !fields.length || !fields.every(searchField);
+  };
   const walk = (doc, dx, dy) => {
     const all = selector => Array.from(doc.querySelectorAll(selector)).slice(0,300);
-    const controls = all('button,a,[role=tab],[role=button],span,[title],[aria-label],[class*=switch],[class*=scan],[class*=qr],[class*=login]');
     const region = el => {
       const r=el.getBoundingClientRect(), v=window.visualViewport;
       const w=v&&v.width||window.innerWidth, h=v&&v.height||window.innerHeight;
       const x=dx+r.left-(v?v.offsetLeft:0), y=dy+r.top-(v?v.offsetTop:0);
       return {left:x/w, top:y/h, right:(x+r.width)/w, bottom:(y+r.height)/h};
     };
-    const buttons = controls.filter(e=>visible(e) && !e.disabled && e.getAttribute('aria-selected')!=='true' &&
-      !e.closest('form,input,[type=submit],a[href]:not([href="#"])') && !irrelevant.test(attrs(e)));
-    const label = e => clean(e.getAttribute('aria-label')||e.getAttribute('title')||e.textContent);
-    const click = (e,action) => { e.click(); return {action}; };
-    const frameBox = [];
-    for (const frame of all('iframe')) {
-      if(!visible(frame) || irrelevant.test(attrs(frame))) continue;
-      const src = (frame.getAttribute('src') || '').trim();
-      if (!src || frame.getAttribute('srcdoc') !== null) continue;
-      let target;
-      try { target = new URL(src, location.origin); } catch (_) { continue; }
-      if (target.protocol !== 'https:' || target.username || target.password || target.port ||
-        !sites.includes(target.hostname) || irrelevant.test(target.pathname)) continue;
-      const r=frame.getBoundingClientRect();
-      if(r.width<96 || r.height<96) continue;
+    const nodes=doc.querySelectorAll('iframe');
+    if(nodes.length>300) return {};
+    const frames=Array.from(nodes).filter(e=>{
+      if(!visible(e)) return false;
+      const r=e.getBoundingClientRect();
+      return r.width>=96 && r.height>=96;
+    });
+    if(frames.length>1 || frames.length && doc!==document) return {};
+    if(baidu && all('[id$="QrcodeSuccess"],[id$="QrcodeRefresh"],[id$="QrcodeError"],[id$="QrcodeRisk"]').some(visible)) return {};
+    const baiduImage = src => {
       try {
-        if (frame.contentDocument && frame.contentDocument.location.origin===location.origin && doc===document) {
-          const found=walk(frame.contentDocument,dx+r.left,dy+r.top);
-          if(found) return found;
-          continue;
-        }
-      } catch (_) {}
-      if (sign.test(target.pathname) || sign.test(attrs(frame)) && target.origin !== location.origin ||
-        /^(?:pass|passport|login|xui[.]ptlogin2)[.]/i.test(target.hostname)) {
-        frameBox.push(region(frame));
-      }
-    }
+        const url=new URL(src,doc.baseURI||location.origin);
+        return url.protocol==='https:' && url.origin==='https://passport.baidu.com' && !url.username && !url.password &&
+          url.pathname==='/v2/api/qrcode' && !url.hash;
+      } catch (_) { return false; }
+    };
     const selected = [];
     for (const el of all('img,canvas,svg,[style*="background-image"],[class*=qrcode],[class*=qr-code]')) {
       if(!visible(el))continue;
@@ -108,15 +130,20 @@ export function loginQrScript(origin: string, canOpen: boolean, canScan: boolean
       const near=clean(parent && parent.textContent).slice(0,256);
       let context=el.closest('[role=dialog],form,[class*=login],[class*=passport],[id*=login],[class*=scan]');
       const source=el.tagName==='IMG'?(el.getAttribute('src')||'').split('?')[0].slice(0,190):'';
+      const tang=clean(el.getAttribute('class')).split(' ').includes('tang-pass-qrcode-img');
+      if(captcha.test(attrs(el)+' '+source)) continue;
+      if(baidu) {
+        if(!tang || !source || !baiduImage(el.getAttribute('src')) || el.currentSrc && !baiduImage(el.currentSrc)) continue;
+      } else if(tang) continue;
       const loginArea = context && (attrs(context)+' '+clean(context.textContent).slice(0,280));
       if (irrelevant.test(legend+' '+near+' '+source)) continue;
       const precise=q.test(legend+' '+source);
-      const marked=sign.test(legend+' '+source) || /(?:扫码|二维码).{0,10}(?:登录|验证)|(?:登录|验证).{0,10}(?:扫码|二维码)/i.test(near);
+      const marked=baidu || sign.test(legend+' '+source) || /(?:扫码|二维码).{0,10}(?:登录|验证)|(?:登录|验证).{0,10}(?:扫码|二维码)/i.test(near);
       if (!marked && !(loginArea && sign.test(loginArea))) continue;
       if (!precise && !q.test(near) && !(loginArea && q.test(loginArea)) && el.tagName!=='CANVAS') continue;
       if (el.tagName==='IMG' && source && !source.startsWith('data:') && !source.startsWith('blob:')) {
         try {
-          const src=new URL(el.getAttribute('src'),location.origin);
+          const src=new URL(el.getAttribute('src'),doc.baseURI||location.origin);
           if (src.protocol!=='https:' || src.username || src.password || src.port) continue;
         } catch (_) { continue; }
       }
@@ -127,7 +154,34 @@ export function loginQrScript(origin: string, canOpen: boolean, canScan: boolean
     if(candidate && selected.slice(1).some(other=>!(
         (other.el.contains && other.el.contains(candidate.el)) ||
         (candidate.el.contains && candidate.el.contains(other.el))))) return {};
-    if(candidate && frameBox.length) return {};
+    if(frames.length) {
+      const frame=frames[0], src=(frame.getAttribute('src')||'').trim();
+      if(candidate || !src || frame.getAttribute('srcdoc')!==null || irrelevant.test(attrs(frame))) return {};
+      let target;
+      try { target=new URL(src,doc.baseURI||location.origin); } catch (_) { return {}; }
+      if(target.protocol!=='https:' || target.username || target.password || target.port ||
+        !sites.includes(target.hostname) || irrelevant.test(target.pathname) || captcha.test(attrs(frame)+' '+target.pathname)) return {};
+      if(!(sign.test(target.pathname) || sign.test(attrs(frame)) && target.origin!==location.origin ||
+        /^(?:pass|passport|login|xui[.]ptlogin2)[.]/i.test(target.hostname))) return {};
+      const box=region(frame);
+      const fits=b=>b.left>=0 && b.top>=0 && b.right<=1 && b.bottom<=1;
+      if(![box.left,box.top,box.right,box.bottom].every(Number.isFinite) ||
+        box.right-box.left>1 || box.bottom-box.top>1) return {};
+      if(!fits(box)) {
+        if(!frame.scrollIntoView || window.getComputedStyle(frame).position==='fixed') return {};
+        frame.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
+        return fits(region(frame)) ? {action:'focus'} : {};
+      }
+      try {
+        const child=frame.contentDocument;
+        if(child) {
+          if(child.location.origin!==location.origin) return {};
+          const r=frame.getBoundingClientRect();
+          return walk(child,dx+r.left,dy+r.top);
+        }
+      } catch (_) { return {}; }
+      return {box,frame:true};
+    }
     if(candidate) {
       const el=candidate.el;
       let png='';
@@ -150,6 +204,15 @@ export function loginQrScript(origin: string, canOpen: boolean, canScan: boolean
       }
       return {box,png};
     }
+    const controls=all('button,a,[role=tab],[role=button],span,[title],[aria-label],[class*=switch],[class*=scan],[class*=qr],[class*=login]');
+    const buttons=controls.filter(e=>{
+      if(!visible(e) || e.closest('form,input,textarea,select,label[for],[type=submit],[form],[formaction],a[href]:not([href="#"])') ||
+        !safeControl(e)) return false;
+      const parent=e.closest('button,a,[role=button],[role=tab]');
+      return !parent || parent===e || safeControl(parent);
+    });
+    const label = e => clean(e.getAttribute('aria-label')||e.getAttribute('title')||e.textContent);
+    const click = (e,action) => { e.click(); return {action}; };
     if (${canScan}) {
       const scan=buttons.find(e=>/^(?:切换(?:到|至)?)?(?:使用)?(?:手机|微信|QQ|客户端|APP)?(?:扫码|二维码)(?:方式)?(?:登[录陆]|验证|登录账号)$|^(?:Scan to log in|Sign in with QR code)$/i.test(label(e))) ||
         buttons.find(e=>q.test(attrs(e)) && /tab|switch|toggle|mode|icon|btn/i.test(attrs(e)) &&
@@ -157,8 +220,7 @@ export function loginQrScript(origin: string, canOpen: boolean, canScan: boolean
           !/password|账号登录|密码登录|短信登录|返回|关闭/.test(label(e)) && e.getBoundingClientRect().width<100);
       if(scan) return click(scan,'scan');
     }
-    if (frameBox.length===1) return {box:frameBox[0],frame:true};
-    if (${canOpen} && !all('input,[role=dialog],form').some(visible)) {
+    if (${canOpen} && !Array.from(doc.querySelectorAll('input,[role=dialog],form,textarea,[contenteditable=true]')).some(blocksOpen)) {
       const start=buttons.find(e=>/^(登录|立即登录|去登录|登录\\s*\\/\\s*注册|登录网盘|Login|Log in|Sign in)$/i.test(label(e)) &&
         !e.closest('form,[type=submit],[class*=account],[class*=confirm]'));
       if(start) return click(start,'open');

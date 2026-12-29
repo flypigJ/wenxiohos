@@ -24,12 +24,14 @@ function run(vars={},open=true,scan=true) {
   const page={innerWidth:1000,innerHeight:900,getComputedStyle:()=>({display:'block',opacity:1})}
   page.top=page
   const doc={
+    baseURI:vars.baseURI||vars.site||site,
     querySelectorAll:s=>s==='iframe'?vars.frames||[]:s.startsWith('img')?vars.images||[]:
+      s.startsWith('[id$=')?vars.qrState||[]:
       s.startsWith('input')?vars.forms||[]:vars.buttons||[],
     createElement:()=>({getContext:()=>({fillRect(){},drawImage(){}}),toDataURL:()=>'data:image/png;base64,cXJjb2Rl'})
   }
-  const inspect=new Function('window','document','location','return '+loginQrScript(site,open,scan))
-  return JSON.parse(inspect(page,doc,{origin:vars.origin||site}))
+  const inspect=new Function('window','document','location','return '+loginQrScript(vars.site||site,open,scan))
+  return JSON.parse(inspect(page,doc,{origin:vars.origin||vars.site||site,href:vars.href}))
 }
 
 test('QR discovery is restricted to the requested official login site and never submits forms',()=>{
@@ -103,4 +105,135 @@ test('a login dialog qualifies its own QR, but independent candidates are ambigu
   assert.deepEqual(run({images:[login,other]}),{})
   const small=element('IMG',{width:42,height:42,naturalWidth:192,naturalHeight:192,alt:'扫码登录'})
   assert.match(run({images:[small]}).png,/^data:image\/png/)
+})
+
+test('only a single trusted, fully visible login frame is eligible for a snapshot after scrolling',()=>{
+  const attrs={title:'登录',src:'https://pass.quark.cn/login/qr',width:330,height:420,top:720}
+  const movable=element('IFRAME',{...attrs,scrollIntoView(options){
+    assert.equal(options.block,'center')
+    this.scrolled=true
+    this.top=180
+  }})
+  const open=element('BUTTON',{textContent:'立即登录'})
+  const scan=element('BUTTON',{textContent:'扫码登录'})
+  const vars={frames:[movable],buttons:[scan,open]}
+  assert.deepEqual(run({frames:[element('IFRAME',attrs)]}),{})
+  assert.deepEqual(run(vars),{action:'focus'})
+  assert.equal(movable.scrolled,true)
+  const target=run(vars)
+  assert.equal(target.frame,true)
+  assert.deepEqual(frameBox(target.box,1000,900),{left:242,top:172,right:588,bottom:608})
+  for (const patch of [{},{left:-10,top:25},{width:1050},{height:970},{top:NaN}]) {
+    const stuck=element('IFRAME',{...attrs,...patch})
+    assert.deepEqual(run({...vars,frames:[stuck]}),{})
+    if (patch.width || patch.height) assert.equal(stuck.scrolled,undefined)
+  }
+  assert.equal(open.clicked+scan.clicked,0)
+})
+
+test('an unrelated frame or multiple frames never trigger fallback clicks, scrolling or nested clicks',()=>{
+  const attrs={title:'登录',src:'https://pass.quark.cn/login/qr',top:740,width:330,height:420}
+  const frame=element('IFRAME',attrs)
+  const nested=element('BUTTON',{textContent:'扫码登录'})
+  const same=element('IFRAME',{...attrs,src:site+'/login',contentDocument:{
+    location:{origin:site},querySelectorAll:s=>s.startsWith('button')?[nested]:[]
+  }})
+  const start=element('BUTTON',{textContent:'立即登录'})
+  const scan=element('BUTTON',{textContent:'二维码登录'})
+  const third=element('IFRAME',{...attrs,src:'https://example.org/login'})
+  const injected=element('IFRAME',{...attrs,srcdoc:'<button>扫码登录</button>'})
+  const unrelated=element('IFRAME',{...attrs,src:site+'/settings',title:'设置'})
+  const relative=element('IFRAME',{...attrs,src:'/login',top:150})
+  assert.deepEqual(run({frames:[relative],baseURI:'https://example.org/'}),{})
+  const captcha=element('IFRAME',{...attrs,src:'https://pass.quark.cn/login/captcha',top:150})
+  for (const frames of [[third],[injected],[unrelated],[captcha],[frame,third],[frame,frame],[same,frame]]) {
+    assert.deepEqual(run({frames,buttons:[start,scan]}),{})
+    assert.deepEqual(run({frames,buttons:[start]}),{})
+    for (const item of frames) assert.equal(item.scrolled,undefined)
+  }
+  assert.equal(start.clicked+scan.clicked+nested.clicked,0)
+})
+
+test('desktop search boxes do not block opening login and field values are never inspected',()=>{
+  const start=element('BUTTON',{textContent:'立即登录'})
+  for (const attributes of [{type:'search'},{type:'text',role:'searchbox'},{type:'text',placeholder:'搜索我的网盘'}]) {
+    const search=element('INPUT',attributes)
+    Object.defineProperty(search,'value',{get(){assert.fail('unexpected field read')}})
+    const form=element('FORM',{role:'search',querySelectorAll:()=>[search]})
+    assert.deepEqual(run({forms:[search],buttons:[start]}),{action:'open'})
+    assert.deepEqual(run({forms:[search,form],buttons:[start]}),{action:'open'})
+  }
+  assert.equal(start.clicked,6)
+})
+
+test('password, OTP, mixed, unknown and dialog controls still block opening login',()=>{
+  const start=element('BUTTON',{textContent:'登录'})
+  const search=element('INPUT',{type:'search'})
+  for (const attrs of [{type:'password'},{autocomplete:'one-time-code'},{type:'text'},
+    {type:'search',name:'otp'},{type:'text',role:'searchbox',placeholder:'输入验证码'},
+    {type:'text',placeholder:'搜索账号登录'},{type:'password',placeholder:'搜索'}]) {
+    const field=element('INPUT',attrs)
+    const form=element('FORM',{role:'search',querySelectorAll:()=>[search,field]})
+    assert.deepEqual(run({forms:[field],buttons:[start]}),{})
+    assert.deepEqual(run({forms:[form],buttons:[start]}),{})
+  }
+  for (const field of [element('FORM'),element('DIV',{role:'dialog'})]) {
+    assert.deepEqual(run({forms:[field],buttons:[start]}),{})
+  }
+  assert.equal(start.clicked,0)
+})
+
+test('labels cannot turn a confirmation, consent or form submission into an eligible QR control',()=>{
+  const parent=element('BUTTON',{textContent:'同意并登录'})
+  for (const label of ['登录','扫码登录']) {
+    for (const attrs of [{textContent:'确认登录并授权'},{textContent:'Approve sign in'},
+      {textContent:label,formaction:'/login'},{textContent:label,type:'submit'},{textContent:label,form:{}},
+      {textContent:label,'aria-disabled':'true'},{textContent:label,closest:s=>s.startsWith('button,')?parent:null}]) {
+      const button=element('BUTTON',{'aria-label':label,...attrs})
+      assert.deepEqual(run({buttons:[button]}),{})
+      assert.equal(button.clicked,0)
+    }
+  }
+})
+
+test('Xunlei account center is limited to its exact login page, never an additional frame host',()=>{
+  const origin='https://i.xunlei.com',login=origin+'/center/account/personal/login/'
+  const address=login+'?redirect_url=https%3A%2F%2Fpan.xunlei.com%2F'
+  const button=element('BUTTON',{textContent:'扫码登录'})
+  assert.equal(loginOrigin('xunlei',address),origin)
+  assert.equal(loginOrigin('quark',address),'')
+  assert.deepEqual(run({site:origin,href:address,buttons:[button]}),{action:'scan'})
+  for(const href of [origin,login+'extra',login+'?redirect_url=https://example.org',address+'&token=1',
+    'https://i.xunlei.com.example.org/center/account/personal/login/',origin+'/center/account/']) {
+    assert.equal(loginOrigin('xunlei',href),'')
+    assert.deepEqual(run({site:origin,href,buttons:[button]}),{})
+  }
+  const frame=element('IFRAME',{title:'登录',src:address,width:330,height:420})
+  assert.deepEqual(run({site:'https://pan.xunlei.com',frames:[frame],buttons:[button]}),{})
+  assert.equal(button.clicked,1)
+})
+
+test('Baidu accepts its official QR image only and skips verification, consumed or expired codes',()=>{
+  const page='https://pan.baidu.com', address='https://passport.baidu.com/v2/api/qrcode'
+  const qr={class:'other tang-pass-qrcode-img',src:address+'?id=synthetic'}
+  const image=element('IMG',qr)
+  for (const origin of [page,'https://passport.baidu.com']) {
+    const valid=run({site:origin,images:[image]})
+    assert.match(valid.png,/^data:image\/png/)
+    assert.equal(JSON.stringify(valid).includes('synthetic'),false)
+  }
+  for(const state of ['QrcodeSuccess','QrcodeRisk','QrcodeError','QrcodeRefresh']) {
+    const marker=element('DIV',{id:'login__'+state})
+    assert.deepEqual(run({site:page,images:[image],qrState:[marker]}),{})
+    marker.width=0
+    assert.match(run({site:page,images:[image],qrState:[marker]}).png,/^data:image\/png/)
+  }
+  for (const attrs of [{class:'not-tang-pass-qrcode-img'},{alt:'图形验证码'},{src:address+'/preview'},
+    {src:'https://passport.baidu.com/v2/api/captcha'},{src:'https://passport.baidu.com.example.org/v2/api/qrcode'},
+    {src:'https://passport.baidu.com:444/v2/api/qrcode'},{src:'https://x@passport.baidu.com/v2/api/qrcode'},
+    {src:'http://passport.baidu.com/v2/api/qrcode'},{currentSrc:'https://example.org/qr'}]) {
+    const candidate=element('IMG',{...qr,title:'扫码登录',...attrs})
+    assert.deepEqual(run({site:page,images:[candidate]}),{})
+  }
+  assert.deepEqual(run({images:[element('IMG',{...qr,title:'扫码登录'})]}),{})
 })

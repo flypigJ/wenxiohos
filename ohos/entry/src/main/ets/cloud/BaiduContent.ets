@@ -51,10 +51,9 @@ export class BaiduContent {
     try { this.client?.cancel() } catch {}
   }
 
-  async resolve(start: string, bytes: number, headers: BaiduHeaders, name: string = '',
-    check?: () => Promise<void>): Promise<string> {
-    const valid = (url: string): boolean => check ? baiduOriginal(url) : baiduMedia(url)
-    if (!valid(start) || this.stopped) throw new Error('百度未提供可信的下载地址')
+  async resolve(start: string, bytes: number, headers: BaiduHeaders, name: string,
+    check: () => Promise<void>): Promise<string> {
+    if (!baiduOriginal(start) || this.stopped) throw new Error('百度未提供可信的下载地址')
     const client = rcp.createSession({ requestConfiguration: {
       transfer: { autoRedirect: false, timeout: { connectMs: 8000, transferMs: 18000 } }
     } })
@@ -63,8 +62,8 @@ export class BaiduContent {
       let url = start
       const seen = new Set<string>()
       for (let step = 0; step < 5; step++) {
-        if (!valid(url) || seen.has(url)) throw new Error('百度返回的下载地址异常')
-        if (check) await check()
+        if (!baiduOriginal(url) || seen.has(url)) throw new Error('百度返回的下载地址异常')
+        await check()
         if (this.stopped) throw new Error('已停止')
         seen.add(url)
         const reply = await client.fetch(new rcp.Request(url, 'HEAD', headers))
@@ -85,7 +84,8 @@ export class BaiduContent {
           throw new Error('文件大小已变化，请刷新目录')
         }
         const mime = responseField(reply.headers, 'content-type').split(';')[0].trim().toLowerCase()
-        if (check && ['text/html', 'application/xhtml+xml', 'application/json', 'application/problem+json'].includes(mime)) {
+        if (mime === 'application/problem+json') throw new Error('百度未返回原始文件')
+        if (['text/html', 'application/xhtml+xml', 'application/json'].includes(mime)) {
           const expected = mime === 'application/json' ? /\.json$/i.test(name) : /\.(?:html?|xhtml)$/i.test(name)
           const attachment = /^attachment(?:;|$)/i.test(responseField(reply.headers, 'content-disposition'))
           if (!expected || !attachment || bytes <= 0 || Number(length) !== bytes) throw new Error('百度未返回原始文件')

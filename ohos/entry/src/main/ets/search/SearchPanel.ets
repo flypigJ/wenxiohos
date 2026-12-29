@@ -331,12 +331,13 @@ export struct SearchPanel {
       let queued: Promise<void> = Promise.resolve()
       await client.run(jobs, this.current, (job: SearchJob, rows: SearchHit[], ok: boolean) => {
         const offset = this.flow.rows.length
+        const previousCodes = this.flow.codeUpdates
         if (id !== this.serial || !this.flow.receive(job, rows, ok)) return
         completed++
         const end = this.flow.rows.length
-        if (end > offset) {
-          if (inspect) queued = queued.then(() => this.inspect(client, id, offset, end))
-          else this.found = this.flow.ordered(this.preferNative)
+        if (inspect && end > offset) queued = queued.then(() => this.inspect(client, id, offset, end))
+        if (previousCodes !== this.flow.codeUpdates || (!inspect && end > offset)) {
+          this.found = this.flow.ordered(this.preferNative, inspect ? this.found.length : end)
         }
         this.status = '正在搜索 ' + completed + ' / ' + jobs.length
       })
@@ -649,7 +650,7 @@ export struct SearchPanel {
         }
         ForEach(this.filtered(), (result: SearchRow) => {
           ListItem() { this.resultRow(result) }
-        }, (result: SearchRow) => result.stamp + '|' + result.position + '|' + result.health)
+        }, (result: SearchRow) => result.stamp + '|' + result.position + '|' + result.health + (result.pass ? '|code' : ''))
         if (!this.loading && this.canLoad) {
           ListItem() {
             Row() {
