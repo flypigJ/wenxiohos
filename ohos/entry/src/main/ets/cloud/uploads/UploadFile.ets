@@ -41,12 +41,21 @@ export function validName(name: string): boolean {
     !/%(?:2f|5c|2e|00)/i.test(name)
 }
 
+export function driveUpload(platform: string): boolean {
+  return ['xunlei', 'pikpak', 'guangya', 'wopan', 'ilanzou', 'feijipan', 'tianyi', 'weiyun'].includes(platform)
+}
+
 export function uploadSupported(platform: string): boolean {
-  return ['quark', 'uc', 'baidu', 'aliyun', 'pan123', 'ctfile', 'lanzou', 'c139', 'pan115'].includes(platform)
+  return driveUpload(platform) || ['quark', 'uc', 'baidu', 'aliyun', 'pan123', 'ctfile', 'lanzou', 'c139', 'pan115'].includes(platform)
 }
 
 export function validParent(platform: string, parent: string): boolean {
   if (!uploadSupported(platform)) return false
+  if (platform === 'ilanzou' || platform === 'feijipan') return parent === '0' || /^d:[1-9]\d{0,31}$/.test(parent)
+  if (platform === 'tianyi') return /^(?:0|[1-9]\d{0,31})$/.test(parent)
+  if (platform === 'wopan') return /^[a-zA-Z0-9_-]{1,128}$/.test(parent)
+  if (driveUpload(platform)) return /^[a-zA-Z0-9_-]{1,256}$/.test(parent) &&
+    !['root', 'undefined', 'null'].includes(parent)
   if (platform === 'pan115') return /^(0|[1-9]\d{0,31})$/.test(parent)
   if (platform === 'c139') return /^[a-zA-Z0-9_-]{1,256}$/.test(parent) && parent !== 'root'
   if (platform === 'ctfile') return parent === '0' || /^d[1-9]\d{0,31}$/.test(parent)
@@ -105,8 +114,8 @@ export class UploadFile {
     this.progress({ phase, done, total: this.size, name: this.name })
   }
 
-  checking(): void {
-    this.report('检查文件', 0)
+  checking(done: number = 0): void {
+    this.report('检查文件', done)
     this.guard()
   }
 
@@ -152,6 +161,33 @@ export class UploadFile {
     return bytes
   }
 
+  // Drive v1 identifies the exact file by hashing binary block digests.
+  // PikPak uses a different boundary at 128 and 256 MiB than Xunlei.
+  async gcid(platform: string): Promise<string> {
+    let block = 0x40000
+    if (platform === 'xunlei') {
+      while (this.size / block > 0x200 && block < 0x200000) block *= 2
+    } else if (platform === 'pikpak') {
+      if (this.size >= 0x8000000 && this.size < 0x10000000) block = 0x80000
+      else if (this.size === 0x10000000 || this.size > 0x20000000) block = 0x200000
+      else if (this.size > 0x10000000) block = 0x100000
+    } else throw new Error('unsupported')
+    const all = hash.createHash('sha1')
+    for (let start = 0; start < this.size; start += block) {
+      const piece = hash.createHash('sha1')
+      const data = await this.read(start, Math.min(block, this.size - start))
+      piece.update(data)
+      const hex = piece.digest()
+      if (!/^[0-9a-f]{40}$/i.test(hex)) throw new Error('checksum')
+      const binary = new Uint8Array(20)
+      for (let i = 0; i < 20; i++) binary[i] = parseInt(hex.slice(2 * i, 2 * i + 2), 16)
+      all.update(binary.buffer as ArrayBuffer)
+      this.report('检查文件', start + data.byteLength)
+    }
+    await this.unchanged()
+    return all.digest().toUpperCase()
+  }
+
   async sha256(): Promise<string> {
     const digest = hash.createHash('sha256')
     for (let start = 0; start < this.size; start += READ_SIZE) {
@@ -163,11 +199,13 @@ export class UploadFile {
     return digest.digest().toLowerCase()
   }
 
-  async hashes(baidu: boolean, md5Only: boolean = false): Promise<FileHashes> {
-    if (baidu && this.size > BAIDU_BLOCK * 10000) throw new Error('large')
+  async hashes(baidu: boolean, md5Only: boolean = false, partSize: number = 0): Promise<FileHashes> {
+    if (!Number.isSafeInteger(partSize) || partSize < 0 || partSize % READ_SIZE !== 0) throw new Error('range')
+    const blockSize = baidu ? BAIDU_BLOCK : partSize
+    if (blockSize > 0 && this.size > blockSize * 10000) throw new Error('large')
     const full = hash.createHash('md5')
     const sha1 = baidu || md5Only ? undefined : hash.createHash('sha1')
-    let part = baidu ? hash.createHash('md5') : undefined
+    let part = blockSize > 0 ? hash.createHash('md5') : undefined
     const blocks: string[] = []
     let slice = ''
     for (let offset = 0; offset < this.size; offset += READ_SIZE) {
@@ -178,7 +216,7 @@ export class UploadFile {
       const end = offset + data.byteLength
       if (part) {
         part.update(data)
-        if (end % BAIDU_BLOCK === 0 || end === this.size) {
+        if (end % blockSize === 0 || end === this.size) {
           blocks.push(part.digest().toLowerCase())
           part = end === this.size ? undefined : hash.createHash('md5')
         }

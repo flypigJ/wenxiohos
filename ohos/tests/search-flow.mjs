@@ -6,10 +6,11 @@ import { stripTypeScriptTypes } from 'node:module'
 
 const read=file=>readFileSync(new URL('../entry/src/main/ets/search/'+file,import.meta.url),'utf8')
 const view=read('SearchPanel.ets').split('export struct SearchPanel')[1].split('  @Builder')[0]
-const code=[read('Lookup.ts'),read('SearchFlow.ts'),read('SearchClient.ets'),'class SearchPanel'+view+'}'].join('\n')
+const code=[read('../core/Providers.ts'),read('../core/Links.ts'),read('Lookup.ts'),read('SearchProbe.ts'),read('SearchFlow.ts'),
+  read('SearchClient.ets'),'class SearchPanel'+view+'}'].join('\n')
   .replace(/^import .+$/gm,'').replace(/^export /gm,'').replace(/@(State|Prop) /g,'')
 const load=new Function('rcp','util','preferences','Scroller','Edge',stripTypeScriptTypes(code,{mode:'transform'})+
-  '\nreturn {SearchFlow,SearchPanel,searchTerm}')
+  '\nreturn {SearchFlow,SearchPanel,searchTerm,SearchHealth}')
 const flush=()=>new Promise(resolve=>setImmediate(resolve))
 const source=(key,kind='disk')=>({key,name:key,kind,baseUrl:'https://'+key+'.example.org',search:{
   request:{path:'/s?q=$'+'{keyword}&p=$'+'{page}'},response:{type:'json'},list:{path:'items'},
@@ -21,20 +22,20 @@ function mock(reply,db=new Map()) {
     return {close(){},cancel(){},async fetch(req){
       assert.equal(req.configuration.transfer.autoRedirect,false)
       calls.push(req.url)
-      const value=await reply(req.url)
+      const value=await reply(req.url,req)
       req.destination(new TextEncoder().encode(JSON.stringify(value)).buffer)
       return {statusCode:value.statusCode??200}
     }}
   }}
   const preferences={getPreferencesSync:()=>({getSync:(key,other)=>db.get(key)??other,
     putSync:(key,value)=>db.set(key,value),flush:async()=>{}})}
-  const {SearchPanel,SearchFlow,searchTerm}=load(rcp,
+  const {SearchPanel,SearchFlow,searchTerm,SearchHealth}=load(rcp,
     {TextDecoder:{create:()=>({decodeToString:data=>new TextDecoder().decode(data)})}},
     preferences,class{scrollEdge(){}},{Top:0})
   const panel=new SearchPanel()
   panel.getUIContext=()=>({getHostContext:()=>({})})
   panel.aboutToAppear()
-  return {panel,calls,SearchFlow,searchTerm,db}
+  return {panel,calls,SearchFlow,searchTerm,SearchHealth,db}
 }
 
 test('first use keeps the keyword, filters rules by channel, enables one explicitly and sends no automatic search',async()=>{
@@ -129,6 +130,195 @@ test('a retry only touches failed sources at their failed page, while successful
   await flush()
   assert.deepEqual(calls.map(url=>url.host[0]+url.searchParams.get('p')),['a1','b1','a2','b1','a3','b2'])
   assert.deepEqual(panel.found.map(row=>row.title),['a1','a2','b1','a3','b2'])
+})
+
+test('search keeps earlier batches stable, ranks native shares first without a single probe and allows restoring source order',async()=>{
+  const other={...hit('external'),link:'https://catalog.example.org/details/42'}
+  const bad={...hit('page'),link:'https://pan.quark.cn/login'}
+  const phone={...hit('phone'),link:'https://yun.139.com/shareweb/#/w/i/share'}
+  const {panel,calls}=mock(url=>({items:url.searchParams.get('p')==='1'?[other,bad,hit('native'),phone]:[hit('next')]}))
+  panel.rules=[source('demo')]
+  panel.submit('docs')
+  await flush()
+  const names=()=>panel.filtered().map(row=>row.title)
+  assert.deepEqual(names(),['native','phone','external','page'])
+  panel.more(false)
+  await flush()
+  assert.deepEqual(names(),['native','phone','external','page','next'])
+  panel.setPreferred(false)
+  assert.deepEqual(names(),['external','page','native','phone','next'])
+  assert.equal(calls.length,2)
+  assert.ok(calls.every(c=>c.hostname==='demo.example.org'))
+})
+
+const item=(title,link,pass='')=>({title,link,pass})
+test('public checks are opt-in, fixed-origin, anonymous and classify only explicit provider replies',async()=>{
+  const queries=[]
+  const {panel,SearchHealth:state}=mock((url,req)=>{
+    if(url.hostname==='demo.example.org')return {items:[
+      item('expired','https://pan.xunlei.com/s/expired'),
+      item('locked','https://cloud.189.cn/t/Locked'),
+      item('live','https://pan.baidu.com/s/1Open_2'),
+      item('empty','https://www.123pan.com/s/nothing')
+    ]}
+    queries.push(req)
+    switch(url.hostname){
+      case 'api-pan.xunlei.com': return {share_status:'EXPIRED'}
+      case 'cloud.189.cn': return {shareType:3,fileId:'file',fileName:'private'}
+      case 'pan.baidu.com': return {errno:0,list:[{fs_id:1}]}
+      case 'yun.123pan.cn': return {code:0,data:{InfoList:[]}}
+    }
+    throw Error('unexpected host')
+  })
+  panel.rules=[source('demo')]
+  panel.setChecks(true)
+  panel.submit('test')
+  await flush()
+  assert.equal(queries.length,4)
+  for(const req of queries){
+    assert.equal(req.configuration.transfer.autoRedirect,false)
+    assert.ok(!req.content && !req.headers.Authorization && !req.headers.Cookie)
+    assert.doesNotMatch(req.url.href,/pass|pwd|accessCode|authorization|token|test/i)
+  }
+  assert.equal(queries.find(r=>r.url.hostname==='pan.baidu.com').url.searchParams.get('shorturl'),'Open_2')
+  assert.deepEqual(panel.filtered().map(row=>[row.title,row.health]),[
+    ['live',state.Valid],['locked',state.Unknown],['expired',state.Invalid],['empty',state.Invalid]])
+  const [live]=panel.filtered()
+  panel.healthFilter=state.Invalid
+  assert.equal(panel.active(live),false)
+  assert.deepEqual(panel.filtered().map(r=>r.title),['expired','empty'])
+  panel.clearFilters()
+  assert.equal(panel.filtered().length,4)
+})
+
+test('checking published results updates labels in place, never requests private URLs or foreign origins',async()=>{
+  const rows=[
+    item('expired','https://cloud.189.cn/t/gone'),
+    item('valid','https://pan.xunlei.com/s/live'),
+    item('signed','https://pan.baidu.com/s/1Photo?sig=secret'),
+    item('locked','https://pan.baidu.com/s/1Protected','q123'),
+    item('query','https://cloud.189.cn/t/share?pwd=Ax12'),
+    item('hash','https://pan.xunlei.com/s/hit#access_token=private'),
+    item('port','https://pan.baidu.com:8443/s/1hidden'),
+    item('notOfficial','https://attacker.123123.com/s/sample'),
+    item('hostSuffix','https://pan.baidu.com.evil.invalid/s/1sample'),
+    item('hostPrefix','https://x.cloud.189.cn/t/secret'),
+    item('unsupported','https://www.feijipan.com/#/s/Share123'),
+    item('credentials','https://user:private@pan.baidu.com/s/1hidden'),
+    item('local','https://127.0.0.1/s/1local')
+  ]
+  const {panel,calls,SearchHealth:state,db}=mock(url=>{
+    if(url.hostname==='demo.example.org')return {items:rows}
+    if(url.hostname==='cloud.189.cn')return {errorCode:'ShareNotFound'}
+    return {share_status:'OK',files:[{id:'file'}]}
+  })
+  panel.rules=[source('demo')]
+  panel.submit('docs')
+  await flush()
+  const initial=panel.filtered().map(row=>row.title)
+  assert.equal(calls.length,1)
+  assert.equal(initial.includes('credentials')||initial.includes('local'),false)
+  const first=panel.filtered()[0]
+  panel.setChecks(true)
+  await flush()
+  assert.deepEqual(calls.map(url=>url.hostname),['demo.example.org','cloud.189.cn','api-pan.xunlei.com'])
+  assert.deepEqual(panel.filtered().map(row=>row.title),initial)
+  assert.equal(panel.active(first),false)
+  assert.deepEqual(panel.filtered().slice(0,2).map(row=>row.health),[state.Invalid,state.Valid])
+  assert.ok(panel.filtered().slice(2).every(row=>row.health===state.Unknown))
+  assert.equal(db.size,0)
+  panel.setChecks(false)
+  panel.setChecks(true)
+  await flush()
+  assert.equal(calls.length,3,'completed rows must not be probed twice')
+})
+
+test('redirects, oversized responses, password challenges and throttling are never proof of expiry',async()=>{
+  const {panel,calls,SearchHealth:state}=mock(url=>{
+    if(url.hostname==='demo.example.org')return {items:[
+      item('redirect','https://pan.baidu.com/s/1R'),
+      item('oversized','https://pan.baidu.com/s/1L'),
+      item('challenge','https://pan.baidu.com/s/1A'),
+      item('blocked','https://www.123pan.com/s/limited'),
+      item('waiting','https://yun.123pan.cn/s/later'),
+    ]}
+    if(url.hostname==='yun.123pan.cn')return {statusCode:429,code:1,msg:'分享已取消'}
+    switch(url.searchParams.get('shorturl')){
+      case 'R':return {statusCode:302,location:'https://127.0.0.1',errno:0,list:[]}
+      case 'L':return {errno:0,list:[],padding:'x'.repeat(131072)}
+      default:return {errno:-62,message:'访问受限，验证码已失效'}
+    }
+  })
+  panel.rules=[source('demo')]
+  panel.setChecks(true)
+  panel.submit('test')
+  await flush()
+  assert.equal(calls.length,5)
+  assert.equal(calls.filter(u=>u.hostname==='yun.123pan.cn').length,1)
+  assert.ok(panel.found.slice(0,4).every(row=>row.health===state.Unknown))
+  assert.equal(panel.found.at(-1).health,state.Unchecked)
+})
+
+test('each explicit check is limited to 15, later batches do not move preceding rows',async()=>{
+  const rows=Array.from({length:17},(_,i)=>item('row'+i,'https://pan.baidu.com/s/1Id'+i))
+  const {panel,calls,SearchHealth:state}=mock(url=>url.hostname==='demo.example.org'?{items:rows}:
+    {errno:0,list:url.searchParams.get('shorturl')==='Id16'?[{fs_id:1}]:[]})
+  panel.rules=[source('demo')]
+  panel.setChecks(true)
+  panel.submit('docs')
+  await flush()
+  assert.equal(calls.length,16)
+  assert.equal(panel.unchecked(),true)
+  assert.ok(panel.found.slice(0,15).every(row=>row.health===state.Invalid))
+  assert.ok(panel.found.slice(15).every(row=>row.health===state.Unchecked))
+  panel.setChecks(true)
+  await flush()
+  assert.equal(calls.length,18)
+  assert.equal(panel.unchecked(),false)
+  assert.deepEqual(panel.found.map(row=>row.title),rows.map(row=>row.title))
+  assert.equal(panel.found.at(-1).health,state.Valid)
+})
+
+test('stopping checks keeps unverified results and editing the term rejects stale completions',async()=>{
+  for(const edit of [false,true]){
+    let release
+    const {panel,calls,SearchHealth:state}=mock(url=>url.hostname==='demo.example.org'?
+      {items:[item(url.searchParams.get('q'),'https://pan.baidu.com/s/1sample')]}:new Promise(resolve=>release=resolve))
+    panel.rules=[source('demo')]
+    panel.setChecks(true)
+    panel.submit('old')
+    await flush()
+    assert.equal(panel.checking,true)
+    if(edit){
+      panel.editTerm('new')
+      panel.submit('new')
+    }else panel.stop()
+    release({errno:0,list:[{fs_id:'123'}]})
+    await flush()
+    assert.equal(panel.loading,false)
+    assert.equal(panel.found.length,1)
+    assert.equal(panel.found[0].title,edit?'new':'old')
+    assert.equal(panel.found[0].health,state.Unchecked)
+    assert.equal(calls.length,edit?3:2)
+  }
+})
+
+test('a slow search source does not block an earlier checked batch or move it after a better later result',async()=>{
+  let release
+  const {panel,SearchHealth:state}=mock(url=>{
+    if(url.hostname==='alpha.example.org')return {items:[item('early','https://pan.baidu.com/s/1early')]}
+    if(url.hostname==='beta.example.org')return new Promise(resolve=>release=resolve)
+    return {errno:0,list:url.searchParams.get('shorturl')==='late'?[{fs_id:1}]:[]}
+  })
+  panel.rules=[source('alpha'),source('beta')]
+  panel.setChecks(true)
+  panel.submit('docs')
+  await flush()
+  assert.equal(panel.loading,true)
+  assert.deepEqual(panel.found.map(r=>r.health),[state.Invalid])
+  release({items:[item('late','https://pan.baidu.com/s/1late')]})
+  await flush()
+  assert.deepEqual(panel.found.map(r=>r.health),[state.Invalid,state.Valid])
 })
 
 test('non-paged, repeated, empty or capped sources stop without a loop; stopping keeps only unfinished jobs for retry',()=>{

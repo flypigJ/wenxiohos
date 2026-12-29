@@ -1,6 +1,9 @@
 import { pressLight } from '../core/TouchLight'
 import { IconAction, Sections, EmptyList, FavoriteNameDialog } from '../core/Controls'
 import { mobileCommand, ThunderCommand } from '../cloud/Commands'
+import { localCloudCommand } from '../cloud/QuarkCommand'
+import { arrangedDrives, DriveLayout, readLayout } from '../cloud/DriveLayout'
+import { DriveLayoutEditor } from '../cloud/DriveLayoutEditor'
 import { canList } from '../cloud/ExtraShares'
 import { SearchPanel } from '../search/SearchPanel'
 import { SymbolGlyphModifier } from '@kit.ArkUI'
@@ -75,7 +78,9 @@ struct Index {
   @State private history: Link[] = []
   @State @Watch('makeGroups') private filter: string = ''
   @State private driveGroups: DriveGroup[] = []
-  @State private managing: boolean = false
+  @State @Watch('makeGroups') private managing: boolean = false
+  @State private layoutSheet: boolean = false
+  private layout: DriveLayout = readLayout(providers, '')
   @State private accountSheet: boolean = false
   @State private accountProvider: Provider = providers[0]
   @State private quotas: Map<string, Capacity> = new Map()
@@ -114,13 +119,24 @@ struct Index {
     }
   }
 
+  private resolveLocal(platform: string, text: string): void {
+    if (this.raw !== text || this.tab !== 0) return
+    try {
+      const share = localCloudCommand(platform, text)
+      this.fill(share.url)
+      this.links = [share]
+    } catch (err) { this.toast((err as Error).message) }
+  }
+
   private chooseCommand(): void {
     const text = this.raw
     if (text.length > 2000) { this.toast('请只粘贴本次口令，最多 2000 字'); return }
     this.getUIContext().showActionSheet({
       title: '选择口令所属的网盘',
-      message: '移动云盘口令在本地转换。选择迅雷会将输入框里的全部文字发送给迅雷。转换后需要手动打开分享。',
+      message: '夸克、UC 需要含链接的分享文案。仅选择迅雷时会将输入内容发送给迅雷。',
       sheets: [
+        { title: '夸克网盘', action: () => { this.resolveLocal('quark', text) } },
+        { title: 'UC网盘', action: () => { this.resolveLocal('uc', text) } },
         { title: '移动云盘', action: () => {
           if (this.raw !== text) return
           try { this.fill(mobileCommand(text)) } catch { this.toast('未能识别，请只粘贴一条移动云盘口令') }
@@ -143,6 +159,7 @@ struct Index {
   private async start(): Promise<void> {
     try {
       this.library = new Library(this.context())
+      this.layout = readLayout(providers, this.library.driveLayout())
       try { await AccountStore.init(this.context()) } catch { this.toast('未能打开本机账号库，请稍后重试') }
       const seen = providers.filter((p: Provider) => this.library?.option('signedIn.' + p.id, false))
       this.loginState.reset(seen.map((p: Provider) => p.id))
@@ -241,6 +258,7 @@ struct Index {
 
   onBackPress(): boolean {
     if (this.routes.size()) return false
+    if (this.layoutSheet) { this.layoutSheet = false; return true }
     if (this.managing) { this.managing = false; return true }
     if (this.tab !== 0) { this.tab = 0; return true }
     return false
@@ -267,6 +285,12 @@ struct Index {
     this.raw = text.slice(0, 32768)
     this.parseRevision++
     this.links = parseLinks(this.raw)
+    if (!this.links.length && this.raw.length <= 2000) {
+      const app = /(quark|uc):\/\/share\/?\?/.exec(this.raw)
+      if (app) {
+        try { this.links = [localCloudCommand(app[1], this.raw)] } catch {}
+      }
+    }
   }
 
   private async paste(): Promise<void> {
@@ -536,7 +560,13 @@ struct Index {
       Text(text === '网盘' && this.managing ? '账号管理' : text).fontSize(30).fontWeight(FontWeight.Bold).fontColor(ink).layoutWeight(1)
       if (text === '网盘') {
         if (this.managing) { this.action('完成', () => { this.managing = false }) }
-        else { this.action('账号管理', () => { this.managing = true }) }
+        else {
+          this.action('账号管理', () => { this.managing = true })
+          IconAction({ glyph: $r('sys.symbol.slider_horizontal_2'), label: '网盘排序与隐藏',
+            action: () => { this.layoutSheet = true } }).margin({ left: 8 })
+            .bindSheet($$this.layoutSheet, this.layoutEditor(), {
+              height: SheetSize.LARGE, showClose: false, dragBar: false })
+        }
       }
       if (text === '解析') {
         IconAction({ glyph: $r('sys.symbol.barcode_viewfinder'), label: '扫码', action: () => { this.scan() } })
@@ -587,7 +617,7 @@ struct Index {
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.doc_text_on_doc_text')).fontSize(20).fontColor([ink])
         }.attributeModifier(pressLight).width(40).height(40).backgroundColor(Color.Transparent)
-          .accessibilityText('复制链接').onClick(() => this.copy(item.url))
+          .accessibilityText('复制链接').onClick(() => this.copy(libraryLink(item)?.url ?? item.url))
         if (libraryLink(item)) {
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph(this.starred(item) ? $r('sys.symbol.star_fill') : $r('sys.symbol.star')).fontSize(21)
@@ -679,15 +709,30 @@ struct Index {
     }.width('100%').height('100%').align(Alignment.Top)
   }
 
+  @Builder
+  private layoutEditor() {
+    DriveLayoutEditor({ layout: this.layout, close: () => { this.layoutSheet = false },
+      save: (layout: DriveLayout) => {
+        if (!this.library) { this.toast('本机偏好不可用'); return }
+        try {
+          this.library.saveDriveLayout(JSON.stringify(layout))
+          this.layout = layout
+          this.makeGroups()
+          this.layoutSheet = false
+          touchFeedback()
+        } catch { this.toast('未能保存网盘顺序') }
+      } })
+  }
+
   private makeGroups(): void {
-    this.driveGroups = this.loginState.groups(providers, this.filter)
+    this.driveGroups = this.loginState.groups(arrangedDrives(providers, this.layout, this.managing), this.filter)
   }
 
   private async refreshAccounts(force: boolean = false): Promise<void> {
     if (this.refreshingAccounts || this.page || this.tab !== 1) return
     this.refreshingAccounts = true
     try {
-      if (await this.loginState.refresh(providers, (p: Provider, last: Presence) => DriveLogin.presence(p.id, last,
+      if (await this.loginState.refresh(arrangedDrives(providers, this.layout, this.managing), (p: Provider, last: Presence) => DriveLogin.presence(p.id, last,
         (id: string, used: number, total: number) => this.setCapacity(id, used, total), force))) {
         this.makeGroups()
       }
@@ -795,6 +840,13 @@ struct Index {
       if (!this.driveGroups.length && this.filter.trim() && !'github'.includes(this.filter.trim().toLowerCase())) {
         ListItem() { EmptyList({ glyph: $r('sys.symbol.magnifyingglass'), label: '没有匹配的网盘' }) }
       }
+      if (!this.managing && !this.driveGroups.length && !this.filter.trim()) {
+        ListItem() {
+          Row() {
+            Button('选择要显示的网盘').attributeModifier(pressLight).onClick(() => { this.layoutSheet = true })
+          }.width('100%').justifyContent(FlexAlign.Center).padding(20)
+        }
+      }
       if (!this.managing && 'github'.includes(this.filter.trim().toLowerCase())) {
         ListItemGroup({ header: this.groupHeading('代码仓库') }) {
           this.driveRow(providers.find((p: Provider) => p.id === 'github')!, true, true)
@@ -893,6 +945,7 @@ struct Index {
     this.openRevision++
     this.stopCommand()
     this.tab = index
+    this.layoutSheet = false
     this.managing = false
     if (index === 1) this.refreshAccounts()
   }
@@ -945,6 +998,8 @@ struct Index {
       Column() {
         if (name === 'cloud') {
           CloudPanel({ link: this.selected, web: this.web, personal: this.personal, adding: this.adding, onClose: () => this.routeBack('cloud'),
+            shareStored: !!this.saved(this.selected), storedCode: this.saved(this.selected)?.code ?? '',
+            onStarShare: (link: Link) => { this.star(link) },
             onCapacity: (id: string, used: number, total: number) => this.setCapacity(id, used, total),
             onPresence: (id: string, state: Presence) => this.noteLogin(id, state),
             onBackReady: (handler: (() => boolean) | undefined) => { this.cloudBack = handler },

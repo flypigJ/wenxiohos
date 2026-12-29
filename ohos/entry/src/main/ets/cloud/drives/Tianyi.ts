@@ -119,17 +119,24 @@ export class Tianyi extends Adapter {
     throw new Error('目录过大，请分目录打开')
   }
 
+  async uploadFolder(parent: string, name: string): Promise<string> {
+    this.spaces.writable([], parent)
+    const dest = parent === '0' ? ROOT : parent
+    const data = await this.api('file/createFolder', { 'parentFolderId': dest, 'folderName': name }, true)
+    const id = field(data, ['id', 'fileId'])
+    if (!id || id === dest || id === ROOT || field(data, ['name', 'fileName']) !== name ||
+      (data['parentFolderId'] !== undefined && field(data, ['parentFolderId']) !== dest)) {
+      throw new Error('天翼未确认新建目录，请刷新核对')
+    }
+    return id
+  }
+
   async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {
-    this.spaces.writable(target ? [target] : [], parent)
     if (!target) {
-      const dest = parent === '0' ? ROOT : parent
-      const data = await this.api('file/createFolder', { 'parentFolderId': dest, 'folderName': name }, true)
-      const id = field(data, ['id', 'fileId'])
-      if (!id || id === dest || id === ROOT || field(data, ['name', 'fileName']) !== name) {
-        throw new Error('天翼未确认新建目录，请刷新核对')
-      }
+      await this.uploadFolder(parent, name)
       return
     }
+    this.spaces.writable([target], parent)
     if (!mutable(target)) throw new Error('天翼系统目录无法修改')
     const result = target.folder ?
       await this.api('file/renameFolder', { 'folderId': target.id, 'destFolderName': name }, true) :

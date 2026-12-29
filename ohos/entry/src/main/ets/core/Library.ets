@@ -3,7 +3,7 @@ import { fileIo as fs, picker, hash } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
 import { preferences } from '@kit.ArkData'
 import { Secrets } from './Secrets'
-import { Link, libraryLink, parseLinks, publicHistory } from './Links'
+import { Link, libraryLink, parseLinks, publicHistory, validShareCode } from './Links'
 
 interface Origin { normalizedUrl?: string, url?: string, passcode?: string, kind?: string }
 interface CloudSession { sourceLink?: Origin, mode?: string }
@@ -145,7 +145,7 @@ export class Library {
         return this.favoriteCodes(fresh)
       }
       const link: Link = { url: item.url, label: item.label, name: item.name, platform: item.platform,
-        code: /^[a-z0-9]{1,12}$/i.test(code) ? code : '' }
+        code: validShareCode(item.platform, code) ? code : '' }
       if (item.alias) link.alias = item.alias
       result.push(link)
     }
@@ -177,7 +177,8 @@ export class Library {
   async favorite(link: Link, remove: boolean): Promise<void> {
     const target = savedUrl(link.url, false)
     if (!target || target.platform !== link.platform) throw new Error('无法收藏此链接')
-    const code = /^[a-z0-9]{1,12}$/i.test(link.code) ? link.code : ''
+    if (link.code && !validShareCode(link.platform, link.code)) throw new Error('请核对分享提取码')
+    const code = link.code || ''
     await Library.enqueue(async () => {
       const current = this.read('favorites')
       const previous = current.find((saved: Link) => saved.url === target.url)
@@ -228,6 +229,13 @@ export class Library {
     return device
   }
   option(key: string, fallback: boolean): boolean { return this.db.getSync(key, fallback) as boolean }
+  driveLayout(): string {
+    const saved = this.db.getSync('driveLayout', '')
+    return typeof saved === 'string' ? saved : ''
+  }
+  saveDriveLayout(layout: string): void {
+    this.write([{ key: 'driveLayout', value: layout }])
+  }
   appearance(): string {
     const value = this.db.getSync('appearance', '跟随系统') as string
     return ['浅色', '深色'].includes(value) ? value : '跟随系统'

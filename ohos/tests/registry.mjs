@@ -157,3 +157,38 @@ test('read-only space children cannot be selected as either end of a move',()=>{
   assert.match(destinationIssue([item],'0',[folder],[]),/浏览/)
   assert.match(destinationIssue([{...item,readOnly:true}],'p',[],[]),/浏览/)
 })
+
+test('drive layout survives a new provider, preserves status groups and never hides accounts from management',()=>{
+  const {providers,DriveStatus,Presence,readLayout,arrangedDrives,moveDrive}=load(
+    ['core/Providers.ts','cloud/AccountGroups.ts','cloud/DriveLayout.ts'],
+    ['providers','DriveStatus','Presence','readLayout','arrangedDrives','moveDrive'])
+  const ids=providers.filter(p=>p.id!=='github').map(p=>p.id)
+  for (const text of ['', '{','null','[]','{"order":{},"hidden":["baidu"]}']) {
+    assert.deepEqual(readLayout(providers,text),{order:ids,hidden:[]})
+  }
+  const raw=JSON.stringify({order:['uc','quark','baidu','uc','github','obsolete',null,{}],
+    hidden:['quark','quark','github','obsolete',42]})
+  const saved=readLayout(providers,raw)
+  assert.deepEqual(saved.hidden,['quark'])
+  assert.deepEqual(saved.order.slice(0,3),['uc','quark','baidu'])
+  assert.deepEqual(new Set(saved.order),new Set(ids))
+  const rows=arrangedDrives(providers,saved,true)
+  assert.deepEqual(rows.map(p=>p.id),saved.order)
+  const moved=moveDrive(rows,2,0)
+  assert.deepEqual(moved.slice(0,3).map(p=>p.id),['baidu','uc','quark'])
+  assert.deepEqual(moveDrive(moved,0,2),rows)
+  assert.deepEqual(rows.map(p=>p.id),saved.order)
+  for(const pair of [[-1,1],[0,rows.length],[0,1.5],[2,2]]) assert.equal(moveDrive(rows,...pair),rows)
+  const layout=readLayout(providers,JSON.stringify({order:moved.map(p=>p.id),hidden:saved.hidden}))
+  const visible=arrangedDrives(providers,layout,false)
+  const state=new DriveStatus()
+  for(const id of ['uc','quark','baidu']) state.update(id,Presence.Active)
+  state.update('pan115',Presence.Check)
+  assert.deepEqual(state.groups(visible,'').map(row=>row.title),['已登录','待验证','未登录'])
+  assert.deepEqual(state.groups(visible,'')[0].rows.map(row=>row.id),['baidu','uc'])
+  assert.equal(state.groups(visible,'夸克').length,0)
+  assert.equal(state.groups(arrangedDrives(providers,layout,true),'夸克')[0].title,'已登录')
+  const allHidden={order:ids,hidden:ids}
+  assert.deepEqual(arrangedDrives(providers,allHidden,false),[])
+  assert.equal(arrangedDrives(providers,allHidden,true).length,ids.length)
+})

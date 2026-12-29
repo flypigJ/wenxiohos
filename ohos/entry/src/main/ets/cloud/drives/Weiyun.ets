@@ -46,7 +46,8 @@ export class Weiyun extends Adapter {
       headers: { 'Referer': 'https://www.weiyun.com/disk' }, body: JSON.stringify(envelope) })
     const data = unpack(reply['data'] ?? reply['result'])
     const response = unpack(data['rsp_header'])
-    if (Number(reply['ret'] ?? 0) !== 0 || Number(response['retcode'] ?? 0) !== 0) {
+    if ((reply['ret'] !== undefined && reply['ret'] !== 0 && reply['ret'] !== '0') ||
+      (response['retcode'] !== undefined && response['retcode'] !== 0 && response['retcode'] !== '0')) {
       throw new Error('微云拒绝操作，请检查文件权限和登录状态')
     }
     const result = unpack(unpack(data['rsp_body'])['RspMsg_body'])
@@ -123,19 +124,48 @@ export class Weiyun extends Adapter {
     return field(dir, ['pdir_key'])
   }
 
-  async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {
+  async uploadTarget(parent: string): Promise<Json> {
+    if (!this.root) await this.capacity()
     const dir = this.folder(parent)
-    if (target && this.owner(target) !== dir) throw new Error('微云文件位置已变更')
     const grand = await this.ancestor(dir)
-    const data: Json = { 'ppdir_key': grand, 'pdir_key': dir }
+    if (!/^[A-Za-z0-9_-]{1,256}$/.test(dir) || (grand && !/^[A-Za-z0-9_-]{1,256}$/.test(grand)) ||
+      (!grand && dir !== this.root)) throw new Error('space')
+    return { 'ppdir_key': grand, 'pdir_key': dir }
+  }
+
+  async uploadFolder(parent: string, name: string): Promise<string> {
+    const data = await this.uploadTarget(parent)
+    data['dir_name'] = name
+    data['file_exist_option'] = 2
+    data['create_type'] = 1
+    const created = await this.call('DiskDirCreate', 2614, data)
+    const id = field(created, ['dir_key'])
+    if (!/^[a-zA-Z0-9_-]{1,256}$/.test(id) || id === '0' || id === this.root || id === data['pdir_key'] ||
+      (created['dir_name'] !== undefined && created['dir_name'] !== name) ||
+      (created['pdir_key'] !== undefined && created['pdir_key'] !== data['pdir_key'])) {
+      throw new Error('新建文件夹未确认，请刷新列表')
+    }
+    return id
+  }
+
+  // DriveTransport authenticates only at www.weiyun.com. The file body is
+  // sent separately, to a fixed upload endpoint without the login cookie.
+  async preUpload(payload: Json): Promise<Json> {
+    const csrf = cookieValue(this.login.access, 'wyctoken')
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(csrf)) throw new Error('login')
+    return this.http.send({ method: 'POST', path: '/api/v3/ftn_pre_upload?g_tk=' + csrf + '&cmd=247120',
+      headers: { 'Referer': 'https://www.weiyun.com/disk' }, body: JSON.stringify(payload) })
+  }
+
+  async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {
     if (!target) {
-      data['dir_name'] = name
-      data['file_exist_option'] = 2
-      data['create_type'] = 1
-      const created = await this.call('DiskDirCreate', 2614, data)
-      if (!field(created, ['dir_key'])) throw new Error('新建文件夹未确认，请刷新列表')
+      await this.uploadFolder(parent, name)
       return
     }
+    const dir = this.folder(parent)
+    if (this.owner(target) !== dir) throw new Error('微云文件位置已变更')
+    const grand = await this.ancestor(dir)
+    const data: Json = { 'ppdir_key': grand, 'pdir_key': dir }
     data[target.folder ? 'dir_key' : 'file_id'] = target.id
     data[target.folder ? 'src_dir_name' : 'src_filename'] = target.name
     data[target.folder ? 'dst_dir_name' : 'filename'] = name

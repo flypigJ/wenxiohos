@@ -8,7 +8,7 @@ const source = 'function canList(id) {return false}\n' + ['core/Providers.ts', '
   .map(f => readFileSync(new URL('../entry/src/main/ets/'+f,import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
 const load = new Function('http','fs','picker','preferences','hash','util','rcp','accountCookie','Secrets',
-  stripTypeScriptTypes(source,{ mode: 'transform' }) + '\nreturn { parseLinks, publicHistory, libraryLink, displayUrl, providers, githubRoute, filterFiles, fileTime, ShareSession, Library }')
+  stripTypeScriptTypes(source,{ mode: 'transform' }) + '\nreturn { parseLinks, publicHistory, libraryLink, correctShareCode, displayUrl, providers, githubRoute, filterFiles, fileTime, ShareSession, Library }')
 const {parseLinks,publicHistory,providers,githubRoute,filterFiles} = load()
 test('domain boundaries, aliases, mixed pasted shares and distinct passcodes', () => {
   assert.equal(providers.length,18)
@@ -36,7 +36,8 @@ test('public fragment routes retain their IDs while credentials and untrusted pa
   const {libraryLink,displayUrl}=load()
   const mobile='https://yun.139.com/shareweb/#/w/i/share'
   const plane='https://www.feijipan.com/#/s/Share123'
-  for(const url of [mobile,plane,'https://feijipan.com/#/s/A123/','https://caiyun.139.com/shareweb/#/m/i?AbC9']) {
+  for(const url of [mobile,plane,'https://feijipan.com/#/s/A123/','https://www.feijipan.com#/s/Share123',
+    'https://caiyun.139.com/shareweb/#/m/i?AbC9']) {
     const [link]=parseLinks(url+' 提取码：Ax12')
     assert.equal(publicHistory(link),true,url)
     assert.equal(libraryLink(link).url,url)
@@ -50,6 +51,14 @@ test('public fragment routes retain their IDs while credentials and untrusted pa
   assert.equal(displayUrl(coded.url),plane.slice(8))
   assert.equal(libraryLink(coded).url,plane)
   assert.equal(libraryLink({...coded,code:'X456'}),undefined)
+  for(const [address,clean] of [[mobile+'?passcode=m123',mobile],[mobile+'?pwd=m123',mobile],
+    ['https://caiyun.139.com/m/i?Mobile123&pass=m123','https://caiyun.139.com/m/i?Mobile123']]) {
+    const [item]=parseLinks(address+' 提取码：wrong')
+    assert.equal(publicHistory(item),false)
+    assert.equal(item.code,'m123')
+    assert.equal(libraryLink(item).url,clean)
+    assert.equal(displayUrl(address),clean.slice(8))
+  }
   for(const url of [mobile,plane]) {
     const [link]=parseLinks(url)
     for(const bad of [url+'#token=secret',url+'?token=secret',url+'?token=secret&pwd=Ax12',url+'?code=Ax12&key=private',
@@ -65,7 +74,9 @@ test('public fragment routes retain their IDs while credentials and untrusted pa
   }
   for(const url of ['https://www.feijipan.com/#/s/abc','https://www.feijipan.com/#/s/'+'x'.repeat(65),
     'https://api.feijipan.com/#/s/Share123','https://yun.139.com/shareweb/#/m/i?linkID=share',
-    'https://yun.139.com/shareweb/#/w/i/','https://pan.quark.cn/#/s/Share123']) {
+    'https://yun.139.com/shareweb/#/w/i/','https://pan.quark.cn/#/s/Share123',
+    'https://yun.139.com/m/i?Mobile123?pwd=m123','https://yun.139.com/shareweb/#/w/i/share&pwd=m123',
+    'https://yun.139.com/shareweb/%23/w/i/share%3Ftoken=private']) {
     assert.equal(libraryLink(parseLinks(url)[0]),undefined,url)
   }
 })
@@ -324,6 +335,7 @@ test('favorites keep explicit extraction codes in protected storage only; copyin
   assert.equal(secrets.size,0)
   for(const [address,path] of [
     ['https://yun.139.com/shareweb/#/w/i/share 提取码：Ax12','https://yun.139.com/shareweb/#/w/i/share'],
+    ['https://yun.139.com/shareweb/#/w/i/Share_01?pwd=Ax12','https://yun.139.com/shareweb/#/w/i/Share_01'],
     ['https://www.feijipan.com/#/s/Share123?code=Ax12','https://www.feijipan.com/#/s/Share123']]) {
     const entry=libraryLink(parseLinks(address)[0])
     await lib.favorite(entry,false)
@@ -390,5 +402,22 @@ test('a stale Quark file grant is refreshed at most once in its original parent 
     assert.equal(session.grant(),'old-folder')
     assert.ok(calls.every(c=>!c.url.includes('save')))
     if(mode!=='changed') assert.equal(JSON.parse(calls[6].options.extraData).fids_token[0],'fresh')
+  }
+})
+
+test('retrying a protected share replaces only the code, never a host, signed query or unrelated favorite',()=>{
+  const {correctShareCode}=load()
+  const bad=parseLinks('https://pan.baidu.com/s/test?pwd=Erro')[0]
+  const fresh=correctShareCode(bad,' Ab12 ')
+  assert.equal(fresh.url,'https://pan.baidu.com/s/test')
+  assert.equal(fresh.code,'Ab12')
+  assert.equal(bad.code,'Erro')
+  const plane=parseLinks('https://www.feijipan.com/#/s/Report?code=A1b2')[0]
+  assert.equal(correctShareCode(plane,'Q123')?.url,'https://www.feijipan.com/#/s/Report')
+  for(const code of ['','\u202e','abc\nxyz','token=secret','strange%20value']){
+    assert.equal(correctShareCode(bad,code),undefined)
+  }
+  for(const url of ['https://cdn.example/file?sig=one','https://github.com/z7786/wenxi','https://pan.baidu.com/s/a?secret=abc']){
+    assert.equal(correctShareCode(parseLinks(url)[0],'B3tg'),undefined)
   }
 })

@@ -129,7 +129,9 @@ export class UploadQueue {
     // Check the known target limits before spending bandwidth or local space.
     let limit = MAX_PART * 10000
     if (platform === 'baidu') limit = BAIDU_BLOCK * 10000
-    if (platform === 'aliyun') limit = MAX_PART * 9000
+    if (['aliyun', 'xunlei', 'pikpak', 'guangya', 'feijipan'].includes(platform)) limit = MAX_PART * 9000
+    if (platform === 'ilanzou') limit = 8 * 1024 * 1024 * 10000
+    if (platform === 'tianyi') limit = 10 * 1024 * 1024 * 10000
     if (platform === 'pan115') limit = 5 * 1024 * 1024 * 1024
     if ((platform === 'lanzou' || platform === 'pan115') && deviceInfo.sdkApiVersion < 26) limit = MAX_PART
     for (const source of sources) {

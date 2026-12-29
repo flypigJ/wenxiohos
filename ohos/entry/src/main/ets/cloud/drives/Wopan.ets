@@ -103,23 +103,40 @@ export class Wopan extends Adapter {
     throw new Error('目录过大，请分目录打开')
   }
 
+  async uploadZone(parent: string): Promise<string> {
+    this.spaces().writable([], parent)
+    const zone = await this.dispatch('GetZoneInfo', { 'appId': '10000001' })
+    if (zone['url'] !== undefined && typeof zone['url'] !== 'string') throw new Error('host')
+    return field(zone, ['url'])
+  }
+
+  async uploadType(name: string): Promise<string> {
+    const types = record((await this.dispatch('ClassifyRule', {}))['fileTypes'])
+    const extension = fileType(name)
+    const type = Object.keys(types).includes(extension) ? field(record(types[extension]), ['type']) : ''
+    return /^\d{1,4}$/.test(type) ? type : '5'
+  }
+
+  async uploadFolder(parent: string, name: string): Promise<string> {
+    this.spaces().writable([], parent)
+    if (!this.family) this.family = field(await this.dispatch('FamilyUserCurrentEncode', {}), ['defaultHomeId'])
+    if (!this.family) throw new Error('联通云盘未返回空间编号')
+    const data = await this.dispatch('CreateDirectory', { 'spaceType': '0', 'familyId': this.family,
+      'parentDirectoryId': parent, 'directoryName': name })
+    if (!field(data, ['id']) || (data['directoryName'] && data['directoryName'] !== name) ||
+      (data['parentDirectoryId'] && field(data, ['parentDirectoryId']) !== parent)) {
+      throw new Error('未确认新建目录，请刷新核对')
+    }
+    return field(data, ['id'])
+  }
+
   async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {
-    this.spaces().writable(target ? [target] : [], parent)
     if (!target) {
-      if (!this.family) this.family = field(await this.dispatch('FamilyUserCurrentEncode', {}), ['defaultHomeId'])
-      if (!this.family) throw new Error('联通云盘未返回空间编号')
-      const data = await this.dispatch('CreateDirectory', { 'spaceType': '0', 'familyId': this.family,
-        'parentDirectoryId': parent, 'directoryName': name })
-      if (!field(data, ['id'])) throw new Error('未确认新建目录，请刷新核对')
+      await this.uploadFolder(parent, name)
       return
     }
-    let type = '0'
-    if (!target.folder) {
-      const rules = record((await this.dispatch('ClassifyRule', {}))['fileTypes'])
-      const ext = fileType(name)
-      const row = Object.keys(rules).includes(ext) ? rules[ext] : undefined
-      type = row ? field(record(row), ['type']) || '5' : '5'
-    }
+    this.spaces().writable([target], parent)
+    const type = target.folder ? '0' : await this.uploadType(name)
     await this.dispatch('RenameFileOrDirectory', { 'spaceType': '0', 'type': target.folder ? 0 : 1,
       'fileType': type, 'id': target.id, 'name': name })
   }

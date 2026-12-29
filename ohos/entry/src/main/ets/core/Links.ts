@@ -44,10 +44,13 @@ export interface PublicShareRoute {
 // share is opened or accidentally preserve a private URL in the library.
 export function publicShareRoute(url: string): PublicShareRoute | undefined {
   if (url.length > 560 || /[\s\\\x00-\x1f\x7f]/.test(url)) return undefined
-  const mobile = /^https:\/\/(?:yun|caiyun)\.139\.com\/shareweb\/#\/w\/i\/([A-Za-z0-9_-]+)\/?$/.exec(url) ??
-    /^https:\/\/(?:yun|caiyun)\.139\.com\/(?:shareweb\/#\/)?m\/i\?([A-Za-z0-9]+)$/.exec(url)
-  if (mobile) return { url, id: mobile[1], code: '' }
-  const plane = /^(https:\/\/(?:www\.)?feijipan\.com\/#\/s\/([A-Za-z0-9]{4,64})\/?)(?:\?(?:code|pwd|passcode|password|pass)=([A-Za-z0-9]{4}))?$/.exec(url)
+  const pass = /([?&])(?:pwd|passcode|password|pass)=([A-Za-z0-9]{1,12})$/.exec(url)
+  const path = pass ? url.slice(0, pass.index) : url
+  const web = /^https:\/\/(?:yun|caiyun)\.139\.com\/shareweb\/#\/w\/i\/([A-Za-z0-9_-]+)\/?$/.exec(path)
+  const mobile = /^https:\/\/(?:yun|caiyun)\.139\.com\/(?:shareweb\/#\/)?m\/i\?([A-Za-z0-9]+)$/.exec(path)
+  if (web && (!pass || pass[1] === '?')) return { url: path, id: web[1], code: pass?.[2] ?? '' }
+  if (mobile && (!pass || pass[1] === '&')) return { url: path, id: mobile[1], code: pass?.[2] ?? '' }
+  const plane = /^(https:\/\/(?:www\.)?feijipan\.com\/?#\/s\/([A-Za-z0-9]{4,64})\/?)(?:\?(?:code|pwd|passcode|password|pass)=([A-Za-z0-9]{4}))?$/.exec(url)
   if (plane) return { url: plane[1], id: plane[2], code: plane[3] ?? '' }
   return undefined
 }
@@ -105,17 +108,36 @@ export function displayUrl(url: string): string {
 // signed URL. An explicit share passcode is the only permitted exception.
 export function libraryLink(link: Link): Link | undefined {
   const route = publicShareRoute(link.url)
-  if ((link.url.includes('#/') && !route) || (route?.code && route.code !== link.code)) return undefined
+  if (route?.code && route.code !== link.code) return undefined
   const url = route ? route.url : link.code && /^[a-z0-9]{1,12}$/i.test(link.code) ?
     link.url.replace(/[?#](?:pwd|passcode|password|pass)=([a-z0-9]{1,12})$/i,
       (whole: string, code: string) => code === link.code ? '' : whole) : link.url
+  if (!route && /[?#]/.test(url)) return undefined
   const entry: Link = { url, name: link.name, label: link.label, platform: link.platform, code: link.code }
   return publicHistory(entry) ? entry : undefined
+}
+
+// Deep links can carry a literal plus or percent sequence inside an already
+// decoded JSON field. Never URL-decode that field a second time.
+export function validShareCode(platform: string, code: string): boolean {
+  if (typeof code !== 'string') return false
+  return platform === 'quark' || platform === 'uc' ?
+    /^[a-z0-9._+%~-]{1,128}$/i.test(code) : /^[a-z0-9]{1,12}$/i.test(code)
+}
+
+export function correctShareCode(link: Link, raw: string): Link | undefined {
+  const clean = libraryLink(link)
+  const code = raw.trim()
+  if (!clean || clean.platform === 'github' || !validShareCode(clean.platform, code)) return undefined
+  clean.code = code
+  clean.alias = link.alias
+  return clean
 }
 
 export function publicHistory(link: Link): boolean {
   const host = hostOf(link.url)
   if (!host || link.platform === 'direct' || classify(host) !== link.platform || link.url.length > 512) return false
+  if ((link.platform === 'c139' || link.platform === 'feijipan') && /%(?:23|3f)/i.test(link.url)) return false
   if (!link.url.includes('?') && !link.url.includes('#')) return true
   return publicShareRoute(link.url)?.url === link.url
 }

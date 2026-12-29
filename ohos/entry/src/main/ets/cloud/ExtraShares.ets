@@ -339,8 +339,7 @@ export class ExtraShares {
       return this.pan115(code, folder || '0')
     }
     if (this.link.platform === 'c139') {
-      const id = share?.id || parameter(this.link.url, 'linkID') || /^\/w\/(?:i\/)?([A-Za-z0-9_-]+)\/?$/.exec(route)?.[1] ||
-        /\/m\/i\?([A-Za-z0-9]+)(?:&|$)/.exec(this.link.url)?.[1]
+      const id = share?.id || parameter(this.link.url, 'linkID') || /^\/w\/(?:i\/)?([A-Za-z0-9_-]+)\/?$/.exec(route)?.[1]
       if (!id) throw new Error('请使用移动云盘完整分享链接，口令需要在网页登录')
       return this.mobile(id, folder)
     }

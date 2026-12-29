@@ -194,9 +194,22 @@ test('Mobile and Feijipan share receipts reopen with their exact route, ID and e
   assert.equal(calls[1].url.searchParams.get('code'),'Q3ab')
 })
 
+test('Mobile copies with a single explicit extraction code preserve its priority over the server response',async()=>{
+  for(const url of ['https://yun.139.com/shareweb/#/w/i/Mobile123?pwd=m123','https://caiyun.139.com/m/i?Mobile123&pass=m123']){
+    const {share,calls}=browse(url,[
+      {resultCode:0,data:{getOutLinkGeneralResp:{outLinkGeneral:[{passwd:'old1'}]}}},
+      {resultCode:0,data:{getOutLinkInfoResp:{coLst:[]}}}
+    ])
+    assert.deepEqual(await share.list(''),[])
+    assert.equal(calls[0].body.getOutLinkGeneralReq.linkID,'Mobile123')
+    assert.equal(calls[1].body.getOutLinkInfoReq.passwd,'m123')
+  }
+})
+
 test('Mobile and Feijipan reject ambiguous hash routes before any requests',async()=>{
   for(const url of ['https://yun.139.com/shareweb/#/w/i/share?linkID=other',
     'https://yun.139.com/shareweb/#/m/i?share&token=private','https://yun.139.com/private/#/w/i/share',
+    'https://yun.139.com/m/i?share&token=private','https://yun.139.com/private/m/i?share',
     'https://www.feijipan.com/#/s/Share123?code=Ax12&token=private','https://www.feijipan.com/#/s/Share123#x',
     'https://api.feijipan.com/#/s/Share123','https://www.feijipan.com/help/#/s/Share123']){
     const {share,calls}=browse(url,[])

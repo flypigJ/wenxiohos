@@ -9,6 +9,7 @@ import { uploadCT, uploadLanzou, upload115 } from './WebUpload'
 export function uploadError(reason: string, submitted: boolean): string {
   if (reason === 'login') return '登录已过期，请重新登录网盘'
   if (reason === 'duplicate' || reason === 'conflict') return '当前目录已有同名文件或文件夹，请重命名后重试'
+  if (reason === 'verification') return '网盘要求验证，请在官网登录后重试'
   if (reason === 'quota') return '网盘剩余空间不足'
   if (reason === 'account') return '登录状态已变更，请重新进入网盘核对'
   if (submitted || reason === 'receipt' || reason === 'pending') return '上传结果未确认，请先刷新网盘目录核对'
@@ -56,7 +57,9 @@ export async function sendFile(session: UploadSession, file: UploadFile, cookie:
   await session.vacant(file)
   const start = Date.now()
   let id = ''
-  if (session.platform === 'pan115') {
+  if (session.remote) {
+    id = await session.remote.upload(file, session)
+  } else if (session.platform === 'pan115') {
     id = await upload115(session, file)
   } else if (session.platform === 'c139') {
     id = await uploadMobile(session, file)

@@ -17,15 +17,23 @@ import { verifyUploadURL, ctUploadURL } from './UploadGrant'
 import { accountFields, checkFor } from '../AccountCookies'
 import { Personal } from '../Personal'
 import { DriveFile } from '../Files'
-import { UploadFile, uploadSupported, validParent } from './UploadFile'
+import { UploadFile, driveUpload, uploadSupported, validParent } from './UploadFile'
+import { DriveV1 } from '../drives/DriveV1'
+import { Guangya } from '../drives/Guangya'
+import { DriveUpload } from './DriveUpload'
+import { Wopan } from '../drives/Wopan'
+import { WopanUpload } from './WopanUpload'
+import { RecordDisk } from '../drives/RecordDisk'
+import { RecordUpload } from './RecordUpload'
+import { Tianyi } from '../drives/Tianyi'
+import { TianyiUpload, tianyiEndpoint } from './TianyiUpload'
+import { Weiyun } from '../drives/Weiyun'
+import { WeiyunUpload } from './WeiyunUpload'
+import { ObjectResponse, ObjectSender, UploadState } from './ObjectUpload'
 
 export type UploadFields = Record<string, string>
 export type UploadReply = Record<string, Object>
-export interface UploadResponse {
-  raw: string
-  etag: string
-  date: string
-}
+export interface UploadResponse extends ObjectResponse {}
 
 export function replyValue(data: UploadReply, key: string): string {
   const value = data[key]
@@ -115,11 +123,49 @@ export function ossOrigin(endpoint: string, bucket: string): string {
   return 'https://' + bucket + '.' + match[2]
 }
 
+// Validate the destination again at the transport boundary. A grant must
+// never turn a caller-controlled endpoint into a general HTTP client.
+export function uploadObjectRoute(platform: string, method: string, address: string): boolean {
+  if (address.length > 16384 || /[\\\s#\x00-\x1f\x7f]|\/\.\.?(?:\/|\?|$)/.test(address)) return false
+  if (platform === 'tianyi') return tianyiEndpoint(method, address)
+  if (platform === 'weiyun') {
+    return method === 'POST' &&
+      /^https:\/\/upload\.weiyun\.com\/ftnup_v2\/weiyun\?g_tk=[A-Za-z0-9_-]{1,128}&cmd=247121$/.test(address)
+  }
+  if (platform === 'wopan') {
+    return (method === 'HEAD' || method === 'POST') &&
+      /^https:\/\/[a-z0-9-]{1,40}upload\.(?:pan|mail)\.wo\.cn\/openapi\/client\/upload2C$/.test(address)
+  }
+  if (platform === 'ilanzou') {
+    if (address === 'https://upload.qiniup.com/') return method === 'POST'
+    const part = /^https:\/\/upload\.qiniup\.com\/buckets\/wpanstore-lanzou\/objects\/[a-zA-Z0-9_=-]+\/uploads(?:\/[a-zA-Z0-9_-][a-zA-Z0-9_.=-]{0,1023}(\/[1-9]\d{0,4})?)?$/.exec(address)
+    return !!part && method === (part[1] ? 'PUT' : 'POST')
+  }
+  if (platform === 'feijipan') {
+    const path = /^https:\/\/1500033322\.vodpro-upload\.com\/9b5hmmeuqkg00qf\/storage\/files\/\d{4}\/\d{2}\/\d{2}\/[a-zA-Z0-9_-]\/[a-zA-Z0-9_-]{1,128}\/\d{13}[a-fA-F0-9]{32}\.gz(?:\?(uploads=|(?:partNumber=[1-9]\d{0,4}&)?uploadId=(?:[a-zA-Z0-9_.-]|%3D)+))?$/.exec(address)
+    return !!path && method === (!path[1] || path[1].startsWith('partNumber=') ? 'PUT' : 'POST')
+  }
+  if (method !== 'POST' && method !== 'PUT') return false
+  const parsed = /^https:\/\/([a-z0-9.-]{1,253})\/([^?]+)(?:\?(uploads=|(?:partNumber=[1-9]\d{0,4}&)?uploadId=(?:[a-zA-Z0-9_~.-]|%2B|%2F|%3D)+))?$/.exec(address)
+  if (!parsed || /%(?:25|2e|2f|5c|00)/i.test(parsed[2])) return false
+  const operation = parsed[3]
+  if ((!operation && platform !== 'xunlei') || method !== (!operation || operation.startsWith('partNumber=') ?
+    'PUT' : 'POST')) return false
+  const host = parsed[1]
+  if (/^(?:api|api-drive|api-pan|account|www|share|passport|login|user)\./.test(host) ||
+    !host.split('.').every((label: string) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return false
+  if (platform === 'xunlei') return host.endsWith('.xunlei.com')
+  const oss = /^[a-z0-9-]+\.oss-[a-z0-9-]+\.aliyuncs\.com$/.test(host)
+  if (platform === 'pikpak') return oss || /\.mypikpak\.(?:net|com)$/.test(host)
+  if (platform === 'guangya') return oss || host.endsWith('.guangyapan.com')
+  return false
+}
+
 function activeUpload(platform: string, expected?: string): Login {
   const login = AccountStore.active(platform)
-  const mobile = platform === 'c139'
-  if (!login || login.platform !== platform || login.cookie !== mobile || !login.access ||
-    /[\x00-\x1f\x7f]/.test(login.access) || (!mobile && /\s/.test(login.access)) ||
+  const usesCookie = platform === 'c139' || platform === 'tianyi' || platform === 'weiyun'
+  if (!login || login.platform !== platform || login.cookie !== usesCookie || !login.access ||
+    /[\x00-\x1f\x7f]/.test(login.access) || (!usesCookie && /\s/.test(login.access)) ||
     !AccountStore.valid(login) || (expected !== undefined && login.access !== expected)) {
     throw new Error(expected === undefined ? 'login' : 'account')
   }
@@ -127,7 +173,7 @@ function activeUpload(platform: string, expected?: string): Login {
 }
 
 export async function uploadAccess(platform: string, expected?: string): Promise<string> {
-  if (platform === 'aliyun' || platform === 'pan123' || platform === 'c139') return activeUpload(platform, expected).access
+  if (platform === 'aliyun' || platform === 'pan123' || platform === 'c139' || driveUpload(platform)) return activeUpload(platform, expected).access
   const check = checkFor(platform)
   if (!check || !uploadSupported(platform)) throw new Error('refused')
   return accountCookie(check.origin, expected)
@@ -148,7 +194,7 @@ export async function uploadParent(platform: string, parent: string, access: str
   } finally { ali.close() }
 }
 
-export class UploadSession {
+export class UploadSession implements UploadState {
   readonly platform: string
   readonly parent: string
   readonly api: string
@@ -156,7 +202,8 @@ export class UploadSession {
   private current: () => boolean
   private network?: () => boolean
   readonly workspace: string
-  private drive: Personal | Aliyun | Pan123 | WebDisk | CookieDrive | Mobile
+  private drive: Personal | Aliyun | Pan123 | WebDisk | CookieDrive | Mobile | DriveV1 | Guangya | Wopan | RecordDisk | Tianyi | Weiyun
+  readonly remote?: DriveUpload | WopanUpload | RecordUpload | TianyiUpload | WeiyunUpload
   private disk115?: CookieDrive
   readonly mobile?: Mobile
   readonly web?: WebDisk
@@ -187,10 +234,22 @@ export class UploadSession {
     this.parent = parent
     this.cookie = access
     this.current = current
-    if (platform === 'aliyun' || platform === 'pan123' || platform === 'c139') {
+    if (platform === 'aliyun' || platform === 'pan123' || platform === 'c139' || driveUpload(platform)) {
       const login = activeUpload(platform, access)
       this.api = ''
-      if (platform === 'aliyun') {
+      if (driveUpload(platform)) {
+        const sender: ObjectSender = (method: rcp.HttpMethod, address: string, headers: UploadFields,
+          body: rcp.RequestContent | undefined, progress?: (ratio: number) => void) =>
+          this.transmit(true, method, address, headers, body, progress)
+        if (platform === 'wopan') this.remote = new WopanUpload(login, parent, sender)
+        else if (platform === 'tianyi') this.remote = new TianyiUpload(login, parent, sender)
+        else if (platform === 'weiyun') this.remote = new WeiyunUpload(login, parent, sender)
+        else if (platform === 'feijipan' || platform === 'ilanzou') this.remote = new RecordUpload(login, parent, sender)
+        else if (platform === 'xunlei' || platform === 'pikpak' || platform === 'guangya') {
+          this.remote = new DriveUpload(login, parent, sender)
+        } else throw new Error('unsupported')
+        this.drive = this.remote.reader
+      } else if (platform === 'aliyun') {
         if (parent === '0') throw new Error('space')
         this.ali = new Aliyun(login, new DriveTransport(login))
         this.drive = this.ali
@@ -243,7 +302,7 @@ export class UploadSession {
 
   bindStorage(origin: string): void {
     this.check()
-    if (this.ali || this.pan || this.web || this.disk115 || this.mobile) throw new Error('host')
+    if (this.ali || this.pan || this.web || this.disk115 || this.mobile || this.remote) throw new Error('host')
     const baidu = this.platform === 'baidu'
     const expected = baidu ? pcsOrigin(origin) : ossOrigin(origin, origin.slice(8).split('.')[0])
     if (!expected || origin !== expected || (this.storage && this.storage !== origin)) throw new Error('host')
@@ -286,8 +345,17 @@ export class UploadSession {
     if ((await this.matches(name)).length) throw new Error('duplicate')
   }
 
-  async vacant(file: UploadFile): Promise<void> {
-    await this.vacantName(file.name)
+  async vacant(file: UploadFile, reserved: string = ''): Promise<void> {
+    if (!reserved || !this.remote) await this.vacantName(file.name)
+    else {
+      // Drive v1 may expose the newly issued, unfinished node in its own
+      // listing. No other item may take the selected name before commit.
+      const name = file.name.normalize('NFC').toLowerCase()
+      const rows = (await this.list()).filter((row: DriveFile) => row.id === reserved ||
+        row.name.normalize('NFC').toLowerCase() === name)
+      if (rows.length > 1 || rows.some((row: DriveFile) => row.folder || row.id !== reserved ||
+        row.name !== file.name || (row.bytes > 0 && row.bytes !== file.size))) throw new Error('duplicate')
+    }
     await file.unchanged()
   }
 
@@ -296,6 +364,7 @@ export class UploadSession {
   }
 
   private async createFolder(name: string): Promise<string> {
+    if (this.remote) return this.remote.folder(name)
     if (this.web) return this.web.createFolder(this.parent, name)
     if (this.disk115) return this.disk115.createUploadFolder(this.parent, name)
     if (this.mobile) {
@@ -359,7 +428,11 @@ export class UploadSession {
   private sameSize(entry: DriveFile, size: number): boolean {
     // Lanzou reports rounded labels, so require an exact provider-issued ID
     // and name. The opaque ID, not a rounded size, identifies a prior upload.
-    return Number(entry.bytes) === size || (this.platform === 'lanzou' && entry.exactBytes === false)
+    if (Number(entry.bytes) === size) return true
+    if (entry.exactBytes !== false) return false
+    if (this.platform === 'ilanzou') return entry.bytes === Math.max(1, Math.ceil(size / 1024)) * 1024
+    if (this.platform === 'feijipan') return entry.bytes === Math.max(1, Math.round(size / 1024)) * 1024
+    return this.platform === 'lanzou'
   }
 
   async verifyCompleted(name: string, size: number, key: string): Promise<void> {
@@ -505,9 +578,18 @@ export class UploadSession {
     if (/[\s\\#]/.test(url) || (!(this.api && url.startsWith(this.api)) && !pcs && !initialize115 && !object)) {
       throw new Error('host')
     }
+    if (this.remote && (!signed || !uploadObjectRoute(this.platform, method, url) ||
+      (this.cookie.length >= 8 && (url.includes(this.cookie) || url.includes(encodeURIComponent(this.cookie)))))) {
+      throw new Error('host')
+    }
     const requestHeaders: UploadFields = {}
     for (const key of Object.keys(headers)) {
-      if (/^(?:cookie|host|proxy-authorization)$/i.test(key) || /[\r\n\x00]/.test(headers[key])) throw new Error('host')
+      if (!/^[a-zA-Z0-9_-]+$/.test(key) || /^(?:cookie|host|proxy-authorization)$/i.test(key) ||
+        /[\r\n\x00]/.test(headers[key])) throw new Error('host')
+      if (this.remote && (key.toLowerCase() === 'x-captcha-token' ||
+        /^\s*(?:Basic|Bearer)\s+/i.test(headers[key]) || (this.cookie.length >= 8 && headers[key].includes(this.cookie)))) {
+        throw new Error('host')
+      }
       requestHeaders[key] = headers[key]
     }
     if (!object || this.platform === 'baidu') requestHeaders['Cookie'] = this.cookie
@@ -560,7 +642,7 @@ export class UploadSession {
         offset += part.byteLength
       }
       const raw = length ? util.TextDecoder.create('utf-8').decodeToString(data) : ''
-      if (object && this.platform !== 'baidu' && this.platform !== 'ctfile' && this.platform !== 'pan115') {
+      if (object && !this.remote && this.platform !== 'baidu' && this.platform !== 'ctfile' && this.platform !== 'pan115') {
         checkStorageReply(raw, method === 'POST')
       }
       return { raw, etag: header(response.headers, 'etag'), date: header(response.headers, 'date') }

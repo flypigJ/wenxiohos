@@ -35,7 +35,7 @@ import { webview } from '@kit.ArkWeb'
 import { picker } from '@kit.CoreFileKit'
 import { common } from '@kit.AbilityKit'
 import { displaySize } from '../transfers/TransferModel'
-import { Link, hostOf, leaf, kind } from '../core/Links'
+import { Link, hostOf, leaf, kind, libraryLink, correctShareCode } from '../core/Links'
 import { DriveFile, filterFiles, FileOrder, fileType, fileDate, changeDirection } from './Files'
 import { ShareSession } from './ShareSession'
 
@@ -52,6 +52,10 @@ export struct CloudPanel {
   @Prop link: Link
   @Prop personal: boolean = false
   @Prop adding: boolean = false
+  @Prop shareStored: boolean = false
+  @Prop storedCode: string = ''
+  onStarShare: (link: Link) => void = () => {}
+  @State private attemptCode: string = ''
   onCapacity: (id: string, used: number, total: number) => void = () => {}
   @State private isolated: boolean = false
   private preparing: boolean = false
@@ -187,6 +191,24 @@ export struct CloudPanel {
     if (!close) return false
     this.onClose()
     return true
+  }
+
+  private canSaveShare(): boolean {
+    return !this.drive && !this.personal && !this.accountPage && this.link.platform !== 'github' && !!libraryLink(this.link)
+  }
+
+  private storedShare(): boolean {
+    return this.shareStored && (!this.link.code || this.storedCode === this.link.code)
+  }
+
+  private retryWithCode(): void {
+    if (this.busy || this.pending || this.disposed || this.web || !this.canSaveShare()) return
+    const updated = correctShareCode(this.link, this.attemptCode)
+    if (!updated) { this.toast('请核对分享提取码'); return }
+    this.attemptCode = ''
+    this.history.clear()
+    this.link = updated
+    this.load([])
   }
 
   private async load(path: DriveFile[], afterLogin: boolean = false): Promise<void> {
@@ -1228,6 +1250,14 @@ export struct CloudPanel {
           if (before.width !== after.width) this.trail.scrollEdge(Edge.End)
         })
       }.layoutWeight(1).align(Alignment.Start).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
+      if (this.canSaveShare() && !this.picking && !this.error) {
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph(this.storedShare() ? $r('sys.symbol.star_fill') : $r('sys.symbol.star')).fontSize(21)
+            .fontColor([this.storedShare() ? '#ED9913' : $r('app.color.ink')])
+        }.attributeModifier(pressLight).width(40).height(40).backgroundColor(Color.Transparent).enabled(!this.busy)
+          .accessibilityText(this.storedShare() ? '取消收藏分享' : this.shareStored ? '更新收藏提取码' : '收藏分享')
+          .onClick(() => this.onStarShare(this.link))
+      }
       if (this.drive && this.info && !this.picking) {
         if (this.readOnly()) {
           Text('只读').fontSize(12).fontColor($r('app.color.muted')).margin({ left: 4 })
@@ -1242,7 +1272,7 @@ export struct CloudPanel {
         }.attributeModifier(pressLight).width(38).height(38).backgroundColor(Color.Transparent).accessibilityText('网盘账户和操作')
           .bindMenu(this.driveMenu())
       }
-    }.width('100%').height(40).padding({ left: 16, right: this.drive && !this.picking ? 4 : 16 })
+    }.width('100%').height(40).padding({ left: 16, right: (this.drive || this.canSaveShare()) && !this.picking ? 4 : 16 })
       .backgroundColor($r('app.color.files_glass')).backgroundEffect(fileMaterial())
       .border({ width: 0.5, radius: 20, color: $r('app.color.files_edge') }).enabled(!this.scanning && !this.pending)
   }
@@ -1401,10 +1431,19 @@ export struct CloudPanel {
     } else if (this.error) {
       Column({ space: 12 }) {
         EmptyList({ label: this.error, glyph: $r('sys.symbol.icloud') })
+        if (this.canSaveShare() && !this.stack.length) {
+          TextInput({ text: this.attemptCode, placeholder: this.link.code ? '重新输入分享提取码' : '分享提取码（如有）' })
+            .maxLength(128).width('78%').constraintSize({ maxWidth: 360 }).height(44)
+            .textAlign(TextAlign.Center).enterKeyType(EnterKeyType.Done).enableAutoFill(false)
+            .onChange((value: string) => { this.attemptCode = value })
+            .onSubmit(() => { if (this.attemptCode.trim()) this.retryWithCode() })
+        }
         Row({ space: 12 }) {
           Button('原网页').attributeModifier(pressLight).fontColor($r('app.color.link')).backgroundColor($r('app.color.soft')).onClick(() => this.showWeb())
-          Button(this.accountPage && !this.account ? '重新登录' : '重新加载').attributeModifier(pressLight).onClick(() => {
+          Button(this.accountPage && !this.account ? '重新登录' : this.attemptCode.trim() ? '打开分享' : '重新加载')
+            .attributeModifier(pressLight).onClick(() => {
             if (this.accountPage && !this.account) this.enterDrive(this.adding)
+            else if (this.attemptCode.trim() && this.canSaveShare()) this.retryWithCode()
             else this.load(this.stack)
           })
         }

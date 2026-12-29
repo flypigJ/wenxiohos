@@ -1,4 +1,5 @@
 import { SearchHit, Source } from './Lookup'
+import { nativeShare, SEARCH_BATCH, SearchHealth } from './SearchProbe'
 
 export interface SearchJob {
   source: Source
@@ -7,6 +8,11 @@ export interface SearchJob {
 
 export interface SearchRow extends SearchHit {
   stamp: number
+  position: number
+  batch: number
+  native: boolean
+  health: SearchHealth
+  rank: number
 }
 
 export function sourcesFor(rules: Source[], channel: number): Source[] {
@@ -31,6 +37,7 @@ export class SearchFlow {
   keyword: string = ''
   rows: SearchRow[] = []
   private stamp: number = 0
+  private batch: number = 0
   private opened: Set<string> = new Set()
   private previous: Map<string, Set<string>> = new Map()
   private pending: Set<SearchJob> = new Set()
@@ -41,6 +48,7 @@ export class SearchFlow {
 
   clear(): void {
     this.stamp++
+    this.batch = 0
     this.keyword = ''
     this.rows = []
     this.opened.clear()
@@ -100,6 +108,7 @@ export class SearchFlow {
     const seen = this.previous.get(source.key)
     if (!seen) return false
     let advanced = false
+    const first = this.rows.length
     for (const hit of hits) {
       if (this.rows.length >= 600) break
       if (seen.has(hit.link)) continue
@@ -107,12 +116,33 @@ export class SearchFlow {
       advanced = true
       if (this.opened.has(hit.link)) continue
       this.opened.add(hit.link)
-      this.rows.push({ stamp: this.stamp, title: hit.title, info: hit.info, link: hit.link, pass: hit.pass, origin: hit.origin })
+      const position = this.rows.length
+      if ((position - first) % SEARCH_BATCH === 0) this.batch++
+      this.rows.push({ stamp: this.stamp, title: hit.title, info: hit.info, link: hit.link, pass: hit.pass, origin: hit.origin,
+        position, batch: this.batch, native: source.kind === 'disk' && nativeShare(hit.link),
+        health: SearchHealth.Unchecked, rank: 1 })
     }
     if (advanced && job.page < 10 && paged(source) && this.rows.length < 600) {
       this.more.push({ source, page: job.page + 1 })
     }
     return true
+  }
+
+  // Never insert a later result ahead of a previously published batch.
+  ordered(prefer: boolean, count: number = this.rows.length): SearchRow[] {
+    return this.rows.slice(0, count).sort((a: SearchRow, b: SearchRow): number => {
+      if (a.batch !== b.batch) return a.batch - b.batch
+      if (a.rank !== b.rank) return a.rank - b.rank
+      if (prefer && a.native !== b.native) return a.native ? -1 : 1
+      return a.position - b.position
+    })
+  }
+
+  settle(row: SearchRow, health: SearchHealth, pinned: number): void {
+    if (row.stamp !== this.stamp || row.health !== SearchHealth.Unchecked || this.rows[row.position] !== row) return
+    const rank = row.position < pinned ? row.rank : health === SearchHealth.Valid ? 0 : health === SearchHealth.Invalid ? 2 : 1
+    this.rows[row.position] = { stamp: row.stamp, title: row.title, info: row.info, link: row.link, pass: row.pass, origin: row.origin,
+      position: row.position, batch: row.batch, native: row.native, health, rank }
   }
 
   scroll(moving: boolean, now: number = Date.now()): void {
@@ -122,6 +152,7 @@ export class SearchFlow {
 
   canOpen(row: SearchRow, term: string, now: number = Date.now()): boolean {
     return !this.scrolling && now >= this.release && this.stamp === row.stamp &&
+      this.rows[row.position]?.health === row.health &&
       this.keyword === searchTerm(term) && this.opened.has(row.link)
   }
 }

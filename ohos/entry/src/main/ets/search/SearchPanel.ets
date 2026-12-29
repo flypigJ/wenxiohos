@@ -6,6 +6,7 @@ import { preferences } from '@kit.ArkData'
 import { common } from '@kit.AbilityKit'
 import { pasteboard } from '@kit.BasicServicesKit'
 import { SearchClient } from './SearchClient'
+import { SEARCH_BATCH, SearchHealth } from './SearchProbe'
 import { filterHits, githubSource, readSources, SearchHit, Source } from './Lookup'
 
 @Component
@@ -48,6 +49,11 @@ export struct SearchPanel {
   @State private positive: string = ''
   @State private negative: string = ''
   @State private domain: string = ''
+  @State private preferNative: boolean = true
+  @State private checks: boolean = false
+  @State private checking: boolean = false
+  @State private healthFilter: number = SearchHealth.Unchecked
+  private healthLabels: string[] = ['全部', '有效', '无法检测', '失效']
   @State private custom: string = ''
   @State private status: string = ''
   @State private note: string = ''
@@ -95,8 +101,10 @@ export struct SearchPanel {
       this.flow.stop()
       this.failed = this.flow.failures()
       this.canLoad = this.flow.canLoad()
-      this.status = '已停止搜索'
+      this.found = this.flow.ordered(this.preferNative)
+      this.status = this.checking ? '已停止检测' : '已停止搜索'
     }
+    this.checking = false
     this.loading = false
   }
 
@@ -108,11 +116,13 @@ export struct SearchPanel {
     this.status = ''
     this.current = ''
     this.domain = ''
+    this.healthFilter = SearchHealth.Unchecked
     this.failed = []
   }
 
   private editTerm(next: string): void {
     if (this.current && next.trim() !== this.current) {
+      this.checks = false
       this.reset()
       this.toTop()
     }
@@ -125,13 +135,14 @@ export struct SearchPanel {
   }
 
   private hasFilter(): boolean {
-    return !!(this.positive.trim() || this.negative.trim() || this.domain)
+    return !!(this.positive.trim() || this.negative.trim() || this.domain || this.healthFilter)
   }
 
   private clearFilters(): void {
     this.positive = ''
     this.negative = ''
     this.domain = ''
+    this.healthFilter = SearchHealth.Unchecked
     this.toTop()
   }
 
@@ -176,7 +187,44 @@ export struct SearchPanel {
   }
 
   private filtered(): SearchRow[] {
-    return filterHits(this.found, this.positive, this.negative, this.domain)
+    const rows = filterHits(this.found, this.positive, this.negative, this.domain)
+    return this.healthFilter ? rows.filter((row: SearchRow) => row.health === this.healthFilter) : rows
+  }
+
+  private setPreferred(value: boolean): void {
+    this.preferNative = value
+    this.found = this.flow.ordered(value, this.found.length)
+  }
+
+  private setChecks(value: boolean): void {
+    if (this.channel !== 0 || this.catalog || this.disposed) return
+    if (!value && this.checking) this.stop()
+    if (this.loading) return
+    this.checks = value
+    if (value && this.found.length) this.run([])
+  }
+
+  private unchecked(): boolean {
+    return this.found.some((row: SearchRow) => row.health === SearchHealth.Unchecked)
+  }
+
+  private hasChecks(): boolean {
+    return this.found.some((row: SearchRow) => row.health !== SearchHealth.Unchecked)
+  }
+
+  private async inspect(client: SearchClient, id: number, offset: number, end: number): Promise<void> {
+    if (id !== this.serial) return
+    const pinned = this.found.length
+    const rows = this.flow.rows.slice(offset, end)
+    this.checking = true
+    this.status = '正在检测公开链接'
+    await client.inspect(rows, (row: SearchRow, health: SearchHealth) => {
+      if (id === this.serial) this.flow.settle(row, health, pinned)
+    }, (count: number) => {
+      if (id !== this.serial) return
+      this.found = this.flow.ordered(this.preferNative, Math.max(pinned, offset + count))
+      this.status = '正在检测 ' + (offset + count) + ' / ' + this.flow.rows.length
+    })
   }
 
   private domains(): string[] {
@@ -267,7 +315,8 @@ export struct SearchPanel {
   }
 
   private async run(jobs: SearchJob[]): Promise<void> {
-    if (!jobs.length) return
+    const inspect = this.channel === 0 && this.checks
+    if (!jobs.length && (!inspect || !this.unchecked())) return
     const id = ++this.serial
     const client = new SearchClient()
     this.client = client
@@ -277,17 +326,30 @@ export struct SearchPanel {
     let completed = 0
     this.status = '正在搜索'
     try {
+      // Serialize the check batches, not the source requests. Earlier rows
+      // become visible while a slower source is still searching.
+      let queued: Promise<void> = Promise.resolve()
       await client.run(jobs, this.current, (job: SearchJob, rows: SearchHit[], ok: boolean) => {
+        const offset = this.flow.rows.length
         if (id !== this.serial || !this.flow.receive(job, rows, ok)) return
         completed++
-        if (ok && this.found.length !== this.flow.rows.length) this.found = this.flow.rows.slice()
+        const end = this.flow.rows.length
+        if (end > offset) {
+          if (inspect) queued = queued.then(() => this.inspect(client, id, offset, end))
+          else this.found = this.flow.ordered(this.preferNative)
+        }
         this.status = '正在搜索 ' + completed + ' / ' + jobs.length
       })
+      if (!jobs.length) await this.inspect(client, id, 0, this.flow.rows.length)
+      else await queued
     } catch {
+      client.cancel()
       if (id === this.serial) this.flow.stop()
     } finally {
       if (id === this.serial) {
         this.loading = false
+        this.checking = false
+        if (this.found.length !== this.flow.rows.length) this.found = this.flow.ordered(this.preferNative)
         this.failed = this.flow.failures()
         this.canLoad = this.flow.canLoad()
         this.status = this.found.length ? '共 ' + this.found.length + ' 条' :
@@ -298,6 +360,7 @@ export struct SearchPanel {
 
   private active(row: SearchRow): boolean {
     return !this.disposed && !this.catalog && this.flow.canOpen(row, this.term) &&
+      (!this.healthFilter || row.health === this.healthFilter) &&
       filterHits([row], this.positive, this.negative, this.domain).length === 1
   }
 
@@ -409,9 +472,16 @@ export struct SearchPanel {
       Column({ space: 4 }) {
         Text(hit.title).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).fontSize(16)
           .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(hit.origin + '  ' + (hit.link.startsWith('magnet:') ? '磁力链接' : hit.link.split('/')[2]) +
-          (hit.pass ? '  提取码 ' + hit.pass : '')).fontSize(12).fontColor($r('app.color.link'))
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Row({ space: 8 }) {
+          if (hit.health !== SearchHealth.Unchecked) {
+            Text(this.healthLabels[hit.health]).fontSize(12).fontWeight(FontWeight.Medium)
+              .fontColor(hit.health === SearchHealth.Invalid ? $r('app.color.warning') :
+                hit.health === SearchHealth.Valid ? $r('app.color.link') : $r('app.color.muted'))
+          }
+          Text(hit.origin + '  ' + (hit.link.startsWith('magnet:') ? '磁力链接' : hit.link.split('/')[2]) +
+            (hit.pass ? '  提取码 ' + hit.pass : '')).fontSize(12).fontColor($r('app.color.muted'))
+            .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }.width('100%')
         if (hit.info) {
           Text(hit.info).fontSize(13).fontColor($r('app.color.muted')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
@@ -435,6 +505,35 @@ export struct SearchPanel {
   @Builder
   filterControls() {
     Column({ space: 10 }) {
+      if (this.channel === 0) {
+        Column() {
+          Row({ space: 10 }) {
+            Text('优先可解析').fontSize(16).fontColor($r('app.color.ink')).layoutWeight(1)
+            Toggle({ type: ToggleType.Switch, isOn: this.preferNative }).accessibilityText('优先可解析')
+              .onChange((value: boolean) => this.setPreferred(value))
+          }.width('100%').constraintSize({ minHeight: 48 })
+          Divider().color($r('app.color.files_edge'))
+          Row({ space: 10 }) {
+            Column({ space: 3 }) {
+              Text('检测公开链接').fontSize(16).fontColor($r('app.color.ink'))
+              Text('仅向网盘发送分享编号，每次最多 ' + SEARCH_BATCH + ' 条')
+                .fontSize(12).fontColor($r('app.color.muted')).lineHeight(18)
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            Toggle({ type: ToggleType.Switch, isOn: this.checks }).accessibilityText('检测公开链接')
+              .enabled(!this.loading || this.checking).onChange((value: boolean) => this.setChecks(value))
+          }.width('100%').constraintSize({ minHeight: 64 }).padding({ top: 6, bottom: 6 })
+        }.padding({ left: 16, right: 16 }).width('100%').backgroundColor($r('app.color.surface')).borderRadius(18)
+        if (this.hasChecks()) {
+          Sections({ labels: this.healthLabels, selected: this.healthFilter, choose: (index: number) => {
+            this.healthFilter = index
+          } })
+        }
+        if (this.checks && !this.loading && this.unchecked()) {
+          Row() {
+            SearchChip({ label: '继续检测', tap: () => this.setChecks(true) })
+          }.width('100%').justifyContent(FlexAlign.End)
+        }
+      }
       Row({ space: 8 }) {
         Text('保留最近搜索').fontColor($r('app.color.ink')).fontSize(14).layoutWeight(1)
         if (this.recent.length) {
@@ -488,6 +587,7 @@ export struct SearchPanel {
       if (this.channel !== i) {
         this.reset()
         this.clearFilters()
+        this.checks = false
         this.advanced = false
         this.channel = i
       }
@@ -549,7 +649,7 @@ export struct SearchPanel {
         }
         ForEach(this.filtered(), (result: SearchRow) => {
           ListItem() { this.resultRow(result) }
-        }, (result: SearchRow) => result.stamp + '|' + result.link)
+        }, (result: SearchRow) => result.stamp + '|' + result.position + '|' + result.health)
         if (!this.loading && this.canLoad) {
           ListItem() {
             Row() {

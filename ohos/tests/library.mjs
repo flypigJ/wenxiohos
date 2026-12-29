@@ -199,3 +199,27 @@ test('failure while restoring preferences, codes or deleting a favorite rolls ba
   assert.deepEqual(s.db,old)
   assert.deepEqual(s.vault,vault)
 })
+
+test('official app codes keep literal plus and percent after saving, without going to history or backups',async()=>{
+  const s=setup()
+  const link=s.entry('deep')
+  link.code='A%2B+B'
+  await s.library.favorite(link,false)
+  assert.equal((await s.full())[0].code,'A%2B+B')
+  assert.equal(s.read()[0].code,'')
+  assert.ok(!JSON.stringify([...s.db]).includes('A%2B+B'))
+  await s.library.save()
+  assert.ok(!s.output.includes('A%2B+B'))
+  await assert.rejects(s.library.favorite({...link,code:'bad\ncode'},false))
+  assert.equal((await s.full())[0].code,'A%2B+B')
+})
+test('drive order is local and an unsuccessful flush restores the prior choice',()=>{
+  const s=setup()
+  assert.equal(s.library.driveLayout(),'')
+  const value=JSON.stringify({order:['uc','quark'],hidden:['baidu']})
+  s.library.saveDriveLayout(value)
+  assert.equal(s.library.driveLayout(),value)
+  s.fail=1
+  assert.throws(()=>s.library.saveDriveLayout('{}'))
+  assert.equal(s.library.driveLayout(),value)
+})
