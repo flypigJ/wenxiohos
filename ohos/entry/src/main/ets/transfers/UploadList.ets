@@ -11,7 +11,8 @@ struct UploadLine {
 
   private caption(): string {
     const p = providers.find((provider: Provider) => provider.id === this.item.platform)
-    const counts = this.item.folder ? '  ' + this.item.completed + '/' + this.item.files + ' 个文件' : ''
+    const counts = this.item.folder && this.item.files ? '  ' +
+      (this.item.completed + (this.item.copying ? this.item.skipped : 0)) + '/' + this.item.files + ' 个文件' : ''
     return (this.item.copying ? '复制到' : '') + (p?.label ?? '') + '  ' + this.item.phase + counts
   }
 
@@ -45,7 +46,7 @@ struct UploadLine {
             .fontSize(12).fontColor($r('app.color.muted'))
         }
         if (this.item.skipped) {
-          Text('已跳过 ' + this.item.skipped + ' 个符号链接').fontSize(12).fontColor($r('app.color.muted'))
+          Text('已跳过 ' + this.item.skipped + (this.item.copying ? ' 个同名文件' : ' 个符号链接')).fontSize(12).fontColor($r('app.color.muted'))
         }
         if (this.item.error) {
           Text(this.item.error).fontSize(12).fontColor($r('app.color.danger'))

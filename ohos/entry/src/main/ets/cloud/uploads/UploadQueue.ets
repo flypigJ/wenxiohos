@@ -6,7 +6,7 @@ import { deviceInfo } from '@kit.BasicServicesKit'
 import { AccountStore } from '../AccountStore'
 import { uploadAccess, uploadParent } from './UploadSession'
 import { CopySource } from '../copy/CopySource'
-import { BAIDU_BLOCK, MAX_PART, uploadSupported, validName, validParent } from './UploadFile'
+import { copyByteLimit, uploadSupported, validName, validParent } from './UploadFile'
 import { UploadSelection } from './UploadSelection'
 import { uploadError } from './PersonalUpload'
 import { UploadRow, UploadTask, uploadKey, copyCurrent } from './UploadTask'
@@ -127,16 +127,12 @@ export class UploadQueue {
     if (!sources.length) return 0
     if (sources.length > MAX_SELECTION) throw new Error(uploadError('copy-limit', false))
     // Check the known target limits before spending bandwidth or local space.
-    let limit = MAX_PART * 10000
-    if (platform === 'baidu') limit = BAIDU_BLOCK * 10000
-    if (['aliyun', 'xunlei', 'pikpak', 'guangya', 'feijipan'].includes(platform)) limit = MAX_PART * 9000
-    if (platform === 'ilanzou') limit = 8 * 1024 * 1024 * 10000
-    if (platform === 'tianyi') limit = 10 * 1024 * 1024 * 10000
-    if (platform === 'pan115') limit = 5 * 1024 * 1024 * 1024
-    if ((platform === 'lanzou' || platform === 'pan115') && deviceInfo.sdkApiVersion < 26) limit = MAX_PART
+    const limit = copyByteLimit(platform, deviceInfo.sdkApiVersion)
     for (const source of sources) {
       if (!validName(source.name)) throw new Error(uploadError('name', false))
-      if (!Number.isSafeInteger(source.bytes) || source.bytes <= 0) throw new Error(uploadError('copy-reply', false))
+      if (source.folder ? !source.scan || source.bytes !== 0 : !Number.isSafeInteger(source.bytes) || source.bytes <= 0) {
+        throw new Error(uploadError('copy-reply', false))
+      }
       if (source.bytes > limit) throw new Error(uploadError('large', false))
     }
     return UploadQueue.enqueue(context, platform, parent, false, workspace, sources.slice())

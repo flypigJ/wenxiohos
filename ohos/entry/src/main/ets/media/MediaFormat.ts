@@ -3,6 +3,16 @@ export interface MediaItem {
   title: string
 }
 
+// A ticket applies to just one attempt. Never merge it with an earlier
+// request's credentials or put it in a playlist or preferences.
+export interface MediaSourceTicket {
+  url: string
+  headers: Record<string, string>
+  bytes: number
+}
+
+export type MediaRefresh = (current: () => boolean) => Promise<MediaSourceTicket>
+
 export interface Caption {
   start: number
   end: number

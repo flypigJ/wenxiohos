@@ -12,6 +12,8 @@ import { DriveFile } from '../Files'
 import { Personal } from '../Personal'
 import { UploadQueue } from '../uploads/UploadQueue'
 import { DriveCopy } from './DriveCopy'
+import { CopyTree } from './CopyTree'
+import { CopySource } from './CopySource'
 
 interface TargetAccount {
   platform: string
@@ -111,7 +113,8 @@ export struct CopyDestination {
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext
       const wifi = Queue.options().wifi
-      const sources = this.selection.map((file: DriveFile) =>
+      const sources = this.selection.map((file: DriveFile): CopySource => file.folder ?
+        new CopyTree(context, this.platform, this.parent, file, wifi, this.source) :
         new DriveCopy(context, this.platform, this.parent, file, wifi, this.source))
       const count = await UploadQueue.copy(context, target.platform, destination, sources, owner.uploadSpace(directory))
       if (count && !this.disposed) {
@@ -145,7 +148,9 @@ export struct CopyDestination {
           Text('复制到其他网盘').fontSize(20).fontWeight(FontWeight.Bold)
             .fontColor($r('app.color.ink')).layoutWeight(1)
         }.width('100%').height(68)
-        Text(this.selection.length + ' 项  ' + selectionSize(this.selection) + '，先缓存到本机，再上传到所选网盘。')
+        Text(this.selection.length + ' 项  ' + (this.selection.some((item: DriveFile) => item.folder) ?
+          '合并同名文件夹，跳过同名文件。未能秒传的文件会逐个缓存到本机后上传。' :
+          selectionSize(this.selection) + '，未能秒传时会缓存到本机后上传。'))
           .fontColor($r('app.color.muted')).fontSize(14).width('100%').padding({ left: 12, right: 12, bottom: 12 })
         if (!this.entries.length) {
           Text('请先在“网盘”中登录另一个支持上传的网盘').fontSize(15)

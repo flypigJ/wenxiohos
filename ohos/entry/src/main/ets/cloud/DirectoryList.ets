@@ -2,9 +2,10 @@ import { pressLight } from '../core/TouchLight'
 import { touchFeedback } from '../core/Feedback'
 import { SymbolGlyphModifier } from '@kit.ArkUI'
 import { DriveFile } from './Files'
-import { copyable } from './copy/CopyPolicy'
+import { copySelection } from './copy/CopyPolicy'
 import { DirectoryRows } from './DirectoryRows'
 import { FileGlyph } from './FileIcons'
+import { ThumbnailSession } from './ThumbnailSession'
 import { ActionTile, fileMaterial, fileSummary } from './FileControls'
 import { kind } from '../core/Links'
 import { EmptyList } from '../core/Controls'
@@ -18,7 +19,14 @@ export struct DirectoryList {
   @Link @Watch('changed') rows: DriveFile[]
   private data: DirectoryRows<DriveFile> = new DirectoryRows<DriveFile>()
 
-  aboutToAppear(): void { this.changed() }
+  private previews?: ThumbnailSession
+
+  aboutToAppear(): void {
+    if (this.platform === 'quark' || this.platform === 'uc') this.previews = new ThumbnailSession(this.platform, !this.drive)
+    this.changed()
+  }
+
+  aboutToDisappear(): void { this.previews?.close() }
   private changed(): void { this.data.replace(this.rows) }
   @Prop grid: boolean
   @Prop picking: boolean
@@ -94,7 +102,7 @@ export struct DirectoryList {
         if (!item.folder && this.direct(item) && kind(item.name) !== 'file') {
           this.command(kind(item.name) === 'media' ? '播放' : '预览', $r('sys.symbol.eye'), item)
         }
-        if (this.canCopy && copyable(item)) {
+        if (this.canCopy && copySelection(item)) {
           this.command('复制到', $r('sys.symbol.rectangle_on_rectangle'), item)
         }
         if (this.canSave && !item.space && !item.readOnly) {
@@ -138,7 +146,7 @@ export struct DirectoryList {
   @Builder
   private icon(item: DriveFile, size: number) {
     Stack({ alignContent: Alignment.TopStart }) {
-      FileGlyph({ name: item.name, folder: item.folder, extent: size, thumbnail: item.thumbnail ?? '' })
+      FileGlyph({ name: item.name, folder: item.folder, extent: size, thumbnail: item.thumbnail ?? '', previews: this.previews })
       if (this.saved.includes(fileKey(item))) {
         SymbolGlyph($r('sys.symbol.star_fill')).fontSize(13).fontColor(['#ED9913'])
           .width(17).height(17).borderRadius(9).backgroundColor($r('app.color.files_background'))

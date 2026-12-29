@@ -360,10 +360,19 @@ export class UploadSession implements UploadState {
   }
 
   async vacantName(name: string): Promise<void> {
+    await this.copyVacancy(name, false)
+  }
+
+  async copyVacancy(name: string, merging: boolean): Promise<boolean> {
     const matches = await this.matches(name)
     if (matches.length === 1 && this.reservation && matches[0].id === this.reservation &&
       !matches[0].folder && matches[0].name === name) throw new Error('reserved')
+    // Only a directory merge can skip a unique original name. Never treat
+    // ambiguous matches, an unfinished reservation or a folder as success.
+    if (merging && !this.reservation && matches.length === 1 && !matches[0].folder &&
+      matches[0].name === name && this.identity(matches[0])) return false
     if (matches.length) throw new Error('duplicate')
+    return true
   }
 
   async vacant(file: UploadFile, reserved: string = ''): Promise<void> {
@@ -494,10 +503,11 @@ export class UploadSession implements UploadState {
     return remote
   }
 
-  async confirmRapid(file: RapidFile, id: string): Promise<void> {
+  async confirmRapid(file: RapidFile, id: string): Promise<string> {
     if (!this.submitted || !contentMd5(file.md5)) throw new Error('receipt')
-    await this.receipt(file.name, file.size, id, file.md5, true)
+    const remote = await this.receipt(file.name, file.size, id, file.md5, true)
     await this.checkAccount()
+    return remote
   }
 
   private async receipt(name: string, size: number, id: string, digest: string = '',

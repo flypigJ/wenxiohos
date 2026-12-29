@@ -326,3 +326,48 @@ test('a completed system reservation is reconciled without asking for a now-reti
   assert.equal(Queue.all()[0].phase,Phase.Done)
   assert.equal(Queue.fast.has(tid),false)
 })
+
+test('per-drive limits isolate Quark from UC, persist overrides, and distinguish automatic from inherited',async()=>{
+  const {Queue,files}=fixture()
+  await Queue.init(ctx)
+  Queue.configure(2,false,0,true,8)
+  Queue.setConnections('quark',128)
+  Queue.setConnections('uc',0)
+  const before=Queue.options()
+  assert.equal(before.driveConnections,8)
+  assert.equal(Queue.connectionSetting('quark'),128)
+  assert.equal(Queue.connectionSetting('uc'),0)
+  assert.equal(Queue.connectionSetting('baidu'),-1)
+  const persisted=JSON.parse(files.get('/app/transfers/queue.json'))
+  const {Queue:restored}=fixture({},persisted)
+  await restored.init(ctx)
+  for(const [platform,cap,mode] of [['quark',128,'manual'],['uc',512,'auto'],['baidu',8,'manual']]){
+    await restored.add(cdn,platform+'.bin',{},undefined,bytes,platform)
+    const item=restored.all().find(r=>r.platform===platform)
+    assert.equal(item.rangeLanes,cap)
+    assert.equal(item.rangeMode,mode)
+  }
+  restored.setConnections('quark',-1)
+  assert.equal(restored.connectionSetting('quark'),-1)
+  restored.setConnections('',4)
+  assert.equal(restored.all().find(r=>r.platform==='quark').rangeLanes,128)
+  await restored.add(cdn+'-new','second.bin',{},undefined,bytes,'quark')
+  assert.equal(restored.all().find(r=>r.name==='second.bin').rangeLanes,4)
+  assert.equal(restored.connectionSetting('uc'),0)
+})
+
+test('overrides cannot elevate a provider above its limit or revive an invalid stored key',async()=>{
+  for(const value of [null,'broken',[],{baidu:512,quark:13,uc:'8',lanzou:4,unknown:8,constructor:16}]){
+    const {Queue,files}=fixture({}, {items:[],options:{concurrency:2,driveConnections:0,connectionPolicy:5,byDrive:value}})
+    await Queue.init(ctx)
+    assert.deepEqual(Queue.options().byDrive,{})
+    Queue.setConnections('pan123',32)
+    Queue.setConnections('pan123',128)
+    Queue.setConnections('unknown',4)
+    Queue.setConnections('__proto__',8)
+    assert.deepEqual(JSON.parse(files.get('/app/transfers/queue.json')).options.byDrive,{pan123:32})
+    Queue.setConnections('pan123',1)
+    await Queue.add(cdn,'single.bin',{},undefined,bytes,'pan123')
+    assert.equal(Queue.all()[0].rangeReason,'manual-single')
+  }
+})

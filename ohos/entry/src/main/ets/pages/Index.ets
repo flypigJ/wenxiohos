@@ -25,6 +25,7 @@ import { Link, parseLinks, kind, libraryLink, displayUrl } from '../core/Links'
 import { Provider, providers } from '../core/Providers'
 import { Library, colors } from '../core/Library'
 import { CloudPanel } from '../cloud/CloudPanel'
+import { MediaRefresh } from '../media/MediaFormat'
 import { MediaPanel, MediaItem } from '../media/MediaPanel'
 import { TransferPanel } from '../transfers/TransferPanel'
 import { Queue } from '../transfers/Queue'
@@ -60,6 +61,7 @@ struct Index {
   private mediaSize: number = 0
   private mediaCloud: boolean = false
   private mediaValid: () => boolean = () => true
+  private renewMedia?: MediaRefresh
   @State private mediaTitle: string = ''
   @State private preview: boolean = false
   @State private playlist: MediaItem[] = []
@@ -248,6 +250,7 @@ struct Index {
       this.mediaSize = 0
       this.mediaCloud = false
       this.mediaValid = () => true
+      this.renewMedia = undefined
       this.playlist = []
     }
     const page = names.includes('cloud') ? 'cloud' : names.includes('search') ? 'search' : ''
@@ -332,9 +335,10 @@ struct Index {
   }
 
   private play(url: string, title: string, preview: boolean, headers?: Record<string, string>, bytes: number = 0,
-    valid: () => boolean = () => true): void {
+    valid: () => boolean = () => true, refresh?: MediaRefresh): void {
     if (this.mediaUrl || !valid()) return
     this.mediaValid = valid
+    this.renewMedia = refresh
     this.mediaHeaders = headers ?? {}
     this.mediaSize = bytes
     this.mediaCloud = headers !== undefined
@@ -491,7 +495,6 @@ struct Index {
 
   private chooseAccount(add: boolean): void {
     const provider = this.accountProvider
-    this.quotas.delete(provider.id)
     this.managing = false
     this.afterSheet = () => this.drive(provider, true, add)
     this.accountSheet = false
@@ -1008,13 +1011,14 @@ struct Index {
             onCopy: (value: string) => { this.copy(value) },
             onDownload: (url: string, title: string) => { this.add(url, title) },
             onMedia: (url: string, title: string, preview: boolean, headers: Record<string, string>, bytes: number,
-              valid: () => boolean) => this.play(url, title, preview, headers, bytes, valid) })
+              valid: () => boolean, refresh: MediaRefresh) => this.play(url, title, preview, headers, bytes, valid, refresh) })
         } else if (name === 'search') {
           SearchPanel({ initialTerm: this.raw.trim().slice(0, 80), onClose: () => this.routeBack('search'), onLink: (value: string) => this.searchResult(value),
             onBackReady: (handler: (() => boolean) | undefined) => { this.searchBack = handler } })
         } else if (name === 'media') {
           MediaPanel({ url: this.mediaUrl, title: this.mediaTitle, preview: this.preview, playlist: this.playlist,
             headers: this.mediaHeaders, bytes: this.mediaSize, cloud: this.mediaCloud, valid: this.mediaValid,
+            refresh: this.renewMedia,
             onClose: () => this.routeBack('media') })
         }
       }.width('100%').height('100%')

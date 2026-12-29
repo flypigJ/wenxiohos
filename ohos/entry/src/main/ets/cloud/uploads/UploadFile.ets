@@ -53,6 +53,16 @@ export function driveUpload(platform: string): boolean {
   return ['xunlei', 'pikpak', 'guangya', 'wopan', 'ilanzou', 'feijipan', 'tianyi', 'weiyun'].includes(platform)
 }
 
+export function copyByteLimit(platform: string, api: number): number {
+  if ((platform === 'lanzou' || platform === 'pan115') && api < 26) return MAX_PART
+  if (platform === 'baidu') return BAIDU_BLOCK * 10000
+  if (['aliyun', 'xunlei', 'pikpak', 'guangya', 'feijipan'].includes(platform)) return MAX_PART * 9000
+  if (platform === 'ilanzou') return 8 * 1024 * 1024 * 10000
+  if (platform === 'tianyi') return 10 * 1024 * 1024 * 10000
+  if (platform === 'pan115') return 5 * 1024 * 1024 * 1024
+  return MAX_PART * 10000
+}
+
 export function uploadSupported(platform: string): boolean {
   return driveUpload(platform) || ['quark', 'uc', 'baidu', 'aliyun', 'pan123', 'ctfile', 'lanzou', 'c139', 'pan115'].includes(platform)
 }

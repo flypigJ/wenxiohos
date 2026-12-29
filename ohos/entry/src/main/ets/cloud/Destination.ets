@@ -86,7 +86,7 @@ export struct Destination {
       if (this.disposed) return
       this.current = entries
       this.spaces = path.some((f: DriveFile) => f.readOnly) || entries.some((f: DriveFile) => f.space)
-      this.issue = destinationIssue(this.selection, this.source, path, entries, this.wholePackage)
+      this.issue = destinationIssue(this.selection, this.source, path, entries, this.wholePackage, this.copying)
       const children = entries.filter((f: DriveFile) => f.folder)
       this.levels = this.levels.slice(0, path.length).concat([filterFiles(children, '', '名称', false)])
       const result: Line[] = []

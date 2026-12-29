@@ -10,7 +10,7 @@ const files = ['core/Providers.ts', 'cloud/AccountGroups.ts', 'cloud/drives/Prot
   'cloud/AccountStore.ets', 'cloud/drives/Transport.ets', 'cloud/DriveLogin.ets']
 const source = files.map(file=>readFileSync(new URL('../entry/src/main/ets/'+file,import.meta.url),'utf8')
   .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
-const load = new Function('webview','relationalStore','preferences','util','rcp','Personal','setInterval','clearInterval',
+const load = new Function('webview','relationalStore','preferences','util','rcp','Personal','setInterval','clearInterval','Date',
   stripTypeScriptTypes(source,{mode:'transform'}) +
   '\nreturn { AccountStore,accountCookie,accountFields,DriveTransport,DriveLogin,Presence }')
 
@@ -22,6 +22,9 @@ const login=(platform,access,subject='')=>({platform,access,subject,device:'test
 
 async function setup(storage=new Map()) {
   const state={reads:[],clears:[],writes:[],legacy:new Map(),isolated:new Map(),calls:[],status:200,root:[],connects:0}
+  let now=Date.now()
+  class Clock extends Date { static now() { return now } }
+  state.advance=async(ms=8500)=>{now+=ms;state.tick?.();await flush()}
   const db={
     async createTransaction(){
       return {execute:async(sql,args)=>{
@@ -82,7 +85,7 @@ async function setup(storage=new Map()) {
       if(state.error) throw new Error(state.error)
       if(state.connect) await state.connect()
     }
-    async identify() {return state.verifiedSubject??''}
+    async identify() {if(state.profileError)throw new Error(state.profileError);return state.verifiedSubject??''}
     async capacity() {state.queried=true; if(state.capacity) await state.capacity(this)}
     async list() {
       if(typeof state.root==='function') return state.root(this)
@@ -91,7 +94,7 @@ async function setup(storage=new Map()) {
     close() {this.closed=true}
   }
   const api=load(web,sql,pref,{generateRandomUUID:()=>randomUUID()},rcp,Account,
-    callback=>{state.tick=callback;return 1},()=>{})
+    callback=>{state.tick=callback;return 1},()=>{},Clock)
   const {AccountStore:store}=api
   await store.init({})
   const add=async (auth,label='')=>{
@@ -458,6 +461,141 @@ test('conflicting identity claims never merge two saved account profiles',async(
   assert.equal(restored.store.active('aliyun').access,'B')
   await restored.store.select('aliyun',before[0].id)
   assert.equal(restored.store.active('aliyun').subject,'alice')
+})
+
+test('the same rejected identity stops requesting the root; manual retry can recover the original account',async()=>{
+  const {state,store,DriveLogin,add}=await setup()
+  const saved=login('quark','__pus=first; __puus=a','123')
+  await add(saved,'Existing')
+  const owner=store.ownerId('quark')
+  await store.prepareLogin()
+  state.isolated.set(quark,saved.access)
+  const changes=[]
+  let accepted=0
+  const watch=new DriveLogin()
+  watch.start('quark',()=>accepted++,undefined,true,blocked=>changes.push(blocked))
+  await flush()
+  for(let i=0;i<6;i++)await state.advance()
+  assert.equal(state.connects,3)
+  assert.deepEqual(changes,[true])
+  assert.equal(accepted,0)
+  assert.equal((await store.list('quark')).length,1)
+  assert.equal(store.ownerId('quark'),owner)
+  state.verifiedSubject='123'
+  watch.retry()
+  await flush()
+  assert.deepEqual(changes,[true,false])
+  assert.equal(state.connects,4)
+  assert.equal(accepted,1)
+  assert.equal(store.ownerId('quark'),owner)
+  watch.retry()
+  await state.advance()
+  assert.equal(state.connects,4)
+})
+
+test('expired cookie polling pauses only that credential, then follows a new login in the same page',async()=>{
+  const {state,store,DriveLogin}=await setup()
+  await store.prepareLogin()
+  state.isolated.set(quark,'__pus=old; __puus=one')
+  state.error='登录已过期，请重新登录'
+  const changes=[]
+  let accepted=0
+  const watch=new DriveLogin()
+  watch.start('quark',()=>accepted++,undefined,true,blocked=>changes.push(blocked))
+  await flush()
+  await state.advance(1600)
+  assert.equal(state.connects,1)
+  await state.advance()
+  await state.advance()
+  assert.deepEqual(changes,[true])
+  const reads=state.reads.length
+  await state.advance()
+  assert.equal(state.connects,3)
+  assert.ok(state.reads.length>reads)
+  assert.equal(store.active('quark'),undefined)
+  state.error=''
+  state.isolated.set(quark,'__pus=fresh; __puus=two')
+  state.verifiedSubject='234'
+  await state.advance(1600)
+  assert.equal(accepted,1)
+  assert.equal(store.active('quark').subject,'234')
+  assert.deepEqual(changes,[true,false])
+})
+
+test('page-based rejection never blesses conflicting subjects; a changed credential may be checked',async()=>{
+  const {state,store,DriveLogin}=await setup()
+  await store.prepareLogin()
+  let profile=login('xunlei','first','A')
+  state.verifiedSubject='B'
+  const changes=[]
+  const watch=new DriveLogin()
+  let accepted=0
+  watch.start('xunlei',()=>accepted++,async()=>({...profile}),true,flag=>changes.push(flag))
+  await flush()
+  for(let i=0;i<5;i++)await state.advance()
+  assert.equal(state.connects,3)
+  assert.deepEqual(changes,[true])
+  assert.equal(store.active('xunlei'),undefined)
+  profile=login('xunlei','second','B')
+  await state.advance(1600)
+  assert.equal(accepted,1)
+  assert.equal(store.active('xunlei').subject,'B')
+  assert.deepEqual(changes,[true,false])
+})
+
+test('incomplete cookies, transport failures and temporary identity outages can recover without unlocking the page',async()=>{
+  const {state,store,DriveLogin,add}=await setup()
+  const auth=login('quark','__pus=first; __puus=a','known')
+  await add(auth)
+  const owner=store.ownerId('quark')
+  await store.prepareLogin()
+  state.isolated.set(quark,'__pus=first')
+  let accepted=0
+  const changes=[]
+  const watch=new DriveLogin()
+  watch.start('quark',()=>accepted++,undefined,true,flag=>changes.push(flag))
+  for(let i=0;i<4;i++)await state.advance()
+  assert.equal(state.connects,0)
+  state.isolated.set(quark,auth.access)
+  for(const error of ['登录已过期，请重新登录','登录已过期，请重新登录','请求超时','登录已过期，请重新登录','请求过于频繁','服务不可用']){
+    state.error=error
+    await state.advance()
+  }
+  state.error=''
+  state.profileError='请求超时'
+  for(let i=0;i<4;i++)await state.advance()
+  assert.deepEqual(changes,[])
+  assert.equal(accepted,0)
+  state.profileError=''
+  state.verifiedSubject='known'
+  await state.advance()
+  assert.equal(accepted,1)
+  assert.equal(store.ownerId('quark'),owner)
+})
+
+test('stopping a blocked watcher clears the retry action and a replacement page starts independently',async()=>{
+  const {state,store,DriveLogin}=await setup()
+  await store.prepareLogin()
+  state.isolated.set(quark,'__pus=same; __puus=one')
+  state.error='登录已过期，请重新登录'
+  const changes=[]
+  const first=new DriveLogin()
+  let accepted=0
+  first.start('quark',()=>accepted++,undefined,true,flag=>changes.push(flag))
+  await flush()
+  for(let i=0;i<4;i++)await state.advance()
+  first.stop()
+  first.retry()
+  await state.advance()
+  assert.equal(state.connects,3)
+  assert.deepEqual(changes,[true,false])
+  state.error=''
+  state.verifiedSubject='known'
+  const fresh=new DriveLogin()
+  fresh.start('quark',()=>accepted++,undefined,true,flag=>changes.push(flag))
+  await flush()
+  assert.equal(accepted,1)
+  assert.equal(state.connects,4)
 })
 
 test('closing while a login is being committed rolls back that login; a failed encrypted write keeps the old identity',async()=>{

@@ -24,7 +24,7 @@ export function uploadError(reason: string, submitted: boolean): string {
   if (reason === 'copy-network') return '读取来源文件失败，请检查网络后重试'
   if (reason === 'copy-wifi') return '请连接 Wi-Fi 后重试复制'
   if (reason === 'copy-cleanup') return '复制缓存清理失败，请核对目标目录'
-  if (reason === 'copy-limit') return '一次最多复制 500 个文件'
+  if (reason === 'copy-limit') return '一次最多复制 500 项'
   if (reason === 'stopped') return '复制已停止'
   if (reason === 'cancel') return '已取消上传'
   if (reason === 'background') return '应用已切至后台，上传已停止'
@@ -61,7 +61,7 @@ export function supportsRapid(platform: string): boolean {
   return ['pan123', 'tianyi', 'guangya'].includes(platform)
 }
 
-export async function reuseOriginal(session: UploadSession, file: RapidFile): Promise<boolean> {
+export async function reuseOriginal(session: UploadSession, file: RapidFile): Promise<string> {
   if (!contentMd5(file.md5) || !supportsRapid(session.platform)) throw new Error('copy-reply')
   if (session.submitted) throw new Error('pending')
   await session.vacantName(file.name)
@@ -76,13 +76,12 @@ export async function reuseOriginal(session: UploadSession, file: RapidFile): Pr
   session.check()
   if (id === undefined) {
     if (session.submitted) throw new Error('pending')
-    return false
+    return ''
   }
   // A positive response is already a write. Never replay it on uncertain
   // listing results, including loss of the network or an account switch.
   session.submitted = true
-  await session.confirmRapid(file, id)
-  return true
+  return session.confirmRapid(file, id)
 }
 
 export async function sendFile(session: UploadSession, file: UploadFile, cookie: string): Promise<string> {

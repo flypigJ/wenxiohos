@@ -1,9 +1,10 @@
 // AGPL-3.0-only. Process-local matching of user selections to upload accounts.
 // Only UploadRow snapshots reach ArkUI. Never expose a grant or a session.
 import { fileIo as fs, hash } from '@kit.CoreFileKit'
+import { deviceInfo } from '@kit.BasicServicesKit'
 import { util } from '@kit.ArkTS'
-import { CopySource } from '../copy/CopySource'
-import { UploadFile, UploadProgress } from './UploadFile'
+import { CopySource, CopyNode, CopyPlan } from '../copy/CopySource'
+import { copyByteLimit, UploadFile, UploadProgress, validName } from './UploadFile'
 import { UploadNode, UploadSelection } from './UploadSelection'
 import { sendFile, uploadError, reuseOriginal, supportsRapid } from './PersonalUpload'
 import { UploadSession, uploadAccess } from './UploadSession'
@@ -71,7 +72,8 @@ export class UploadTask {
   private selection?: UploadSelection
   private source?: CopySource
   private sourceCancelled: boolean = false
-  private reused: boolean = false
+  private reuseId: string = ''
+  private leaf?: CopySource
   private session?: UploadSession
 
   constructor(id: string, platform: string, parent: string, selection: UploadSelection | CopySource,
@@ -96,18 +98,22 @@ export class UploadTask {
       this.copying = true
       this.source = source
       this.name = source.name
-      this.folder = false
+      this.folder = source.folder === true
       this.total = source.bytes
-      this.files = 1
+      this.files = this.folder ? 0 : 1
       this.owner = (): boolean => owner() && copyCurrent(source) &&
-        source.name === this.name && source.bytes === this.total
+        source.name === this.name && (source.folder === true) === this.folder &&
+        source.bytes === (this.folder ? 0 : this.total)
     }
     this.target = this.targetKey(parent, this.name)
   }
 
   private targetKey(parent: string, name: string): string {
     const dir = this.platform === 'baidu' && parent === '/' ? '0' : parent
-    return uploadKey(this.scope + '\n' + this.workspace + '\n' + dir + '\n' + name.normalize('NFC').toLowerCase())
+    // Baidu parents are absolute paths. A child reached through a folder
+    // selection must share its reservation with a direct pick at that path.
+    const space = this.platform === 'baidu' ? '' : this.workspace
+    return uploadKey(this.scope + '\n' + space + '\n' + dir + '\n' + name.normalize('NFC').toLowerCase())
   }
 
   snapshot(): UploadRow {
@@ -123,7 +129,7 @@ export class UploadTask {
   revoked(): boolean { return this.pending() && !this.owner() && this.stopped !== 'account' }
 
   networkInterrupted(): boolean {
-    if (!this.source || !this.running || !!this.stopped || this.completed > 0) return false
+    if (!this.source || !this.running || !!this.stopped || (!this.folder && this.completed > 0)) return false
     try {
       this.source.checkNetwork?.()
       return false
@@ -133,6 +139,9 @@ export class UploadTask {
   private cancelSource(): void {
     if (!this.source || this.sourceCancelled) return
     this.sourceCancelled = true
+    if (this.leaf && this.leaf !== this.source) {
+      try { this.leaf.cancel() } catch {}
+    }
     try { this.source.cancel() } catch {}
   }
 
@@ -148,7 +157,7 @@ export class UploadTask {
 
   stop(reason: string): void {
     if (reason === 'remove') this.removed = true
-    if (!this.pending() || (this.stopped && reason === 'background') || (this.copying && this.completed > 0)) return
+    if (!this.pending() || (this.stopped && reason === 'background') || (this.copying && !this.folder && this.completed > 0)) return
     this.queued = false
     this.stopped = reason
     this.session?.close(reason === 'account')
@@ -182,6 +191,7 @@ export class UploadTask {
   private check(): void {
     if (!this.owner()) throw new Error('account')
     if (this.stopped) throw new Error(this.stopped)
+    if (this.networkInterrupted()) throw new Error('copy-wifi')
   }
 
   private async credentials(): Promise<string> {
@@ -193,7 +203,7 @@ export class UploadTask {
     return value
   }
 
-  private openSession(node: UploadNode, cookie: string): UploadSession {
+  private openSession(node: UploadNode | CopyNode, cookie: string): UploadSession {
     return this.openTarget(node.parent?.remote ?? this.parent, node.name, cookie,
       this.platform === 'baidu' && node.parent ? node.parent.identity : this.workspace)
   }
@@ -232,14 +242,14 @@ export class UploadTask {
       if (hashing && p.total > 0) this.phase += ' ' + Math.floor(100 * p.done / p.total) + '%'
       this.done = this.verified + (hashing ? 0 : p.done)
       publish()
-    }, this.copying ? this.name : undefined)
+    }, this.leaf?.name)
     return sendFile(session, file, cookie)
   }
 
   private async download(source: CopySource, session: UploadSession, publish: () => void): Promise<fs.File | undefined> {
     this.phase = '正在下载'
-    this.reused = false
-    this.done = 0
+    this.reuseId = ''
+    this.done = this.verified
     publish()
     this.check()
     let last = 0
@@ -247,18 +257,18 @@ export class UploadTask {
     let attempted = false
     const reuse = async (md5: string): Promise<boolean> => {
       this.check()
-      if (attempted || this.session !== session || this.done > 0) throw new Error('copy-reply')
+      if (attempted || this.session !== session || this.done > this.verified) throw new Error('copy-reply')
       attempted = true
       this.phase = '正在秒传'
       publish()
       try {
-        this.reused = await reuseOriginal(session, { name: this.name, size: this.total, md5 })
+        this.reuseId = await reuseOriginal(session, { name: source.name, size: source.bytes, md5 })
         this.check()
-        if (!this.reused) {
+        if (!this.reuseId) {
           this.phase = '正在下载'
           publish()
         }
-        return this.reused
+        return !!this.reuseId
       } catch (err) {
         targetError = (err as Error)?.message || 'reply'
         throw new Error(targetError)
@@ -267,11 +277,11 @@ export class UploadTask {
     try {
       return await source.prepare(() => this.check(), (received: number) => {
         if (this.session !== session || this.stopped || this.phase !== '正在下载' || !this.owner() ||
-          !Number.isSafeInteger(received) || received <= this.done || received > this.total) return
+          !Number.isSafeInteger(received) || received <= this.done - this.verified || received > source.bytes) return
         const now = Date.now()
-        if (received !== this.total && now - last < 150) return
+        if (received !== source.bytes && now - last < 150) return
         last = now
-        this.done = received
+        this.done = this.verified + received
         publish()
       }, supportsRapid(this.platform) ? reuse : undefined)
     } catch (err) {
@@ -286,30 +296,41 @@ export class UploadTask {
     }
   }
 
-  private async relay(source: CopySource, publish: () => void, saved: (parent: string) => void): Promise<void> {
+  private async relay(source: CopySource, publish: () => void, saved: (parent: string) => void,
+    node?: CopyNode): Promise<void> {
+    this.leaf = source
     let handle: fs.File | undefined
     try {
       this.phase = '检查目标目录'
       publish()
-      const session = this.openTarget(this.parent, this.name, await this.credentials())
-      await session.vacantName(this.name)
+      const cookie = await this.credentials()
+      const session = node ? this.openSession(node, cookie) : this.openTarget(this.parent, source.name, cookie)
+      if (!await session.copyVacancy(source.name, !!node) && node) {
+        this.check()
+        node.skipped = true
+        this.skipped++
+        this.total -= source.bytes
+        return
+      }
       await session.checkAccount()
       handle = await this.download(source, session, publish)
       session.check()
-      if (handle && !this.reused) {
+      let identity = this.reuseId
+      if (handle && !identity) {
         const stat = await fs.stat(handle.fd)
         this.check()
-        if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== this.total) throw new Error('copy-changed')
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== source.bytes) throw new Error('copy-changed')
         session.check()
         // A miss returns to the verified relay. Recheck both accounts and
         // the original target name before sending any local bytes.
-        const cookie = await this.credentials()
-        await this.send(session, handle, stat, cookie, publish)
-      } else if (!this.reused || handle || !session.submitted) throw new Error('copy-reply')
+        identity = await this.send(session, handle, stat, await this.credentials(), publish)
+      } else if (!identity || handle || !session.submitted) throw new Error('copy-reply')
+      if (!identity) throw new Error('receipt')
+      if (node) node.identity = identity
       session.submitted = false
-      this.completed = 1
-      this.verified = this.total
-      this.done = this.total
+      this.completed++
+      this.verified += source.bytes
+      this.done = this.verified
       saved(session.parent)
     } finally {
       if (!this.owner() || this.networkInterrupted()) this.cancelSource()
@@ -318,8 +339,104 @@ export class UploadTask {
         try { await fs.close(handle) } catch { failed = true }
       }
       try { await source.dispose() } catch { failed = true }
+      this.leaf = undefined
       if (failed) throw new Error('copy-cleanup')
     }
+  }
+
+  private async bindDirectory(dir: CopyNode | UploadNode, cookie: string, saved: (parent: string) => void,
+    destinations: Set<string>): Promise<void> {
+    const session = this.openSession(dir, cookie)
+    const result = await session.directory(dir.name, dir.identity)
+    const identity = this.platform === 'baidu' ? result.grant ?? '' : result.id
+    if (!identity || destinations.has(identity) || (dir.remote && dir.remote !== result.id)) throw new Error('replaced')
+    destinations.add(identity)
+    const created = session.submitted
+    dir.remote = result.id
+    dir.identity = identity
+    session.submitted = false
+    if (created) saved(session.parent)
+  }
+
+  private preflight(plan: CopyPlan): void {
+    // A large or unavailable last child must not leave half a new directory
+    // on the destination. No target I/O starts until the whole plan is safe.
+    const limit = copyByteLimit(this.platform, deviceInfo.sdkApiVersion)
+    const folders = new Set<CopyNode>()
+    for (const dir of plan.directories) {
+      if (!validName(dir.name) || folders.has(dir) || (dir.parent ? !folders.has(dir.parent) :
+        folders.size !== 0 || dir.name !== this.name)) throw new Error('copy-changed')
+      folders.add(dir)
+    }
+    if (!folders.size) throw new Error('copy-changed')
+    let bytes = 0
+    let skipped = 0
+    let count = 0
+    let verified = 0
+    let completed = 0
+    for (const node of plan.files) {
+      const file = node.source
+      if (!node.parent || !folders.has(node.parent) || !file || file.folder || !validName(file.name) ||
+        file.name !== node.name || !Number.isSafeInteger(file.bytes) || file.bytes <= 0) throw new Error('copy-reply')
+      if (file.bytes > limit) throw new Error('large')
+      if (!copyCurrent(file)) throw new Error('account')
+      bytes += file.bytes
+      if (node.skipped) {
+        skipped += file.bytes
+        count++
+      } else if (node.identity) {
+        verified += file.bytes
+        completed++
+      }
+    }
+    if (!Number.isSafeInteger(bytes) || bytes !== plan.total || verified !== this.verified ||
+      completed !== this.completed || count !== this.skipped) throw new Error('copy-changed')
+    this.total = bytes - skipped
+    this.files = plan.files.length
+  }
+
+  private async tree(source: CopySource, publish: () => void, saved: (parent: string) => void): Promise<void> {
+    if (!source.scan) throw new Error('copy-reply')
+    const guard = (): void => this.check()
+    try {
+      this.phase = '检查文件夹'
+      publish()
+      await this.credentials()
+      const plan = await source.scan(guard)
+      this.preflight(plan)
+      const cookie = await this.credentials()
+      this.phase = '检查目标目录'
+      publish()
+      const destinations = this.destinationIds()
+      for (const dir of plan.directories) {
+        await dir.verify(guard)
+        await this.bindDirectory(dir, cookie, saved, destinations)
+      }
+      let prior: CopyNode | undefined
+      let verifier: UploadSession | undefined
+      for (const node of plan.files) {
+        if (!node.identity || !node.source) continue
+        if (!verifier || prior !== node.parent) {
+          verifier = this.openSession(node, cookie)
+          prior = node.parent
+        }
+        await verifier.verifyCompleted(node.name, node.source.bytes, node.identity)
+      }
+      for (const node of plan.files) {
+        if (node.identity || node.skipped) continue
+        await node.verify(guard)
+        if (!node.source || node.source.name !== node.name || !copyCurrent(node.source)) throw new Error('copy-changed')
+        await this.relay(node.source, publish, saved, node)
+        publish()
+      }
+      this.check()
+    } finally {
+      try { await source.dispose() } catch { throw new Error('copy-cleanup') }
+    }
+  }
+
+  private destinationIds(): Set<string> {
+    return new Set<string>([this.platform === 'baidu' ? this.workspace : this.parent])
   }
 
   private async process(plan: UploadSelection, publish: () => void, saved: (parent: string) => void): Promise<void> {
@@ -335,15 +452,10 @@ export class UploadTask {
     // Re-resolve the original parent chain and completed IDs on every retry.
     // A replaced directory must never redirect a previously queued file.
     const cookie = await this.credentials()
+    const destinations = this.destinationIds()
     for (const dir of plan.directories) {
       await dir.checkPath(guard)
-      const session = this.openSession(dir, cookie)
-      const result = await session.directory(dir.name, dir.identity)
-      const created = session.submitted
-      dir.remote = result.id
-      dir.identity = this.platform === 'baidu' ? result.grant ?? '' : result.id
-      session.submitted = false
-      if (created) saved(session.parent)
+      await this.bindDirectory(dir, cookie, saved, destinations)
     }
     // The breadth-first snapshot groups children of each directory together.
     let prior: UploadNode | undefined
@@ -377,9 +489,11 @@ export class UploadTask {
     this.running = true
     try {
       if (plan) await this.process(plan, publish, saved)
+      else if (source && this.folder) await this.tree(source, publish, saved)
       else if (source) await this.relay(source, publish, saved)
       this.finished = true
-      this.phase = this.reused ? '已秒传' : '已完成'
+      this.phase = !this.folder && this.reuseId ? '已秒传' : this.skipped && this.copying && !this.completed ?
+        '全部已跳过' : '已完成'
       this.forget()
     } catch (err) {
       const failure = (err as Error)?.message ?? ''

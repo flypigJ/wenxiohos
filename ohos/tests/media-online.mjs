@@ -318,7 +318,8 @@ test('native Office, PDF and image preview paths are local, bounded and cleaned 
     } }, { ParseResult: { PARSE_SUCCESS: 0, PARSE_ERROR_PASSWORD: 1 } }, () => true)
     const doc = new Doc()
     doc.getUIContext = () => ({ getHostContext: () => ({ cacheDir: '/sandbox' }) })
-    Object.assign(doc, { url: title, title: 'example.' + ext, cloud: true, headers: auth, bytes: bytes.length })
+    Object.assign(doc, { url: title, title: 'example.' + ext, cloud: true, headers: auth, bytes: bytes.length,
+      refresh: async () => { throw new Error('unexpected refresh') } })
     doc.aboutToAppear()
     await doc.load()
     assert.equal(doc.loading, false)
@@ -327,7 +328,7 @@ test('native Office, PDF and image preview paths are local, bounded and cleaned 
     if (ext === 'pdf') {
       assert.equal(doc.passwordRequired, true)
       doc.password = 'local'
-      await doc.load()
+      await doc.load(true)
       assert.equal(doc.password, '')
       assert.equal(doc.passwordRequired, false)
       assert.deepEqual(viewed, [path, path])
@@ -340,6 +341,170 @@ test('native Office, PDF and image preview paths are local, bounded and cleaned 
     await flush()
     assert.equal(files.size, 0)
   }
+})
+
+const fresh = { url: 'https://new.example.test/d?temporary=next', headers: { 'User-Agent': 'next' }, bytes: 4 }
+function textPreview(f, refresh) {
+  const Doc = documentClass(f.OnlineReader, f.previewError, {}, {},
+    { TextDecoder: { create: () => ({ decodeToString: bytes => new TextDecoder().decode(bytes) }) } },
+    {}, { PdfController: class {} }, {}, () => true)
+  const doc = new Doc()
+  Object.assign(doc, { title: 'notes.txt', url: title, headers: auth, bytes: 4, cloud: true, refresh })
+  doc.aboutToAppear()
+  return doc
+}
+
+test('only a manual preview retry renews a stale ticket once, without carrying headers to the new host', async () => {
+  const f = fixture(req => req.url === title ? { statusCode: 403, headers: {} } :
+    range(req, new TextEncoder().encode('next')))
+  let renewals = 0
+  const doc = textPreview(f, async current => {
+    renewals++
+    assert.ok(current())
+    assert.equal(f.closed(), 1)
+    return fresh
+  })
+  await doc.load()
+  assert.equal(renewals, 0)
+  assert.ok(doc.status)
+  await Promise.all([doc.load(true), doc.load(true)])
+  assert.equal(renewals, 1)
+  assert.equal(doc.text, 'next')
+  assert.equal(doc.status, '')
+  assert.deepEqual(f.requests.map(r => r.url), [title, fresh.url])
+  assert.deepEqual(f.requests[1].headers, { ...fresh.headers, 'Accept-Encoding': 'identity', Range: 'bytes=0-3' })
+  assert.equal(f.closed(), 2)
+  doc.aboutToDisappear()
+})
+
+test('preview renewal discards stale callbacks and never falls back to the original ticket on failure', async () => {
+  for (const reason of ['background', 'leave', 'account', 'change', 'insecure', 'error']) {
+    const f = fixture(() => ({ statusCode: 401, headers: {} }))
+    let renewals = 0, accepted
+    const doc = textPreview(f, async current => {
+      renewals++
+      if (reason === 'error') throw new Error(title)
+      if (reason === 'insecure') return { ...fresh, url: 'http://new.example.test/object' }
+      if (reason === 'change') return { ...fresh, bytes: 5 }
+      if (reason === 'background') doc.lifecycle.onApplicationBackground()
+      if (reason === 'leave') doc.aboutToDisappear()
+      if (reason === 'account') doc.valid = () => false
+      accepted = current()
+      return fresh
+    })
+    await doc.load()
+    await doc.load(true)
+    assert.equal(renewals, 1, reason)
+    if (['background', 'leave', 'account'].includes(reason)) assert.equal(accepted, false, reason)
+    assert.equal(f.requests.length, 1, reason)
+    if (!doc.disposed) assert.ok(doc.status, reason)
+    assert.doesNotMatch(doc.status, /fixture|https:|cookie/i)
+  }
+})
+
+const playerSource = readFileSync(new URL('../entry/src/main/ets/media/MediaPanel.ets', import.meta.url), 'utf8')
+  .split('  @Builder')[0].replace(/^import [^']*'[^']*'\s*$/gm, '').replace(/^export \{ MediaItem \}/m, '')
+  .replace(/@Component\s+export struct /, 'class ').replace(/@(Prop|State) /g, '') + '\n}'
+const playback = readFileSync(new URL('../entry/src/main/ets/media/PlaybackModel.ts', import.meta.url), 'utf8')
+  .replace(/^export /gm, '')
+const playerClass = new Function('media', 'deviceInfo', 'Scroller', 'XComponentController', 'CloudPlayback',
+  'OnlineReader', 'privateSource', 'previewError', 'online',
+  stripTypeScriptTypes([formats, playback, playerSource].join('\n'), { mode: 'transform' }) + '\nreturn MediaPanel')
+
+function playerFixture(f) {
+  const actions = []
+  const Panel = playerClass({
+    PlaybackSpeed: {}, async createAVPlayer() {
+      return {
+        duration: 120000, on() {}, seek(ms) { actions.push(ms) }, async play() { actions.push('play') },
+        async release() { actions.push('release') }, async setMediaSource(source) { this.source = source }
+      }
+    }
+  }, { sdkApiVersion: 26 }, class {}, class {}, f.CloudPlayback, f.OnlineReader, f.privateSource,
+  f.previewError, url => /^https?:/.test(url))
+  const p = new Panel()
+  Object.assign(p, { title: 'clip.mp4', url: title, cloud: true, bytes: 4, headers: auth,
+    readTracks() {}, bindSession() {}, showHint() {} })
+  return { p, actions }
+}
+
+test('cloud playback retries with a new reader and restores this session after a failed renewal', async () => {
+  const f = fixture(req => req.url === title ? { statusCode: 403, headers: {} } :
+    range(req, Uint8Array.of(1, 2, 3, 4)))
+  const { p, actions } = playerFixture(f)
+  let renewals = 0
+  p.refresh = async current => {
+    if (++renewals === 1) throw new Error(title)
+    assert.ok(current())
+    return fresh
+  }
+  const read = async () => {
+    const { url, loader } = p.player.source
+    const id = loader.open({ url, respondHeader() {}, respondData: () => 4, finishLoading() {} })
+    loader.read(id, 0, 4)
+    await flush()
+  }
+  await p.load(title, p.title)
+  p.ready = true
+  p.playhead = 37000
+  await read()
+  assert.equal(renewals, 0)
+  assert.ok(p.error)
+  assert.equal(f.closed(), 1)
+  await Promise.all([p.load(title, p.title, true), p.load(title, p.title, true)])
+  assert.equal(renewals, 1)
+  assert.deepEqual(actions, ['release'])
+  assert.ok(p.error)
+  assert.doesNotMatch(p.error, /https:|fixture|cookie/i)
+  await p.load(title, p.title, true)
+  assert.equal(renewals, 2)
+  assert.equal(p.error, '')
+  await read()
+  assert.deepEqual(f.requests.map(r => r.url), [title, fresh.url])
+  assert.equal(f.requests[1].headers.Cookie, undefined)
+  await p.onState(p.player, 'prepared', p.generation)
+  assert.deepEqual(actions, ['release', 37000, 'play'])
+  await p.release()
+  assert.equal(f.closed(), 2)
+})
+
+test('leaving playback, changing account or hiding the app during renewal discards the new ticket', async () => {
+  for (const reason of ['leave', 'account', 'background']) {
+    const f = fixture()
+    const { p, actions } = playerFixture(f)
+    let finish, current
+    p.error = 'failed'
+    p.refresh = valid => new Promise(resolve => { current = valid; finish = resolve })
+    const pending = p.load(title, p.title, true)
+    await flush()
+    assert.ok(current())
+    if (reason === 'leave') p.aboutToDisappear()
+    if (reason === 'account') p.checkAccount = () => false
+    if (reason === 'background') p.lifecycle.onApplicationBackground()
+    finish(fresh)
+    await pending
+    assert.equal(current(), false)
+    assert.equal(p.player, undefined)
+    assert.equal(p.stream, undefined)
+    assert.equal(f.requests.length, 0)
+    assert.deepEqual(actions, [])
+  }
+})
+
+test('public playback and cloud files without a resolver retain their original retry route', async () => {
+  const f = fixture()
+  const { p } = playerFixture(f)
+  p.error = 'failed'
+  await p.load(title, p.title, true)
+  assert.ok(p.player.source.loader)
+  p.cloud = false
+  p.headers = {}
+  p.error = 'failed'
+  p.refresh = async () => { throw new Error('unexpected renewal') }
+  const direct = 'https://public.example.test/movie.mp4'
+  await p.load(direct, p.title, true)
+  assert.equal(p.player.url, direct)
+  await p.release()
 })
 
 test('a different ETag, bad offsets and denial never reach the media decoder', async () => {

@@ -1,4 +1,5 @@
 import { rcp } from '@kit.RemoteCommunicationKit'
+import { MediaRefresh, MediaSourceTicket } from './MediaFormat'
 
 export function privateSource(url: string, headers: Record<string, string>, cloud: boolean): boolean {
   return cloud || Object.keys(headers).length > 0 || /^https?:\/\/(?:[^\/?#]*@|.*[?#])/i.test(url)
@@ -6,6 +7,7 @@ export function privateSource(url: string, headers: Record<string, string>, clou
 
 export function previewError(reason: string): string {
   if (reason === 'denied') return '无权读取文件或登录已过期，请返回网盘重新打开'
+  if (reason === 'refresh') return '无法更新文件链接，请重试或返回网盘重新打开'
   if (reason === 'changed') return '文件已变化，请刷新目录后重新打开'
   if (reason === 'limit') return '文件超过在线预览上限，请下载后打开'
   if (reason === 'redirect') return '网盘返回了跳转地址，请刷新目录后重试'
@@ -43,16 +45,38 @@ export class OnlineReader {
   private stopped: boolean = false
   private generation: number = 0
 
-  constructor(url: string, headers: Record<string, string>, cloud: boolean) {
-    const fixed = privateSource(url, headers, cloud)
+  private static snapshot(url: string, headers: Record<string, string>, cloud: boolean): Record<string, string> {
     if (!/^https?:\/\/[^@\/?#\s\\]+(?:[/?#]|$)/i.test(url) || /[\s\\\x00-\x1f\x7f]/.test(url) ||
       ((cloud || Object.keys(headers).length > 0) && !/^https:\/\//i.test(url))) throw new Error('denied')
-    this.source = url.split('#')[0]
+    const copy: Record<string, string> = {}
     for (const key of Object.keys(headers)) {
       if (!/^(?:user-agent|referer|origin|cookie|authorization|sec-ch-ua|accept|accept-language|x-[\w-]+)$/i.test(key)) continue
-      if (/[\r\n\x00]/.test(headers[key])) throw new Error('denied')
-      this.authorization[key] = headers[key]
+      if (typeof headers[key] !== 'string' || /[\r\n\x00]/.test(headers[key])) throw new Error('denied')
+      copy[key] = headers[key]
     }
+    return copy
+  }
+
+  static async renew(refresh: MediaRefresh, current: () => boolean, expected: number): Promise<MediaSourceTicket> {
+    if (!current()) throw new Error('cancelled')
+    let next: MediaSourceTicket
+    try {
+      next = await refresh(current)
+    } catch {
+      // Provider errors can contain signed addresses or account information.
+      throw new Error(current() ? 'refresh' : 'cancelled')
+    }
+    if (!current()) throw new Error('cancelled')
+    if (!next || !next.headers || typeof next.url !== 'string') throw new Error('refresh')
+    if (!Number.isSafeInteger(next.bytes) || next.bytes < 0 ||
+      (expected > 0 && next.bytes !== expected)) throw new Error('changed')
+    return { url: next.url, bytes: next.bytes, headers: OnlineReader.snapshot(next.url, next.headers, true) }
+  }
+
+  constructor(url: string, headers: Record<string, string>, cloud: boolean) {
+    const fixed = privateSource(url, headers, cloud)
+    this.authorization = OnlineReader.snapshot(url, headers, cloud)
+    this.source = url.split('#')[0]
     this.session = rcp.createSession({ requestConfiguration: {
       transfer: { autoRedirect: !fixed, timeout: { connectMs: 9000, transferMs: 45000 } }
     } })

@@ -247,11 +247,12 @@ export class Personal {
       const data = await this.send('file/sort', '&pdir_fid=' + encodeURIComponent(parent || '0') +
         '&_page=' + page + '&_size=' + count + '&_fetch_total=1&_sort=file_type%3Aasc%2Cupdated_at%3Adesc')
       if (!Array.isArray(data.list)) throw new Error('无法读取网盘目录')
-      const before = ids.size
       for (const row of data.list) {
         if (row.pdir_fid !== undefined && (typeof row.pdir_fid !== 'string' && row.pdir_fid !== 0 ||
           (String(row.pdir_fid) || '0') !== (parent || '0'))) throw new Error('文件所在目录已变化，请刷新')
-        if (!row.fid || ids.has(row.fid)) continue
+        if (typeof row.fid !== 'string' || !row.fid || ids.has(row.fid)) {
+          throw new Error('网盘目录已变化，请刷新')
+        }
         ids.add(row.fid)
         const folder = row.dir === true || row.dir === 1 || row.isdir === 1
         const size = Number(row.size ?? row.fsize)
@@ -265,7 +266,7 @@ export class Personal {
           [row.thumbnail ?? '', row.thumb_url ?? '', row.thumbnail_url ?? ''])
         files.push(file)
       }
-      if (data.list.length < count || before === ids.size) return files
+      if (data.list.length < count) return files
     }
     throw new Error('目录文件数超限，请使用网页')
   }

@@ -1,5 +1,8 @@
 // Based on MeshArc's FileKindCatalog. See resources/rawfile/MeshArc-LICENSE.txt.
+import { image } from '@kit.ImageKit'
 import { fileType } from './Files'
+import { protectedThumbnail } from './ThumbnailReader'
+import { ThumbnailSession } from './ThumbnailSession'
 
 function folderBadge(name: string): Resource | undefined {
   switch (name.toLowerCase()) {
@@ -88,11 +91,40 @@ const folderStamp = new ColorFilter([
 ])
 
 @Component
+struct AccountThumbnailImage {
+  @Prop @Watch('reload') url: string = ''
+  @Prop name: string = ''
+  @Prop extent: number = 38
+  session?: ThumbnailSession
+  @State private frame?: image.PixelMap = undefined
+  private unsubscribe?: () => void
+
+  aboutToAppear(): void { this.reload() }
+  aboutToDisappear(): void { this.unsubscribe?.() }
+
+  private reload(): void {
+    this.unsubscribe?.()
+    this.frame = undefined
+    this.unsubscribe = this.session?.watch(this.url, (next: image.PixelMap | undefined) => { this.frame = next })
+  }
+
+  build() {
+    if (this.frame) {
+      Image(this.frame).width(this.extent).height(this.extent)
+        .objectFit(ImageFit.Cover).borderRadius(this.extent > 60 ? 12 : 7).draggable(false)
+    } else {
+      Image(fileIcon(this.name)).width(this.extent).height(this.extent).objectFit(ImageFit.Contain).draggable(false)
+    }
+  }
+}
+
+@Component
 export struct FileGlyph {
   @Prop name: string = ''
   @Prop folder: boolean = false
   @Prop extent: number = 38
   @Prop thumbnail: string = ''
+  previews?: ThumbnailSession
 
   build() {
     Stack() {
@@ -104,6 +136,8 @@ export struct FileGlyph {
             .width(this.extent * 0.41).height(this.extent * 0.41)
             .colorFilter(folderStamp).translate({ y: this.extent * 0.09 }).draggable(false)
         }
+      } else if (this.thumbnail && protectedThumbnail(this.thumbnail)) {
+        AccountThumbnailImage({ url: this.thumbnail, name: this.name, extent: this.extent, session: this.previews })
       } else if (this.thumbnail) {
         Image(this.thumbnail).alt(fileIcon(this.name)).width(this.extent).height(this.extent)
           .sourceSize({ width: this.extent * 3, height: this.extent * 3 })

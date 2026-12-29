@@ -4,7 +4,7 @@ import { BoostControl, RateQueue, FIXED_RATES, PLAYER_RATES, boostDefaults, orde
   preferredRate, resumeAt } from './PlaybackModel'
 import { pressLight } from '../core/TouchLight'
 import { CloudPlayback } from './CloudPlayback'
-import { privateSource, previewError } from './OnlineReader'
+import { OnlineReader, privateSource, previewError } from './OnlineReader'
 import { avSession } from '@kit.AVSessionKit'
 import { saveFrame } from './Capture'
 import { Renderer } from './CastProtocol'
@@ -15,7 +15,7 @@ import { common, ApplicationStateChangeCallback } from '@kit.AbilityKit'
 import { preferences } from '@kit.ArkData'
 import { PiPWindow, window, LengthMetrics } from '@kit.ArkUI'
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit'
-import { MediaItem, Caption, clock, extension, mimeOf, parseCaptions, captionAt } from './MediaFormat'
+import { MediaItem, MediaRefresh, MediaSourceTicket, Caption, clock, extension, mimeOf, parseCaptions, captionAt } from './MediaFormat'
 import { DocumentPreview, online, openOutside, readBytes, decodeBytes } from './Preview'
 
 export { MediaItem }
@@ -44,6 +44,7 @@ export struct MediaPanel {
   bytes: number = 0
   cloud: boolean = false
   valid: () => boolean = () => true
+  refresh?: MediaRefresh
   private checkAccount: () => boolean = () => true
   private accountTimer: number = -1
   private expired: boolean = false
@@ -108,6 +109,7 @@ export struct MediaPanel {
   private activeWindow?: window.Window
   private captions: Caption[] = []
   private generation: number = 0
+  private retryAt: number = 0
   private gone: boolean = false
   private savedAt: number = 0
   private timer: number = -1
@@ -165,6 +167,7 @@ export struct MediaPanel {
     if (!this.authorized() || this.hidden() || !this.player) return
     const serial = this.generation
     this.stream?.resume()
+    this.restoreRetry()
     this.player.play().catch(() => {
       if (serial !== this.generation) return
       this.stream?.suspend()
@@ -438,10 +441,14 @@ export struct MediaPanel {
     }
   }
 
-  private async load(path: string, name: string): Promise<void> {
+  private async load(path: string, name: string, retry: boolean = false): Promise<void> {
+    if (retry && !this.error) return
     if (!this.authorized() || ((this.cloud || Object.keys(this.headers).length > 0) && path !== this.url)) return
     const serial = ++this.generation
+    const refresh = retry && this.cloud && online(path) ? this.refresh : undefined
     this.cancelScrub()
+    // Preserve a failed seek across unsuccessful manual attempts, in memory only.
+    this.retryAt = refresh ? this.playhead || this.retryAt : 0
     this.persist(this.playhead)
     this.ready = false
     this.playing = false
@@ -471,6 +478,12 @@ export struct MediaPanel {
       return
     }
     try {
+      let ticket: MediaSourceTicket = { url: path, headers: this.headers, bytes: this.bytes }
+      if (refresh) {
+        const current = (): boolean => serial === this.generation && !this.hidden() && this.authorized()
+        ticket = await OnlineReader.renew(refresh, current, this.bytes)
+        if (!current()) throw new Error('cancelled')
+      }
       const p = await media.createAVPlayer()
       if (serial !== this.generation || !this.authorized()) {
         await p.release()
@@ -496,7 +509,7 @@ export struct MediaPanel {
         }
       })
       p.on('stateChange', (state: media.AVPlayerState) => {
-        if (serial === this.generation) {
+        if (serial === this.generation && !this.error) {
           this.onState(p, state, serial).catch(() => {
             if (serial === this.generation) {
               if (!this.error) this.error = '无法准备媒体，请重试'
@@ -541,7 +554,7 @@ export struct MediaPanel {
       })
       if (online(path)) {
         if (this.protectedMedia()) {
-          const stream = new CloudPlayback(path, this.headers, this.bytes, extension(name, path), (reason: string) => {
+          const stream = new CloudPlayback(ticket.url, ticket.headers, ticket.bytes, extension(name, path), (reason: string) => {
             if (serial === this.generation) {
               this.error = reason
               this.ready = false
@@ -573,6 +586,16 @@ export struct MediaPanel {
     }
   }
 
+  private restoreRetry(): void {
+    if (!this.ready || !this.retryAt || this.hidden()) return
+    const position = this.retryAt
+    this.retryAt = 0
+    if (position > 0 && position < this.duration) {
+      this.seek(position)
+      this.showHint('已续播至 ' + clock(position))
+    }
+  }
+
   private async onState(p: media.AVPlayer, state: media.AVPlayerState, serial: number): Promise<void> {
     if (state === 'initialized') {
       if (!this.isAudio) {
@@ -586,7 +609,8 @@ export struct MediaPanel {
       const saved = this.protectedMedia() || !this.resumeEnabled ? 0 :
         resumeAt(Number(this.prefs?.getSync(this.progressKey(), 0) ?? 0), this.duration)
       const start = Math.max(this.intro * 1000, saved)
-      if (start > 0 && start < this.duration - 2000) {
+      if (this.retryAt) this.restoreRetry()
+      else if (start > 0 && start < this.duration - 2000) {
         this.seek(start)
         if (saved === start) this.showHint('已续播至 ' + clock(saved))
       }
@@ -1201,7 +1225,7 @@ export struct MediaPanel {
       if (this.error.length > 0) {
         Column({ space: 16 }) {
           Text(this.error).fontColor(Color.White).fontSize(16).textAlign(TextAlign.Center)
-          PlayerChip({ label: '重试', selected: true, action: () => { this.load(this.currentUrl, this.currentTitle) } })
+          PlayerChip({ label: '重试', selected: true, action: () => { this.load(this.currentUrl, this.currentTitle, true) } })
         }.padding(15)
       } else if (!this.ready) {
         LoadingProgress().color('#97B9FF').width(44).height(44)
@@ -1244,7 +1268,7 @@ export struct MediaPanel {
   build() {
     if (this.preview) {
       DocumentPreview({ title: this.title, url: this.url, headers: this.headers, bytes: this.bytes, cloud: this.cloud,
-        valid: this.checkAccount, onClose: this.onClose })
+        valid: this.checkAccount, refresh: this.refresh, onClose: this.onClose })
     } else {
       Column() {
         if (this.showControls || this.error.length > 0) {

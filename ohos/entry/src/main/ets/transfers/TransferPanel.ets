@@ -3,14 +3,14 @@ import { touchFeedback } from '../core/Feedback'
 import { kind } from '../core/Links'
 import { FileGlyph } from '../cloud/FileIcons'
 import { IconAction, EmptyList, Sections } from '../core/Controls'
-import { LengthMetrics } from '@kit.ArkUI'
 import { common } from '@kit.AbilityKit'
 import { extension, mimeOf } from '../media/MediaFormat'
 import { openOutside } from '../media/Preview'
 import { sections, TransferSection } from './Folder'
 import { Queue } from './Queue'
 import { UploadList } from './UploadList'
-import { connectionChoices, active, canPause, canResume, displaySize, Download, isMedia, Phase } from './TransferModel'
+import { Provider, providers } from '../core/Providers'
+import { limitsFor, active, canPause, canResume, displaySize, Download, isMedia, Phase } from './TransferModel'
 
 interface TaskView { item: Download }
 interface GroupView { group: TransferSection }
@@ -45,7 +45,10 @@ export struct TransferPanel {
   @State private uploads: boolean = false
   @State private concurrent: number = 3
   @State private limit: number = 0
+  private readonly rates: number[] = [0, 256, 1024, 4096]
   @State private lanes: number = 0
+  @State private profile: number = 0
+  private readonly profiles: Provider[] = providers.filter((p: Provider) => limitsFor(p.id).length > 0)
   @State private parallel: boolean = false
   @State private wifi: boolean = false
   @State private throughput: number = 0
@@ -91,7 +94,7 @@ export struct TransferPanel {
     this.limit = config.limit
     this.wifi = config.wifi
     this.parallel = config.parallel
-    this.lanes = config.driveConnections
+    this.lanes = Queue.connectionSetting(this.profileId())
     this.warning = Queue.warning
     this.rows = Queue.all()
     this.groupDownloads()
@@ -193,7 +196,7 @@ export struct TransferPanel {
   }
 
   private update(max: number, wifi: boolean, limit: number): void {
-    Queue.configure(max, wifi, limit, this.parallel, this.lanes)
+    Queue.configure(max, wifi, limit, this.parallel, Queue.options().driveConnections)
     this.refresh()
   }
 
@@ -215,7 +218,20 @@ export struct TransferPanel {
     })
   }
 
+  private profileId(): string {
+    return this.profiles[this.profile - 1]?.id ?? ''
+  }
+
+  private profileLabels(): string[] {
+    return ['全局默认'].concat(this.profiles.map((item: Provider) => item.label))
+  }
+
+  private rateName(value: number): string {
+    return !value ? '不限速' : value % 1024 === 0 ? (value / 1024) + ' MB/s' : value + ' KB/s'
+  }
+
   private laneName(lanes: number): string {
+    if (lanes === -1) return '跟随全局'
     return lanes === 0 ? '自动' : lanes === 1 ? '单路' : lanes + ' 路'
   }
 
@@ -234,14 +250,25 @@ export struct TransferPanel {
           .selectedColor('#0A59F7')
           .onChange((value: boolean) => this.update(this.concurrent, value, this.limit))
       }.width('100%')
-      Text('网盘单文件并发上限').fontColor($r('app.color.ink'))
-      Row() {
-        Text('夸克、UC').layoutWeight(1).fontColor($r('app.color.muted')).fontSize(14)
-        Select(connectionChoices.map((count: number): SelectOption => { return { value: this.laneName(count) } }))
-          .selected(connectionChoices.indexOf(this.lanes)).value(this.laneName(this.lanes))
+      Text('单文件并发上限').fontColor($r('app.color.ink'))
+      Row({ space: 8 }) {
+        Select(this.profileLabels().map((label: string): SelectOption => { return { value: label } }))
+          .selected(this.profile).value(this.profileLabels()[this.profile]).font({ size: 14 })
+          .layoutWeight(1).accessibilityText('选择网盘')
           .onSelect((idx: number) => {
-            this.lanes = connectionChoices[idx] ?? 0
-            this.update(this.concurrent, this.wifi, this.limit)
+            if (idx < 0 || idx > this.profiles.length) return
+            this.profile = idx
+            this.lanes = Queue.connectionSetting(this.profileId())
+          })
+        Select(limitsFor(this.profileId()).map((count: number): SelectOption => { return { value: this.laneName(count) } }))
+          .selected(limitsFor(this.profileId()).indexOf(this.lanes)).value(this.laneName(this.lanes))
+          .font({ size: 14 }).layoutWeight(1).accessibilityText('并发上限')
+          .onSelect((idx: number) => {
+            const id = this.profileId()
+            const choices = limitsFor(id)
+            if (idx < 0 || idx >= choices.length) return
+            Queue.setConnections(id, choices[idx])
+            this.lanes = Queue.connectionSetting(id)
           })
       }.width('100%')
       Row() {
@@ -253,14 +280,15 @@ export struct TransferPanel {
             this.update(this.concurrent, this.wifi, this.limit)
           })
       }.width('100%')
-      Text('每项限速').fontColor($r('app.color.ink'))
-      Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(6) } }) {
-        ForEach([0, 256, 1024, 4096], (kb: number) => {
-          TransferChoice({ title: kb === 0 ? '不限速' : displaySize(kb * 1024) + '/s', checked: this.limit === kb,
-            tap: () => this.update(this.concurrent, this.wifi, kb) })
-        })
+      Row() {
+        Text('每项限速').fontColor($r('app.color.ink')).layoutWeight(1)
+        Select(this.rates.map((rate: number): SelectOption => { return { value: this.rateName(rate) } }))
+          .selected(this.rates.indexOf(this.limit)).value(this.rateName(this.limit)).font({ size: 14 })
+          .accessibilityText('每项限速').onSelect((idx: number) => {
+            if (idx >= 0 && idx < this.rates.length) this.update(this.concurrent, this.wifi, this.rates[idx])
+          })
       }.width('100%')
-      Text('仅 Wi-Fi 和限速设置对新任务生效。').fontSize(12).fontColor($r('app.color.muted'))
+      Text('网络、并发上限和限速设置对新任务生效。').fontSize(12).fontColor($r('app.color.muted'))
     }
     .padding(16)
     .width('100%')

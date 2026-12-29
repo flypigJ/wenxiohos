@@ -53,8 +53,28 @@ export function lanesFor(platform: string, configured: number, wifi: boolean): n
   return wifi ? maximum : Math.min(maximum, maximum === 512 ? 64 : 16)
 }
 
+// Zero is automatic, -1 removes an override. A saved choice remains an
+// upper bound, and changing it does not change an already queued job.
+export function limitsFor(platform: string): number[] {
+  if (!platform) return connectionChoices.slice()
+  const cap = lanesFor(platform, 0, true)
+  if (cap <= 1) return []
+  return [-1].concat(connectionChoices.filter((value: number) => value <= cap))
+}
+
+export function driveLimits(saved: Record<string, number> | undefined, except: string = ''): Record<string, number> {
+  const limits: Record<string, number> = {}
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return limits
+  for (const id of Object.keys(saved)) {
+    const value = saved[id]
+    if (id && id !== except && value >= 0 && limitsFor(id).includes(value)) limits[id] = value
+  }
+  return limits
+}
+
 export class Options {
   driveConnections: number = 0
+  byDrive: Record<string, number> = {}
   connectionPolicy: number = 5
   parallel: boolean = false
   concurrency: number = 3

@@ -1,7 +1,7 @@
 import { pressLight } from '../core/TouchLight'
 import { webview } from '@kit.ArkWeb'
 import { util } from '@kit.ArkTS'
-import { ScanTarget, loginOrigin, loginQrScript, frameBox } from './LoginQr'
+import { ScanTarget, loginCode, loginOrigin, loginQrScript, frameBox } from './LoginQr'
 import { common } from '@kit.AbilityKit'
 import { window } from '@kit.ArkUI'
 import { image } from '@kit.ImageKit'
@@ -19,11 +19,20 @@ function bounds(code: scanBarcode.ScanResult): Bounds | undefined {
   return { left: Math.min(...xs), top: Math.min(...ys), right: Math.max(...xs), bottom: Math.max(...ys) }
 }
 
+interface LoginFrame {
+  origin: string
+  revision: number
+  stamp: string
+  deadline: number
+}
+
 @Component
 export struct WebCode {
   controller: webview.WebviewController = new webview.WebviewController()
   @Prop platform: string = ''
   private expiry: number = -1
+  private poll: number = -1
+  private frame?: LoginFrame
   @Prop @Watch('dismiss') revision: number = 0
   @State private reading: boolean = false
   @State private saving: boolean = false
@@ -39,7 +48,10 @@ export struct WebCode {
 
   private dismiss(): void {
     if (this.expiry !== -1) clearTimeout(this.expiry)
+    if (this.poll !== -1) clearTimeout(this.poll)
     this.expiry = -1
+    this.poll = -1
+    this.frame = undefined
     this.visible = false
     if (!this.saving) this.releaseCodes()
   }
@@ -57,7 +69,7 @@ export struct WebCode {
     if (this.closed || result.scanResults.length !== 1) return
     const found = result.scanResults[0]
     const box = bounds(found)
-    if (!box || !found.originalValue || /(?:appgallery\.huawei\.com|\/download(?:[/?#]|$)|\.apk\b)/i.test(found.originalValue)) return
+    if (!box || !found.originalValue || !loginCode(this.platform, found.originalValue)) return
     const code = cropCode(gray, width, height, box)
     if (!code) return
     const checked = await detectBarcode.decodeImage({ byteBuffer: grayFrame(code.rgba, code.side, code.side),
@@ -107,23 +119,65 @@ export struct WebCode {
     } finally { await frame.release() }
   }
 
+  private async target(origin: string, version: number, canOpen: boolean, canScan: boolean,
+    checking: boolean): Promise<ScanTarget | undefined> {
+    const raw = await this.controller.runJavaScript(loginQrScript(origin, canOpen, canScan, checking))
+    if (this.closed || this.revision !== version || !raw || raw.length > 825000 ||
+      loginOrigin(this.platform, this.controller.getUrl()) !== origin) return undefined
+    const value = JSON.parse(raw) as Object
+    return (typeof value === 'string' ? JSON.parse(value) : value) as ScanTarget
+  }
+
+  private current(frame: LoginFrame): boolean {
+    return !this.closed && this.frame === frame && this.revision === frame.revision && Date.now() < frame.deadline &&
+      loginOrigin(this.platform, this.controller.getUrl()) === frame.origin
+  }
+
+  // The page can expire, consume or replace a QR without navigating. This
+  // check neither clicks a control nor takes a snapshot behind the sheet.
+  private async verify(frame: LoginFrame): Promise<boolean> {
+    try {
+      if (!this.current(frame)) return false
+      const fresh = await this.target(frame.origin, frame.revision, false, false, true)
+      return this.current(frame) && !!fresh?.box && fresh.stamp === frame.stamp
+    } catch { return false }
+  }
+
+  private watchCode(frame: LoginFrame): void {
+    this.poll = setTimeout(async () => {
+      const valid = await this.verify(frame)
+      if (this.frame !== frame || !this.visible) return
+      if (!valid) this.dismiss()
+      else this.watchCode(frame)
+    }, 2000)
+  }
+
   private async scan(canOpen: boolean, canScan: boolean, maps: image.PixelMap[]): Promise<string> {
     const origin = loginOrigin(this.platform, this.controller.getUrl())
     if (!origin) return ''
     const version = this.revision
-    const raw = await this.controller.runJavaScript(loginQrScript(origin, canOpen, canScan))
-    if (this.closed || this.revision !== version || !raw || raw.length > 825000 ||
-      loginOrigin(this.platform, this.controller.getUrl()) !== origin) return ''
-    const value = JSON.parse(raw) as Object
-    const target = (typeof value === 'string' ? JSON.parse(value) : value) as ScanTarget
+    const target = await this.target(origin, version, canOpen, canScan, false)
+    if (!target) return ''
     if (target.action) return target.action
-    if (!target.box) return ''
-    if (target.png) {
-      try { await this.fromImage(target.png, maps) } catch {}
-    }
-    if (!maps.length && !this.closed && this.revision === version) await this.fromPage(target.box, maps)
-    if (this.closed || this.revision !== version || loginOrigin(this.platform, this.controller.getUrl()) !== origin) {
-      for (const map of maps.splice(0)) map.release().catch(() => {})
+    if (!target.box || !target.stamp) return ''
+    let confirmed = false
+    try {
+      if (target.png) {
+        try { await this.fromImage(target.png, maps) } catch {}
+      }
+      if (!maps.length && !this.closed && this.revision === version) await this.fromPage(target.box, maps)
+      if (!maps.length) return ''
+      // A cross-origin frame hides its internal state. Keep only a brief
+      // preview of it and require the same official frame at save time.
+      const frame: LoginFrame = { origin, revision: version, stamp: target.stamp,
+        deadline: Date.now() + (target.frame ? 15000 : 60000) }
+      this.frame = frame
+      confirmed = await this.verify(frame)
+    } finally {
+      if (!confirmed) {
+        this.frame = undefined
+        for (const map of maps.splice(0)) map.release().catch(() => {})
+      }
     }
     return ''
   }
@@ -146,13 +200,15 @@ export struct WebCode {
         await new Promise<void>((resolve) => setTimeout(resolve, 420))
       }
       if (this.closed) return
-      if (!maps.length) {
+      const frame = this.frame
+      if (!maps.length || !frame) {
         this.getUIContext().getPromptAction().showToast({ message: '官网未提供可用的登录二维码' })
         return
       }
       this.codes = maps.splice(0)
       this.visible = true
-      this.expiry = setTimeout(() => this.dismiss(), 60000)
+      this.expiry = setTimeout(() => { if (this.frame === frame) this.dismiss() }, Math.max(0, frame.deadline - Date.now()))
+      this.watchCode(frame)
     } finally {
       for (const map of maps) map.release().catch(() => {})
       this.reading = false
@@ -161,20 +217,23 @@ export struct WebCode {
 
   private async save(): Promise<void> {
     const code = this.codes[this.index]
-    if (!code || this.saving || !this.visible) return
+    const frame = this.frame
+    if (!code || !frame || this.saving || !this.visible || this.closed) return
     this.saving = true
     try {
+      if (!await this.verify(frame) || !this.visible) { this.dismiss(); return }
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext
       const library = photoAccessHelper.getPhotoAccessHelper(ctx)
       const uri = await library.createAsset(photoAccessHelper.PhotoType.IMAGE, 'png')
       const file = await fs.open(uri, fs.OpenMode.WRITE_ONLY)
       try {
+        if (!this.visible || !this.current(frame)) { this.dismiss(); return }
         const packer = image.createImagePacker()
         try {
           await packer.packToFile(code, file.fd, { format: 'image/png', quality: 100 })
         } finally { await packer.release() }
       } finally { await fs.close(file) }
-      this.visible = false
+      this.dismiss()
     } catch {
       if (!this.closed) this.getUIContext().getPromptAction().showToast({ message: '未能保存二维码' })
     } finally {

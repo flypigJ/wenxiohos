@@ -1,0 +1,346 @@
+// AGPL-3.0-only. The scan and every path recheck are read-only. Only the
+// upload task owns the destination IDs and decides when a write is safe.
+import { common } from '@kit.AbilityKit'
+import { fileIo as fs } from '@kit.CoreFileKit'
+import { AccountStore } from '../AccountStore'
+import { personalDownload } from '../Capabilities'
+import { DriveLogin } from '../DriveLogin'
+import { DriveFile, contentMd5 } from '../Files'
+import { Personal } from '../Personal'
+import { validName, validParent } from '../uploads/UploadFile'
+import { WifiAccess } from '../../transfers/WifiAccess'
+import { CopyNode, CopyPlan, CopySource } from './CopySource'
+import { copySelection } from './CopyPolicy'
+import { DriveCopy } from './DriveCopy'
+
+const MAX_DEPTH = 40
+const MAX_FILES = 3000
+const MAX_DIRECTORIES = 10000
+
+// A new scope is created for each attempt. An old, late login cannot install
+// its reader in a newer attempt, even for the same account.
+class TreeReader {
+  private readonly platform: string
+  private readonly current: () => boolean
+  private drive?: Personal
+  private pin?: Promise<boolean>
+  private bound: boolean = false
+  private reason?: Error
+  private abort?: () => void
+
+  constructor(platform: string, current: () => boolean) {
+    this.platform = platform
+    this.current = current
+  }
+
+  checkNetwork(): void {
+    if (this.bound && !WifiAccess.valid()) throw new Error('copy-wifi')
+  }
+
+  guard(check: () => void): void {
+    if (this.reason) throw this.reason
+    check()
+    if (!this.current()) throw new Error('account')
+    this.checkNetwork()
+  }
+
+  stop(error: Error): void {
+    if (this.reason) return
+    this.reason = error
+    this.abort?.()
+    try { this.drive?.close() } catch {}
+    this.drive = undefined
+  }
+
+  private async network<T>(pending: Promise<T>, check: () => void): Promise<T> {
+    const until = Date.now() + 90000
+    const timer = setInterval(() => {
+      try {
+        this.guard(check)
+        if (Date.now() > until) throw new Error('copy-network')
+      } catch (error) { this.stop(error as Error) }
+    }, 500)
+    let result: T
+    try {
+      result = await new Promise<T>((resolve, reject) => {
+        this.abort = () => reject(this.reason)
+        pending.then(resolve, reject)
+      })
+    } catch (error) {
+      this.guard(check)
+      const err = error as Error
+      if (DriveLogin.expired(err) || /登录|账号|身份验证/.test(err.message)) throw new Error('account')
+      if (/变化|不存在|已删除|已移除/.test(err.message)) throw new Error('copy-changed')
+      if (/目录过大|过多/.test(err.message)) throw new Error('tree')
+      if (/权限|不支持|无效|不完整|目录异常/.test(err.message)) throw new Error('copy-reply')
+      throw new Error('copy-network')
+    } finally {
+      clearInterval(timer)
+      this.abort = undefined
+    }
+    this.guard(check)
+    return result
+  }
+
+  async start(wifi: boolean, check: () => void): Promise<void> {
+    this.guard(check)
+    if (this.drive) return
+    if (wifi) {
+      this.pin = WifiAccess.acquire()
+      try { this.bound = await this.pin } catch { throw new Error('copy-wifi') }
+      this.guard(check)
+      if (!this.bound) throw new Error('copy-wifi')
+    }
+    const drive = await this.network(DriveLogin.open(this.platform).then((opened: Personal | undefined) => {
+      if (this.reason) {
+        opened?.close()
+        throw this.reason
+      }
+      this.drive = opened
+      return opened
+    }), check)
+    this.guard(check)
+    if (!drive) throw new Error('account')
+    await this.network(drive.connect(), check)
+  }
+
+  async list(id: string, check: () => void): Promise<DriveFile[]> {
+    this.guard(check)
+    if (!this.drive || this.abort) throw new Error('stopped')
+    const rows = await this.network(this.drive.list(id), check)
+    if (!Array.isArray(rows)) throw new Error('copy-reply')
+    return rows
+  }
+
+  async dispose(): Promise<void> {
+    this.stop(new Error('stopped'))
+    if (this.pin) {
+      try { await this.pin } catch {}
+    }
+    if (this.bound) {
+      this.bound = false
+      await WifiAccess.release().catch(() => {})
+    }
+  }
+}
+
+class SourceFolder {
+  readonly row: DriveFile
+  readonly parent?: SourceFolder
+  readonly depth: number
+  readonly node: CopyNode
+  readonly children: Map<string, DriveFile> = new Map()
+
+  constructor(row: DriveFile, parent: SourceFolder | undefined,
+    verify: (folder: SourceFolder, check: () => void) => Promise<void>) {
+    this.row = row
+    this.parent = parent
+    this.depth = parent ? parent.depth + 1 : 0
+    this.node = { name: row.name, parent: parent?.node, identity: '', remote: '',
+      verify: (check: () => void): Promise<void> => verify(this, check) }
+  }
+}
+
+interface TreeSnapshot {
+  folders: SourceFolder[]
+  plan: CopyPlan
+}
+
+export class CopyTree implements CopySource {
+  readonly name: string
+  readonly bytes: number = 0
+  readonly folder: boolean = true
+  private readonly context: common.UIAbilityContext
+  private readonly platform: string
+  private readonly parent: string
+  private readonly root: DriveFile
+  private readonly wifi: boolean
+  private readonly owner: string
+  private readonly current: () => boolean
+  private readonly requested: () => boolean
+  private snapshot?: TreeSnapshot
+  private reader?: TreeReader
+  private busy: boolean = false
+  private cleanup?: Promise<void>
+
+  constructor(context: common.UIAbilityContext, platform: string, parent: string, file: DriveFile,
+    wifi: boolean, valid: () => boolean) {
+    this.context = context
+    this.platform = platform
+    this.parent = parent
+    this.name = file.name
+    this.root = this.identity(file)
+    this.wifi = wifi
+    this.owner = AccountStore.ownerId(platform)
+    this.current = AccountStore.watching(platform)
+    this.requested = valid
+  }
+
+  valid(): boolean {
+    try {
+      return !!this.owner && this.current() && this.requested() && this.owner === AccountStore.ownerId(this.platform)
+    } catch { return false }
+  }
+
+  checkNetwork(): void { this.reader?.checkNetwork() }
+  cancel(): void { this.reader?.stop(new Error('stopped')) }
+
+  async prepare(): Promise<fs.File | undefined> { throw new Error('copy-reply') }
+
+  async dispose(): Promise<void> {
+    if (this.cleanup) return this.cleanup
+    const reader = this.reader
+    if (!reader) return
+    this.reader = undefined
+    this.cleanup = reader.dispose()
+    try { await this.cleanup } finally { this.cleanup = undefined }
+  }
+
+  // Baidu's fs_id is stable even though its row key is a reusable path.
+  // Other grants, download links and preview addresses never enter the plan.
+  private identity(row: DriveFile): DriveFile {
+    return { id: row.id, name: row.name, folder: row.folder, bytes: row.bytes, download: '',
+      exactBytes: row.exactBytes, space: row.space, spaceId: row.spaceId, readOnly: row.readOnly,
+      downloadBlocked: row.downloadBlocked, modified: row.modified, md5: contentMd5(row.md5 ?? ''),
+      grant: this.platform === 'baidu' ? row.grant : undefined,
+      contentRevision: this.platform === 'wopan' ? row.contentRevision : undefined }
+  }
+
+  private validate(row: DriveFile, parent: string): void {
+    if (!row || typeof row.folder !== 'boolean' || typeof row.id !== 'string' || row.id === '0' ||
+      row.spaceId !== this.root.spaceId || row.spaceId?.startsWith('@')) throw new Error('copy-reply')
+    if (typeof row.name !== 'string' || !validName(row.name)) throw new Error('name')
+    if (!row.folder && row.bytes === 0 && row.exactBytes !== false) throw new Error('empty')
+    if (!copySelection(row)) throw new Error('copy-reply')
+    if (this.platform === 'baidu' && (typeof row.grant !== 'string' || !/^[1-9]\d{0,31}$/.test(row.grant) ||
+      row.id !== (parent === '0' || parent === '/' ? '/' : parent + '/') + row.name)) throw new Error('copy-reply')
+    if (row.folder) {
+      if (!validParent(this.platform, row.id) || !Number.isSafeInteger(row.bytes) || row.bytes < 0) {
+        throw new Error('copy-reply')
+      }
+    } else {
+      if (this.platform === 'wopan' && !row.contentRevision ||
+        this.platform === 'pan115' && (!/^\d{1,32}$/.test(row.id) || !/^[A-Za-z0-9]{1,256}$/.test(row.grant ?? ''))) {
+        throw new Error('copy-reply')
+      }
+    }
+  }
+
+  private compare(previous: DriveFile, row: DriveFile, parent: string): void {
+    try { this.validate(row, parent) } catch { throw new Error('copy-changed') }
+    if (previous.id !== row.id || previous.name !== row.name || previous.folder !== row.folder ||
+      previous.modified !== row.modified || previous.spaceId !== row.spaceId ||
+      this.platform === 'baidu' && previous.grant !== row.grant || !row.folder &&
+      (previous.bytes !== row.bytes || previous.md5 !== contentMd5(row.md5 ?? '') ||
+       this.platform === 'wopan' && previous.contentRevision !== row.contentRevision)) throw new Error('copy-changed')
+  }
+
+  private async locate(reader: TreeReader, parent: string, row: DriveFile, check: () => void): Promise<void> {
+    const items = await reader.list(parent, check)
+    const matches = items.filter((item: DriveFile) => item?.id === row.id)
+    if (matches.length !== 1) throw new Error('copy-changed')
+    this.compare(row, matches[0], parent)
+  }
+
+  private async members(reader: TreeReader, folder: SourceFolder, check: () => void): Promise<void> {
+    const rows = await reader.list(folder.row.id, check)
+    if (rows.length !== folder.children.size) throw new Error('copy-changed')
+    const seen = new Set<string>()
+    for (const row of rows) {
+      const original = folder.children.get(row?.id)
+      if (!original || seen.has(row.id)) throw new Error('copy-changed')
+      this.compare(original, row, folder.row.id)
+      seen.add(row.id)
+    }
+  }
+
+  private async verify(folder: SourceFolder, directory: boolean, check: () => void): Promise<void> {
+    const reader = this.reader
+    if (!reader || this.busy || !this.snapshot) throw new Error('stopped')
+    this.busy = true
+    try {
+      const path: SourceFolder[] = []
+      let step: SourceFolder | undefined = folder
+      while (step) {
+        path.push(step)
+        step = step.parent
+      }
+      for (let i = path.length - 1; i >= 0; i--) {
+        await this.locate(reader, path[i].parent?.row.id ?? this.parent, path[i].row, check)
+      }
+      if (directory) await this.members(reader, folder, check)
+      reader.guard(check)
+    } finally { this.busy = false }
+  }
+
+  private async discover(reader: TreeReader, check: () => void): Promise<TreeSnapshot> {
+    const verify = (folder: SourceFolder, guard: () => void): Promise<void> => this.verify(folder, true, guard)
+    const folders = [new SourceFolder(this.root, undefined, verify)]
+    const visited = new Set<string>([this.parent, this.root.id])
+    const baiduIds = new Set<string>([this.root.grant ?? ''])
+    const files: CopyNode[] = []
+    let total = 0
+    for (let i = 0; i < folders.length; i++) {
+      const parent = folders[i]
+      const rows = await reader.list(parent.row.id, check)
+      if (rows.length > MAX_DIRECTORIES + MAX_FILES - folders.length - files.length) throw new Error('tree')
+      const names = new Set<string>()
+      for (const row of rows) {
+        if (parent.depth + 1 >= MAX_DEPTH) throw new Error('tree')
+        this.validate(row, parent.row.id)
+        if (this.platform === 'baidu' && row.grant) {
+          if (baiduIds.has(row.grant)) throw new Error('copy-changed')
+          baiduIds.add(row.grant)
+        }
+        const name = row.name.normalize('NFC').toLowerCase()
+        if (names.has(name)) throw new Error('duplicate')
+        if (parent.children.has(row.id)) throw new Error('copy-changed')
+        names.add(name)
+        const stable = this.identity(row)
+        parent.children.set(row.id, stable)
+        if (row.folder) {
+          if (folders.length >= MAX_DIRECTORIES || visited.has(row.id)) throw new Error('tree')
+          visited.add(row.id)
+          folders.push(new SourceFolder(stable, parent, verify))
+        } else {
+          total += row.bytes
+          if (files.length >= MAX_FILES || !Number.isSafeInteger(total)) throw new Error('tree')
+          const source = new DriveCopy(this.context, this.platform, parent.row.id, stable, this.wifi, () => this.valid())
+          files.push({ name: row.name, parent: parent.node, identity: '', remote: '', source,
+            verify: (guard: () => void): Promise<void> => this.verify(parent, false, guard) })
+        }
+      }
+    }
+    const directories = folders.map((item: SourceFolder) => item.node)
+    return { folders, plan: { directories, files, total } }
+  }
+
+  async scan(check: () => void): Promise<CopyPlan> {
+    if (this.busy || this.cleanup) throw new Error('stopped')
+    this.busy = true
+    const reader = this.reader ?? new TreeReader(this.platform, () => this.valid())
+    this.reader = reader
+    try {
+      reader.guard(check)
+      if (!personalDownload(this.platform) || !validParent(this.platform, this.parent) ||
+        !this.root.folder || this.root.id === this.parent) throw new Error('copy-reply')
+      this.validate(this.root, this.parent)
+      await reader.start(this.wifi, check)
+      await this.locate(reader, this.parent, this.root, check)
+      if (this.snapshot) {
+        // Match by source identity, independent of list order. Never replace
+        // a partially completed destination plan with a newly scanned tree.
+        for (const folder of this.snapshot.folders) await this.members(reader, folder, check)
+        reader.guard(check)
+        return this.snapshot.plan
+      }
+      const scanned = await this.discover(reader, check)
+      reader.guard(check)
+      this.snapshot = scanned
+      return scanned.plan
+    } catch (error) {
+      await this.dispose()
+      throw error as Error
+    } finally { this.busy = false }
+  }
+}

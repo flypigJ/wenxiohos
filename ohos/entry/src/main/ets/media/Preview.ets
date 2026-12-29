@@ -6,7 +6,7 @@ import { filePreview } from '@kit.PreviewKit'
 import { OnlineReader, privateSource, previewError } from './OnlineReader'
 import { util } from '@kit.ArkTS'
 import { pdfViewManager, PdfView, pdfService } from '@kit.PDFKit'
-import { mimeOf, extension, officeFormat } from './MediaFormat'
+import { MediaRefresh, MediaSourceTicket, mimeOf, extension, officeFormat } from './MediaFormat'
 
 export function online(path: string): boolean {
   return path.startsWith('https://') || path.startsWith('http://')
@@ -58,6 +58,7 @@ export struct DocumentPreview {
   bytes: number = 0
   cloud: boolean = false
   valid: () => boolean = () => true
+  refresh?: MediaRefresh
   onClose: () => void = () => {}
   @State private mime: string = ''
   @State private text: string = ''
@@ -83,9 +84,13 @@ export struct DocumentPreview {
   private officeTimer: number = -1
   private tmp: string = ''
   private disposed: boolean = false
+  private generation: number = 0
   private lifecycle: ApplicationStateChangeCallback = {
     onApplicationForeground: () => {},
-    onApplicationBackground: () => { this.reader?.cancel() }
+    onApplicationBackground: () => {
+      this.generation++
+      this.reader?.cancel()
+    }
   }
 
   aboutToAppear(): void {
@@ -203,7 +208,7 @@ export struct DocumentPreview {
     } else if (result !== pdfService.ParseResult.PARSE_SUCCESS) this.status = '无法打开此 PDF'
   }
 
-  private async load(): Promise<void> {
+  private async load(retry: boolean = false): Promise<void> {
     if (this.loading || this.disposed || this.officeOpen || !this.valid()) return
     const asText = this.mime === 'text/plain'
     const asPdf = this.mime === 'application/pdf'
@@ -221,10 +226,17 @@ export struct DocumentPreview {
       this.clearTemporary()
       let path = this.url
       if (online(this.url)) {
-        const reader = new OnlineReader(this.url, this.headers, this.cloud)
+        const serial = ++this.generation
+        const current = (): boolean => !this.disposed && serial === this.generation && this.valid()
+        let ticket: MediaSourceTicket = { url: this.url, headers: this.headers, bytes: this.bytes }
+        if (retry && this.cloud && this.refresh) {
+          ticket = await OnlineReader.renew(this.refresh, current, this.bytes)
+          if (!current()) throw new Error('cancelled')
+        }
+        const reader = new OnlineReader(ticket.url, ticket.headers, this.cloud)
         this.reader = reader
-        const block = await reader.read(limit, this.bytes, asText ? 0 : -1)
-        if (this.disposed || !this.valid()) return
+        const block = await reader.read(limit, ticket.bytes, asText ? 0 : -1)
+        if (!current()) throw new Error('cancelled')
         if (block.type === 'text/html' && extension(this.title, this.url) !== 'html') throw new Error('denied')
         if (asText) {
           this.text = decodeBytes(new Uint8Array(block.data)) +
@@ -327,7 +339,7 @@ export struct DocumentPreview {
                 .onSubmit(() => { this.load() })
             }
             Button(this.passwordRequired ? '打开' : '重试').attributeModifier(pressLight)
-              .onClick(() => { this.load() })
+              .onClick(() => { this.load(true) })
           }.padding(18).margin(16).constraintSize({ maxWidth: 400 })
             .backgroundColor($r('app.color.start_window_background')).borderRadius(16)
         }

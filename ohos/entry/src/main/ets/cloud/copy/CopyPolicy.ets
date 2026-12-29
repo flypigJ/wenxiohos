@@ -29,10 +29,17 @@ export function checkCopyTarget(platform: string, url: string, headers: Record<s
   }
 }
 
+function copyEntry(file: DriveFile): boolean {
+  return !file.space && !file.readOnly && !file.downloadBlocked && !!file.id && !file.id.startsWith('@') &&
+    file.id.length <= 8192 && !/[\x00-\x1f\x7f]/.test(file.id) && validName(file.name)
+}
+
+export function copySelection(file: DriveFile): boolean {
+  return file.folder ? copyEntry(file) : copyable(file)
+}
+
 export function copyable(file: DriveFile): boolean {
-  return !file.folder && !file.space && !file.readOnly && !file.downloadBlocked && !!file.id && !file.id.startsWith('@') &&
-    file.id.length <= 8192 && !/[\x00-\x1f\x7f]/.test(file.id) && validName(file.name) &&
-    !/\.(?:m3u8|mpd)$/i.test(file.name) && file.exactBytes !== false &&
+  return !file.folder && copyEntry(file) && !/\.(?:m3u8|mpd)$/i.test(file.name) && file.exactBytes !== false &&
     Number.isSafeInteger(file.bytes) && file.bytes > 0
 }
 

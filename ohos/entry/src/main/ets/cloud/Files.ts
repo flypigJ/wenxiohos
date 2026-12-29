@@ -119,7 +119,7 @@ export function sameFile(left: DriveFile, right: DriveFile): boolean {
 // A destination must come from the current account's visible folder tree.
 // Moving a folder into itself or into one of its descendants is never valid.
 export function destinationIssue(selection: DriveFile[], source: string, path: DriveFile[], entries: DriveFile[],
-  wholePackage: boolean = false): string {
+  wholePackage: boolean = false, copying: boolean = false): string {
   const target = path.length ? path[path.length - 1].id : '0'
   if (path.some((file: DriveFile) => file.readOnly) || selection.some((file: DriveFile) => file.readOnly)) {
     return '此空间仅供浏览'
@@ -133,6 +133,24 @@ export function destinationIssue(selection: DriveFile[], source: string, path: D
   }
   // A package title is not the name of an item in the destination.
   if (wholePackage && !source) return ''
+  if (copying) {
+    const selected = new Map<string, DriveFile>()
+    for (const item of selection) {
+      const key = item.name.normalize('NFC').toLowerCase()
+      if (selected.has(key)) return '所选项目有重名'
+      selected.set(key, item)
+    }
+    const seen = new Set<string>()
+    for (const item of entries) {
+      const key = item.name.normalize('NFC').toLowerCase()
+      const original = selected.get(key)
+      if (!original) continue
+      if (seen.has(key) || !item.folder || !original.folder || item.readOnly || !item.id ||
+        item.name !== original.name) return '目标目录已有同名项目'
+      seen.add(key)
+    }
+    return ''
+  }
   const names = new Set(selection.map((file: DriveFile) => file.name))
   if (entries.some((file: DriveFile) => names.has(file.name))) return '目标目录已有同名项目'
   return ''

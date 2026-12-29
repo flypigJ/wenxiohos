@@ -20,7 +20,7 @@ import { DirectoryFinder } from './DirectoryFinder'
 import { DirectoryHistory } from './DirectorySearchModel'
 import { Destination } from './Destination'
 import { CopyDestination } from './copy/CopyDestination'
-import { copyable } from './copy/CopyPolicy'
+import { copySelection } from './copy/CopyPolicy'
 import { FileFavorite, FileFavorites } from './FileFavorites'
 import { SavedFiles } from './SavedFiles'
 import { SpaceChooser } from './SpaceChooser'
@@ -42,10 +42,8 @@ import { Link, hostOf, leaf, kind, libraryLink, correctShareCode, aliyunShareRou
 import { DriveFile, filterFiles, FileOrder, fileType, fileDate, changeDirection } from './Files'
 import { ShareSession } from './ShareSession'
 
-interface FileSource {
-  url: string
-  headers: Record<string, string>
-}
+import { MediaRefresh } from '../media/MediaFormat'
+import { mediaRefresh, originalFile } from './Original'
 
 const DESKTOP_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36'
@@ -68,7 +66,8 @@ export struct CloudPanel {
   onClose: () => void = () => {}
   onPresence: (id: string, state: Presence) => void = () => {}
   onDownload: (url: string, name: string) => void = () => {}
-  onMedia: (url: string, name: string, preview: boolean, headers: Record<string, string>, bytes: number, valid: () => boolean) => void = () => {}
+  onMedia: (url: string, name: string, preview: boolean, headers: Record<string, string>, bytes: number,
+    valid: () => boolean, refresh: MediaRefresh) => void = () => {}
   onCopy: (value: string) => void = () => {}
   @State private picking: boolean = false
   @State private chosen: string[] = []
@@ -81,6 +80,8 @@ export struct CloudPanel {
   private stopUploads?: () => void
   private uploadRefresh: number = -1
   @State private loginPage: boolean = false
+  @State private loginBlocked: boolean = false
+  private listingCurrent?: () => boolean
   @State private accountPage: boolean = false
   @State private batchMessage: string = ''
   @State @Watch('continueExpiry') private scanning: boolean = false
@@ -264,15 +265,22 @@ export struct CloudPanel {
     this.busy = true
     this.items = []
     const current = child ?? new ShareSession(this.link)
+    const valid = this.link.platform === 'github' ? (): boolean => true : AccountStore.watching(this.link.platform)
+    this.listingCurrent = valid
     this.session = current
     try {
       const parentId = path.length > 0 ? path[path.length - 1].id : ''
       const files = afterLogin ? await current.listAfterLogin(parentId, path) : await current.list(parentId, path)
-      if (this.session === current && !this.web) this.items = files
+      if (this.session === current && !this.web) {
+        if (valid() || !current.usesAccount()) this.items = files
+        else this.error = '登录状态已变更，请刷新目录'
+      }
     } catch (err) {
       if (this.session === current && !this.web) {
         const reason = (err as Error).message ?? ''
-        if (current.loginRequired && !afterLogin && this.nativeDrive()) this.requestLogin([], undefined, DriveLogin.expired(err as Error))
+        if (current.loginRequired && !afterLogin && this.nativeDrive() && valid()) {
+          this.requestLogin([], undefined, DriveLogin.expired(err as Error))
+        }
         this.error = /^[\u4e00-\u9fff]/.test(reason) && !reason.includes('://') ? reason : '无法获取目录，请检查网络或打开原网页。'
       }
     } finally {
@@ -380,9 +388,10 @@ export struct CloudPanel {
 
   private sheetError(err: Error): void {
     if (!DriveLogin.expired(err)) return
+    const valid = this.destinationValid?.() ?? this.listingCurrent?.() ?? false
     this.closeSheet()
     if (this.account) this.failure(err)
-    else this.requestLogin([], undefined, true)
+    else if (valid) this.requestLogin([], undefined, true)
   }
 
   private filter(): void {
@@ -579,6 +588,7 @@ export struct CloudPanel {
   private stopLogin(): void {
     this.login?.stop()
     this.login = undefined
+    this.loginBlocked = false
   }
 
   private accountInfo(account: Personal): string {
@@ -608,6 +618,7 @@ export struct CloudPanel {
       this.login = undefined
       this.onPresence(this.link.platform, Presence.Active)
       this.terms.bind(AccountStore.watching(this.link.platform))
+      this.folderStamp++
       this.onCapacity(this.link.platform, account.used, account.total)
       if (this.isolated) AccountStore.finishLogin()
       if (this.loginPage) {
@@ -617,10 +628,7 @@ export struct CloudPanel {
         const preview = this.pendingPreview
         const save = this.restoreAfterLogin
         this.endLogin()
-        if (preview) this.preview(preview, true)
-        else if (files.length) this.downloadBatch(files, true)
-        else if (save.length) this.destination(save, true)
-        else this.load(this.stack, true)
+        this.resumeShare(files, preview, save)
         return
       }
       this.account?.close()
@@ -640,7 +648,43 @@ export struct CloudPanel {
       if (same && previous.length) this.restorePath(account, previous)
       else if (this.link.platform === 'baidu' && files.length >= 100) this.loadDrive([])
       else this.capacity(account)
-    }, needsPage(this.link.platform) ? () => this.pageLogin() : undefined, this.isolated)
+    }, needsPage(this.link.platform) ? () => this.pageLogin() : undefined, this.isolated, (blocked: boolean) => {
+      if (!this.disposed && this.login === watch && this.web) this.loginBlocked = blocked
+    })
+  }
+
+  private async resumeShare(files: DriveFile[], preview: DriveFile | undefined, save: DriveFile[]): Promise<void> {
+    if (this.disposed || this.web || this.drive || this.busy || this.pending || this.scanning || this.mode) return
+    // Keep a fast package's anonymous preview for the comparison made at
+    // confirmation. A new preview could silently replace the selected set.
+    if (save.length && this.fastShare()) {
+      await this.destination(save, true)
+      return
+    }
+    const valid = AccountStore.watching(this.link.platform)
+    const previous = this.session
+    const reading = this.load(this.stack.slice(), true)
+    const fresh = this.session
+    await reading
+    if (this.disposed || this.web || !valid() || !fresh || previous === fresh || this.session !== fresh || this.error) return
+    const requested = preview ? [preview] : files.length ? files : save
+    if (!requested.length) return
+    const verified: DriveFile[] = []
+    for (const before of requested) {
+      const rows = this.items.filter((row: DriveFile) => row.id === before.id && row.folder === before.folder)
+      const row = rows[0]
+      if (rows.length !== 1 || !before.id || before.name !== row.name || before.bytes !== row.bytes ||
+        (!row.folder && before.modified && before.modified !== row.modified) ||
+        (before.contentRevision && before.contentRevision !== row.contentRevision) ||
+        (save.length ? row.restoreBlocked : row.downloadBlocked)) {
+        this.toast('分享内容或权限已变化，请重新选择')
+        return
+      }
+      verified.push(row)
+    }
+    if (preview) await this.preview(verified[0], true)
+    else if (files.length) await this.downloadBatch(verified, true)
+    else await this.destination(verified, true)
   }
 
   private async restorePath(account: Personal, path: DriveFile[]): Promise<void> {
@@ -743,7 +787,7 @@ export struct CloudPanel {
     if (this.disposed || this.web || this.preparing || !this.nativeDrive()) return
     this.batchMessage = ''
     if (expired || AccountStore.expired(this.link.platform)) {
-      this.beginLogin(roots, preview, save)
+      this.renewShareLogin(roots, preview, save)
       return
     }
     const current = this.session
@@ -755,6 +799,22 @@ export struct CloudPanel {
         if (!this.disposed && !this.web && current === this.session) this.beginLogin(roots, preview, save)
       } }
     })
+  }
+
+  private async renewShareLogin(roots: DriveFile[], preview: DriveFile | undefined, save: DriveFile[]): Promise<void> {
+    const platform = this.link.platform
+    const session = this.session
+    if (!AccountStore.expired(platform)) {
+      const active = AccountStore.watching(platform)
+      this.preparing = true
+      this.history.clear()
+      this.onPresence(platform, Presence.Check)
+      try { await AccountStore.expire(platform) } catch {}
+      finally { this.preparing = false }
+      if (!active() && !AccountStore.expired(platform)) return
+    }
+    if (this.disposed || this.web || this.session !== session) return
+    await this.beginLogin(roots, preview, save)
   }
 
   private async beginLogin(roots: DriveFile[], preview?: DriveFile, save: DriveFile[] = []): Promise<void> {
@@ -808,7 +868,7 @@ export struct CloudPanel {
         (row: DriveFile) => drive ? drive.list(row.id) : session.list(row.id),
         async (row: DriveFile, batch: Batch) => {
           if (!valid()) { job.cancel(); throw new Error('已停止') }
-          const source = await this.resolveFile(row, session, drive)
+          const source = await originalFile(platform, row, session, drive)
           if (!valid()) { job.cancel(); throw new Error('已停止') }
           const owner = drive || session.usesAccount() ? await AccountStore.downloadOwner(platform) : ''
           await Queue.add(source.url, row.name, source.headers, single ? undefined : batch,
@@ -840,8 +900,8 @@ export struct CloudPanel {
       this.scanning = false
       this.scanSession = undefined
       this.job = undefined
-      if (active && expired && drive) this.expired(drive)
-      else if (active && promptLogin) this.requestLogin(roots, undefined, expired)
+      if (active && signed() && expired && drive) this.expired(drive)
+      else if (active && signed() && promptLogin) this.requestLogin(roots, undefined, expired)
     }
   }
 
@@ -1098,19 +1158,6 @@ export struct CloudPanel {
     } finally { this.pending = false }
   }
 
-  private async resolveFile(file: DriveFile, session: ShareSession, drive?: Personal): Promise<FileSource> {
-    if (file.downloadBlocked) throw new Error('网盘不允许下载此项目')
-    if (drive) {
-      const url = await drive.direct(file)
-      return { url, headers: drive.downloadHeaders(url) }
-    }
-    if (shareDownload(this.link.platform)) return session.direct(file)
-    if (!file.download || !file.download.startsWith('https://') || !hostOf(file.download)) {
-      throw new Error('网盘没有返回可用的文件地址')
-    }
-    return session.publicDownload(file)
-  }
-
   private async preview(file: DriveFile, afterLogin: boolean = false): Promise<void> {
     if (this.pending || this.disposed || file.folder || file.downloadBlocked || this.web) return
     const session = this.session?.fork() ?? new ShareSession(this.link)
@@ -1124,9 +1171,11 @@ export struct CloudPanel {
       const current = drive ? file :
         (await session.prepareDownload(this.stack.length ? this.parent() : '', [file], afterLogin, this.stack.slice()))[0]
       if (this.reader !== session || !current || this.disposed || !active()) return
-      const source = await this.resolveFile(current, session, drive)
+      const source = await originalFile(this.link.platform, current, session, drive)
       if (this.reader !== session || this.disposed || this.account !== drive || !active()) return
-      this.onMedia(source.url, file.name, kind(file.name) === 'preview', source.headers, file.exactBytes === false ? 0 : file.bytes, active)
+      const renew = mediaRefresh(this.link, current, this.stack, drive, session.usesAccount(), active)
+      this.onMedia(source.url, file.name, kind(file.name) === 'preview', source.headers,
+        current.exactBytes === false ? 0 : current.bytes, active, renew)
     } catch (err) {
       if (this.reader === session && !this.disposed) {
         login = !drive && session.loginRequired && !afterLogin
@@ -1138,7 +1187,7 @@ export struct CloudPanel {
       if (this.reader === session) {
         this.reader = undefined
         this.pending = false
-        if (login && !this.disposed) this.requestLogin([], file, expired)
+        if (login && active() && !this.disposed) this.requestLogin([], file, expired)
       }
     }
   }
@@ -1164,7 +1213,7 @@ export struct CloudPanel {
       const saved = this.shelf?.find(this.savedFiles, this.stack, item)
       if (saved) this.updateFavorite(saved.id)
     } else if (name === '复制到') {
-      if (!this.canCopy() || !items.every(copyable)) return
+      if (!this.canCopy() || !items.every(copySelection)) return
       if (items.length > 500) { this.toast('一次最多复制 500 个文件'); return }
       this.targets = items
       this.mode = name
@@ -1466,7 +1515,7 @@ export struct CloudPanel {
   @Builder
   private moreMenu() {
     Menu() {
-      if (this.canCopy() && this.selected().every(copyable)) {
+      if (this.canCopy() && this.selected().every(copySelection)) {
         MenuItem({ content: '复制到' }).onClick(() => this.action('复制到', this.selected()))
       }
       if (this.movable(this.selected())) {
@@ -1619,7 +1668,7 @@ export struct CloudPanel {
           close: () => this.stopSearch(),
           choose: (name: string, path: DriveFile[], file: DriveFile) => { this.openHit(name, path, file) },
           onError: (reason: Error) => {
-            if (!this.drive && /请先登录|登录已过期/.test(reason.message)) {
+            if (!this.drive && this.listingCurrent?.() && /请先登录|登录已过期/.test(reason.message)) {
               this.stopSearch()
               this.requestLogin([], undefined, DriveLogin.expired(reason))
             } else this.failure(reason)
@@ -1630,6 +1679,10 @@ export struct CloudPanel {
             space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) } }) {
             if ((this.loginPage || this.accountPage) && canIUse('SystemCapability.Multimedia.Scan.ScanBarcode')) {
               WebCode({ revision: this.webRevision, controller: this.controller, platform: this.link.platform })
+            }
+            if (this.loginBlocked && (this.loginPage || this.accountPage)) {
+              Button('重新验证').attributeModifier(pressLight).fontSize(14)
+                .onClick(() => { this.login?.retry() })
             }
             if (!this.loginPage && !this.accountPage && this.nativeDrive()) {
               Button('打开我的网盘').attributeModifier(pressLight).fontSize(14).backgroundColor('#0A59F7').onClick(() => this.openDrive())

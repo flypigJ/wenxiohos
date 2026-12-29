@@ -182,7 +182,7 @@ const stateFor=(platform='aliyun',opts={})=>{
         const fd=++s.serial
         const path='/sandbox/temporary-'+fd
         table.set(path,{...table.get('/data/docs/report.txt'),size:this.actual??s.bytes.length,
-          isFile:()=>!this.folder,isDirectory:()=>!!this.folder})
+          isFile:()=>!this.invalidHandle,isDirectory:()=>!!this.invalidHandle})
         s.open.set(fd,path)
         this.handle=fd
         progress(s.bytes.length)
@@ -467,7 +467,7 @@ test('a revoked source, stale destination, directory or wrong size stops without
     const source=s.source('a')
     if(reason==='source')source.whileReading=()=>source.active=false
     if(reason==='target')source.whileReading=()=>s.active=false
-    if(reason==='folder')source.folder=true
+    if(reason==='folder')source.invalidHandle=true
     if(reason==='truncated')source.actual=2
     await s.copy(source)
     const [row]=await s.wait()
@@ -693,4 +693,159 @@ test('a confirmed 123 miss cannot report a successful relay against a different 
   assert.equal(row.uncertain,true)
   assert.equal(row.retryable,false)
   assert.equal(s.writes,2)
+})
+
+function folderSource(s,children=[]) {
+  const folder=(name,parent)=>({name,parent,identity:'',remote:'',async verify(check){check()}})
+  const root=folder('library')
+  const sub=folder('sub',root)
+  const empty=folder('empty',root)
+  const plan={directories:[root,sub,empty],files:children.map(file=>({
+    ...folder(file.name,sub),source:file
+  })),total:children.reduce((sum,item)=>sum+item.bytes,0)}
+  return s.source(root.name,{folder:true,bytes:0,scans:0,plan,async scan(check){
+    this.scans++
+    check()
+    return plan
+  }})
+}
+
+test('cross-drive folder preserves empty children and copies leaf names instead of staging names or the root',async()=>{
+  for(const platform of ['aliyun','pan123']){
+    const s=stateFor(platform)
+    const first=s.source('one.txt')
+    const second=s.source('two.txt')
+    const source=folderSource(s,[first,second])
+    const states=[]
+    s.q.watch(rows=>{if(rows.length)states.push(rows[0])})
+    await s.copy(source)
+    const [row]=await s.wait()
+    assert.ok(row.finished&&row.folder&&row.copying,JSON.stringify(row))
+    assert.deepEqual([row.completed,row.files,row.skipped,row.total,row.done],[2,2,0,26,26])
+    assert.ok(states.some(r=>r.phase==='正在下载'&&r.completed===1&&r.done===16))
+    assert.deepEqual(s.folders,['library','sub','empty'])
+    const parent=source.plan.directories[1].remote.replace(/^11:/,'')
+    assert.deepEqual(s.remote.get(parent).map(item=>item.name??item.FileName),['one.txt','two.txt'])
+    assert.deepEqual([source.disposals,first.disposals,second.disposals,s.commits],[1,1,1,2])
+    assert.ok(source.plan.files.every(item=>item.identity))
+  }
+})
+
+test('completely empty folder trees work and invalid final leaves fail before any destination write',async()=>{
+  const empty=stateFor()
+  await empty.copy(folderSource(empty))
+  const [row]=await empty.wait()
+  assert.ok(row.finished&&row.folder&&row.total===0,JSON.stringify(row))
+  assert.deepEqual(empty.folders,['library','sub','empty'])
+  for(const change of [{bytes:16*1024*1024*9000+1},{active:false},{name:'../bad'},{bytes:0},{folder:true}]){
+    const s=stateFor()
+    const first=s.source('one.txt')
+    const bad=s.source('two.txt',change)
+    const source=folderSource(s,[first,bad])
+    await s.copy(source)
+    const [row]=await s.wait()
+    assert.equal(row.finished,false)
+    assert.equal(s.writes,0)
+    assert.equal(first.prepares,0)
+    assert.equal(source.disposals,1)
+  }
+  const s=stateFor()
+  await assert.rejects(s.copy(s.source('bad',{folder:true})))
+  await assert.rejects(s.copy(s.source('bad',{folder:true,bytes:0})))
+})
+
+test('cross-drive folder merges exact directories, reports skips and never skips ambiguous targets',async()=>{
+  for(const conflict of ['existing','case','directory','duplicate']){
+    const s=stateFor()
+    s.add('root','5','library',true)
+    s.add('5','6','sub',true)
+    s.add('6','7',conflict==='case'?'ONE.txt':'one.txt',conflict==='directory')
+    if(conflict==='duplicate')s.add('6','8','one.txt')
+    const first=s.source('one.txt')
+    const second=s.source('two.txt')
+    const source=folderSource(s,[first,second])
+    await s.copy(source)
+    const [row]=await s.wait()
+    assert.deepEqual(s.folders,['empty'])
+    assert.equal(first.prepares,0)
+    if(conflict==='existing'){
+      assert.ok(row.finished,JSON.stringify(row))
+      assert.deepEqual([row.skipped,row.completed,row.files,row.done,row.total],[1,1,2,13,13])
+      assert.equal(second.prepares,1)
+      assert.equal(s.commits,1)
+    }else{
+      assert.equal(row.finished,false)
+      assert.equal(second.prepares,0)
+      assert.equal(s.commits,0)
+    }
+  }
+})
+
+test('folder resume verifies confirmed receipts before continuing, including rapid transfers',async()=>{
+  for(const broken of ['','subfolder','receipt','rapid-receipt']){
+    const rapid=broken==='rapid-receipt'
+    const s=stateFor(rapid?'pan123':'aliyun',{rapid:rapid?'yes':false})
+    const first=s.source('one.txt',{known:rapid})
+    const second=s.source('two.txt',{failure:'copy-network'})
+    const source=folderSource(s,[first,second])
+    await s.copy(source)
+    const [paused]=await s.wait()
+    assert.ok(paused.retryable&&!paused.finished,JSON.stringify(paused))
+    assert.equal(paused.completed,1)
+    assert.equal(paused.done,13)
+    assert.ok(source.plan.files[0].identity)
+    const [root,sub]=source.plan.directories
+    if(broken==='subfolder')s.remote.get(root.remote.slice(3))[0].file_id='wrong'
+    if(broken==='receipt')s.remote.get(sub.remote.slice(3))[0].file_id='wrong'
+    if(rapid)s.remote.get(sub.remote)[0].FileId='999'
+    second.failure=''
+    s.q.start(paused.id)
+    const [done]=await s.wait()
+    assert.equal(source.scans,2)
+    assert.equal(first.prepares,1)
+    assert.equal(second.prepares,broken?1:2)
+    assert.equal(done.finished,!broken)
+    assert.equal(done.retryable,false)
+    assert.deepEqual(s.folders,['library','sub','empty'])
+  }
+})
+
+test('folder pause or Wi-Fi loss cancels both the tree and the current leaf after earlier receipts',async()=>{
+  for(const pause of [true,false]){
+    const s=stateFor()
+    let online=true,resume
+    const first=s.source('one.txt')
+    const second=s.source('two.txt',{wait:new Promise(resolve=>resume=resolve),cancelRead:()=>resume()})
+    const source=folderSource(s,[first,second])
+    source.checkNetwork=()=>{if(!online)throw new Error('copy-wifi')}
+    await s.copy(source)
+    for(let i=0;i<30&&!second.prepares;i++)await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(second.prepares,1)
+    const id=s.q.rows()[0].id
+    if(pause)s.q.pause(id)
+    else {online=false;s.tick()}
+    const [paused]=await s.wait()
+    assert.ok(paused.retryable&&!paused.uncertain)
+    assert.deepEqual([source.cancels,second.cancels,source.disposals,second.disposals,s.commits],[1,1,1,1,1])
+    assert.equal(paused.completed,1)
+    online=true
+    s.q.start(id)
+    const [done]=await s.wait()
+    assert.ok(done.finished&&done.done===26)
+    assert.equal(first.prepares,1)
+    assert.equal(second.prepares,2)
+  }
+})
+
+test('uncertain folder writes lock both the root and a separate direct pick of the exact child',async()=>{
+  const s=stateFor('aliyun',{lostAfter:true})
+  const source=folderSource(s,[s.source('one.txt'),s.source('two.txt')])
+  await s.copy(source)
+  const [row]=await s.wait()
+  assert.ok(row.uncertain&&!row.retryable)
+  s.q.remove(row.id)
+  await assert.rejects(s.copy(source),/未确认/)
+  s.dir=source.plan.directories[1].remote
+  await assert.rejects(s.copy(s.source('one.txt')),/未确认/)
+  assert.equal(s.commits,1)
 })

@@ -455,3 +455,17 @@ test('Ali saves honor transfer permissions separately from download availability
     }
   }
 })
+
+test('only explicit cross-drive copies may merge an unambiguous writable namesake folder',async()=>{
+  const {destinationIssue}=await import('../entry/src/main/ets/cloud/Files.ts')
+  const item={folder:true,id:'my-folder',name:'docs'}
+  const existing={folder:true,id:'their-folder',name:'docs'}
+  const problem=(rows,selection=[item])=>destinationIssue(selection,'',[],rows,false,true)
+  assert.equal(problem([existing]),'')
+  for(const conflict of [{...existing,readOnly:true},{...existing,folder:false},{...existing,name:'DOCS'},
+      {...existing,id:''}])assert.ok(problem([conflict]))
+  assert.ok(problem([existing,{...existing,id:'other'}]))
+  assert.ok(problem([existing],[{...item,folder:false}]))
+  assert.ok(problem([],[item,{...item,id:'second',name:'DOCS'}]))
+  assert.ok(destinationIssue([item],'',[],[existing]))
+})

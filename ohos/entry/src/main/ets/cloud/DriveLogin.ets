@@ -6,6 +6,24 @@ import { Login } from './drives/Protocol'
 import { Personal } from './Personal'
 import { DriveFile } from './Files'
 
+const REJECTION_LIMIT = 3
+
+function identityConflict(error: Error): boolean {
+  return ['登录信息不匹配', '本机账号身份冲突', '网盘账号已变更', '阿里云盘账号已变更，请重新登录'].includes(error.message)
+}
+
+// A rejected session is remembered only for this open page. Do not cache
+// the page's login object, write credentials or pass them to a UI callback.
+function sameCandidate(login: Login): (candidate: Login) => boolean {
+  const access = login.access
+  const subject = login.subject
+  const device = login.device
+  const client = login.client
+  const proof = login.verification
+  return (candidate: Login): boolean => candidate.access === access && candidate.subject === subject &&
+    candidate.device === device && candidate.client === client && candidate.verification === proof
+}
+
 // A cookie is a signal to check the service, never evidence of a successful login.
 export class DriveLogin {
   private timer: number = -1
@@ -17,6 +35,10 @@ export class DriveLogin {
   private isolated: boolean = false
   private candidate: number = -1
   private watching?: () => boolean
+  private rejected?: (candidate: Login) => boolean
+  private denials: number = 0
+  private onBlocked?: (blocked: boolean) => void
+  private checkNow?: () => void
 
   static expired(err: Error): boolean {
     return /登录已过期|登录已失效|请重新登录网盘|请在官网重新登录|身份验证已过期|登录会话已过期/.test(err.message || '')
@@ -89,33 +111,59 @@ export class DriveLogin {
   }
 
   start(platform: string, success: (account: Personal, files: DriveFile[]) => void,
-    readLogin?: () => Promise<Login | undefined>, isolated: boolean = false): void {
+    readLogin?: () => Promise<Login | undefined>, isolated: boolean = false,
+    onBlocked?: (blocked: boolean) => void): void {
     if (this.stopped || this.timer !== -1 || (!checkFor(platform) && !readLogin)) return
     this.readLogin = readLogin
     this.isolated = isolated
+    this.onBlocked = onBlocked
     if (isolated) this.watching = AccountStore.watchingLogin(platform)
-    this.timer = setInterval(() => { this.check(platform, success) }, 1600)
-    this.check(platform, success)
+    this.checkNow = (): void => { this.check(platform, success) }
+    this.timer = setInterval(this.checkNow, 1600)
+    this.checkNow()
+  }
+
+  private clearDenials(): void {
+    const blocked = this.denials >= REJECTION_LIMIT
+    this.rejected = undefined
+    this.denials = 0
+    this.nextCheck = 0
+    if (blocked) {
+      try { this.onBlocked?.(false) } catch {}
+    }
+  }
+
+  retry(): void {
+    if (this.stopped || this.denials < REJECTION_LIMIT) return
+    this.clearDenials()
+    this.checkNow?.()
   }
 
   private async check(platform: string, success: (account: Personal, files: DriveFile[]) => void): Promise<void> {
-    if (this.running || this.stopped || Date.now() < this.nextCheck) return
+    if (this.running || this.stopped || (!this.rejected && Date.now() < this.nextCheck)) return
     if (this.watching && !this.watching()) { this.stop(); return }
     this.running = true
+    let attempted: Login | undefined
+    let profileUnavailable = false
     try {
       let login: Login | undefined
       let pinned: string | undefined
       if (this.readLogin) {
         login = await this.readLogin()
-        if (!login || this.stopped || login.platform !== platform) return
-        if (!this.isolated) AccountStore.bindWeb(login)
+        if (!login?.access || this.stopped || login.platform !== platform) return
       } else {
         pinned = await browserCookie(platform, this.isolated)
         if (!pinned || this.stopped) return
       }
       if (this.watching && !this.watching()) { this.stop(); return }
       const auth: Login = login ?? { platform, access: pinned ?? '', subject: '', device: '', client: '', cookie: true }
+      // Keep observing the page while blocked, but never create an account
+      // candidate or contact the provider again for the same rejected login.
+      if (this.rejected && !this.rejected(auth)) this.clearDenials()
+      if (this.stopped || this.denials >= REJECTION_LIMIT || Date.now() < this.nextCheck) return
+      if (login && !this.isolated) AccountStore.bindWeb(login)
       if (this.isolated) this.candidate = AccountStore.begin(auth)
+      attempted = auth
       const account = new Personal(platform, login, pinned)
       this.pending = account
       // Baidu authenticates against the root listing. Quota is optional
@@ -132,6 +180,8 @@ export class DriveLogin {
           // A profile outage cannot invalidate a valid directory. Without a
           // confirmed ID this sign-in will get a fresh, isolated local owner.
           if (DriveLogin.expired(error as Error)) throw new Error('登录已过期')
+          if (identityConflict(error as Error)) throw new Error((error as Error).message)
+          profileUnavailable = true
         }
       }
       if (this.stopped || this.pending !== account) return
@@ -149,10 +199,21 @@ export class DriveLogin {
       this.pending = undefined
       this.stop()
       success(account, files)
-    } catch {
+    } catch (error) {
       this.pending?.close()
       this.pending = undefined
+      if (this.stopped) return
+      if (this.watching && !this.watching()) { this.stop(); return }
+      const rejected = attempted && !profileUnavailable &&
+        (DriveLogin.expired(error as Error) || identityConflict(error as Error))
+      if (attempted && rejected) {
+        this.rejected = sameCandidate(attempted)
+        this.denials++
+      } else if (attempted) this.clearDenials()
       this.nextCheck = Date.now() + 8000
+      if (rejected && this.denials === REJECTION_LIMIT) {
+        try { this.onBlocked?.(true) } catch {}
+      }
     } finally {
       if (this.candidate >= 0) AccountStore.end(this.candidate)
       this.candidate = -1
@@ -162,6 +223,9 @@ export class DriveLogin {
 
   stop(): void {
     this.stopped = true
+    this.clearDenials()
+    this.onBlocked = undefined
+    this.checkNow = undefined
     if (this.candidate >= 0) AccountStore.end(this.candidate)
     this.candidate = -1
     this.readLogin = undefined

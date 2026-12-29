@@ -77,7 +77,7 @@ for (const platform of ['quark','uc']) {
 
 test('Quark identifies the account and sends scoped requests even for reserved folder characters', async () => {
   const { account, calls, state } = fixture('quark', [{ nickname: 'Tester', total_capacity: 99 }, {
-    list: [{ fid: '7', file_name: 'notes', dir: true }, { fid: '7', file_name: 'notes' }]
+    list: [{ fid: '7', file_name: 'notes', dir: true }]
   }])
   await account.connect()
   assert.equal(account.name, 'Tester')
@@ -296,5 +296,15 @@ test('personal UC listings reject stale parent identities, preserve root aliases
   for(const pdir_fid of [0,'','0']){
     const {account}=fixture('uc',[{list:[{...file,pdir_fid,fsize:45}]}])
     assert.equal((await account.list('0'))[0].md5,undefined)
+  }
+})
+
+test('Quark and UC never pass a partial or ambiguous directory to a folder copy',async()=>{
+  for(const platform of ['quark','uc']){
+    const first=Array.from({length:platform==='quark'?100:50},(_,i)=>({fid:String(i+1),file_name:'file-'+i}))
+    for(const next of [[{}],[first[0]],first,[{...first[0],dir:true}]]){
+      const {account}=fixture(platform,[{list:first},{list:next}])
+      await assert.rejects(account.list('0'),/已变化/)
+    }
   }
 })

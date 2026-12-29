@@ -7,6 +7,7 @@ import { DirectoryRows } from './DirectoryRows'
 import { DriveFile } from './Files'
 import { FileAction, fileSummary } from './FileControls'
 import { FileGlyph } from './FileIcons'
+import { ThumbnailSession } from './ThumbnailSession'
 import { Personal } from './Personal'
 import { ShareSession } from './ShareSession'
 
@@ -37,10 +38,14 @@ export struct DirectoryFinder {
   @State private remember: boolean = false
   private data: DirectoryRows<Hit> = new DirectoryRows<Hit>()
   private task?: DirectorySearch
+  private previews?: ThumbnailSession
   private closed: boolean = false
   private scroller: ListScroller = new ListScroller()
 
   aboutToAppear(): void {
+    if (this.platform === 'quark' || this.platform === 'uc') {
+      this.previews = new ThumbnailSession(this.platform, !!this.session && !this.owner)
+    }
     this.remember = this.recent.isEnabled()
     this.terms = this.recent.list()
     this.filter()
@@ -48,6 +53,7 @@ export struct DirectoryFinder {
 
   aboutToDisappear(): void {
     this.closed = true
+    this.previews?.close()
     this.stop()
   }
 
@@ -143,7 +149,8 @@ export struct DirectoryFinder {
   @Builder
   private result(hit: Hit) {
     Row({ space: 12 }) {
-      FileGlyph({ name: hit.file.name, folder: hit.file.folder, extent: 38, thumbnail: hit.file.thumbnail ?? '' })
+      FileGlyph({ name: hit.file.name, folder: hit.file.folder, extent: 38, thumbnail: hit.file.thumbnail ?? '',
+        previews: this.previews })
       Column({ space: 3 }) {
         Text(hit.file.name).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
           .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })

@@ -93,3 +93,66 @@ test('re-login rebuilds a family path from fresh roots and refuses missing or re
     }
   }
 })
+
+function sharedPanel() {
+  const events=[]
+  const state={expired:false,generation:0}
+  const store={
+    watching(){const value=state.generation;return ()=>value===state.generation},
+    expired(){return state.expired},
+    async expire(){events.push('expire');state.generation++;state.expired=true;state.onExpiry?.()}
+  }
+  const body=['renewShareLogin','requestLogin','resumeShare','endLogin'].map(method).join('\n')
+  const Model=new Function('AccountStore','Presence',stripTypeScriptTypes('class P{\n'+body+'\n}',{mode:'transform'})+
+    ';return P')(store,{Check:'check'})
+  const file={id:'123',name:'x.pdf',bytes:120,grant:'old',folder:false,modified:17}
+  const model=Object.assign(new Model(),{
+    link:{platform:'quark',url:'https://pan.quark.cn/s/example'},session:{},stack:[{id:'dir'}],
+    items:[file],nativeDrive:()=>true,fastShare:()=>false,history:{clear(){events.push('clear')}},
+    getUIContext:()=>({showAlertDialog(){events.push('ask')}}),
+    beginLogin:async roots=>{events.push('login');model.web=true;model.pendingDownload=roots},
+    stopLogin(){},onPresence:(_id,status)=>events.push(status),
+    async load(path,signed){
+      assert.equal(signed,true);assert.deepEqual(path,model.stack)
+      events.push('refresh')
+      model.session={}
+      await Promise.resolve()
+      model.items=state.rows??[{...file,grant:'fresh'}]
+      state.onList?.()
+    },
+    async preview(item){events.push('preview:'+item.grant)},
+    async downloadBatch(items){events.push('download:'+items[0].grant)},
+    async destination(items){events.push('save:'+items[0].grant)},
+    toast(){events.push('notice')}
+  })
+  return {model,state,events,file}
+}
+
+test('an expired share revokes only the current account before login, guest refusals still ask',async()=>{
+  const {model,state,events,file}=sharedPanel()
+  model.requestLogin([file],undefined,false)
+  assert.deepEqual(events,['ask'])
+  await model.renewShareLogin([file],undefined,[])
+  assert.equal(state.expired,true)
+  assert.deepEqual(events,['ask','clear','check','expire','login'])
+  assert.equal(model.pendingDownload[0],file)
+  const stale=sharedPanel()
+  stale.state.onExpiry=()=>{stale.state.expired=false;stale.state.generation++}
+  await stale.model.renewShareLogin([stale.file],undefined,[])
+  assert.equal(stale.model.web,undefined)
+  assert.deepEqual(stale.events,['clear','check','expire'])
+})
+
+test('after sign-in, only a matching row from a new session resumes the chosen action',async()=>{
+  for(const action of ['download','preview','save','denied','changed','duplicate','switched','left']){
+    const {model,state,file,events}=sharedPanel()
+    if(action==='denied')state.rows=[{...file,downloadBlocked:true}]
+    if(action==='changed')state.rows=[{...file,modified:18}]
+    if(action==='duplicate')state.rows=[file,file]
+    if(action==='switched')state.onList=()=>state.generation++
+    if(action==='left')state.onList=()=>model.session={}
+    await model.resumeShare(action==='save'?[]:[file],action==='preview'?file:undefined,action==='save'?[file]:[])
+    assert.deepEqual(events,['switched','left'].includes(action)?['refresh']:
+      ['denied','changed','duplicate'].includes(action)?['refresh','notice']:['refresh',action+':fresh'])
+  }
+})

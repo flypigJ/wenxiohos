@@ -20,7 +20,7 @@ function element(tag,fields={}) {
 }
 
 const site='https://pan.quark.cn'
-function run(vars={},open=true,scan=true) {
+function run(vars={},open=true,scan=true,checking=false) {
   const page={innerWidth:1000,innerHeight:900,getComputedStyle:()=>({display:'block',opacity:1})}
   page.top=page
   const doc={
@@ -28,9 +28,9 @@ function run(vars={},open=true,scan=true) {
     querySelectorAll:s=>s==='iframe'?vars.frames||[]:s.startsWith('img')?vars.images||[]:
       s.startsWith('[id$=')?vars.qrState||[]:
       s.startsWith('input')?vars.forms||[]:vars.buttons||[],
-    createElement:()=>({getContext:()=>({fillRect(){},drawImage(){}}),toDataURL:()=>'data:image/png;base64,cXJjb2Rl'})
+    createElement:()=>({getContext:()=>({fillRect(){},drawImage(){}}),toDataURL:()=>vars.png||'data:image/png;base64,cXJjb2Rl'})
   }
-  const inspect=new Function('window','document','location','return '+loginQrScript(vars.site||site,open,scan))
+  const inspect=new Function('window','document','location','return '+loginQrScript(vars.site||site,open,scan,checking))
   return JSON.parse(inspect(page,doc,{origin:vars.origin||vars.site||site,href:vars.href}))
 }
 
@@ -236,4 +236,51 @@ test('Baidu accepts its official QR image only and skips verification, consumed 
     assert.deepEqual(run({site:page,images:[candidate]}),{})
   }
   assert.deepEqual(run({images:[element('IMG',{...qr,title:'扫码登录'})]}),{})
+})
+
+test('a login image checks the requested and rendered source independently, including wrappers and relative paths',()=>{
+  const official='https://pass.quark.cn/login/qr'
+  const image=changes=>element('IMG',{class:'login-qrcode',src:official,...changes})
+  for(const address of ['https://other.invalid/login/qr','https://pass.quark.cn.invalid/login',
+    'https://pass.quark.cn@other.invalid/q','https://user@pass.quark.cn/q','https://pass.quark.cn:8443/q',
+    'https://passport.baidu.com/login/qr','http://pass.quark.cn/login','blob:https://other.invalid/123',
+    '//other.invalid/qr','data:text/html,login']){
+    for(const changes of [{src:address},{currentSrc:address}]){
+      const img=image(changes)
+      const wrap=element('DIV',{class:'login-qrcode',contains:e=>e===img,querySelectorAll:()=>[img]})
+      assert.deepEqual(run({images:[img]}),{})
+      assert.deepEqual(run({images:[wrap,img]}),{})
+    }
+  }
+  assert.deepEqual(run({baseURI:'https://other.invalid/',images:[image({src:'/login'})]}),{})
+  for(const valid of [official,'/login','blob:'+site+'/image-id','data:image/png;base64,cXJjb2Rl']) {
+    assert.ok(run({images:[image({src:valid})]}).png)
+  }
+  assert.ok(run({site:'https://115.com',images:[image({src:'https://qrcodeapi.115.com/login/qrcode'})]}).png)
+  assert.deepEqual(run({images:[image({src:'https://qrcodeapi.115.com/login/qrcode'})]}),{})
+})
+
+test('checking the displayed code is passive and notices expired, replaced or consumed images',()=>{
+  const input={images:[element('CANVAS',{class:'login-qrcode'})]}
+  const first=run(input)
+  assert.ok(first.stamp)
+  const check=vars=>run(vars,false,false,true)
+  assert.equal(check(input).stamp,first.stamp)
+  assert.equal(check(input).png,undefined)
+  assert.notEqual(check({...input,png:'data:image/png;base64,Y2hhbmdlZA=='}).stamp,first.stamp)
+  const source='https://passport.baidu.com/v2/api/qrcode?sign='
+  const baidu=sign=>({site:'https://pan.baidu.com',images:[element('IMG',{class:'tang-pass-qrcode-img',src:source+sign})]})
+  const preview=run(baidu('value1'))
+  assert.notEqual(check(baidu('value2')).stamp,preview.stamp)
+  assert.equal(JSON.stringify(check(baidu('value1'))).includes('value1'),false)
+  assert.deepEqual(check({...baidu('value1'),qrState:[element('DIV',{id:'QrcodeSuccess'})]}),{})
+  for (const textContent of ['二维码已过期','扫码成功','二维码已失效','QR code expired']) {
+    const parent=element('DIV',{class:'login',textContent})
+    assert.deepEqual(run({images:[element('CANVAS',{class:'login-qrcode',parentElement:parent})]}),{})
+  }
+  const button=element('BUTTON',{textContent:'扫码登录'})
+  const qr=element('IFRAME',{title:'登录',src:'https://pass.quark.cn/login',top:760,width:330,height:420})
+  assert.deepEqual(check({frames:[qr],buttons:[button]}),{})
+  assert.equal(qr.scrolled,undefined)
+  assert.equal(button.clicked,0)
 })

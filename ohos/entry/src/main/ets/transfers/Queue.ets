@@ -9,7 +9,7 @@ import { request } from '@kit.BasicServicesKit'
 import { util } from '@kit.ArkTS'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { fileIo as fs, picker } from '@kit.CoreFileKit'
-import { connectionChoices, lanesFor, active, canPause, canResume, checkedUrl, Download, Options, Phase, safeName, sample, terminal } from './TransferModel'
+import { connectionChoices, lanesFor, limitsFor, driveLimits, active, canPause, canResume, checkedUrl, Download, Options, Phase, safeName, sample, terminal } from './TransferModel'
 
 class Index {
   options: Options = new Options()
@@ -54,6 +54,7 @@ export class Queue {
           if (!connectionChoices.includes(lanes) ||
             (previous < 3 && lanes === 32)) clean.options.driveConnections = 0
           clean.options.connectionPolicy = 5
+          clean.options.byDrive = driveLimits(restored.options.byDrive)
         }
         for (let item of restored.items) {
           if (typeof item.file !== 'string' || typeof item.tid !== 'string' ||
@@ -203,6 +204,23 @@ export class Queue {
     Queue.schedule(0)
   }
 
+  static connectionSetting(platform: string): number {
+    const config = Queue.options()
+    if (!platform) return config.driveConnections
+    const value = config.byDrive[platform]
+    return typeof value === 'number' ? value : -1
+  }
+
+  static setConnections(platform: string, count: number): void {
+    if (!Queue.initialized || !limitsFor(platform).includes(count)) return
+    const config = Queue.options()
+    if (platform) {
+      config.byDrive = driveLimits(config.byDrive, platform)
+      if (count >= 0) config.byDrive[platform] = count
+    } else config.driveConnections = count
+    Queue.save()
+  }
+
   private static save(): boolean {
     const temp = Queue.dir + '/queue.tmp'
     try {
@@ -243,7 +261,8 @@ export class Queue {
     item.file = util.generateRandomUUID(true) + '_' + item.name
     item.limit = Queue.options().limit
     item.wifi = Queue.options().wifi
-    const configured = Queue.options().driveConnections
+    const setting = Queue.connectionSetting(platform)
+    const configured = setting < 0 ? Queue.options().driveConnections : setting
     // Authenticated files must be saved as-is. Never relay their credentials to child URLs.
     if (!platform && Object.keys(headers).length === 0 &&
       (/\.m3u8$/i.test(source.split('?')[0]) || /\.m3u8$/i.test(item.name))) {
