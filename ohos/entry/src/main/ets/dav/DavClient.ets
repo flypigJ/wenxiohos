@@ -270,3 +270,142 @@ export class DavClient {
     }
   }
 }
+
+// Inter-server transfers use two authenticated sessions. An origin never receives
+// the other account's URL or credentials.
+export const COPY_LIMIT: number = 512 * 1024 * 1024
+
+function copyPath(account: DavAccount, target: string): void {
+  const clean = url.URL.parseURL(target)
+  const normalized = clean.origin + normalizePath(clean.pathname)
+  if (!target.startsWith(account.base) || clean.username || clean.password ||
+    (target !== normalized && target !== normalized + '/')) {
+    throw new Error('路径超出当前挂载目录')
+  }
+}
+
+export class DavCopy {
+  private current?: rcp.Session
+  private cancelled: boolean = false
+
+  cancel(): void {
+    this.cancelled = true
+    try {
+      this.current?.cancel()
+    } catch {}
+  }
+
+  private guard(): void {
+    if (this.cancelled) {
+      throw new Error('已取消复制，请刷新确认目标目录')
+    }
+  }
+
+  private async run(account: DavAccount, request: rcp.Request, watch?: (total: number, sent: number) => void): Promise<void> {
+    this.guard()
+    const config: rcp.Configuration = {
+      transfer: { autoRedirect: false, timeout: { connectMs: 15000, inactivityMs: 45000, transferMs: 1800000 } }
+    }
+    if (watch) {
+      config.tracing = { httpEventsHandler: { onUploadProgress: watch } }
+    }
+    request.configuration = config
+    const headers: rcp.RequestHeaders = request.headers ?? {}
+    if (account.auth) {
+      headers['authorization'] = account.auth
+    }
+    request.headers = headers
+    const session = rcp.createSession()
+    this.current = session
+    try {
+      const response = await session.fetch(request)
+      this.guard()
+      if (response.statusCode !== 200 && response.statusCode !== 201 && response.statusCode !== 204) {
+        throw new Error(messageFor(response.statusCode))
+      }
+    } catch (e) {
+      this.guard()
+      throw e as Error
+    } finally {
+      this.current = undefined
+      session.close()
+    }
+  }
+
+  async copy(source: DavAccount, item: DavItem, destination: DavAccount, folder: string, name: string,
+    cacheDir: string, update: (status: string) => void): Promise<void> {
+    this.guard()
+    copyPath(source, item.href)
+    copyPath(destination, folder)
+    if (!folder.endsWith('/') || item.href === source.base) {
+      throw new Error('请选择挂载点内的文件或文件夹')
+    }
+    const target = folder + safeName(name) + (item.directory ? '/' : '')
+    if (source.base === destination.base && source.user === destination.user) {
+      if (target === item.href || (item.directory && target.startsWith(item.href))) {
+        throw new Error('请更换目标目录或文件名')
+      }
+      update('服务器正在复制…')
+      const request = new rcp.Request(item.href, 'COPY', {
+        'destination': target, 'overwrite': 'F', 'depth': 'infinity'
+      })
+      await this.run(source, request)
+      return
+    }
+    if (item.directory || item.size < 0 || item.size > COPY_LIMIT) {
+      throw new Error('跨账号复制仅支持大小已知且不超过 512 MB 的单个文件')
+    }
+    const path = cacheDir + '/dav-' + util.generateRandomUUID(true) + '.part'
+    let file: fs.File | undefined
+    try {
+      file = await fs.open(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC)
+      const fd = file.fd
+      let count = 0
+      let last = -1
+      update('正在下载到临时目录…')
+      const get = new rcp.Request(item.href, 'GET', { 'accept-encoding': 'identity' })
+      get.destination = (chunk: ArrayBuffer): void => {
+        this.guard()
+        if (chunk.byteLength + count > item.size || chunk.byteLength + count > COPY_LIMIT) {
+          this.cancel()
+          throw new Error('文件大小变化，已终止复制')
+        }
+        let offset = 0
+        while (offset < chunk.byteLength) {
+          const written = fs.writeSync(fd, offset === 0 ? chunk : chunk.slice(offset))
+          if (written <= 0) {
+            throw new Error('无法写入临时目录')
+          }
+          offset += written
+        }
+        count += chunk.byteLength
+        const percent = Math.floor(count / Math.max(1, item.size) * 100)
+        if (last !== percent) {
+          update('正在下载 ' + percent.toString() + '%')
+          last = percent
+        }
+      }
+      await this.run(source, get)
+      if (count !== item.size || fs.statSync(file.fd).size !== item.size) {
+        throw new Error('源文件长度不符，已停止上传')
+      }
+      await fs.close(file)
+      file = undefined
+      this.guard()
+      file = await fs.open(path, fs.OpenMode.READ_ONLY)
+      const put = new rcp.Request(target, 'PUT', { 'if-none-match': '*', 'content-type': 'application/octet-stream' },
+        new rcp.UploadFromFile(file))
+      update('正在上传到目标账号…')
+      await this.run(destination, put, (total: number, sent: number) => {
+        if (total > 0 && !this.cancelled) {
+          update('正在上传 ' + Math.min(100, Math.floor(sent / total * 100)).toString() + '%')
+        }
+      })
+    } finally {
+      if (file) {
+        try { await fs.close(file) } catch {}
+      }
+      try { await fs.unlink(path) } catch {}
+    }
+  }
+}

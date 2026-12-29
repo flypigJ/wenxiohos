@@ -10,6 +10,7 @@ const body = source.slice(source.indexOf('export interface DavItem'))
 const adapter = `
 const url = { URL: { parseURL: (path, base) => new URL(path, base) } }
 const util = {
+  generateRandomUUID(){ return "fixture" },
   TextEncoder: class { encodeInto(text) { return Buffer.from(text) } },
   Base64Helper: class { encodeToStringSync(bytes) { return bytes.toString('base64') } }
 }
@@ -25,20 +26,46 @@ const xml = {
   }
 }
 export const calls = []
+export const memory = new Map()
+const fs = {
+  OpenMode: { CREATE: 1, READ_WRITE: 2, TRUNC: 4, READ_ONLY: 8 },
+  async open(path, mode) {
+    if (mode & 1) memory.set(path, Buffer.alloc(0))
+    return {fd:path}
+  },
+  writeSync(fd, data) {
+    memory.set(fd, Buffer.concat([memory.get(fd), Buffer.from(data)]))
+    return data.byteLength
+  },
+  statSync(fd) { return {size: memory.get(fd).length} },
+  async close() {},
+  async unlink(path) { memory.delete(path) }
+}
 const rcp = {
+  UploadFromFile: class { constructor(file){this.data = memory.get(file.fd)} },
   Request: class {
     constructor(url, method, headers, content) { Object.assign(this, { url, method, headers, content }) }
   },
   createSession() {
     return {
-      async fetch(request) { calls.push(request); return { statusCode: 204 } },
+      cancel() {},
+      async fetch(request) {
+        calls.push(request)
+        if (request.method === 'GET') {
+          request.destination(new Uint8Array([0, 1]).buffer)
+          request.destination(new Uint8Array([2, 3]).buffer)
+          return { statusCode: 200 }
+        }
+        if (request.method === 'PUT') request.configuration.tracing.httpEventsHandler.onUploadProgress(4,4)
+        return { statusCode: 204 }
+      },
       close() {}
     }
   }
 }
 `
 const compiled = adapter + stripTypeScriptTypes(body)
-const { makeAccount, childOf, parentOf, readDirectory, DavClient, calls } =
+const { makeAccount, childOf, parentOf, readDirectory, DavClient, DavCopy, calls, memory, COPY_LIMIT } =
   await import('data:text/javascript;base64,' + Buffer.from(compiled).toString('base64'))
 const base = 'https://host/dav/'
 const account = makeAccount('https://HOST/dav', 'ann', 'pass')
@@ -103,4 +130,50 @@ test('Create, move and delete use the appropriate verbs and never follow redirec
   await assert.rejects(client.remove({ ...item, href: base }))
   await assert.rejects(client.move(item, 'https://different.example/dir/', 'item'))
   assert.equal(calls.length, 3)
+})
+
+const remote = makeAccount('https://remote.example/dav/', 'other', 'pw')
+const original = childOf(base, '/dav/from.txt', false, 4, '')
+
+test('Same account uses a server-side COPY with no overwrite and no intermediate file', async () => {
+  const job = new DavCopy()
+  calls.length = 0
+  await job.copy(account, original, account, base, 'moved.txt', '/cache', () => {})
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].method, 'COPY')
+  assert.equal(calls[0].headers.destination, base + 'moved.txt')
+  assert.equal(calls[0].headers.overwrite, 'F')
+  assert.equal(memory.size, 0)
+  await assert.rejects(job.copy(account, original, account, base, original.name, '/cache', () => {}))
+  await assert.rejects(job.copy(account, original, account, 'https://other.example/dav/', 'copy', '/cache', () => {}))
+})
+
+test('Inter-server GET and PUT use separate credentials, transfer identical bytes and clear the cache', async () => {
+  const job = new DavCopy()
+  calls.length = 0
+  const progress = []
+  await job.copy(account, original, remote, remote.base, 'copy', '/cache', step => progress.push(step))
+  assert.deepEqual(calls.map(r => r.method), ['GET', 'PUT'])
+  assert.equal(calls[0].headers.authorization, account.auth)
+  assert.equal(calls[1].headers.authorization, remote.auth)
+  assert.notEqual(calls[0].headers.authorization, calls[1].headers.authorization)
+  assert.ok(calls.every(r => r.configuration.transfer.autoRedirect === false))
+  assert.equal(calls[1].headers['if-none-match'], '*')
+  assert.equal(calls[1].url, remote.base + 'copy')
+  assert.deepEqual(calls[1].content.data, Buffer.from([0, 1, 2, 3]))
+  assert.match(progress.at(-1), /100%/)
+  assert.equal(memory.size, 0)
+})
+
+test('An invalid length, size mismatch or cancellation prevents PUT and removes temporary data', async () => {
+  for (const size of [COPY_LIMIT + 1, -1, 3, 5, 4]) {
+    calls.length = 0
+    const job = new DavCopy()
+    await assert.rejects(job.copy(account, { ...original, size }, remote, remote.base, 'copy', '/cache', step => {
+      if (size === 4 && step.includes('50%')) job.cancel()
+    }))
+    if (size < 0 || size > COPY_LIMIT) assert.equal(calls.length, 0)
+    assert.ok(calls.every(r => r.method !== 'PUT'))
+    assert.equal(memory.size, 0)
+  }
 })

@@ -1,5 +1,5 @@
 import { picker } from '@kit.CoreFileKit'
-import { DavAccount, DavClient, DavItem, makeAccount, parentOf } from './DavClient'
+import { DavCopy, DavAccount, DavClient, DavItem, makeAccount, parentOf } from './DavClient'
 
 const ACCENT = '#235EDF'
 const INK = '#18243D'
@@ -47,6 +47,9 @@ export struct DavPanel {
   @State private newName: string = ''
   @State private selected: DavItem | undefined = undefined
   @State private visibleAccounts: string[] = []
+  @State private copying: boolean = false
+  private copyJob?: DavCopy
+  private originIndex: number = -1
   private originFolder: string = ''
   private closed: boolean = false
 
@@ -60,6 +63,7 @@ export struct DavPanel {
 
   aboutToDisappear(): void {
     this.closed = true
+    this.copyJob?.cancel()
     this.password = ''
   }
 
@@ -229,6 +233,7 @@ export struct DavPanel {
   }
 
   private edit(mode: string, item?: DavItem): void {
+    this.originIndex = this.active
     this.originFolder = this.folder
     this.editing = mode
     this.selected = item
@@ -242,9 +247,22 @@ export struct DavPanel {
     this.editing = ''
     this.selected = undefined
     this.error = ''
-    if (this.folder !== this.originFolder) {
+    if (this.active !== this.originIndex || this.folder !== this.originFolder) {
+      this.active = this.originIndex
+      this.folder = this.originFolder
+      this.items = []
       this.open(this.originFolder)
     }
+  }
+
+  private cycleAccount(): void {
+    if (this.busy || accounts.length < 2) {
+      return
+    }
+    this.active = (this.active + 1) % accounts.length
+    this.folder = accounts[this.active].base
+    this.items = []
+    this.open(this.folder)
   }
 
   private async apply(): Promise<void> {
@@ -259,6 +277,17 @@ export struct DavPanel {
       const target = this.selected
       if (this.editing === 'new') {
         await client.mkdir(this.folder, this.newName)
+      } else if (this.editing === 'copy' && target) {
+        const host = this.getUIContext().getHostContext()
+        if (!host) {
+          throw new Error('无法获取临时目录')
+        }
+        const job = new DavCopy()
+        this.copyJob = job
+        this.copying = true
+        await job.copy(accounts[this.originIndex], target, accounts[this.active], this.folder, this.newName,
+          host.cacheDir, (message: string) => { this.status = message })
+        lastIndex = this.active
       } else if (this.editing === 'move' && target) {
         await client.move(target, this.folder, this.newName)
       } else if (this.editing === 'delete' && target) {
@@ -271,6 +300,8 @@ export struct DavPanel {
       return
     } finally {
       this.status = ''
+      this.copying = false
+      this.copyJob = undefined
       this.busy = false
     }
     await this.open(this.folder)
@@ -278,7 +309,8 @@ export struct DavPanel {
 
   private visibleRows(): DavItem[] {
     return this.items.filter((item: DavItem) =>
-      (this.editing !== 'move' || (item.directory && item.href !== this.selected?.href)) &&
+      ((this.editing !== 'move' && this.editing !== 'copy') ||
+        (item.directory && (this.active !== this.originIndex || item.href !== this.selected?.href))) &&
       item.name.toLowerCase().includes(this.search.trim().toLowerCase()))
   }
 
@@ -325,14 +357,26 @@ export struct DavPanel {
           (this.selected?.directory ? '目录内的文件也会一起删除。' : '') + '此操作可能无法撤销。')
           .fontSize(15).fontColor(INK).lineHeight(22)
       } else {
-        Text(this.editing === 'new' ? '新建文件夹' : '修改名称，或浏览目录选择目标位置')
-          .fontSize(14).fontColor(INK)
+        if (this.editing === 'copy') {
+          Text('目标账号  ' + (accounts[this.active].user || '访客') + '  ' + accounts[this.active].base)
+            .fontSize(14).fontColor(INK).maxLines(2)
+          if (accounts.length > 1) {
+            Button('切换目标账号').fontSize(14).fontColor(ACCENT).backgroundColor(CANVAS)
+              .onClick(() => this.cycleAccount())
+          }
+          Text(this.originIndex === this.active ? '服务器直接复制，不覆盖同名项目。' :
+            '跨账号复制将先下载到本机缓存，再上传，完成后清理缓存。只支持 512 MB 以内的单个文件。')
+            .fontSize(13).fontColor(MUTED)
+        } else {
+          Text(this.editing === 'new' ? '新建文件夹' : '修改名称，或浏览目录选择目标位置')
+            .fontSize(14).fontColor(INK)
+        }
         TextInput({ text: this.newName, placeholder: '输入名称' }).onChange((s: string) => this.newName = s)
       }
       Row({ space: 12 }) {
         Button('取消').layoutWeight(1).fontColor(INK).backgroundColor(CANVAS)
           .onClick(() => this.cancelEdit())
-        Button(this.editing === 'delete' ? '确认删除' : this.editing === 'new' ? '创建' : '保存到这里')
+        Button(this.editing === 'delete' ? '确认删除' : this.editing === 'new' ? '创建' : this.editing === 'copy' ? '复制到这里' : '保存到这里')
           .backgroundColor(this.editing === 'delete' ? '#BA3535' : ACCENT)
           .layoutWeight(1)
           .enabled(this.editing === 'delete' || this.newName.trim().length > 0)
@@ -357,13 +401,14 @@ export struct DavPanel {
             this.download(item)
           }
         })
-      if (this.editing !== 'move') {
+      if (this.editing !== 'move' && this.editing !== 'copy') {
         if (!item.directory) {
           Button('下载').fontColor(ACCENT).fontSize(14).backgroundColor('#ECF2FF')
             .onClick(() => this.download(item))
         }
         Button('更多').fontColor(MUTED).fontSize(14).backgroundColor(CANVAS)
           .bindMenu([
+            { value: '复制或跨账号转存', action: () => this.edit('copy', item) },
             { value: '移动或重命名', action: () => this.edit('move', item) },
             { value: '删除', action: () => this.edit('delete', item) }
           ])
@@ -375,7 +420,7 @@ export struct DavPanel {
   private Directory() {
     Row({ space: 12 }) {
       Button('上一级').fontSize(14).backgroundColor(Color.White).fontColor(ACCENT)
-        .enabled(this.folder !== accounts[this.active].base && (!this.editing || this.editing === 'move'))
+        .enabled(this.folder !== accounts[this.active].base && (!this.editing || this.editing === 'move' || this.editing === 'copy'))
         .onClick(() => this.up())
       Text(this.pathLabel()).fontSize(15).fontColor(INK).layoutWeight(1).maxLines(2)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -395,7 +440,7 @@ export struct DavPanel {
         .onChange((s: string) => this.search = s)
     }
     if (!this.busy && !this.error && this.visibleRows().length === 0) {
-      Text(this.editing === 'move' ? '没有可选的子目录' : this.search ? '没有匹配的项目' : '目录为空')
+      Text((this.editing === 'move' || this.editing === 'copy') ? '没有可选的子目录' : this.search ? '没有匹配的项目' : '目录为空')
         .fontSize(15).fontColor(MUTED).margin({ top: 30 })
     }
     List({ space: 9 }) {
@@ -404,7 +449,7 @@ export struct DavPanel {
           this.FileRow(item)
         }
       }, (item: DavItem) => item.href + ':' + item.size.toString() + ':' + item.modified + ':' + this.editing)
-    }.layoutWeight(1).width('100%').enabled(!this.editing || this.editing === 'move')
+    }.layoutWeight(1).width('100%').enabled(!this.editing || this.editing === 'move' || this.editing === 'copy')
   }
 
   build() {
@@ -422,19 +467,22 @@ export struct DavPanel {
           Button('账号').backgroundColor(Color.White).fontColor(ACCENT).fontSize(15)
             .onClick(() => this.showAccounts())
         }
-      }.width('100%')
+      }.width('100%').enabled(!this.busy)
       if (this.status) {
         Text(this.status).fontColor(ACCENT).fontSize(14)
       }
       if (this.error) {
         Text(this.error).fontColor('#B23131').fontSize(14)
       }
-      if (this.screen === 'accounts') {
+      if (this.copying) {
+        Button('取消复制').fontColor('#BA3535').backgroundColor(Color.White)
+          .onClick(() => this.copyJob?.cancel())
+      } else if (this.screen === 'accounts') {
         this.AccountList()
       } else {
         this.Directory()
       }
     }.width('100%').height('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
-      .backgroundColor(CANVAS).enabled(!this.busy)
+      .backgroundColor(CANVAS).enabled(!this.busy || this.copying)
   }
 }
