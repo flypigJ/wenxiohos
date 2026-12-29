@@ -1,4 +1,7 @@
-import { LengthMetrics } from "@kit.ArkUI"
+import { LengthMetrics } from '@kit.ArkUI'
+import { common } from '@kit.AbilityKit'
+import { extension, mimeOf } from '../media/MediaFormat'
+import { openOutside } from '../media/Preview'
 import { Queue } from './Queue'
 import { active, canPause, canResume, displaySize, Download, isMedia, Phase } from './TransferModel'
 
@@ -21,12 +24,30 @@ export struct TransferPanel {
 
   aboutToAppear(): void {
     this.refresh()
-    this.timer = setInterval(() => this.refresh(), 1100)
+    this.reconcile()
+    let lastSync = Date.now()
+    this.timer = setInterval(() => {
+      // Detect a foreground return even when ArkUI retains the tab instance.
+      if (Date.now() - lastSync > 15000) {
+        this.reconcile()
+        lastSync = Date.now()
+      }
+      this.refresh()
+    }, 1100)
   }
 
   aboutToDisappear(): void {
     if (this.timer >= 0) clearInterval(this.timer)
     this.timer = -1
+  }
+
+  private async reconcile(): Promise<void> {
+    try {
+      await Queue.reconcile()
+      if (this.timer >= 0) this.refresh()
+    } catch (_) {
+      this.warning = '未能同步系统下载任务'
+    }
   }
 
   private refresh(): void {
@@ -61,11 +82,33 @@ export struct TransferPanel {
     this.getUIContext().getPromptAction().showToast({ message: message })
   }
 
+  private async open(item: Download, outside: boolean): Promise<void> {
+    if (!Queue.verify(item)) {
+      this.refresh()
+      this.toast('文件缺失或大小不正确，请重新下载')
+      return
+    }
+    const path = Queue.path(item)
+    if (outside) {
+      try {
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+        await openOutside(context, path, mimeOf(extension(item.name, path)))
+      } catch (_) {
+        this.toast('未找到可打开此文件的应用，请先导出')
+      }
+    } else if (isMedia(item.name)) {
+      this.onPlay(path, item.name)
+    } else {
+      this.onPreview(path, item.name)
+    }
+  }
+
   private async save(item: Download): Promise<void> {
     try {
       if (await Queue.exportFile(item)) this.toast('文件已导出')
     } catch (_) {
-      this.toast('导出未完成，请检查目标文件夹和剩余空间')
+      this.refresh()
+      this.toast(item.phase === Phase.Invalid ? '文件缺失或大小不正确，请重新下载' : '导出未完成，请检查目标文件夹和剩余空间')
     }
   }
 
@@ -75,7 +118,7 @@ export struct TransferPanel {
       try {
         if (action === 'remove') await Queue.remove(item)
         else if (action === 'pause' && canPause(item.phase)) await Queue.pause(item)
-        else if (action === 'resume' && canResume(item.phase)) Queue.resume(item)
+        else if (action === 'resume' && canResume(item.phase)) await Queue.resume(item)
       } catch (_) {
         errors++
       }
@@ -109,7 +152,7 @@ export struct TransferPanel {
       .height(34)
       .fontSize(13)
       .fontWeight(FontWeight.Medium)
-      .padding({ left: 13, right: 13 })
+      .padding({ left: 10, right: 10 })
       .backgroundColor(checked ? '#235EDF' : '#E8EFFD')
       .fontColor(checked ? Color.White : '#235EDF')
       .onClick(onTap)
@@ -201,21 +244,19 @@ export struct TransferPanel {
           Text(displaySize(item.rate) + '/s').fontColor('#235EDF').fontSize(12)
         }
       }.width('100%')
-      Row({ space: 8 }) {
+      Row({ space: 5 }) {
         if (canPause(item.phase)) {
           this.chip('暂停', false, () => this.operate([item], 'pause'))
         } else if (canResume(item.phase)) {
           this.chip(item.phase === Phase.Failed ? '重试' : '继续', false, () => this.operate([item], 'resume'))
         } else if (item.phase === Phase.Done) {
-          this.chip(isMedia(item.name) ? '播放' : '预览', true, () => {
-            if (isMedia(item.name)) this.onPlay(Queue.path(item), item.name)
-            else this.onPreview(Queue.path(item), item.name)
-          })
+          this.chip(isMedia(item.name) ? '播放' : '预览', true, () => this.open(item, false))
+          this.chip('外部打开', false, () => this.open(item, true))
           this.chip('导出', false, () => this.save(item))
         }
         Blank()
         Button('删除').fontSize(13).fontColor('#BF3640').backgroundColor('#FFF1F2')
-          .height(34).onClick(() => this.askRemove([item]))
+          .height(34).padding({ left: 10, right: 10 }).onClick(() => this.askRemove([item]))
       }.width('100%')
     }
     .padding(15)

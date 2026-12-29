@@ -20,6 +20,8 @@ export class Queue {
   private static index: Index = new Index()
   private static timer: number = -1
   private static ticking: boolean = false
+  private static pending: boolean = false
+  private static syncAll: boolean = false
   private static hls: Map<string, Hls> = new Map<string, Hls>()
   private static fast: Map<string, Parallel> = new Map<string, Parallel>()
   private static initialized: boolean = false
@@ -27,7 +29,7 @@ export class Queue {
 
   static async init(context: common.UIAbilityContext): Promise<void> {
     Queue.ctx = context
-    if (Queue.initialized) return
+    if (Queue.initialized) { await Queue.reconcile(); return }
     Queue.dir = context.filesDir + '/transfers'
     if (!fs.accessSync(Queue.dir)) fs.mkdirSync(Queue.dir)
     const path = Queue.dir + '/queue.json'
@@ -66,6 +68,12 @@ export class Queue {
     }
     Queue.initialized = true
     await Queue.tick(true)
+  }
+
+  // A background request can complete, be paused or resume from a system
+  // notification while this process is suspended. Reconcile on panel entry too.
+  static async reconcile(): Promise<void> {
+    if (Queue.initialized) await Queue.tick(true)
   }
 
   static all(): Download[] {
@@ -125,7 +133,7 @@ export class Queue {
         throw new Error(Queue.warning)
       }
       Queue.hls.set(item.tid, job)
-      Queue.schedule(0)
+      await Queue.tick()
       return
     }
     const config: request.agent.Config = {
@@ -157,11 +165,21 @@ export class Queue {
     if (Queue.options().parallel && !item.wifi && item.limit === 0 && Object.keys(headers).length === 0) {
       Queue.fast.set(item.tid, new Parallel(source, item))
     }
-    Queue.schedule(0)
+    // Submit available slots before returning to the UI. A deferred timer can
+    // be frozen immediately if the user switches to another app after tapping.
+    await Queue.tick()
   }
 
   static path(item: Download): string {
     return Queue.dir + '/' + item.file
+  }
+
+  static verify(item: Download): boolean {
+    if (item.phase !== Phase.Done) return false
+    Queue.checkFile(item)
+    if (item.phase === Phase.Done) return true
+    Queue.save()
+    return false
   }
 
   private static checkFile(item: Download): void {
@@ -182,12 +200,16 @@ export class Queue {
 
   private static async refresh(item: Download): Promise<void> {
     if (item.busy || terminal(item.phase) || Queue.hls.has(item.tid) || Queue.fast.has(item.tid)) return
-    item.busy = true
+    // Polling must never lock out a pause/delete gesture. If the user changed
+    // state before show() returned, its snapshot no longer applies.
+    const before = item.phase
     try {
       const info = await request.agent.show(item.tid)
+      if (item.busy || item.phase !== before) return
       const p = info.progress
       item.detail = ''
       if (p.sizes.length > 0 && p.sizes[0] >= 0) item.total = p.sizes[0]
+      else if (p.state === request.agent.State.COMPLETED) item.total = p.processed
       switch (p.state) {
         case request.agent.State.COMPLETED:
           Queue.checkFile(item)
@@ -217,10 +239,9 @@ export class Queue {
       }
       sample(item, p.processed, Date.now())
     } catch (err) {
+      if (item.busy || item.phase !== before) return
       if ((err as BusinessError).code === 21900006) item.phase = Phase.Lost
       else item.detail = '暂时无法读取传输状态'
-    } finally {
-      item.busy = false
     }
   }
 
@@ -294,12 +315,18 @@ export class Queue {
     }
     item.busy = true
     try {
-      const task = await request.agent.getTask(Queue.ctx, item.tid)
-      const state = (await request.agent.show(item.tid)).progress.state
+      const progress = (await request.agent.show(item.tid)).progress
+      const state = progress.state
       if (state === request.agent.State.COMPLETED) {
+        item.total = progress.sizes.length && progress.sizes[0] >= 0 ? progress.sizes[0] : progress.processed
         Queue.checkFile(item)
         return
       }
+      if (state === request.agent.State.STOPPED || state === request.agent.State.REMOVED) {
+        item.phase = Phase.Lost
+        return
+      }
+      const task = await request.agent.getTask(Queue.ctx, item.tid)
       if (item.limit > 0) await task.setMaxSpeed(item.limit * 1024)
       if (state === request.agent.State.PAUSED) await task.resume()
       else if (state === request.agent.State.INITIALIZED || state === request.agent.State.FAILED) await task.start()
@@ -319,20 +346,28 @@ export class Queue {
     if (Queue.timer >= 0) clearTimeout(Queue.timer)
     Queue.timer = setTimeout(() => {
       Queue.timer = -1
-      Queue.tick()
+      const full = Queue.syncAll
+      Queue.syncAll = false
+      Queue.tick(full)
     }, ms)
   }
 
   private static async tick(restore: boolean = false): Promise<void> {
-    if (Queue.ticking) return
+    if (Queue.ticking) {
+      Queue.pending = true
+      Queue.syncAll = Queue.syncAll || restore
+      return
+    }
     Queue.ticking = true
+    Queue.pending = false
     try {
       let changed = false
       const items = Queue.index.items.slice()
       for (const item of items) {
         if (restore || active(item.phase)) {
           const before = item.phase
-          await Queue.refresh(item)
+          if (restore && before === Phase.Done) Queue.checkFile(item)
+          else await Queue.refresh(item)
           if (before !== item.phase) changed = true
         }
       }
@@ -347,14 +382,23 @@ export class Queue {
       if (changed) Queue.save()
     } finally {
       Queue.ticking = false
-      if (Queue.index.items.some((item: Download) => active(item.phase) || item.phase === Phase.Ready)) {
+      if (Queue.pending || Queue.syncAll) Queue.schedule(0)
+      else if (Queue.index.items.some((item: Download) => active(item.phase) || item.phase === Phase.Ready)) {
         Queue.schedule(950)
       }
     }
   }
 
+  private static async waitUntilIdle(item: Download): Promise<void> {
+    for (let i = 0; item.busy && i < 40; i++) {
+      await new Promise<void>((resolve: () => void) => { setTimeout(() => resolve(), 50) })
+    }
+    if (item.busy) throw new Error('任务正在更新，请稍后重试')
+  }
+
   static async pause(item: Download): Promise<void> {
-    if (item.busy || !canPause(item.phase)) return
+    if (item.busy) await Queue.waitUntilIdle(item)
+    if (!canPause(item.phase)) return
     item.busy = true
     try {
       const fast = Queue.fast.get(item.tid)
@@ -363,7 +407,18 @@ export class Queue {
       else if (fast) await fast.pause()
       else if (active(item.phase)) {
         const task = await request.agent.getTask(Queue.ctx, item.tid)
-        await task.pause()
+        try {
+          await task.pause()
+        } catch (err) {
+          const now = (await request.agent.show(item.tid)).progress
+          if (now.state === request.agent.State.COMPLETED) {
+            item.total = now.sizes.length && now.sizes[0] >= 0 ? now.sizes[0] : now.processed
+            Queue.checkFile(item)
+            Queue.save()
+            return
+          }
+          if (now.state !== request.agent.State.PAUSED) throw new Error('任务未暂停')
+        }
       }
       item.phase = Phase.Paused
       item.rate = 0
@@ -374,16 +429,17 @@ export class Queue {
     }
   }
 
-  static resume(item: Download): void {
-    if (item.busy || !canResume(item.phase)) return
+  static async resume(item: Download): Promise<void> {
+    if (item.busy) await Queue.waitUntilIdle(item)
+    if (!canResume(item.phase)) return
     item.phase = Phase.Ready
     item.detail = ''
     Queue.save()
-    Queue.schedule(0)
+    await Queue.tick()
   }
 
   static async remove(item: Download): Promise<void> {
-    if (item.busy) throw new Error('任务正在更新')
+    if (item.busy) await Queue.waitUntilIdle(item)
     item.busy = true
     try {
       const fast = Queue.fast.get(item.tid)
@@ -416,18 +472,28 @@ export class Queue {
   }
 
   static async exportFile(item: Download): Promise<boolean> {
-    if (item.phase !== Phase.Done || item.busy) return false
+    if (item.busy) throw new Error('文件正在使用')
+    if (!Queue.verify(item)) throw new Error('文件缺失或大小不正确')
     item.busy = true
     try {
       const options = new picker.DocumentSaveOptions()
       options.newFileNames = [item.name]
       const uris = await new picker.DocumentViewPicker(Queue.ctx).save(options)
       if (uris.length === 0) return false
-      const file = await fs.open(uris[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC)
+      // Recheck after the picker returns. Open the source before truncating a
+      // destination so a disappeared download cannot destroy an existing file.
+      if (!Queue.verify(item)) throw new Error('文件已失效')
+      const source = await fs.open(Queue.path(item), fs.OpenMode.READ_ONLY)
       try {
-        await fs.copyFile(Queue.path(item), file.fd)
+        const file = await fs.open(uris[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC)
+        try {
+          await fs.copyFile(source.fd, file.fd)
+          if ((await fs.stat(file.fd)).size !== item.received) throw new Error('导出的文件大小不一致')
+        } finally {
+          await fs.close(file.fd)
+        }
       } finally {
-        await fs.close(file.fd)
+        await fs.close(source.fd)
       }
       return true
     } finally {

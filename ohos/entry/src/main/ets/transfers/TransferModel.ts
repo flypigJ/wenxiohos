@@ -104,7 +104,7 @@ export function sample(item: Download, bytes: number, now: number): void {
 }
 
 export function isMedia(name: string): boolean {
-  return /\.(mp4|mkv|mov|m4v|avi|webm|m4a|wav|aac|ogg|flac|mp3|ts|opus|3gp)$/i.test(name)
+  return /\.(mp4|mkv|mov|m4v|avi|webm|flv|m4a|wav|aac|ogg|flac|mp3|ape|ts|opus|3gp)$/i.test(name)
 }
 
 export class ByteSlice {

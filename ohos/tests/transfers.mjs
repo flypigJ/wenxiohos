@@ -10,25 +10,26 @@ import { randomUUID } from 'node:crypto'
 const source = ['TransferModel.ts', 'Parallel.ets', 'Queue.ets'].map(name =>
   sys.readFileSync(new URL('../entry/src/main/ets/transfers/' + name, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
-const factory = new Function('request', 'http', 'fs', 'util', 'setTimeout', 'clearTimeout',
+const factory = new Function('request', 'http', 'fs', 'util', 'setTimeout', 'clearTimeout', 'picker',
   stripTypeScriptTypes(source, { mode: 'transform' }) +
   '\nreturn { checkedUrl, safeName, sliceAt, validResponse, rangeTotal, Queue, Phase, Download, sample, Parallel }')
 const fs = {
   ...sys,
   accessSync: sys.existsSync,
   readTextSync: p => sys.readFileSync(p, 'utf8'),
-  OpenMode: { CREATE: sys.constants.O_CREAT, READ_WRITE: sys.constants.O_RDWR,
+  OpenMode: { READ_ONLY: sys.constants.O_RDONLY, CREATE: sys.constants.O_CREAT, READ_WRITE: sys.constants.O_RDWR,
     WRITE_ONLY: sys.constants.O_WRONLY, TRUNC: sys.constants.O_TRUNC },
   openSync: (p, mode) => ({ fd: sys.openSync(p, mode) }),
   open: (p, mode) => fs.openSync(p, mode),
   write: (fd, bytes, options) => sys.writeSync(fd, new Uint8Array(bytes), 0, bytes.byteLength, options.offset),
+  copyFile: (src, dst) => sys.writeFileSync(dst, sys.readFileSync(src)),
   fsync: sys.fsyncSync,
   stat: sys.fstatSync,
   close: sys.closeSync,
   unlink: sys.unlinkSync
 }
-function load(agent, http) {
-  return factory({ agent }, http, fs, { generateRandomUUID: () => randomUUID() }, () => 1, () => {})
+function load(agent, http, picker) {
+  return factory({ agent }, http, fs, { generateRandomUUID: () => randomUUID() }, () => 1, () => {}, picker)
 }
 const pure = load()
 
@@ -94,7 +95,7 @@ test('System queue persists no URL or headers and enforces concurrency, rate cap
   const restored = load(agent).Queue
   await restored.init({ filesDir })
   assert.equal(second.status, 1)
-  restored.resume(restored.all()[1])
+  await restored.resume(restored.all()[1])
   await restored.remove(restored.all()[0])
   await restored.tick()
   assert.equal(first.status, 1)
@@ -127,4 +128,104 @@ test('Out-of-order parallel writes reconstruct all bytes and reject an ETag chan
   assert.ok(sys.readFileSync(path).equals(input))
   changed = true
   assert.equal(await new Parallel('https://example.org/file', new Download()).start(path), false)
+})
+
+function singleTask() {
+  const State = { INITIALIZED: 0, RUNNING: 1, PAUSED: 2, COMPLETED: 3, FAILED: 4 }
+  const task = {
+    tid: 'one', status: 0, path: '', started: 0,
+    async start() { task.status = 1; task.started++ },
+    async pause() { task.status = 2 },
+    async resume() { task.status = 1 }
+  }
+  const agent = {
+    Action: { DOWNLOAD: 0 }, Network: { ANY: 0, WIFI: 1 }, Mode: { BACKGROUND: 0 }, State,
+    create: async (ctx, cfg) => { task.path = cfg.saveas; return task },
+    getTask: async () => task,
+    show: async () => ({ progress: { state: task.status, processed: task.status === 3 ? 4 : 0, sizes: [4] } })
+  }
+  return {task, agent}
+}
+
+test('New jobs are submitted before the app can freeze timers and a stale poll cannot undo pause', async t => {
+  const filesDir = sys.mkdtempSync(join(tmpdir(),'wenxi-pause-'))
+  t.after(() => sys.rmSync(filesDir, { recursive: true, force: true }))
+  const {task, agent} = singleTask()
+  const {Queue, Phase} = load(agent)
+  await Queue.init({filesDir})
+  await Queue.add('https://example.org/data','data')
+  assert.equal(task.started, 1)
+  const item = Queue.all()[0]
+  const poll = Promise.withResolvers()
+  const original = agent.show
+  agent.show = async () => poll.promise
+  const refresh = Queue.tick()
+  await Queue.pause(item)
+  assert.equal(task.status, 2)
+  poll.resolve({progress:{state:1,processed:2,sizes:[4]}})
+  await refresh
+  assert.equal(item.phase, Phase.Paused)
+  agent.show = original
+  await Queue.resume(item)
+  assert.equal(task.status, 1)
+  await Queue.pause(item)
+  task.status = 1
+  await Queue.reconcile()
+  assert.equal(item.phase, Phase.Running)
+  task.status = 3
+  sys.writeFileSync(task.path, 'data')
+  await Queue.reconcile()
+  assert.equal(item.phase, Phase.Done)
+  assert.equal(Queue.verify(item), true)
+  sys.truncateSync(task.path, 3)
+  assert.equal(Queue.verify(item), false)
+  assert.equal(item.phase, Phase.Invalid)
+})
+
+test('Pause racing with completion records the verified result instead of a spurious pause error', async t => {
+  const filesDir = sys.mkdtempSync(join(tmpdir(),'wenxi-finish-'))
+  t.after(() => sys.rmSync(filesDir, { recursive: true, force: true }))
+  const {task, agent} = singleTask()
+  const {Queue, Phase} = load(agent)
+  await Queue.init({filesDir})
+  await Queue.add('https://example.org/data','data')
+  const item = Queue.all()[0]
+  task.pause = async () => {
+    sys.writeFileSync(task.path, 'test')
+    task.status = 3
+    throw new Error('already complete')
+  }
+  await Queue.pause(item)
+  assert.equal(item.phase, Phase.Done)
+  assert.equal(item.received, 4)
+})
+
+test('Document export copies binary bytes and never truncates a destination if the source disappeared in the picker', async t => {
+  const filesDir = sys.mkdtempSync(join(tmpdir(),'wenxi-export-'))
+  t.after(() => sys.rmSync(filesDir, { recursive: true, force: true }))
+  const {task, agent} = singleTask()
+  const destination = join(filesDir, 'existing')
+  sys.writeFileSync(destination, 'abc123')
+  let disappear = false
+  const picker = { DocumentSaveOptions: class {}, DocumentViewPicker: class {
+    async save(options) {
+      assert.deepEqual(options.newFileNames, ['测试.bin'])
+      if (disappear) sys.unlinkSync(task.path)
+      return [destination]
+    }
+  }}
+  const {Queue, Phase} = load(agent, null, picker)
+  await Queue.init({filesDir})
+  await Queue.add('https://example.org/data','测试.bin')
+  const bytes = Buffer.from([0, 0x99, 0x80, 0xff])
+  sys.writeFileSync(task.path, bytes)
+  task.status = 3
+  await Queue.reconcile()
+  const item = Queue.all()[0]
+  assert.equal(await Queue.exportFile(item), true)
+  assert.deepEqual(sys.readFileSync(destination), bytes)
+  disappear = true
+  await assert.rejects(Queue.exportFile(item),/失效/)
+  assert.equal(item.phase, Phase.Invalid)
+  assert.deepEqual(sys.readFileSync(destination), bytes)
 })
