@@ -1,3 +1,4 @@
+import { AccountStore } from '../cloud/AccountStore'
 import { UploadQueue, UploadRow } from '../cloud/uploads/UploadQueue'
 import { FileGlyph } from '../cloud/FileIcons'
 import { IconAction, EmptyList } from '../core/Controls'
@@ -13,7 +14,9 @@ struct UploadLine {
     const p = providers.find((provider: Provider) => provider.id === this.item.platform)
     const counts = this.item.folder && this.item.files ? '  ' +
       (this.item.completed + (this.item.copying ? this.item.skipped : 0)) + '/' + this.item.files + ' 个文件' : ''
-    return (this.item.copying ? '复制到' : '') + (p?.label ?? '') + '  ' + this.item.phase + counts
+    const account = this.item.ownerId ? AccountStore.ownerTitle(this.item.platform, this.item.ownerId) : ''
+    return (this.item.copying ? '复制到' : '') + (p?.label ?? '') + (account ? ' · ' + account : '') +
+      '  ' + this.item.phase + counts
   }
 
   private remove(): void {

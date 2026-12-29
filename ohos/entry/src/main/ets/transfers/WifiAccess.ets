@@ -55,15 +55,22 @@ export class WifiAccess {
           }
           return
         }
+        if (WifiAccess.previous) {
+          await WifiAccess.unbind()
+          if (WifiAccess.previous) return
+        }
         const net = connection.getDefaultNetSync()
         if (!WifiAccess.usable(net) || WifiAccess.hasTunnel()) return
         const prior = connection.getAppNetSync()
         if (prior.netId && prior.netId !== net.netId) return
-        if (!prior.netId) {
-          await connection.setAppNet(net)
-          WifiAccess.previous = prior
-        }
         WifiAccess.netId = net.netId
+        if (!prior.netId) {
+          WifiAccess.previous = prior
+          try { await connection.setAppNet(net) } catch {
+            await WifiAccess.unbind()
+            return
+          }
+        }
         WifiAccess.refs = 1
         granted = WifiAccess.valid()
         if (!granted) await WifiAccess.unbind()
@@ -75,11 +82,28 @@ export class WifiAccess {
   private static async unbind(): Promise<void> {
     WifiAccess.refs = 0
     const prior = WifiAccess.previous
-    if (prior && connection.getAppNetSync().netId === WifiAccess.netId) {
-      await connection.setAppNet(prior)
+    if (!prior) {
+      WifiAccess.netId = 0
+      return
     }
-    WifiAccess.previous = undefined
-    WifiAccess.netId = 0
+    // A transient platform error must not turn our own binding into an
+    // apparently external one. Never undo a route another component chose.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        if (connection.getAppNetSync().netId === WifiAccess.netId) await connection.setAppNet(prior)
+        if (connection.getAppNetSync().netId === WifiAccess.netId) continue
+        WifiAccess.previous = undefined
+        WifiAccess.netId = 0
+        return
+      } catch {}
+    }
+  }
+
+  static async recover(): Promise<void> {
+    if (WifiAccess.refs || !WifiAccess.previous) return
+    await WifiAccess.serial(async () => {
+      if (!WifiAccess.refs && WifiAccess.previous) await WifiAccess.unbind()
+    })
   }
 
   static async release(): Promise<void> {

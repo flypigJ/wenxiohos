@@ -3,7 +3,7 @@
 import { ApplicationStateChangeCallback, common } from '@kit.AbilityKit'
 import { picker } from '@kit.CoreFileKit'
 import { deviceInfo } from '@kit.BasicServicesKit'
-import { AccountStore } from '../AccountStore'
+import { AccountStore, CopyBinding } from '../AccountStore'
 import { uploadAccess, uploadParent } from './UploadSession'
 import { CopySource } from '../copy/CopySource'
 import { copyByteLimit, uploadSupported, validName, validParent } from './UploadFile'
@@ -14,7 +14,7 @@ import { UploadRow, UploadTask, uploadKey, copyCurrent } from './UploadTask'
 export { UploadRow }
 
 type Changed = (rows: UploadRow[]) => void
-type Saved = (platform: string, parent: string) => void
+type Saved = (platform: string, parent: string, ownerId: string) => void
 const MAX_SELECTION = 500
 
 export class UploadQueue {
@@ -79,7 +79,7 @@ export class UploadQueue {
   private static confirmed(task: UploadTask, parent: string): void {
     if (!UploadQueue.foreground || task.removed || task.revoked()) return
     UploadQueue.saved.forEach((handler: Saved) => {
-      try { handler(task.platform, parent) } catch {}
+      try { handler(task.platform, parent, task.ownerId) } catch {}
     })
   }
 
@@ -123,7 +123,7 @@ export class UploadQueue {
   }
 
   static async copy(context: common.UIAbilityContext, platform: string, parent: string,
-    sources: CopySource[], workspace: string = ''): Promise<number> {
+    sources: CopySource[], workspace: string = '', target?: CopyBinding): Promise<number> {
     if (!sources.length) return 0
     if (sources.length > MAX_SELECTION) throw new Error(uploadError('copy-limit', false))
     // Check the known target limits before spending bandwidth or local space.
@@ -135,11 +135,11 @@ export class UploadQueue {
       }
       if (source.bytes > limit) throw new Error(uploadError('large', false))
     }
-    return UploadQueue.enqueue(context, platform, parent, false, workspace, sources.slice())
+    return UploadQueue.enqueue(context, platform, parent, false, workspace, sources.slice(), target)
   }
 
   private static async enqueue(context: common.UIAbilityContext, platform: string, parent: string,
-    folder: boolean, workspace: string, sources?: CopySource[]): Promise<number> {
+    folder: boolean, workspace: string, sources?: CopySource[], target?: CopyBinding): Promise<number> {
     if (platform === 'ctfile' && !/^[1-9]\d{0,31}$/.test(workspace)) throw new Error(uploadError('space', false))
     if (!UploadQueue.supports(platform) || !validParent(platform, parent)) throw new Error('请重新进入个人网盘')
     if (platform === 'baidu' && parent !== '0' && parent !== '/' && !/^[1-9]\d{0,31}$/.test(workspace)) {
@@ -147,7 +147,7 @@ export class UploadQueue {
     }
     if (folder && !UploadQueue.supportsFolder(platform)) throw new Error(uploadError('capability', false))
     if (UploadQueue.picking) throw new Error('正在选择文件')
-    const current = AccountStore.watching(platform)
+    const current = target ? AccountStore.watchCopy(target, platform) : AccountStore.watching(platform)
     const guard = (): void => {
       if (!UploadQueue.foreground) throw new Error('background')
       if (!current() || (sources && !sources.every((source: CopySource) => copyCurrent(source)))) throw new Error('account')
@@ -156,20 +156,22 @@ export class UploadQueue {
     try {
       UploadQueue.observe(context)
       guard()
-      const secret = await uploadAccess(platform)
+      const secret = await uploadAccess(platform, undefined, target)
       guard()
       if (!secret) throw new Error('login')
-      const destination = await uploadParent(platform, parent, secret)
+      const destination = await uploadParent(platform, parent, secret, target)
       guard()
       // A refreshed login must not unlock an uncertain write by the same
       // person. The original web profile has no stable local account id.
-      const scope = uploadKey(platform + '\n' + (AccountStore.ownerId(platform) || 'web-profile'))
+      const ownerId = target ? target.ownerId : AccountStore.ownerId(platform)
+      const scope = uploadKey(platform + '\n' + (ownerId || 'web-profile'))
       const binding = uploadKey(platform + '\n' + secret)
       const pending: UploadTask[] = []
       const targets = new Set<string>()
       const add = (selection: UploadSelection | CopySource): void => {
         const id = 'upload-' + (++UploadQueue.serial)
-        const task = new UploadTask(id, platform, destination, selection, binding, current, UploadQueue.unconfirmed, scope, workspace)
+        const task = new UploadTask(id, platform, destination, selection, binding, current, UploadQueue.unconfirmed,
+          scope, workspace, target)
         if (UploadQueue.unconfirmed.has(task.target)) throw new Error('pending')
         if (targets.has(task.target) || UploadQueue.jobs.some((item: UploadTask) =>
           item.target === task.target && (item.pending() || item.running))) throw new Error('repeat')
@@ -189,14 +191,14 @@ export class UploadQueue {
           await new Promise<void>((resolve) => setTimeout(resolve, 50))
         }
         guard()
-        if (await uploadAccess(platform, secret) !== secret) throw new Error('account')
+        if (await uploadAccess(platform, secret, target) !== secret) throw new Error('account')
         for (const uri of new Set<string>(picked)) {
           guard()
           add(await UploadSelection.inspect(uri, folder, guard))
         }
       }
       guard()
-      if (await uploadAccess(platform, secret) !== secret) throw new Error('account')
+      if (await uploadAccess(platform, secret, target) !== secret) throw new Error('account')
       guard()
       UploadQueue.jobs = UploadQueue.jobs.concat(pending)
       UploadQueue.publish()

@@ -90,7 +90,8 @@ function fixture(data = Buffer.from('fixture-data')) {
       entries.delete(path)
     }
   }
-  const accountStore={ownerId:()=>state.owner, watching:()=>{const book=state.book;return ()=>book===state.book}}
+  const accountStore={verifyCopy:(binding,subject,source)=>source===true&&subject==='A'&&binding.ownerId==='B',
+    ownerId:()=>state.owner, watching:()=>{const book=state.book;return ()=>book===state.book}}
   const login={
     expired:err=>err.message.includes('登录已过期'),
     async open(){
@@ -98,6 +99,7 @@ function fixture(data = Buffer.from('fixture-data')) {
       if (state.loggedOut) return undefined
       return {
         async connect(){if (state.connectError) throw new Error(state.connectError)},
+        async identify(){return state.identity},
         async list(parent){
           assert.equal(parent,state.parent)
           state.lists++
@@ -114,9 +116,8 @@ function fixture(data = Buffer.from('fixture-data')) {
           state.directs++
           events.push('direct')
           if (state.directError) throw new Error(state.directError)
-          return state.url
+          return {url:state.url,headers:state.headers,bytes:state.ticketBytes}
         },
-        downloadHeaders(url){assert.equal(url,state.url);return state.headers},
         close(){state.closes++}
       }
     }
@@ -161,8 +162,8 @@ function fixture(data = Buffer.from('fixture-data')) {
   const DriveCopy=build(hash,fs,{getFreeSize:async()=>state.free},util,rcp,login,accountStore,wifi,
     fn=>{timers.set(++seq,fn);return seq},id=>timers.delete(id),{now:()=>clock})
   const context={cacheDir:root}
-  const source=(wifi=true,file=state.row,platform='quark')=>
-    new DriveCopy(context,platform,state.parent,file,wifi,()=>state.current)
+  const source=(wifi=true,file=state.row,platform='quark',binding)=>
+    new DriveCopy(context,platform,state.parent,file,wifi,()=>state.current,binding)
   const cleanup=async(copy,file)=>{
     if (file) await fs.close(file)
     await copy.dispose()
@@ -542,4 +543,21 @@ test('multi-block relay verifies the original before handing a read handle to a 
   const file=await prepare(copy)
   assert.equal(f.requests.length,2)
   await f.cleanup(copy,file)
+})
+
+test('same-platform relay verifies the active provider identity before and after reading the original',async()=>{
+  for(const mode of ['first','changed','ok']){
+    const f=fixture(Buffer.from('verified'))
+    f.state.identity=mode==='first'?'B':'A'
+    if(mode==='changed')f.state.onResponse=()=>{f.state.identity='B'}
+    const source=f.source(true,f.state.row,'quark',{ownerId:'B',platform:'quark',valid:()=>true})
+    if(mode==='ok'){
+      const handle=await prepare(source)
+      await f.cleanup(source,handle)
+    }else{
+      await reject(prepare(source),'account')
+      assert.equal(f.state.directs,mode==='first'?0:1)
+      await f.cleanup(source)
+    }
+  }
 })

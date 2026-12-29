@@ -6,10 +6,10 @@ import {readFileSync} from 'node:fs'
 
 const source = ['Files.ts','ContentLinks.ts','ShareCapabilities.ts','BaiduContent.ets','CookieDrive.ets'].map(f => readFileSync(new URL('../entry/src/main/ets/cloud/'+f,import.meta.url),'utf8')).join('\n')
   .replace(/^import .+$/gm,'').replace(/^export /gm,'')
-const build = new Function('accountCookie','rcp','hash','util','AccountStore',stripTypeScriptTypes(source,{mode:'transform'})+'\nreturn CookieDrive')
+const build = new Function('accountCookie','rcp','hash','util','AccountStore','Pan115Content',stripTypeScriptTypes(source,{mode:'transform'})+'\nreturn {CookieDrive,BaiduContent}')
 function fixture(platform,replies,pinned){
   const state={cookie:platform==='baidu'?'BDUSS=mock':'mock',calls:[],checks:[],version:0}
-  const Drive=build(async (url,source)=>{state.checks.push({url,source});return source ?? state.cookie},{
+  const {CookieDrive,BaiduContent}=build(async (url,source)=>{state.checks.push({url,source});return source ?? state.cookie},{
     Request:class{constructor(url,method,headers,body){Object.assign(this,{url:new URL(url),method,headers,body:new URLSearchParams(body)})}},
     createSession(opts){
       assert.equal(opts.requestConfiguration.transfer.autoRedirect,false)
@@ -23,8 +23,10 @@ function fixture(platform,replies,pinned){
     }
   }, {createHash:name=>{const h=createHash(name);return{update:a=>h.update(Buffer.from(a)),digest:()=>h.digest('hex')}}},
     {generateRandomUUID:()=> 'e99a367c-f3ff-4e82-8f80-7def97c3d020', TextEncoder:class {encodeInto(s){return new TextEncoder().encode(s)}}},
-    {watching(id){ assert.equal(id,'baidu'); const v=state.version; return ()=>v===state.version }})
-  state.drive=new Drive(platform,pinned)
+    {watching(id){ assert.equal(id,platform); const v=state.version; return ()=>v===state.version }},
+    class { async direct(item,cookie){return state.issue(item,cookie)} })
+  state.drive=new CookieDrive(platform,pinned)
+  state.content=BaiduContent
   return state
 }
 test('Baidu and 115 read the authenticated user from the fixed profile route, not the request cookie',async()=>{
@@ -213,6 +215,24 @@ test('115 paginates using returned count, writes form fields to the pinned host'
   assert.ok(s.calls.every(c=>c.url.host==='webapi.115.com'))
 })
 
+test('115 returns a scoped download source without replacing the ticket with login cookies',async()=>{
+  const source={url:'https://cdn.115.com/file',headers:{Cookie:'acw_tc=temporary'}}
+  const s=fixture('pan115',[],'UID=synthetic')
+  const file={id:'91',name:'a.txt',folder:false,grant:'pick',bytes:12}
+  s.issue=(row,cookie)=>{
+    assert.equal(row.id,file.id)
+    assert.equal(cookie,'UID=synthetic')
+    return source
+  }
+  assert.deepEqual(await s.drive.direct(file),source)
+  assert.deepEqual(s.drive.downloadHeaders(source.url),source.headers)
+  assert.deepEqual(s.drive.downloadHeaders(source.url+'2'),{})
+  s.version++
+  assert.deepEqual(s.drive.downloadHeaders(source.url),{})
+  s.issue=()=>{s.version++;return source}
+  await assert.rejects(s.drive.direct(file),/登录状态/)
+})
+
 test('115 saves selected files together and confirms password and expiry before copying a link',async()=>{
   const rows=[{id:'4'},{id:'9'}]
   const state=fixture('pan115',[{state:true},{state:true,data:{share_code:'test'}},{state:true}])
@@ -264,8 +284,11 @@ test('Baidu resolves a personal 64-bit ID to the exact file and follows only sco
   ],diskLogin)
   const [item]=await s.drive.list('0')
   assert.equal(item.thumbnail,'https://thumbnail.baidupcs.com/preview')
-  const direct=await s.drive.direct(item)
+  const source=await s.drive.direct(item)
+  const direct=source.url
   assert.equal(direct,fileCdn)
+  assert.equal(source.bytes,41)
+  assert.deepEqual(source.headers,s.drive.downloadHeaders(direct))
   assert.ok(s.checks.every(x=>x.source===diskLogin && x.url==='https://pan.baidu.com/api/'))
   assert.equal(s.calls[1].url.pathname,'/api/filemetas')
   assert.deepEqual(JSON.parse(s.calls[1].url.searchParams.get('fsids')),[diskFixture.fs_id])
@@ -281,6 +304,63 @@ test('Baidu resolves a personal 64-bit ID to the exact file and follows only sco
   assert.deepEqual(s.drive.downloadHeaders(direct),{})
 })
 
+test('Baidu upgrades absent list size only from the matching, exact personal file metadata',async()=>{
+  const base={errno:0,list:[{...diskFixture,size:undefined}]}
+  const info={...diskFixture,size:'41',dlink:fileCdn}
+  const s=fixture('baidu',[base,{errno:0,info:[info]},
+    {http:200,headers:{'content-length':'41'}}],diskLogin)
+  const [item]=await s.drive.list('0')
+  assert.equal(item.exactBytes,false)
+  assert.equal(item.bytes,0)
+  const source=await s.drive.direct(Object.freeze(item))
+  assert.equal(source.url,fileCdn)
+  assert.equal(source.bytes,41)
+  assert.deepEqual(source.headers,s.drive.downloadHeaders(fileCdn))
+  assert.deepEqual(s.calls.map(call=>call.method),['GET','GET','HEAD'])
+  const changed=fixture('baidu',[base,{errno:0,info:[info]},
+    {http:200,headers:{'content-length':'42'}}],diskLogin)
+  await assert.rejects(changed.drive.direct((await changed.drive.list('0'))[0]),/大小已变化/)
+  assert.deepEqual(changed.drive.downloadHeaders(fileCdn),{})
+  for(const patch of [{path:undefined},{path:'/other'},{fs_id:'3'},{isdir:undefined},{isdir:false},{isdir:1},
+    {server_filename:'another.bin'},{errno:-9},{state:false},{size:undefined},{size:null},{size:false},
+    {size:' '},{size:'4.1e1'},{size:'41.0'},{size:'0x29'},{size:'-1'},{size:4.1},{size:'9007199254740992'}]){
+    const x=fixture('baidu',[base,{errno:0,info:[{...info,...patch}]},{http:200}],diskLogin)
+    await assert.rejects(x.drive.direct((await x.drive.list('0'))[0]),/刷新目录/,JSON.stringify(patch))
+    assert.equal(x.calls.length,2)
+    assert.deepEqual(x.drive.downloadHeaders(fileCdn),{})
+  }
+})
+
+test('Baidu treats an explicit zero as exact and rejects conflicting metadata or object length',async()=>{
+  const read=(listed,meta,head)=>fixture('baidu',[{errno:0,list:[{...diskFixture,size:listed}]},
+    {errno:0,info:[{...diskFixture,size:meta,dlink:fileCdn}]},{http:200,headers:{'content-length':head}}],diskLogin)
+  for(const [listed,meta,head] of [[0,'0','0'],['0',undefined,'0'],[undefined,0,'0'],[41,undefined,'41']]){
+    const s=read(listed,meta,head)
+    const [item]=await s.drive.list('0')
+    assert.equal(item.exactBytes===false,listed===undefined)
+    assert.equal((await s.drive.direct(item)).bytes,Number(head))
+  }
+  for(const [listed,meta,head,n] of [[0,41,'41',2],['0',0,'41',3],[undefined,'0','41',3],
+    [41,'4.1e1','41',2],['0',null,'0',2]]){
+    const s=read(listed,meta,head)
+    await assert.rejects(s.drive.direct((await s.drive.list('0'))[0]),/刷新目录/)
+    assert.equal(s.calls.length,n)
+  }
+  for(const listed of ['9007199254740992','41.0','0x29',true,-1]){
+    const [item]=await read(listed,'41','41').drive.list('0')
+    assert.equal(item.exactBytes,false)
+    assert.equal(item.bytes,0)
+  }
+})
+
+test('Baidu share probes can still use zero to represent a size the provider omitted',async()=>{
+  const s=fixture('baidu',[{http:200,headers:{'content-length':'41'}}])
+  const content=new s.content()
+  assert.equal(await content.resolve(fileCdn,0,{},'photo.jpg',async()=>{}),fileCdn)
+  assert.equal(s.calls[0].method,'HEAD')
+  assert.deepEqual(s.calls[0].headers,{})
+})
+
 test('Baidu ignores unsupported transfer locations and rejects stale IDs, changed sizes or off-site redirects',async()=>{
   const base={errno:0,list:[diskFixture]}
   const good={...diskFixture,dlink:fileCdn}
@@ -288,7 +368,7 @@ test('Baidu ignores unsupported transfer locations and rejects stale IDs, change
     {urls:[{url:'https://cdn.baidupcs.com/encrypted',encrypt:'1'},{url:'https://foreign.invalid/'},{url:fileCdn}]},
     {http:405}],diskLogin)
   const [item]=await s.drive.list('0')
-  assert.equal(await s.drive.direct(item),fileCdn)
+  assert.equal((await s.drive.direct(item)).url,fileCdn)
   assert.equal(s.calls[2].url.origin,'https://d.pcs.baidu.com')
   assert.equal(s.calls[2].url.searchParams.get('path'),diskFixture.path)
   for(const replacement of [{fs_id:'1'},{size:40},{path:'/other'},{isdir:1},
@@ -350,7 +430,7 @@ test('switching away and back invalidates an earlier Baidu transfer and its head
   await assert.rejects(old.drive.direct((await old.drive.list('0'))[0]))
   assert.equal(old.calls.length,3)
   const fresh=fixture('baidu',[...base,{http:200}],diskLogin)
-  const direct=await fresh.drive.direct((await fresh.drive.list('0'))[0])
+  const direct=(await fresh.drive.direct((await fresh.drive.list('0'))[0])).url
   assert.ok(fresh.drive.downloadHeaders(direct).Cookie)
   fresh.version+=2
   assert.deepEqual(fresh.drive.downloadHeaders(direct),{})
@@ -363,7 +443,7 @@ test('Baidu keeps matching raw HTML/JSON attachments but never a problem documen
     const s=fixture('baidu',[{errno:0,list:[item]},{errno:0,info:[{...item,dlink:fileCdn}]},
       {http:200,headers:{'content-type':mime,'content-length':'41','content-disposition':'attachment'}}],diskLogin)
     const request=s.drive.direct((await s.drive.list('0'))[0])
-    if (allowed) assert.equal(await request,fileCdn)
+    if (allowed) assert.equal((await request).url,fileCdn)
     else await assert.rejects(request)
   }
 })

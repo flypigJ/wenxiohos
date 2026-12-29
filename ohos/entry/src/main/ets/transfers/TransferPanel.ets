@@ -1,3 +1,4 @@
+import { SymbolGlyphModifier } from '@kit.ArkUI'
 import { pressLight } from '../core/TouchLight'
 import { touchFeedback } from '../core/Feedback'
 import { kind } from '../core/Links'
@@ -6,6 +7,7 @@ import { IconAction, EmptyList, Sections } from '../core/Controls'
 import { common } from '@kit.AbilityKit'
 import { extension, mimeOf } from '../media/MediaFormat'
 import { openOutside } from '../media/Preview'
+import { FolderExport } from './FolderExport'
 import { sections, TransferSection } from './Folder'
 import { Queue } from './Queue'
 import { UploadList } from './UploadList'
@@ -53,7 +55,10 @@ export struct TransferPanel {
   @State private wifi: boolean = false
   @State private throughput: number = 0
   @State private warning: string = ''
+  @State private exporting: string = ''
+  @State private exportCount: number = 0
   private timer: number = -1
+  private exportRevision: number = 0
 
   aboutToAppear(): void { this.syncTimer() }
 
@@ -75,6 +80,8 @@ export struct TransferPanel {
   }
 
   aboutToDisappear(): void {
+    this.exportRevision++
+    this.exporting = ''
     if (this.timer >= 0) clearInterval(this.timer)
     this.timer = -1
   }
@@ -107,7 +114,7 @@ export struct TransferPanel {
 
   private groupDownloads(): void {
     const rows = this.matching()
-    this.buckets = sections(rows)
+    this.buckets = sections(rows, this.rows)
     if (this.selected.length) {
       const visible = new Set(rows.map((item: Download) => item.tid))
       this.selected = this.selected.filter((id: string) => visible.has(id))
@@ -200,22 +207,82 @@ export struct TransferPanel {
     this.refresh()
   }
 
-  private hold(item: Download): void {
-    touchFeedback()
-    if (this.selected.length || item.phase !== Phase.Done) {
-      this.toggle(item.tid)
-      return
+  private exportable(group: TransferSection): boolean {
+    if (this.exporting || group.failed || group.stopped || !group.count || group.done !== group.count ||
+      group.items.length !== group.count) return false
+    const first = group.items[0]
+    return group.items.every((row: Download) =>
+      !!row.safePath?.length && row.platform === first.platform && row.owner === first.owner)
+  }
+
+  private selectGroup(group: TransferSection): void {
+    const ids = new Set(this.selected)
+    const all = group.items.every((item: Download) => ids.has(item.tid))
+    for (const item of group.items) {
+      if (all) ids.delete(item.tid)
+      else ids.add(item.tid)
     }
-    this.getUIContext().showActionSheet({
-      title: item.name,
-      message: '已下载 ' + displaySize(item.received),
-      sheets: [
-        { title: '导出到文件管理', action: () => { this.save(item) } },
-        { title: '用其他应用打开', action: () => { this.open(item, true) } },
-        { title: '多选', action: () => this.toggle(item.tid) }
-      ],
-      confirm: { value: '取消', action: () => {} }
-    })
+    this.selected = Array.from(ids)
+  }
+
+  private expand(id: string): void {
+    this.expanded = this.expanded.includes(id) ?
+      this.expanded.filter((key: string) => key !== id) : this.expanded.concat([id])
+  }
+
+  private menuIcon(icon: Resource): SymbolGlyphModifier {
+    return new SymbolGlyphModifier(icon).fontSize(20).fontColor([$r('app.color.ink')])
+  }
+
+  @Builder
+  private groupMenu(group: TransferSection) {
+    Menu() {
+      MenuItem({ content: group.removed ? '仅导出剩余文件' : '按目录导出', symbolEndIcon: this.menuIcon($r('sys.symbol.folder')) })
+        .onClick(() => { this.saveGroup(group) })
+      MenuItem({ content: '多选', symbolEndIcon: this.menuIcon($r('sys.symbol.checkmark_circle')) })
+        .onClick(() => this.selectGroup(group))
+    }
+  }
+
+  private async saveGroup(group: TransferSection): Promise<void> {
+    if (!this.exportable(group)) return
+    this.exporting = group.id
+    this.exportCount = 0
+    const revision = ++this.exportRevision
+    const active = (): boolean => this.exportRevision === revision && this.exporting === group.id
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+      const copied = await FolderExport.save(context, group, active, (done: number) => {
+        if (active()) this.exportCount = done
+      })
+      if (copied && active()) this.toast('已导出 ' + copied + ' 个文件')
+    } catch (error) {
+      if (!active()) return
+      const reason = (error as Error).message
+      if (reason === 'export-unsupported') this.toast('此设备不支持选择文件夹')
+      else if (reason === 'export-source') this.toast('下载文件已变化，请检查后再导出')
+      else if (reason === 'export-busy') this.toast('文件正在使用')
+      else if (reason === 'export-path') this.toast('请选择可写入的本机文件夹')
+      else if (reason === 'export-partial') this.toast('已导出 ' + this.exportCount + ' 个文件，其余文件导出失败')
+      else this.toast('导出未完成，请检查目标文件夹和剩余空间')
+    } finally {
+      if (active()) {
+        this.exporting = ''
+        this.refresh()
+      }
+    }
+  }
+
+  @Builder
+  private fileMenu(item: Download) {
+    Menu() {
+      MenuItem({ content: '导出到文件管理', symbolEndIcon: this.menuIcon($r('sys.symbol.folder')) })
+        .onClick(() => { this.save(item) })
+      MenuItem({ content: '用其他应用打开', symbolEndIcon: this.menuIcon($r('sys.symbol.share')) })
+        .onClick(() => { this.open(item, true) })
+      MenuItem({ content: '多选', symbolEndIcon: this.menuIcon($r('sys.symbol.checkmark_circle')) })
+        .onClick(() => this.toggle(item.tid))
+    }
   }
 
   private profileId(): string {
@@ -309,6 +376,19 @@ export struct TransferPanel {
 
   @Builder
   private task(view: TaskView) {
+    if (!this.selected.length && view.item.phase === Phase.Done) {
+      Column() { this.taskRow({ item: view.item }) }.width('100%').borderRadius(20)
+        .bindContextMenu(this.fileMenu(view.item), ResponseType.LongPress, {
+          preview: MenuPreviewMode.IMAGE, onAppear: () => touchFeedback()
+        })
+    } else {
+      Column() { this.taskRow({ item: view.item }) }.width('100%')
+        .gesture(LongPressGesture().onAction(() => { touchFeedback(); this.toggle(view.item.tid) }))
+    }
+  }
+
+  @Builder
+  private taskRow(view: TaskView) {
     Row({ space: 10 }) {
       if (this.selected.length) {
         Checkbox({ name: view.item.tid }).select(this.selected.includes(view.item.tid)).selectedColor('#0A59F7')
@@ -351,35 +431,79 @@ export struct TransferPanel {
         if (this.selected.length) this.toggle(view.item.tid)
         else if (view.item.phase === Phase.Done) this.open(view.item, kind(view.item.name) === 'file')
       })
-      .attributeModifier(pressLight).gesture(LongPressGesture().onAction(() => { this.hold(view.item) }))
+      .attributeModifier(pressLight)
+  }
+
+  @Builder
+  private groupHeader(view: GroupView) {
+    Row({ space: 10 }) {
+      if (this.selected.length) {
+        Checkbox({ name: view.group.id })
+          .select(view.group.items.every((item: Download) => this.selected.includes(item.tid)))
+          .width(20).height(20).onChange((checked: boolean) => {
+            if (checked !== view.group.items.every((item: Download) => this.selected.includes(item.tid))) {
+              this.selectGroup(view.group)
+            }
+          })
+      } else {
+        FileGlyph({ name: view.group.title, folder: true, extent: 36 })
+      }
+      Column({ space: 7 }) {
+        Row({ space: 6 }) {
+          Text(view.group.title).fontColor($r('app.color.ink')).fontSize(16).fontWeight(FontWeight.Medium)
+            .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+          SymbolGlyph(this.expanded.includes(view.group.id) ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
+            .fontColor([$r('app.color.muted')]).fontSize(14)
+        }
+        if (this.exporting === view.group.id || view.group.done < view.group.count) {
+          Progress({ value: this.exporting === view.group.id ? this.exportCount : view.group.done,
+            total: view.group.count }).width('100%').color($r('app.color.link')).backgroundColor($r('app.color.track'))
+        }
+        if (this.exporting === view.group.id) {
+          Text('正在导出 ' + this.exportCount + ' / ' + view.group.count).fontSize(12).fontColor($r('app.color.link'))
+        } else {
+          Text('完成 ' + view.group.done + ' / ' + view.group.count + '   ' + displaySize(view.group.received) +
+            (view.group.removed ? '   已移除 ' + view.group.removed : '') +
+            (view.group.notAdded ? '   未加入 ' + view.group.notAdded : '') +
+            (view.group.failed > view.group.notAdded ? '   失败 ' + (view.group.failed - view.group.notAdded) : '') +
+            (view.group.stopped ? '   未全部加入' : '')).fontSize(12).fontColor($r('app.color.muted'))
+        }
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+      if (this.exporting === view.group.id) {
+        IconAction({ glyph: $r('sys.symbol.xmark'), label: '取消导出', action: () => {
+          this.exporting = ''
+          this.toast('已停止，已导出的文件会保留')
+        } })
+      } else if (!this.selected.length) {
+        this.transferActions(() => view.group.items)
+      }
+    }.padding({ top: 16, bottom: 16, left: 16, right: 10 }).width('100%').borderRadius(20)
+      .attributeModifier(pressLight).onClick(() => this.expand(view.group.id))
+      .accessibilityDescription((this.expanded.includes(view.group.id) ? '收起' : '展开') +
+        (this.exportable(view.group) ? '，长按导出或多选' : '，长按多选'))
   }
 
   @Builder
   private section(view: GroupView) {
     if (view.group.title) {
-      Column({ space: 10 }) {
-        Row({ space: 8 }) {
-          FileGlyph({ name: view.group.title, folder: true, extent: 32 })
-          Text(view.group.title).fontColor($r('app.color.ink')).fontSize(16).fontWeight(FontWeight.Medium)
-            .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-          IconAction({ glyph: this.expanded.includes(view.group.id) ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'),
-            label: this.expanded.includes(view.group.id) ? '收起' : '展开', action: () => {
-              this.expanded = this.expanded.includes(view.group.id) ?
-                this.expanded.filter((id: string) => id !== view.group.id) : this.expanded.concat([view.group.id])
-            } })
-        }.width('100%')
-        Progress({ value: view.group.done, total: view.group.items.length }).width('100%').color('#0A59F7')
-        Text('完成 ' + view.group.done + ' / ' + view.group.items.length + '  ·  已下载 ' + displaySize(view.group.received) +
-          (view.group.failed ? '  ·  异常 ' + view.group.failed : '')).fontSize(13).fontColor($r('app.color.muted'))
-        Row({ space: 8 }) {
-          this.transferActions(() => view.group.items)
+      Column() {
+        if (!this.selected.length && this.exportable(view.group)) {
+          Column() { this.groupHeader({ group: view.group }) }.width('100%').borderRadius(20)
+            .backgroundColor($r('app.color.surface'))
+            .bindContextMenu(this.groupMenu(view.group), ResponseType.LongPress, {
+              preview: MenuPreviewMode.IMAGE, onAppear: () => touchFeedback()
+            })
+        } else {
+          Column() { this.groupHeader({ group: view.group }) }.width('100%')
+            .gesture(LongPressGesture().onAction(() => { touchFeedback(); this.selectGroup(view.group) }))
         }
         if (this.expanded.includes(view.group.id)) {
+          Divider().color($r('app.color.files_divider')).strokeWidth(0.5).margin({ left: 16, right: 16 })
           ForEach(view.group.items, (childTask: Download, index: number) => {
             this.task({ item: view.group.items[index] })
           }, (item: Download, index: number) => item.tid + ':' + index)
         }
-      }.padding(14).borderRadius(18).alignItems(HorizontalAlign.Start).width('100%').backgroundColor($r('app.color.surface'))
+      }.borderRadius(20).alignItems(HorizontalAlign.Start).width('100%').backgroundColor($r('app.color.surface'))
     } else {
       this.task({ item: view.group.items[0] })
     }

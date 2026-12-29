@@ -469,3 +469,33 @@ test('only explicit cross-drive copies may merge an unambiguous writable namesak
   assert.ok(problem([],[item,{...item,id:'second',name:'DOCS'}]))
   assert.ok(destinationIssue([item],'',[],[existing]))
 })
+
+test('Quark and UC use exact ticket lengths when the directory omits size and reject incomplete pages', async () => {
+  for (const host of ['quark.cn','uc.cn']) {
+    const link=parseLinks('https://pan.'+host+'/s/item')[0]
+    const row={fid:'1',file_name:'sample.bin',share_fid_token:'item'}
+    const ticket={fid:'1',size:'330543057',download_url:'https://cdn.'+host+'/file'}
+    const open=(list,...replies)=>{
+      const {ShareSession}=mock([{data:{stoken:'grant'}},{data:{list}},...replies.map(t=>({data:[t]}))])
+      return new ShareSession(link)
+    }
+    for (const entry of [row,{...row,size:'330543057'},{...row,fsize:'330543057'}]) {
+      const session=open([entry],ticket)
+      const [file]=await session.list('')
+      assert.equal(file.bytes,entry===row?0:330543057)
+      assert.equal((await session.direct(file)).bytes,330543057)
+      assert.equal(file.bytes,entry===row?0:330543057)
+    }
+    for (const size of [undefined,-1,'1e3',' 20 ',false,1.5,Number.MAX_SAFE_INTEGER+1]) {
+      const session=open([row],{...ticket,size})
+      await assert.rejects(session.direct((await session.list(''))[0]),/不匹配/)
+    }
+    const empty=open([{...row,size:'0'}],ticket)
+    await assert.rejects(empty.direct((await empty.list(''))[0]),/不匹配/)
+    const session=open([{...row,dir:'1'},{...row,fid:'2',isdir:'1'}])
+    assert.ok((await session.list('')).every(entry=>entry.folder))
+    for(const list of [[row,{}],[row,row],[row,{...row,dir:true}],[{...row,size:21,fsize:22}]]) {
+      await assert.rejects(open(list).list(''),/刷新/)
+    }
+  }
+})

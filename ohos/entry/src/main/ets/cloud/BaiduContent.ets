@@ -52,7 +52,7 @@ export class BaiduContent {
   }
 
   async resolve(start: string, bytes: number, headers: BaiduHeaders, name: string,
-    check: () => Promise<void>): Promise<string> {
+    check: () => Promise<void>, lengthKnown: boolean = bytes > 0): Promise<string> {
     if (!baiduOriginal(start) || this.stopped) throw new Error('百度未提供可信的下载地址')
     const client = rcp.createSession({ requestConfiguration: {
       transfer: { autoRedirect: false, timeout: { connectMs: 8000, transferMs: 18000 } }
@@ -80,7 +80,7 @@ export class BaiduContent {
         if (status === 405 || status === 501) return url
         if (status !== 200) throw new Error('百度未允许直接读取该文件')
         const length = responseField(reply.headers, 'content-length')
-        if (length && (!/^\d+$/.test(length) || (bytes > 0 && Number(length) !== bytes))) {
+        if (length && (!/^\d+$/.test(length) || (lengthKnown && Number(length) !== bytes))) {
           throw new Error('文件大小已变化，请刷新目录')
         }
         const mime = responseField(reply.headers, 'content-type').split(';')[0].trim().toLowerCase()

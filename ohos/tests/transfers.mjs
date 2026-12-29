@@ -5,12 +5,12 @@ import { test } from 'node:test'
 import * as sys from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHash } from 'node:crypto'
 
-const source = ['TransferModel.ts', 'Parallel.ets', 'WifiAccess.ets', 'RangePool.ets', 'RangeCheckpoint.ts', 'DriveRanges.ets', 'Queue.ets'].map(name =>
+const source = ['TransferModel.ts', 'Parallel.ets', 'WifiAccess.ets', 'DownloadSource.ets', 'RangePool.ets', 'RangeCheckpoint.ts', 'DriveRanges.ets', 'Queue.ets'].map(name =>
   sys.readFileSync(new URL('../entry/src/main/ets/transfers/' + name, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
-const factory = new Function('AccountStore', 'request', 'http', 'fs', 'util', 'setTimeout', 'clearTimeout', 'picker', 'rcp', 'connection', 'deviceInfo', 'setInterval', 'clearInterval',
+const factory = new Function('hash', 'AccountStore', 'request', 'http', 'fs', 'util', 'setTimeout', 'clearTimeout', 'picker', 'rcp', 'connection', 'deviceInfo', 'setInterval', 'clearInterval',
   stripTypeScriptTypes(source, { mode: 'transform' }) +
   '\nreturn { checkedUrl, safeName, sliceAt, validResponse, rangeTotal, Queue, Phase, Download, sample, Parallel, DriveRanges, WifiAccess, RangePool }')
 const fs = {
@@ -47,7 +47,11 @@ function load(agent, http, picker, rcp, connection, timers = {}) {
   const util = {generateRandomUUID: () => randomUUID(), TextEncoder: class {
     encodeInto(value) {return new TextEncoder().encode(value)}
   }}
-  return factory(accounts, { agent }, http, fs, util, wait, () => {}, picker,
+  const hash={createHash(name){
+    const digest=createHash(name)
+    return {update:data=>digest.update(Buffer.from(data)),digest:()=>digest.digest('hex')}
+  }}
+  return factory(hash, accounts, { agent }, http, fs, util, wait, () => {}, picker,
     rcp, connection, {sdkApiVersion:26}, (fn) => { timers.check = fn; return 42 }, () => { timers.check = null })
 }
 const pure = load()
@@ -271,7 +275,7 @@ test('drive ranges enforce Wi-Fi, no redirects, matching identity and byte offse
   t.after(()=>sys.rmSync(root,{recursive:true,force:true}))
   const input=Buffer.alloc(18*1024*1024+53)
   for(let i=0;i<input.length;i++) input[i]=(i*17)%193
-  for(const mode of ['ranges','noPool','wrongTag','ignored','noVersion']){
+  for(const mode of ['ranges','noPool','wrongTag','wrongSize','ifRangeMiss','ignored','noVersion']){
     const {task,agent}=singleTask()
     agent.Mode.FOREGROUND=1
     const initial=agent.create
@@ -291,10 +295,10 @@ test('drive ranges enforce Wi-Fi, no redirects, matching identity and byte offse
           await new Promise(done=>setTimeout(done,begins===8192?12:4))
           if(removed.has(this.tid)){active--;return}
           const etag=mode==='wrongTag' && begins>0 ? '"new"' : '"stable"'
-          const headers=new Map([['Content-Range',['bytes '+begins+'-'+ends+'/'+input.length]]])
+          const headers=new Map([['Content-Range',['bytes '+begins+'-'+ends+'/'+(mode==='wrongSize'?input.length+1:input.length)]]])
           if(mode!=='noVersion') headers.set('ETag',[etag])
           sys.writeFileSync(config.saveas,data)
-          handlers.response({statusCode:mode==='ignored'?200:206,headers})
+          handlers.response({statusCode:mode==='ignored'||mode==='ifRangeMiss'&&begins>0?200:206,headers})
           handlers.progress({processed:data.length})
           handlers.completed({processed:data.length})
           active--
@@ -320,6 +324,18 @@ test('drive ranges enforce Wi-Fi, no redirects, matching identity and byte offse
       assert.ok(requests.slice(1).every(c=>c.headers['If-Range']==='"stable"'))
       assert.equal(Queue.all()[0].phase,Phase.Done)
       assert.ok(sys.readFileSync(task.path).equals(input))
+      assert.equal(task.started,0)
+    }else if(['wrongTag','wrongSize','ifRangeMiss'].includes(mode)){
+      const row=Queue.all()[0]
+      assert.equal(row.phase,Phase.Lost,mode)
+      assert.equal(row.rangeReason,'version-changed')
+      await Queue.resume(row)
+      await Queue.tick()
+      assert.equal(task.started,0)
+      assert.equal(sys.existsSync(task.path),false)
+      const {Queue:restart}=load(agent)
+      await restart.init({filesDir,cacheDir:filesDir})
+      assert.equal(restart.all()[0].phase,Phase.Lost)
       assert.equal(task.started,0)
     }else{
       await Queue.tick()
@@ -391,8 +407,8 @@ function rangeService(input,mode='') {
               req.destination(Uint8Array.from(bytes).buffer)
             }
             const headers={ETag:[mode==='changed'&&start?'"second"':'"first"'],
-              'Content-Range':'bytes '+start+'-'+end+'/'+input.length}
-            return {statusCode:206,headers}
+              'Content-Range':'bytes '+start+'-'+end+'/'+(mode==='wrongSize'?input.length-1:input.length)}
+            return {statusCode:mode==='ifRangeMiss'&&start?200:206,headers}
           }finally {trace.active--}
         }
       }
@@ -404,7 +420,7 @@ test('native range pool streams out of order, retries only transient errors and 
   t.after(()=>sys.rmSync(root,{recursive:true,force:true}))
   const input=Buffer.alloc(18*1024*1024+37)
   for(let i=0;i<input.length;i++) input[i]=i%241
-  for(const mode of ['retry','refused','denied','changed','offline']){
+  for(const mode of ['retry','refused','denied','changed','ifRangeMiss','wrongSize','offline']){
     const net=wifiNetwork(), rcp=rangeService(input,mode), timers={}
     const {task,agent}=singleTask()
     agent.remove=async()=>{}
@@ -448,8 +464,8 @@ test('native range pool streams out of order, retries only transient errors and 
       assert.ok(sys.readFileSync(task.path).equals(input))
       for(const p of completed) assert.ok(!fresh.trace.seen.includes(p<0?0:probe+p*131072))
     }else{
-      if(mode!=='changed') assert.equal(rcp.trace.seen.length,1)
-      assert.equal(row.phase,Phase.Failed,mode)
+      if(!['changed','ifRangeMiss'].includes(mode)) assert.equal(rcp.trace.seen.length,1)
+      assert.equal(row.phase,['changed','ifRangeMiss','wrongSize'].includes(mode)?Phase.Lost:Phase.Failed,mode)
       assert.equal(sys.existsSync(task.path),false)
       await Queue.remove(row)
       assert.equal(sys.existsSync(task.path+'.part.ranges'),false)
@@ -733,4 +749,305 @@ test('a short UTF-8 index write never replaces the last complete queue', async t
     assert.equal(Queue.save(),false)
     assert.deepEqual(sys.readFileSync(path),original)
   }finally{fs.writeSync=prior}
+})
+
+test('signed range renewal drains old writers, rechecks ETag, keeps verified offsets and bounds retries',async t=>{
+  const root=sys.mkdtempSync(join(tmpdir(),'wenxi-renew-'))
+  t.after(()=>sys.rmSync(root,{recursive:true,force:true}))
+  const input=Buffer.alloc(16*1024*1024+123)
+  for(let i=0;i<input.length;i++)input[i]=i%173
+  for(const mode of ['partial','different','changed','410','twice','same','cancel','wrong-size','rate-limit','date','restart','history']){
+    const filesDir=join(root,mode)
+    sys.mkdirSync(filesDir)
+    const net=wifiNetwork()
+    const {agent,task}=singleTask()
+    const active=new Set(),seen=[],renewed=[]
+    let requests=0,signals=0,issued=0,pinnedAtCancel=0
+    const service={
+      Request:class {constructor(url,method,headers){Object.assign(this,{url,headers})}},
+      createSession(){
+        let closed=false
+        const session={cancel(){closed=true},close(){closed=true;active.delete(session)},async fetch(req){
+          const [first,last]=req.headers.Range.slice(6).split('-').map(Number)
+          const fresh=!!req.headers.Referer || !!req.headers.referer
+          if(fresh){
+            assert.equal(req.headers.Cookie,undefined)
+            assert.equal(req.headers.Referer??req.headers.referer,'https://disk.test/')
+            renewed.push(first)
+          }else{
+            assert.equal(req.headers.Cookie,'old-secret')
+            seen.push(first)
+          }
+          requests++
+          await new Promise(resolve=>setImmediate(resolve))
+          if(closed)throw new Error('cancelled')
+          if(mode==='rate-limit')return {statusCode:429}
+          if(mode==='twice'||mode==='history')return {statusCode:401}
+          if(mode==='restart'&&fresh&&first)return {statusCode:429}
+          if(!fresh&&mode==='410')return {statusCode:410}
+          if(!fresh&&first>=8192+2*131072)return {statusCode:403}
+          const tag=mode==='changed'&&fresh?'"second"':'"first"'
+          const payload=Uint8Array.from(input.subarray(first,last+1))
+          if(mode==='different'&&fresh)payload.fill(0x42)
+          req.destination(payload.buffer)
+          const headers={'Content-Range':'bytes '+first+'-'+last+'/'+input.length}
+          if(mode==='date'){
+            headers['Last-Modified']='Wed, 10 Jun 2026 12:34:56 GMT'
+            headers.Date='Wed, 10 Jun 2026 12:35:56 GMT'
+          }else headers.ETag=tag
+          return {statusCode:206,headers}
+        }}
+        active.add(session)
+        return session
+      }
+    }
+    agent.remove=async()=>{}
+    const {Queue,Phase}=load(agent,null,null,service,net)
+    await Queue.init({filesDir,cacheDir:filesDir})
+    Queue.configure(1,true,0,false,64)
+    const original='https://cdn.test/original?auth=private'
+    const release=Promise.withResolvers()
+    const refresh=async (current,register)=>{
+      register(()=>{pinnedAtCancel=net.state.id})
+      issued++
+      assert.equal(net.state.id,9)
+      assert.equal(active.size,0)
+      assert.equal(current(),true)
+      signals++
+      if(mode==='cancel')await release.promise
+      if(mode==='same')return {url:original,headers:{Cookie:'old-secret'},bytes:input.length}
+      if(mode==='history'&&issued===3)return {url:'https://media.test/new?auth=secret-1',headers:{referer:'https://disk.test/'},bytes:input.length}
+      return {url:mode==='partial'?original:'https://media.test/new?auth=secret-'+issued,headers:{Referer:'https://disk.test/'},
+        bytes:input.length+(mode==='wrong-size'?1:0)}
+    }
+    await Queue.add(original,'data.bin',{Cookie:'old-secret'},undefined,input.length,'quark','',()=>true,refresh)
+    const job=Queue.fast.get('one')
+    const row=Queue.all()[0]
+    if(mode==='cancel'){
+      for(let i=0;i<60&&!signals;i++)await new Promise(resolve=>setImmediate(resolve))
+      assert.equal(signals,1)
+      await Queue.pause(row)
+      assert.equal(pinnedAtCancel,9)
+      release.resolve()
+    }
+    await job.work
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(active.size,0)
+    assert.equal(task.started,0)
+    assert.equal(net.state.id,0)
+    assert.equal(issued,['twice','history'].includes(mode)?2:['rate-limit','date'].includes(mode)?0:1,mode)
+    assert.equal(signals,issued)
+    assert.doesNotMatch(sys.readFileSync(join(filesDir,'transfers/queue.json'),'utf8'),/https:|private|secret|Cookie|Referer/)
+    if(['partial','410','different'].includes(mode)){
+      assert.equal(row.phase,Phase.Done,mode)
+      const expected=mode==='different'?Buffer.alloc(input.length,0x42):input
+      assert.ok(sys.readFileSync(task.path).equals(expected))
+      if(mode==='different')assert.ok(renewed.includes(0)&&renewed.includes(8192))
+      if(mode==='partial'){
+        assert.ok(seen.includes(0))
+        assert.ok(!renewed.includes(0)&&!renewed.includes(8192))
+      }
+      assert.equal(Queue.sources.size,0)
+    }else{
+      assert.equal(row.phase,mode==='cancel'?Phase.Paused:mode==='changed'?Phase.Lost:Phase.Failed,mode)
+      if(mode==='changed')assert.equal(row.rangeReason,'version-changed')
+      if(mode==='twice')assert.equal(requests,3)
+      if(mode==='history'){
+        await Queue.resume(row)
+        await job.work
+        assert.equal(issued,3)
+        assert.equal(requests,3)
+        assert.equal(row.phase,Phase.Failed)
+      }
+      if(mode==='restart'){
+        assert.equal(row.sourceExpired,true)
+        assert.equal(row.received,8192)
+        assert.ok(sys.existsSync(task.path+'.part.ranges'))
+        const {Queue:restart}=load(agent,null,null,service,net)
+        await restart.init({filesDir,cacheDir:filesDir})
+        const before=requests
+        await restart.resume(restart.all()[0])
+        assert.equal(restart.all()[0].phase,Phase.Lost)
+        assert.equal(requests,before)
+        assert.equal(restart.fast.size,0)
+        assert.equal(task.started,0)
+        assert.ok(sys.existsSync(task.path+'.part.ranges'))
+      }
+      if(['cancel','wrong-size','same','rate-limit','date'].includes(mode))assert.equal(renewed.length,0)
+      assert.equal(sys.existsSync(task.path),false)
+      await Queue.remove(row)
+      assert.equal(Queue.sources.size,0)
+    }
+  }
+})
+
+function renewableService(){
+  const {agent}=singleTask()
+  const all=[]
+  agent.create=async(_,config)=>{
+    const task={tid:'t'+all.length,status:0,processed:0,config,starts:0,removed:false,
+      on(type,listener){assert.equal(type,'response');this.receive=listener},
+      off(type,listener){assert.equal(type,'response');if(this.receive===listener)this.receive=undefined},
+      async start(){this.status=1;this.starts++},
+      async pause(){this.status=2},
+      respond(code){this.receive?.({statusCode:code});this.status=4}}
+    all.push(task)
+    return task
+  }
+  agent.getTask=async(_,tid)=>all.find(t=>t.tid===tid)
+  agent.show=async tid=>{
+    const task=await agent.getTask(null,tid)
+    return {faults:2,progress:{state:task.status,processed:task.processed,sizes:[4]}}
+  }
+  agent.remove=async tid=>{(await agent.getTask(null,tid)).removed=true}
+  return {agent,all}
+}
+
+test('system renewal only replaces a confirmed empty refused task and never touches an existing partial',async t=>{
+  const root=sys.mkdtempSync(join(tmpdir(),'wenxi-renew-system-'))
+  t.after(()=>sys.rmSync(root,{recursive:true,force:true}))
+  for (const mode of ['denied','gone','file','progress','status','unknown','index','same','logout','limit']){
+    const filesDir=join(root,mode)
+    sys.mkdirSync(filesDir)
+    const {agent,all}=renewableService()
+    const {Queue,Phase}=load(agent)
+    await Queue.init({filesDir})
+    let calls=0
+    const original='https://a.test/blob?auth=private'
+    const refresh=async current=>{
+      calls++
+      assert.equal(current(),true)
+      if(mode==='logout')throw Error('Do not show this secret')
+      return mode==='same'?{url:original,headers:{Cookie:'private'},bytes:4}:
+        {url:'https://next.test/d?sig=secret'+calls,headers:{Referer:'https://disk.test/'},bytes:4}
+    }
+    await Queue.add(original,'a.bin',{Cookie:'private'},undefined,4,'quark','',()=>true,refresh)
+    const item=Queue.all()[0]
+    const first=all[0],oldPath=Queue.path(item)
+    if(mode==='file')sys.writeFileSync(oldPath,'b')
+    if(mode==='progress')first.processed=1
+    if(mode==='index')Queue.save=()=>false
+    if(mode==='unknown')first.status=4
+    else first.respond(mode==='status'?500:mode==='gone'?410:403)
+    const poll=async()=>{
+      await Queue.tick()
+      for(let i=0;i<25&&item.busy;i++)await new Promise(done=>setImmediate(done))
+    }
+    await poll()
+    if(['denied','gone','limit'].includes(mode)){
+      assert.equal(calls,1)
+      assert.equal(first.removed,true)
+      assert.equal(first.receive,undefined)
+      assert.equal(item.tid,'t1')
+      assert.notEqual(Queue.path(item),oldPath)
+      assert.deepEqual(all[1].config.headers,{Referer:'https://disk.test/'})
+      assert.equal(all[1].config.overwrite,false)
+      await poll()
+      assert.equal(all[1].starts,1)
+      if(mode==='limit'){
+        all[1].respond(401);await poll();await poll()
+        all[2].respond(410);await poll()
+        assert.equal(item.phase,Phase.Failed)
+        assert.equal(calls,2)
+      }else{
+        all[1].status=3
+        all[1].processed=4
+        sys.writeFileSync(Queue.path(item),'good')
+        await poll()
+        assert.equal(item.phase,Phase.Done)
+        assert.equal(Queue.sources.size,0)
+      }
+    }else{
+      assert.equal(item.phase,Phase.Failed,mode)
+      assert.equal(first.removed,false)
+      assert.equal(all.length,mode==='index'?2:1,mode)
+      if(mode==='index')assert.equal(all[1].removed,true)
+      assert.equal(calls,['index','same','logout'].includes(mode)?1:0,mode)
+      assert.equal(Queue.path(item),oldPath)
+      if(mode==='file')assert.equal(sys.readFileSync(oldPath,'utf8'),'b')
+    }
+    assert.doesNotMatch(sys.readFileSync(join(filesDir,'transfers/queue.json'),'utf8'),/https:|private|secret|Cookie|Referer/)
+  }
+})
+
+test('group summaries survive a restart and removal of their first task without retaining cloud grants',async t=>{
+  const filesDir=sys.mkdtempSync(join(tmpdir(),'wenxi-group-'))
+  t.after(()=>sys.rmSync(filesDir,{recursive:true,force:true}))
+  const {agent}=renewableService()
+  const {Queue}=load(agent)
+  await Queue.init({filesDir})
+  for(const part of ['A','B']){
+    await Queue.add('https://a.test/blob','x.mp4',{},{
+      id:'batch',title:'root',path:'root/'+part+'/x.mp4',safePath:['root',part,'x.mp4'],
+      parents:[{grant:'secret'}]
+    })
+  }
+  assert.equal(Queue.all()[1].batchStopped,true)
+  Queue.finishBatch('batch',{added:2,stopped:false,failed:1,emptyPaths:[['root','empty']]})
+  await Queue.remove(Queue.all()[1])
+  const index=sys.readFileSync(join(filesDir,'transfers/queue.json'),'utf8')
+  assert.doesNotMatch(index,/secret|grant|parents/)
+  const {Queue:restored}=load(agent)
+  await restored.init({filesDir})
+  const [row]=restored.all()
+  assert.equal(row.batchAdded,2)
+  assert.equal(row.batchFailed,1)
+  assert.equal(row.batchStopped,false)
+  assert.deepEqual(row.batchEmptyPaths,[['root','empty']])
+  assert.deepEqual(row.safePath,['root','B','x.mp4'])
+})
+
+test('failed Wi-Fi release retries, recovers later and respects another component taking over', async () => {
+  for (const recovery of ['immediate', 'reconcile', 'acquire', 'external']) {
+    const net = wifiNetwork()
+    const { WifiAccess } = load(null, null, null, {}, net)
+    let failures = recovery === 'immediate' ? 1 : 2
+    const bind = net.setAppNet
+    net.setAppNet = async value => {
+      if (!value.netId && failures-- > 0) throw Error('network temporarily unavailable')
+      await bind(value)
+    }
+    assert.equal(await WifiAccess.acquire(), true)
+    await WifiAccess.release()
+    assert.equal(WifiAccess.valid(), false)
+    assert.equal(net.state.id, recovery === 'immediate' ? 0 : 9)
+    if (recovery === 'external') net.state.id = 777
+    if (recovery === 'acquire') {
+      assert.equal(await WifiAccess.acquire(), true)
+      await WifiAccess.recover()
+      assert.equal(WifiAccess.valid(), true)
+      await WifiAccess.release()
+    }
+    await WifiAccess.recover()
+    assert.equal(net.state.id, recovery === 'external' ? 777 : 0)
+    assert.equal(WifiAccess.previous, undefined)
+    assert.deepEqual(net.state.pins, recovery === 'acquire' ? [9, 0, 9, 0] :
+      recovery === 'external' ? [9] : [9, 0])
+  }
+})
+
+test('stalled range tasks lose stale speed without inflating the next sample', async t => {
+  const { Queue, Download, Phase, sample } = load(null)
+  const item = Object.assign(new Download(), { phase: Phase.Running, rangeLanes: 8 })
+  const MiB = 1048576
+  let clock = 11000
+  t.mock.method(Date, 'now', () => clock)
+  sample(item, 8192, 10000)
+  sample(item, 8192 + 5 * MiB, clock)
+  clock = 12999
+  await Queue.refresh(item)
+  assert.equal(item.rate, 5 * MiB)
+  clock = 13000
+  await Queue.refresh(item)
+  assert.equal(item.rate, 0)
+  assert.equal(item.received, 8192 + 5 * MiB)
+  clock = 15000
+  sample(item, 8192 + 6 * MiB, clock)
+  assert.equal(item.rate, MiB / 4)
+  clock = 14000
+  await Queue.refresh(item)
+  assert.equal(item.rate, 0)
+  sample(item, 8192 + 7 * MiB, clock)
+  sample(item, 8192 + 8 * MiB, clock + 1000)
+  assert.equal(item.rate, MiB)
 })

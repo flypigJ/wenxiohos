@@ -1,4 +1,4 @@
-import { accountCookie, AccountStore } from './AccountStore'
+import { accountCookie, AccountStore, CopyBinding } from './AccountStore'
 import { browserCookie, checkFor } from './AccountCookies'
 import { cookieSignal } from './drives/Session'
 import { Presence } from './AccountGroups'
@@ -48,14 +48,14 @@ export class DriveLogin {
     return !checkFor(platform) && AccountStore.knownWeb(platform)
   }
 
-  static async open(platform: string): Promise<Personal | undefined> {
+  static async open(platform: string, binding?: CopyBinding): Promise<Personal | undefined> {
     const check = checkFor(platform)
     if (check) {
-      const current = await accountCookie(check.origin)
-      return current ? new Personal(platform, undefined, current) : undefined
+      const current = await accountCookie(check.origin, undefined, binding)
+      return current ? new Personal(platform, undefined, current, binding) : undefined
     }
-    const login = AccountStore.active(platform)
-    return login ? new Personal(platform, login) : undefined
+    const login = binding === undefined ? AccountStore.active(platform) : AccountStore.copyLogin(binding, platform)
+    return login ? new Personal(platform, login, undefined, binding) : undefined
   }
 
   // Do not navigate a browser or list files for the account switcher. For

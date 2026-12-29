@@ -11,7 +11,7 @@ export interface MediaSourceTicket {
   bytes: number
 }
 
-export type MediaRefresh = (current: () => boolean) => Promise<MediaSourceTicket>
+export type MediaRefresh = (current: () => boolean, register?: (cancel: () => void) => void) => Promise<MediaSourceTicket>
 
 export interface Caption {
   start: number

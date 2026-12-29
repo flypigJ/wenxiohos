@@ -2,6 +2,7 @@ import { deviceInfo } from '@kit.BasicServicesKit'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { ByteSlice, rangeHeaders } from './TransferModel'
 import { WifiAccess } from './WifiAccess'
+import { expiredStatus } from './DownloadSource'
 
 export interface RangeReply {
   bytes: ArrayBuffer
@@ -45,7 +46,7 @@ class Slots {
     Slots.admit()
   }
 
-  private static admit(): void {
+  static admit(): void {
     // A 512-lane Quark task uses 128 KiB blocks. Concurrent 256 KiB
     // workers count twice, including buffers still being written to disk.
     while (Slots.queue.length && Slots.used < 512) {
@@ -94,6 +95,7 @@ export class RangePool {
   private original: Record<string, string>
   private wifi: boolean
   private cap: number
+  private readonly maximum: number
   private meteredCap: number
   private activity: (delta: number) => void
   private transfer: rcp.TransferConfiguration = {
@@ -103,11 +105,12 @@ export class RangePool {
   disconnected: boolean = false
 
   constructor(source: string, headers: Record<string, string>, wifi: boolean, cap: number,
-    meteredCap: number = 0, activity: (delta: number) => void = () => {}) {
+    meteredCap: number = 0, activity: (delta: number) => void = () => {}, maximum: number = 0) {
     this.source = source
     this.original = headers
     this.wifi = wifi
     this.cap = cap
+    this.maximum = Math.max(cap, maximum)
     this.meteredCap = meteredCap
     this.activity = activity
   }
@@ -125,18 +128,21 @@ export class RangePool {
             this.cancel()
           }
         }, 850)
-      } else if (this.meteredCap > 0 && this.meteredCap < this.cap) {
-        // Keep completed intervals and in-flight requests. A route change
-        // limits new admissions, including work queued behind another file.
+      } else if (this.meteredCap > 0 && this.meteredCap < this.maximum) {
+        // A downgrade limits new work immediately. After Wi-Fi returns, grow
+        // by waves and wake blocked work even if all old sockets are stalled.
         this.networkTimer = setInterval(() => {
-          if (!WifiAccess.unmetered()) this.cap = this.meteredCap
+          if (this.stopped || this.rateLimited) return
+          const before = this.cap
+          this.cap = WifiAccess.unmetered() ? Math.min(this.maximum, before * 2) : this.meteredCap
+          if (this.cap > before) Slots.admit()
         }, 850)
       }
       if (this.stopped) return false
       // Independent HTTP/1.1 streams match the desktop client's range transport.
       if (deviceInfo.sdkApiVersion >= 26) this.transfer.httpVersionSelectCallback = () => '1.1'
       this.session = rcp.createSession({
-        connectionConfiguration: { maxConnectionsPerHost: this.cap, maxTotalConnections: this.cap },
+        connectionConfiguration: { maxConnectionsPerHost: this.maximum, maxTotalConnections: this.maximum },
         requestConfiguration: { transfer: this.transfer }
       })
       return true
@@ -148,14 +154,14 @@ export class RangePool {
       this.rateLimited = true
       throw new Error('limited')
     }
-    if (code === 401 || code === 403) throw new Error('denied')
+    if (expiredStatus(code)) throw new Error('denied')
     if (code === 408 || code >= 500) throw new Error('transient')
     if (code === 200) throw new Error('range-ignored')
     if (code !== 206) throw new Error('invalid')
   }
 
   async get(piece: ByteSlice, validator: string, progress: (count: number) => void,
-    consume: (reply: RangeReply) => Promise<void>): Promise<void> {
+    consume: (reply: RangeReply) => Promise<void>, expectedSize: number = 0): Promise<void> {
     const size = piece.last - piece.first + 1
     if (this.stopped || this.rateLimited) throw new Error('cancelled')
     await Slots.take(this, size)
@@ -202,10 +208,13 @@ export class RangePool {
       if (this.stopped) throw new Error('cancelled')
       const code = response.statusCode
       this.checkStatus(code)
+      const range = readField(response.headers, 'content-range')
+      const total = /\/(\d+)$/.exec(range)
+      if (expectedSize && total && Number(total[1]) !== expectedSize) throw new Error('version-changed')
       if (overflow) throw new Error('invalid')
       if (length !== size) throw new Error('transient')
       const h = response.headers
-      await consume({ bytes: buffer, status: code, range: readField(h, 'content-range'), tag: readField(h, 'etag'),
+      await consume({ bytes: buffer, status: code, range, tag: readField(h, 'etag'),
         encoding: readField(h, 'content-encoding'), modified: readField(h, 'last-modified'), date: readField(h, 'date') })
     } finally { Slots.release(this, size) }
   }

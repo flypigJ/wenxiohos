@@ -43,7 +43,7 @@ import { DriveFile, filterFiles, FileOrder, fileType, fileDate, changeDirection 
 import { ShareSession } from './ShareSession'
 
 import { MediaRefresh } from '../media/MediaFormat'
-import { mediaRefresh, originalFile } from './Original'
+import { downloadRefresh, mediaRefresh, originalFile } from './Original'
 
 const DESKTOP_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36'
@@ -87,6 +87,7 @@ export struct CloudPanel {
   @State @Watch('continueExpiry') private scanning: boolean = false
   private job?: FolderJob
   private scanSession?: ShareSession
+  private scanDrive?: Personal
   private disposed: boolean = false
   @State @Watch('filter') private items: DriveFile[] = []
   @State private visible: DriveFile[] = []
@@ -138,8 +139,9 @@ export struct CloudPanel {
     this.onBackReady(() => this.previous(false))
     this.accountPage = this.personal
     if (UploadQueue.supports(this.link.platform)) {
-      this.stopUploads = UploadQueue.onSaved((platform: string, parent: string) => {
-        if (this.disposed || !this.drive || this.link.platform !== platform) return
+      this.stopUploads = UploadQueue.onSaved((platform: string, parent: string, ownerId: string) => {
+        if (this.disposed || !this.drive || this.link.platform !== platform ||
+          (ownerId && AccountStore.ownerId(platform) !== ownerId)) return
         this.history.clear()
         if (this.parent() === parent) this.scheduleRefresh(parent)
       })
@@ -424,7 +426,9 @@ export struct CloudPanel {
 
   private savedKeys(): string[] {
     if (!this.favoritesReady || !this.shelf?.valid() || this.readOnly()) return []
+    const workspace = this.link.platform === 'ctfile' ? this.account?.readWorkspace() ?? '' : undefined
     return this.savedFiles.filter((saved: FileFavorite) => saved.parent === this.parent() &&
+      (workspace === undefined || saved.file.spaceId === workspace) &&
       saved.path.length === this.stack.length && saved.path.every((dir: DriveFile, i: number) =>
         dir.id === this.stack[i].id && dir.spaceId === this.stack[i].spaceId)).map((saved: FileFavorite) => fileKey(saved.file))
   }
@@ -454,6 +458,10 @@ export struct CloudPanel {
     if (!shelf?.valid() || !this.drive || this.disposed || this.mode !== '收藏' || this.busy || this.pending) return
     const saved = this.savedFiles.find((row: FileFavorite) => row.id === id)
     if (!saved || !shelf.find(this.savedFiles, saved.path, saved.file)) return
+    if (this.link.platform === 'ctfile' && (!saved.file.spaceId || saved.file.spaceId !== this.account?.readWorkspace())) {
+      this.toast('原存储空间无法确认，请在对应空间重新收藏')
+      return
+    }
     this.closeSheet()
     this.history.clear()
     this.folderDirection = changeDirection(this.stack.length, saved.path.length)
@@ -514,11 +522,12 @@ export struct CloudPanel {
 
   private async enterDrive(adding: boolean = false): Promise<void> {
     if (this.busy || this.scanning || this.pending || this.disposed) return
+    const current = AccountStore.watching(this.link.platform)
     this.busy = true
     let account: Personal | undefined
     try {
       if (!adding) account = await DriveLogin.open(this.link.platform)
-      if (this.disposed) { account?.close(); return }
+      if (this.disposed || !current()) { account?.close(); return }
       if (!account) {
         await this.showWeb(true, !adding && DriveLogin.legacyPage(this.link.platform))
         return
@@ -526,6 +535,7 @@ export struct CloudPanel {
       this.stopLogin()
       this.account?.close()
       this.account = account
+      this.listingCurrent = current
       this.accountPage = true
       this.web = false
       this.drive = true
@@ -633,6 +643,7 @@ export struct CloudPanel {
       }
       this.account?.close()
       this.account = account
+      this.listingCurrent = AccountStore.watching(this.link.platform)
       this.info = this.accountInfo(account)
       this.items = files
       this.stack = []
@@ -689,6 +700,7 @@ export struct CloudPanel {
 
   private async restorePath(account: Personal, path: DriveFile[]): Promise<void> {
     if (this.disposed || this.account !== account || this.web) return
+    if (this.link.platform === 'ctfile' && path.some((row: DriveFile) => row.spaceId !== account.readWorkspace())) return
     if (!path[0]?.space && !path.some((file: DriveFile) => file.id.startsWith('@'))) {
       await this.loadDrive(path)
       return
@@ -773,10 +785,24 @@ export struct CloudPanel {
     } finally { if (active()) this.busy = false }
   }
 
-  private stopBatch(): void {
-    this.job?.cancel()
+  private finishScan(job: FolderJob): void {
+    if (this.job !== job) return
     this.job = undefined
-    this.scanSession?.cancel()
+    const session = this.scanSession
+    const drive = this.scanDrive
+    this.scanSession = undefined
+    this.scanDrive = undefined
+    try { session?.cancel() } catch {}
+    try { drive?.close() } catch {}
+    this.scanning = false
+  }
+
+  private stopBatch(): void {
+    const job = this.job
+    if (!job) return
+    job.cancel()
+    this.batchMessage = ''
+    this.finishScan(job)
   }
 
   private toggleItem(id: string): void {
@@ -841,17 +867,25 @@ export struct CloudPanel {
 
   private async downloadBatch(roots: DriveFile[], afterLogin: boolean = false): Promise<void> {
     if (this.disposed || this.scanning || this.web || !roots.length) return
-    if (roots.some((file: DriveFile) => file.downloadBlocked)) {
+    if (this.listingCurrent && !this.listingCurrent()) {
+      this.toast('账号已变更，请重新打开网盘')
+      return
+    }
+    const permitted = roots.filter((file: DriveFile) => !file.downloadBlocked)
+    if (!permitted.length) {
       this.toast('所选项目中有文件不允许下载')
       return
     }
     const single = roots.length === 1 && !roots[0].folder
     const job = new FolderJob()
-    const session = this.session?.fork() ?? new ShareSession(this.link)
-    const drive = this.account
+    const parent = this.session
+    const session = parent?.fork() ?? new ShareSession(this.link)
+    const account = this.account
+    const ancestors = this.stack.slice()
     const platform = this.link.platform
     const signed = platform === 'github' ? (): boolean => true : AccountStore.watching(platform)
-    const valid = (): boolean => !this.disposed && this.job === job && this.account === drive && signed()
+    const valid = (): boolean => !this.disposed && !this.web && this.job === job && this.account === account &&
+      this.session === parent && this.link.platform === platform && signed()
     this.pendingDownload = []
     this.job = job
     this.scanSession = session
@@ -861,19 +895,33 @@ export struct CloudPanel {
     let expired = false
     const title = roots.length === 1 ? roots[0].name : this.link.label + ' · ' + roots.length + ' 项'
     try {
-      const current = drive ? roots : await session.prepareDownload(this.stack.length ? this.parent() : '', roots, afterLogin, this.stack.slice())
+      const drive = account?.forkReader()
+      this.scanDrive = drive
+      const current = drive ? await drive.downloadSelection(ancestors, roots, valid) :
+        await session.prepareDownload(ancestors.length ? this.parent() : '', permitted, afterLogin, ancestors)
+      if (!drive && permitted.length < roots.length) {
+        current.push(...roots.filter((file: DriveFile) => file.downloadBlocked))
+      }
       if (this.job !== job || this.disposed) return
       if (!valid()) throw new Error('账号已变更，请重新打开网盘')
-      const result = await job.start(util.generateRandomUUID(true), title, current,
+      const batchId = util.generateRandomUUID(true)
+      const result = await job.start(batchId, title, current,
         (row: DriveFile) => drive ? drive.list(row.id) : session.list(row.id),
         async (row: DriveFile, batch: Batch) => {
           if (!valid()) { job.cancel(); throw new Error('已停止') }
           const source = await originalFile(platform, row, session, drive)
           if (!valid()) { job.cancel(); throw new Error('已停止') }
           const owner = drive || session.usesAccount() ? await AccountStore.downloadOwner(platform) : ''
+          if (!valid()) { job.cancel(); throw new Error('已停止') }
+          const refresh = downloadRefresh(this.link, row, ancestors.concat(batch.parents ?? []),
+            !!drive, session.usesAccount(), owner)
           await Queue.add(source.url, row.name, source.headers, single ? undefined : batch,
-            row.exactBytes === false ? 0 : row.bytes, platform, owner, valid)
-        }, (n: number) => { this.batchMessage = '已加入 ' + n + ' 个文件' })
+            source.bytes ?? (row.exactBytes === false ? 0 : row.bytes), platform, owner, valid, refresh)
+        }, (n: number) => { if (valid()) this.batchMessage = '已加入 ' + n + ' 个文件' }, valid)
+      // Queue.add may already have committed a task before Stop. Finalize
+      // that batch, but never publish its late progress to a new selection.
+      if (!single && result.added) Queue.finishBatch(batchId, result)
+      if (!valid()) return
       expired = !!result.reason && DriveLogin.expired(new Error(result.reason))
       if (single) {
         this.batchMessage = result.stopped ? '' : result.added ? '' :
@@ -882,26 +930,24 @@ export struct CloudPanel {
         this.batchMessage = (result.stopped ? '已停止，' : '') + '加入 ' + result.added + ' 个文件，' +
           result.empty + ' 个空目录，' + result.failed + ' 项未加入' + (result.reason ? '。' + result.reason : '')
       }
-      if (result.added && !this.disposed && this.job === job) touchFeedback()
+      if (result.added) touchFeedback()
       if (single && result.added) this.toast('已加入下载')
       promptLogin = !drive && session.loginRequired && !afterLogin && !result.added && !result.stopped
       this.picking = false
       this.chosen = []
     } catch (err) {
-      if (!this.disposed && this.job === job) {
+      if (valid()) {
         expired = DriveLogin.expired(err as Error)
         const message = (err as Error).message ?? ''
         this.batchMessage = /^[\u4e00-\u9fff，。]+$/.test(message) ? message : '未能刷新分享，请检查登录和网络'
-        promptLogin = !drive && session.loginRequired && !afterLogin
+        promptLogin = !account && session.loginRequired && !afterLogin
       }
     } finally {
-      const active = this.job === job && !this.disposed
-      session.cancel()
-      this.scanning = false
-      this.scanSession = undefined
-      this.job = undefined
-      if (active && signed() && expired && drive) this.expired(drive)
-      else if (active && signed() && promptLogin) this.requestLogin(roots, undefined, expired)
+      const active = valid()
+      if (!active && this.job === job) this.batchMessage = ''
+      this.finishScan(job)
+      if (active && signed() && expired && account) this.expired(account)
+      else if (active && signed() && promptLogin) this.requestLogin(permitted, undefined, expired)
     }
   }
 
@@ -1083,6 +1129,7 @@ export struct CloudPanel {
     this.session?.cancel()
     this.session = undefined
     this.account = owner
+    this.listingCurrent = AccountStore.watching(this.link.platform)
     this.accountPage = true
     this.drive = true
     this.driveRead++
@@ -1175,7 +1222,7 @@ export struct CloudPanel {
       if (this.reader !== session || this.disposed || this.account !== drive || !active()) return
       const renew = mediaRefresh(this.link, current, this.stack, drive, session.usesAccount(), active)
       this.onMedia(source.url, file.name, kind(file.name) === 'preview', source.headers,
-        current.exactBytes === false ? 0 : current.bytes, active, renew)
+        source.bytes ?? (current.exactBytes === false ? 0 : current.bytes), active, renew)
     } catch (err) {
       if (this.reader === session && !this.disposed) {
         login = !drive && session.loginRequired && !afterLogin
@@ -1543,7 +1590,7 @@ export struct CloudPanel {
       }
       if ((this.downloadable() || (!this.drive && (this.link.platform === 'github' ||
         this.items.some((file: DriveFile) => !!file.download)))) &&
-        !this.selected().some((file: DriveFile) => file.downloadBlocked)) {
+        this.selected().some((file: DriveFile) => !file.downloadBlocked)) {
         this.multiButton('下载', $r('sys.symbol.arrow_down_circle'))
       }
       if (this.drive && !this.readOnly() && (this.link.platform !== 'lanzou' || this.chosen.length === 1)) {

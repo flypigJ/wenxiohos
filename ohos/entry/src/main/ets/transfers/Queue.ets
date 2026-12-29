@@ -1,5 +1,7 @@
 import { AccountStore } from '../cloud/AccountStore'
-import { Batch } from './Folder'
+import { Batch, BatchResult } from './Folder'
+import { DownloadSource } from './DownloadSource'
+import { MediaRefresh } from '../media/MediaFormat'
 import { Hls } from './Hls'
 import { DriveRanges } from './DriveRanges'
 import { Parallel } from './Parallel'
@@ -28,6 +30,8 @@ export class Queue {
   private static syncAll: boolean = false
   private static hls: Map<string, Hls> = new Map<string, Hls>()
   private static fast: Map<string, Parallel | DriveRanges> = new Map<string, Parallel | DriveRanges>()
+  private static sources: Map<string, DownloadSource> = new Map()
+  private static renewing: Map<string, boolean> = new Map()
   private static initialized: boolean = false
   static warning: string = ''
 
@@ -87,6 +91,16 @@ export class Queue {
           await Queue.publish(item)
           continue
         }
+        if (item.rangeReason === 'version-changed' && !terminal(item.phase)) {
+        item.phase = Phase.Lost
+        item.detail = ''
+        continue
+      }
+      if (item.sourceExpired && !terminal(item.phase)) {
+          item.phase = Phase.Lost
+          item.detail = '下载地址已失效，请重新解析'
+          continue
+        }
         if (item.rangeLanes && !terminal(item.phase)) {
           if (!Queue.allowed(item)) {
             item.phase = Phase.Paused
@@ -121,7 +135,10 @@ export class Queue {
         item.publishing || terminal(item.phase) || Queue.allowed(item)) continue
       try {
         await Queue.pause(item)
-        if (item.rangeLanes && !Queue.allowed(item)) Queue.fast.delete(item.tid)
+        if (!Queue.allowed(item)) {
+          Queue.clearSource(item.tid)
+          if (item.rangeLanes) Queue.fast.delete(item.tid)
+        }
       } catch {
         Queue.warning = '有下载任务未能暂停，请检查传输列表'
         Queue.schedule(500)
@@ -181,6 +198,7 @@ export class Queue {
   // A background request can complete, be paused or resume from a system
   // notification while this process is suspended. Reconcile on panel entry too.
   static async reconcile(): Promise<void> {
+    await WifiAccess.recover()
     if (Queue.initialized) await Queue.tick(true)
   }
 
@@ -243,7 +261,7 @@ export class Queue {
 
   static async add(url: string, name: string, headers: Record<string, string> = {}, batch?: Batch,
     expectedSize: number = 0, platform: string = '', owner: string = '',
-    valid: () => boolean = () => true): Promise<void> {
+    valid: () => boolean = () => true, refresh?: MediaRefresh): Promise<void> {
     if (!Queue.initialized) throw new Error('下载服务尚未就绪')
     const current = (): boolean => valid() && (!owner || AccountStore.downloadId(platform) === owner)
     if (!current()) throw new Error('账号已变更或下载已停止')
@@ -257,6 +275,12 @@ export class Queue {
       item.batchId = batch.id
       item.batchTitle = batch.title
       item.relativePath = batch.path
+      item.safePath = batch.safePath?.slice()
+      // Keep an incomplete group distinguishable across a crash. Only the
+      // first remaining member carries its summary, including empty paths.
+      if (batch.safePath && !Queue.index.items.some((row: Download) => row.batchId === batch.id)) {
+        item.batchStopped = true
+      }
     }
     item.file = util.generateRandomUUID(true) + '_' + item.name
     item.limit = Queue.options().limit
@@ -277,20 +301,7 @@ export class Queue {
       await Queue.tick()
       return
     }
-    const config: request.agent.Config = {
-      action: request.agent.Action.DOWNLOAD,
-      mode: request.agent.Mode.BACKGROUND,
-      title: item.name,
-      url: source,
-      headers: headers,
-      saveas: Queue.path(item),
-      overwrite: false,
-      network: item.wifi ? request.agent.Network.WIFI : request.agent.Network.ANY,
-      metered: !item.wifi,
-      roaming: false,
-      retry: true,
-      redirect: Object.keys(headers).length === 0
-    }
+    const config = Queue.config(item, source, headers, Queue.path(item))
     try {
       const task = await request.agent.create(Queue.ctx, config)
       item.tid = task.tid
@@ -319,14 +330,37 @@ export class Queue {
       await request.agent.remove(item.tid)
       throw new Error(Queue.warning)
     }
+    const resolver = refresh && platform && item.expectedSize > 0 && source.startsWith('https://') ?
+      new DownloadSource(source, headers, item.expectedSize, refresh, () => Queue.save()) : undefined
+    if (resolver) Queue.sources.set(item.tid, resolver)
     if (item.rangeLanes) {
-      Queue.fast.set(item.tid, new DriveRanges(Queue.ctx, config, item, item.rangeLanes))
+      Queue.fast.set(item.tid, new DriveRanges(Queue.ctx, config, item, item.rangeLanes, resolver))
     } else if (!platform && !owner && Queue.options().parallel && !item.wifi && item.limit === 0 && Object.keys(headers).length === 0) {
       Queue.fast.set(item.tid, new Parallel(source, item))
     }
     // Submit available slots before returning to the UI. A deferred timer can
     // be frozen immediately if the user switches to another app after tapping.
     await Queue.tick()
+  }
+
+  static finishBatch(id: string, result: BatchResult): void {
+    const first = Queue.index.items.find((row: Download) => row.batchId === id)
+    if (!first) return
+    first.batchAdded = result.added
+    first.batchFailed = result.failed
+    first.batchStopped = result.stopped
+    first.batchEmptyPaths = result.emptyPaths
+    Queue.save()
+  }
+
+  private static moveSummary(item: Download): void {
+    if (!item.batchId || item.batchStopped === undefined) return
+    const next = Queue.index.items.find((row: Download) => row.batchId === item.batchId && row.tid !== item.tid)
+    if (!next) return
+    next.batchAdded = item.batchAdded
+    next.batchFailed = item.batchFailed
+    next.batchStopped = item.batchStopped
+    next.batchEmptyPaths = item.batchEmptyPaths
   }
 
   static path(item: Download): string {
@@ -342,6 +376,8 @@ export class Queue {
   }
 
   private static checkFile(item: Download): void {
+    Queue.clearSource(item.tid)
+    item.sourceExpired = false
     try {
       const size = fs.statSync(Queue.path(item)).size
       if ((item.total > 0 && size !== item.total) || (item.expectedSize > 0 && size !== item.expectedSize)) {
@@ -358,6 +394,12 @@ export class Queue {
   }
 
   private static async refresh(item: Download): Promise<void> {
+    // Local writers report progress only when bytes arrive. Expire the display
+    // on a stall without moving the baseline for the next real sample.
+    if (item.rate > 0) {
+      const age = Date.now() - item.sampleTime
+      if (item.phase !== Phase.Running || age >= 2000 || age < 0) item.rate = 0
+    }
     if (item.busy || item.publishing || terminal(item.phase) || item.rangeLanes || Queue.hls.has(item.tid) || Queue.fast.has(item.tid)) return
     // Polling must never lock out a pause/delete gesture. If the user changed
     // state before show() returned, its snapshot no longer applies.
@@ -375,8 +417,15 @@ export class Queue {
           return
         case request.agent.State.FAILED:
           if (item.phase !== Phase.Ready && item.phase !== Phase.Paused) {
-            item.phase = Phase.Failed
-            item.detail = '错误码 ' + info.faults
+            const source = Queue.sources.get(item.tid)
+            const denied = source?.denied() === true
+            if (denied) item.sourceExpired = true
+            if (denied && source?.canRenew() && p.processed === 0 && !item.received) {
+              item.phase = Phase.Ready
+            } else {
+              item.phase = Phase.Failed
+              item.detail = denied ? '下载地址已失效，请重新解析' : '错误码 ' + info.faults
+            }
           }
           break
         case request.agent.State.PAUSED:
@@ -391,6 +440,7 @@ export class Queue {
           break
         case request.agent.State.REMOVED:
         case request.agent.State.STOPPED:
+          Queue.clearSource(item.tid)
           item.phase = Phase.Lost
           break
         default:
@@ -475,7 +525,11 @@ export class Queue {
     if (complete) { await Queue.publish(item); return }
     item.busy = true
     if (job instanceof DriveRanges && job.preserve()) {
-      item.phase = job.disconnected() ? Phase.Paused : Phase.Failed
+      if (item.rangeReason === 'version-changed') {
+        item.phase = Phase.Lost
+        item.detail = ''
+        Queue.clearSource(item.tid)
+      } else item.phase = job.disconnected() ? Phase.Paused : Phase.Failed
       item.rate = 0
       item.busy = false
       Queue.save()
@@ -503,6 +557,103 @@ export class Queue {
     }
   }
 
+  private static clearSource(tid: string): void {
+    Queue.sources.get(tid)?.close()
+    Queue.sources.delete(tid)
+  }
+
+  private static async emptyFailure(item: Download): Promise<boolean> {
+    const progress = (await request.agent.show(item.tid)).progress
+    if (progress.state !== request.agent.State.FAILED || progress.processed !== 0 || item.received > 0) return false
+    const path = Queue.path(item)
+    return !fs.accessSync(path + '.part') && !fs.accessSync(path + '.part.ranges') &&
+      (!fs.accessSync(path) || fs.statSync(path).size === 0)
+  }
+
+  // The OS owns its partial file and resume validator. Never replace either.
+  // Only an empty failed reservation with a known HTTP refusal is replaceable.
+  private static async renewSystem(item: Download, source: DownloadSource): Promise<void> {
+    const tid = item.tid
+    const file = item.file
+    item.busy = true
+    item.phase = Phase.Waiting
+    item.rate = 0
+    let reservation = ''
+    Queue.renewing.set(tid, true)
+    const current = (): boolean => item.tid === tid && Queue.sources.get(tid) === source &&
+      Queue.renewing.get(tid) === true && Queue.allowed(item)
+    try {
+      if (!source.denied() || !current() || !await Queue.emptyFailure(item)) throw new Error('partial')
+      const ticket = await source.next(item, current)
+      if (!current()) throw new Error('cancelled')
+      const next = util.generateRandomUUID(true) + '_' + item.name
+      const config = Queue.config(item, ticket.url, ticket.headers, Queue.dir + '/' + next)
+      const created = await request.agent.create(Queue.ctx, config)
+      reservation = created.tid
+      if (!reservation || reservation === tid) {
+        reservation = ''
+        throw new Error('reservation')
+      }
+      if (!await Queue.emptyFailure(item) || !current()) throw new Error('partial')
+      // Publish the fresh reservation before retiring the failed one. A
+      // failed index write leaves the old task and file completely intact.
+      item.tid = reservation
+      item.sourceExpired = false
+      item.file = next
+      item.phase = Phase.Ready
+      item.detail = ''
+      item.retries++
+      if (!Queue.save()) {
+        item.tid = tid
+        item.sourceExpired = true
+        item.file = file
+        item.retries--
+        throw new Error('storage')
+      }
+      reservation = ''
+      source.accept(ticket)
+      Queue.sources.delete(tid)
+      Queue.sources.set(item.tid, source)
+      try { await request.agent.remove(tid) } catch {}
+    } catch (error) {
+      const paused = !Queue.renewing.get(tid) || !Queue.allowed(item) || (error as Error).message === 'offline'
+      item.phase = paused ? Phase.Paused : Phase.Failed
+      item.detail = paused ? '' : '无法更新下载地址，请重新解析'
+    } finally {
+      if (reservation) {
+        try { await request.agent.remove(reservation) } catch {}
+      }
+      Queue.renewing.delete(tid)
+      item.busy = false
+      Queue.save()
+      Queue.schedule(0)
+    }
+  }
+
+  private static interrupt(item: Download): void {
+    const source = Queue.sources.get(item.tid)
+    if (!source || !Queue.renewing.has(item.tid)) return
+    Queue.renewing.set(item.tid, false)
+    source.cancel()
+  }
+
+  private static config(item: Download, url: string, headers: Record<string, string>, path: string): request.agent.Config {
+    return {
+      action: request.agent.Action.DOWNLOAD,
+      mode: request.agent.Mode.BACKGROUND,
+      title: item.name,
+      url,
+      headers,
+      saveas: path,
+      overwrite: false,
+      network: item.wifi ? request.agent.Network.WIFI : request.agent.Network.ANY,
+      metered: !item.wifi,
+      roaming: false,
+      retry: true,
+      redirect: Object.keys(headers).length === 0
+    }
+  }
+
   private static async start(item: Download): Promise<void> {
     const hls = Queue.hls.get(item.tid)
     if (hls) {
@@ -512,6 +663,11 @@ export class Queue {
     const fast = Queue.fast.get(item.tid)
     if (fast) {
       Queue.runParallel(item, fast)
+      return
+    }
+    const source = Queue.sources.get(item.tid)
+    if (source?.denied()) {
+      Queue.renewSystem(item, source)
       return
     }
     item.busy = true
@@ -524,10 +680,12 @@ export class Queue {
         return
       }
       if (state === request.agent.State.STOPPED || state === request.agent.State.REMOVED) {
+        Queue.clearSource(item.tid)
         item.phase = Phase.Lost
         return
       }
       const task = await request.agent.getTask(Queue.ctx, item.tid)
+      source?.watch(task)
       if (item.limit > 0) await task.setMaxSpeed(item.limit * 1024)
       if (state === request.agent.State.PAUSED) await task.resume()
       else if (state === request.agent.State.INITIALIZED || state === request.agent.State.FAILED) await task.start()
@@ -606,6 +764,7 @@ export class Queue {
   }
 
   static async pause(item: Download): Promise<void> {
+    Queue.interrupt(item)
     if (item.busy) await Queue.waitUntilIdle(item)
     if (!canPause(item.phase)) return
     item.busy = true
@@ -643,6 +802,18 @@ export class Queue {
     if (item.busy) await Queue.waitUntilIdle(item)
     if (!canResume(item.phase)) return
     if (item.publishing) { await Queue.publish(item); return }
+    if (item.rangeReason === 'version-changed') {
+      item.phase = Phase.Lost
+      item.detail = ''
+      Queue.save()
+      return
+    }
+    if (item.sourceExpired && !Queue.sources.has(item.tid)) {
+      item.phase = Phase.Lost
+      item.detail = '下载地址已失效，请重新解析'
+      Queue.save()
+      return
+    }
     if (!Queue.allowed(item)) throw new Error('请先登录下载时使用的账号')
     if (item.rangeLanes && !Queue.fast.has(item.tid)) {
       item.busy = true
@@ -654,6 +825,7 @@ export class Queue {
         Queue.save()
       }
     }
+    Queue.sources.get(item.tid)?.resetBudget()
     item.phase = Phase.Ready
     item.detail = ''
     Queue.save()
@@ -661,6 +833,7 @@ export class Queue {
   }
 
   static async remove(item: Download): Promise<void> {
+    Queue.interrupt(item)
     if (item.busy) await Queue.waitUntilIdle(item)
     item.busy = true
     try {
@@ -685,6 +858,8 @@ export class Queue {
       if (fs.accessSync(path)) await fs.unlink(path)
       if (fs.accessSync(path + '.part')) await fs.unlink(path + '.part')
       Queue.clearMap(path + '.part')
+      Queue.clearSource(item.tid)
+      Queue.moveSummary(item)
       Queue.index.items = Queue.index.items.filter((row: Download) => row.tid !== item.tid)
       item.phase = Phase.Lost
       Queue.save()

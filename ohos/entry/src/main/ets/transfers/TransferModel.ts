@@ -16,6 +16,7 @@ export class Download {
   rangeLanes: number = 0
   rangeMode: string = ''
   rangeReason: string = ''
+  sourceExpired: boolean = false
   activeLanes: number = 0
   publishing: boolean = false
   peakLanes: number = 0
@@ -25,6 +26,11 @@ export class Download {
   batchTitle: string = ''
   expectedSize: number = 0
   relativePath: string = ''
+  safePath?: string[]
+  batchEmptyPaths?: string[][]
+  batchStopped?: boolean
+  batchFailed?: number
+  batchAdded?: number
   file: string = ''
   name: string = ''
   phase: Phase = Phase.Ready
@@ -140,7 +146,7 @@ export function safeName(input: string, url: string): string {
 
 export function sample(item: Download, bytes: number, now: number): void {
   const elapsed = now - item.sampleTime
-  if (item.phase !== Phase.Running || item.sampleTime === 0 || elapsed > 8000 || bytes < item.sampleBytes) {
+  if (item.phase !== Phase.Running || item.sampleTime === 0 || elapsed < 0 || elapsed > 8000 || bytes < item.sampleBytes) {
     item.rate = 0
   } else if (elapsed >= 500) {
     item.rate = Math.round((bytes - item.sampleBytes) * 1000 / elapsed)

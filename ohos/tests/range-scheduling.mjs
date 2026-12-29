@@ -4,7 +4,7 @@ import { stripTypeScriptTypes } from 'node:module'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
-const source = ['TransferModel.ts', 'Parallel.ets', 'WifiAccess.ets', 'RangePool.ets', 'RangeCheckpoint.ts', 'DriveRanges.ets', 'Queue.ets']
+const source = ['TransferModel.ts', 'Parallel.ets', 'WifiAccess.ets', 'DownloadSource.ets', 'RangePool.ets', 'RangeCheckpoint.ts', 'DriveRanges.ets', 'Queue.ets']
   .map(name => readFileSync(new URL('../entry/src/main/ets/transfers/' + name, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
 const factory = new Function('AccountStore', 'request', 'fs', 'util', 'rcp', 'connection',
@@ -218,7 +218,7 @@ test('an automatic task rechecks its route when actually started',async()=>{
   assert.equal(item.rangeLanes,512)
   net.id=8
   await run()
-  assert.equal(trace.cap,64)
+  assert.equal(trace.cap,512) // RCP headroom for Wi-Fi. Admission follows the live route.
   assert.ok(trace.max<=64)
   assert.equal(item.phase,Phase.Done)
   assert.equal(trace.bytes,trace.total)
@@ -230,7 +230,7 @@ test('failed probes record only finite reasons, never mix unconfirmed representa
     const {prepare,Phase,trace}=simulate(mode)
     const {item,run,record}=await prepare()
     await run()
-    assert.equal(item.phase,retain?Phase.Failed:Phase.Ready,mode)
+    assert.equal(item.phase,mode==='changed'?Phase.Lost:retain?Phase.Failed:Phase.Ready,mode)
     assert.equal(item.rangeReason,reason,mode)
     assert.equal(item.activeLanes,0)
     if(mode!=='changed') assert.equal(trace.starts.length,1)
@@ -369,5 +369,53 @@ test('overrides cannot elevate a provider above its limit or revive an invalid s
     Queue.setConnections('pan123',1)
     await Queue.add(cdn,'single.bin',{},undefined,bytes,'pan123')
     assert.equal(Queue.all()[0].rangeReason,'manual-single')
+  }
+})
+
+test('a costlier route can recover and drain pending ranges again without waiting for a slow response',async()=>{
+  const pending=[]
+  const api={
+    Request:class {},
+    createSession:()=>({cancel(){},close(){},async fetch(req){
+      await new Promise(resolve=>pending.push(resolve))
+      req.destination(new Uint8Array([2]).buffer)
+      return {statusCode:206,headers:{}}
+    }})
+  }
+  const {RangePool,net,timers}=fixture({},undefined,api)
+  const pool=new RangePool(cdn,{},false,8,2)
+  const step=async()=>{timers.forEach(f=>f());await new Promise(resolve=>setImmediate(resolve))}
+  await pool.open()
+  net.id=8
+  await step()
+  assert.equal(pool.limit(),2)
+  const jobs=Array.from({length:8},(_,i)=>pool.get({first:i,last:i},'',()=>{},async()=>{}))
+  await step()
+  assert.equal(pending.length,2)
+  net.id=9
+  await step()
+  assert.equal(pending.length,4)
+  await step()
+  assert.equal(pool.limit(),8)
+  assert.equal(pending.length,8)
+  pending.forEach(done=>done())
+  await Promise.all(jobs)
+  await pool.close()
+  assert.equal(timers.size,0)
+})
+
+test('a paused automatic task can use a better route without changing its checkpoint block size',async()=>{
+  for (const [stored,mode,cap] of [[64,'auto',256],[512,'auto',512],[8,'',8],[64,'manual',64]]){
+    const {DriveRanges,Download,files,net}=fixture({id:8})
+    const item=Object.assign(new Download(),{rangeMode:mode,platform:'quark',rangeLanes:stored,received:1048576,expectedSize:bytes})
+    files.set('/x.part','part')
+    files.set('/x.part.ranges','map')
+    const job=new DriveRanges(ctx,{url:cdn},item,stored)
+    const before=job.streamingBlock()
+    net.id=9
+    assert.equal(job.routeLimit('/x.part'),cap)
+    assert.equal(job.streamingBlock(),before)
+    assert.equal(item.rangeLanes,stored)
+    assert.equal(files.get('/x.part.ranges'),'map')
   }
 })

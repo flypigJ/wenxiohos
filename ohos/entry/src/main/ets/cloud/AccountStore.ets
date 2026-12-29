@@ -24,6 +24,14 @@ export interface AccountRow {
   expired: boolean
 }
 
+// Only this exact, in-memory handle can resolve a copy destination. No login
+// data or provider subject is carried by the picker or a queued task.
+export interface CopyBinding {
+  readonly platform: string
+  readonly ownerId: string
+  valid: () => boolean
+}
+
 // The account scope is captured here. A task's local owner ID is display
 // metadata and cannot grant access to a different account's favorites.
 export interface FavoriteScope {
@@ -43,6 +51,22 @@ class Book {
 function cloneLogin(login: Login): Login {
   return { platform: login.platform, cookie: login.cookie, client: login.client,
     subject: login.subject, device: login.device, access: login.access, verification: login.verification, quotaUser: login.quotaUser }
+}
+
+function verifiedId(value: string): string {
+  return typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value) &&
+    !/^(?:0+|-1|null|undefined|unknown|guest|anonymous|true|false)$/i.test(value) ? value : ''
+}
+
+function copyAccount(book: Book, row: StoredAccount, requireIdentity: boolean): boolean {
+  const login = row.login
+  if (typeof row.id !== 'string' || !row.id || row.id === LEGACY || row.id === book.webDownload || !login.access ||
+    (requireIdentity && !verifiedId(login.subject))) return false
+  const cookie = !!checkFor(login.platform) || ['tianyi', 'c139', 'weiyun'].includes(login.platform)
+  if (login.cookie !== cookie || (cookie ? accountFields(login.platform, login.access) !== login.access :
+    /[\s\x00-\x1f\x7f]/.test(login.access))) return false
+  return !book.entries.some((other: StoredAccount) => other !== row && (other.id === row.id ||
+    (requireIdentity && (other.login.subject === login.subject || other.login.access === login.access))))
 }
 
 function supported(id: string): boolean {
@@ -75,6 +99,8 @@ export class AccountStore {
   private static candidate?: Login
   private static candidateBook?: Book
   private static issued: WeakMap<Login, () => boolean> = new WeakMap()
+  private static copies: WeakMap<CopyBinding, (source: boolean) => StoredAccount | undefined> = new WeakMap()
+  private static copyIssued: WeakMap<Login, CopyBinding> = new WeakMap()
   private static generations: Map<string, number> = new Map()
   private static revoked?: (platform: string, localId: string) => void
 
@@ -153,6 +179,67 @@ export class AccountStore {
     if (book && book.webDownload === localId) return !book.webRemoved && !book.webExpired
     return book?.entries.some((row: StoredAccount) =>
       row.id === localId && !!row.login.access) ?? false
+  }
+
+  static copyRows(platform: string, sourcePlatform: string): AccountRow[] {
+    const rows: AccountRow[] = []
+    const from = AccountStore.books.get(sourcePlatform)
+    const to = AccountStore.books.get(platform)
+    const same = platform === sourcePlatform
+    if (!AccountStore.db || !from || !to || from.active === LEGACY) return rows
+    const source = from.entries.find((row: StoredAccount) => row.id === from.active)
+    if (!source || !copyAccount(from, source, same)) return rows
+    for (const row of to.entries) {
+      const selected = row.id === to.active
+      if ((same && selected) || !copyAccount(to, row, same || !selected)) continue
+      rows.push({ id: row.id, title: row.label, selected, expired: false })
+    }
+    return rows
+  }
+
+  static bindCopy(platform: string, ownerId: string, sourcePlatform: string): CopyBinding {
+    if (!AccountStore.copyRows(platform, sourcePlatform).some((row: AccountRow) => row.id === ownerId)) {
+      throw new Error('账号已变更，请重新选择')
+    }
+    const sourceId = AccountStore.ownerId(sourcePlatform)
+    const sourceCurrent = AccountStore.watching(sourcePlatform)
+    const targetCurrent = AccountStore.watching(platform)
+    // Removing an inactive row leaves the platform generation intact. Resolve
+    // by local ID on every use, without holding the old encrypted row alive.
+    let binding: CopyBinding
+    const entry = (id: string): StoredAccount | undefined =>
+      AccountStore.books.get(platform)?.entries.find((row: StoredAccount) => row.id === id && !!row.login.access)
+    const valid = (): boolean => binding.platform === platform && binding.ownerId === ownerId &&
+      binding.valid === valid && sourceCurrent() && targetCurrent() &&
+      AccountStore.ownerId(sourcePlatform) === sourceId && !!entry(ownerId)
+    binding = { platform, ownerId, valid }
+    AccountStore.copies.set(binding, (source: boolean): StoredAccount | undefined => {
+      if (!valid() || (source && platform !== sourcePlatform)) return undefined
+      return entry(source ? sourceId : ownerId)
+    })
+    return binding
+  }
+
+  static verifyCopy(binding: CopyBinding, subject: string, source: boolean = false): boolean {
+    return !!verifiedId(subject) && AccountStore.copies.get(binding)?.(source)?.login.subject === subject
+  }
+
+  // Validate before using even cached directory information. Capture the
+  // original guard so a replaced callback cannot authorize a pending response.
+  static watchCopy(binding: CopyBinding, platform: string, cookie?: string): () => boolean {
+    const login = AccountStore.copies.get(binding)?.(false)?.login
+    if (!login || login.platform !== platform || cookie !== undefined && (!login.cookie || login.access !== cookie)) {
+      throw new Error('登录状态已变更，请重新打开网盘')
+    }
+    return binding.valid
+  }
+
+  static copyLogin(binding: CopyBinding, platform: string): Login {
+    const row = AccountStore.copies.get(binding)?.(false)
+    if (!row || row.login.platform !== platform) throw new Error('登录状态已变更，请重新打开')
+    const login = cloneLogin(row.login)
+    AccountStore.copyIssued.set(login, binding)
+    return login
   }
 
   static onRevoked(callback: (platform: string, localId: string) => void): void {
@@ -256,7 +343,8 @@ export class AccountStore {
   }
 
   static begin(login: Login): number {
-    if (!AccountStore.prepared || !login.access || !supported(login.platform)) throw new Error('登录已取消')
+    if (!AccountStore.prepared || !login.access || !supported(login.platform) ||
+      AccountStore.copyIssued.has(login)) throw new Error('登录已取消')
     // A late result from a login page must not supersede a later choice.
     AccountStore.candidateBook = AccountStore.book(login.platform)
     AccountStore.candidate = login
@@ -280,8 +368,7 @@ export class AccountStore {
       if (!auth.access || auth.access !== login.access) throw new Error('登录信息不匹配')
       // The profile endpoint, queried under the same authenticated directory
       // session, is authoritative. A browser hint can veto but cannot link.
-      const subject = typeof verifiedSubject === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(verifiedSubject) &&
-        !/^(?:0+|-1|null|undefined|unknown|guest|anonymous|true|false)$/i.test(verifiedSubject) ? verifiedSubject : ''
+      const subject = verifiedId(verifiedSubject)
       if (subject && auth.subject && subject !== auth.subject) throw new Error('网盘账号已变更')
       // Wopan's quota route needs the login's phoneNum after a restart.
       // It cannot identify a previous local account on its own.
@@ -348,26 +435,44 @@ export class AccountStore {
   }
 
   static bindWeb(login: Login): void {
-    if (!AccountStore.legacy(login.platform)) throw new Error('登录状态已变更，请重新打开')
+    if (AccountStore.copyIssued.has(login) || !AccountStore.legacy(login.platform)) {
+      throw new Error('登录状态已变更，请重新打开')
+    }
     AccountStore.issued.set(login, AccountStore.watching(login.platform))
   }
 
   static async confirm(login: Login): Promise<boolean> {
     if (!AccountStore.valid(login)) return false
-    if (AccountStore.candidate === login || !login.cookie || !AccountStore.legacy(login.platform)) return true
+    if (AccountStore.copyIssued.has(login) || AccountStore.candidate === login ||
+      !login.cookie || !AccountStore.legacy(login.platform)) return true
     return login.access === await browserCookie(login.platform, false) && AccountStore.valid(login)
   }
 
-  static valid(login: Login): boolean {
+  static valid(login: Login, expected?: CopyBinding): boolean {
+    const binding = AccountStore.copyIssued.get(login)
+    if (expected !== undefined && binding !== expected) return false
+    if (binding) {
+      const saved = AccountStore.copies.get(binding)?.(false)?.login
+      return !!saved && saved.platform === login.platform && saved.access === login.access &&
+        saved.cookie === login.cookie && saved.subject === login.subject && saved.client === login.client &&
+        saved.device === login.device && saved.verification === login.verification && saved.quotaUser === login.quotaUser
+    }
     if (AccountStore.candidate === login) {
       return !!AccountStore.candidateBook && AccountStore.candidateBook === AccountStore.books.get(login.platform)
     }
     return AccountStore.issued.get(login)?.() === true
   }
 
-  static async cookie(origin: string, pinned?: string): Promise<string> {
+  static async cookie(origin: string, pinned?: string, binding?: CopyBinding): Promise<string> {
     const id = cookieOwner(origin)
     if (!id) throw new Error('网盘来源不匹配')
+    if (binding !== undefined) {
+      const login = AccountStore.copies.get(binding)?.(false)?.login
+      if (!login?.cookie || login.platform !== id || (pinned !== undefined && login.access !== pinned)) {
+        throw new Error('登录状态已变更，请重新打开')
+      }
+      return login.access
+    }
     const pending = AccountStore.candidate
     if (pinned && pending?.platform === id && pending.cookie && pending.access === pinned) {
       if (!AccountStore.valid(pending)) throw new Error('登录状态已变更，请重新打开')
@@ -492,6 +597,6 @@ export class AccountStore {
   }
 }
 
-export async function accountCookie(origin: string, pinned?: string): Promise<string> {
-  return AccountStore.cookie(origin, pinned)
+export async function accountCookie(origin: string, pinned?: string, binding?: CopyBinding): Promise<string> {
+  return AccountStore.cookie(origin, pinned, binding)
 }

@@ -7,7 +7,7 @@ import { stripTypeScriptTypes } from 'node:module'
 const source = ['core/Links.ts', 'cloud/Files.ts', 'cloud/ContentLinks.ts', 'cloud/ShareCapabilities.ts', 'cloud/Personal.ets'].map(file =>
   readFileSync(new URL('../entry/src/main/ets/' + file, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
-const build = new Function('AccountStore', 'accountCookie', 'rcp', 'setTimeout',
+const build = new Function('AccountStore', 'accountCookie', 'rcp', 'setTimeout', 'util',
   stripTypeScriptTypes(source, { mode: 'transform' }) + '\nreturn Personal')
 const file = { id: '42', name: 'demo.txt', folder: false, bytes: 10, grant: 'file-grant' }
 
@@ -38,7 +38,8 @@ function fixture(platform, data) {
       }
     }
   }
-  const Personal = build({watching:()=>()=>true}, webview.WebCookieManager.fetchCookie, rcp, fn => fn())
+  const Personal = build({watching:()=>()=>true}, webview.WebCookieManager.fetchCookie, rcp, fn => fn(),
+    {Base64Helper:class {decodeSync(value){return Buffer.from(value,'base64')}}})
   return { account: new Personal(platform), calls, state }
 }
 
@@ -124,7 +125,7 @@ test('Rejects foreign share URLs, redirects and download responses for other fil
     [{ fid: '42', download_url: 'https://example.org/item' }]])
   await assert.rejects(account.list(''), /有效/)
   await assert.rejects(account.direct(file), /直链/)
-  assert.equal(await account.direct(file), 'https://example.org/item')
+  assert.equal((await account.direct(file)).url, 'https://example.org/item')
   assert.equal(calls.length, 3)
 })
 
@@ -233,8 +234,9 @@ test('Personal media gets only the provider-specific headers and sanitized thumb
     const [file,other]=await account.list('0')
     assert.equal(file.thumbnail,cdn)
     assert.equal(other.thumbnail,undefined)
-    assert.equal(await account.direct(file),cdn)
-    const headers=account.downloadHeaders(cdn)
+    const {url,headers,bytes}=await account.direct(file)
+    assert.equal(url,cdn)
+    assert.equal(bytes,10)
     assert.equal(headers.Cookie,'__pus=fixture; __puus=other')
     assert.equal(headers.Origin,origin)
     assert.equal(headers.Referer,origin+'/')
@@ -306,5 +308,46 @@ test('Quark and UC never pass a partial or ambiguous directory to a folder copy'
       const {account}=fixture(platform,[{list:first},{list:next}])
       await assert.rejects(account.list('0'),/已变化/)
     }
+  }
+})
+
+test('personal Quark and UC tickets require an unambiguous match and never invent lengths', async () => {
+  for (const platform of ['quark','uc']) {
+    const url='https://cdn.'+platform+'.cn/download'
+    const entry={fid:'42',url,size:'330543057'}
+    const target={...file,bytes:0,exactBytes:false}
+    for(const data of [[entry],[{...entry,fid:'other'},entry],[{url,fsize:330543057}]]){
+      const {account}=fixture(platform,[data])
+      const ticket=await account.direct(target)
+      assert.equal(ticket.bytes,330543057)
+      assert.equal(ticket.url,url)
+      assert.equal(target.bytes,0)
+    }
+    const other={...entry,url:url+'-other'}
+    for(const data of [[entry,other],[other,entry],[{...entry,dir:'1'}],[{...entry,size:1.5}],
+      [{...entry,size:true}],[{...entry,fsize:10}],[{...entry,size:'1e3'}]]) {
+      await assert.rejects(fixture(platform,[data]).account.direct(target),/匹配/)
+    }
+    const [unknown,empty,folder]=await fixture(platform,[{list:[
+      {fid:'42',file_name:'a'},{fid:'43',file_name:'b',size:'0'},{fid:'44',file_name:'c',isdir:'1'}
+    ]}]).account.list('0')
+    assert.equal(unknown.exactBytes,false)
+    assert.equal(empty.exactBytes,true)
+    assert.equal(folder.folder,true)
+    await assert.rejects(fixture(platform,[[{...entry,fid:empty.id}]]).account.direct(empty),/匹配/)
+  }
+})
+
+test('UC checks full original checksums while Quark IDs do not count as file checksums',async()=>{
+  const digest='abcdef0123456789'.repeat(2)
+  const item={...file,md5:digest}
+  const entry={fid:'42',size:10,url:'https://cdn.uc.cn/download'}
+  for(const md5 of [0,null,undefined,'N/A',digest.toUpperCase(),'MD5: "'+digest+'"',Buffer.from(digest,'hex').toString('base64')]){
+    const {account}=fixture('uc',[[{...entry,md5}]])
+    assert.equal((await account.direct(item)).url,entry.url)
+  }
+  for(const md5 of ['0'.repeat(32),'XXX',[digest],digest+'A']){
+    await assert.rejects(fixture('uc',[[{...entry,md5}]]).account.direct(item),/校验值/)
+    assert.equal((await fixture('quark',[[{...entry,md5}]]).account.direct(item)).url,entry.url)
   }
 })

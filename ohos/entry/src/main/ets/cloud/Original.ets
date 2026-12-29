@@ -1,24 +1,20 @@
 // Resolve only an authorized original. Playback, preview and download share
 // the same file permission boundary. Refresh never invokes restore or upload.
-import { Link, hostOf } from '../core/Links'
+import { Link, classify, hostOf } from '../core/Links'
 import { MediaRefresh, MediaSourceTicket } from '../media/MediaFormat'
-import { shareDownload } from './Capabilities'
-import { DriveFile } from './Files'
+import { checkFor } from './AccountCookies'
+import { accountCookie, AccountStore } from './AccountStore'
+import { nativeManagement, shareDownload } from './Capabilities'
+import { providerContent } from './ContentLinks'
+import { DriveLogin } from './DriveLogin'
+import { contentMd5, DriveFile, DriveSource } from './Files'
 import { Personal } from './Personal'
 import { ShareSession } from './ShareSession'
 
-interface FileSource {
-  url: string
-  headers: Record<string, string>
-}
-
 export async function originalFile(platform: string, file: DriveFile, session: ShareSession,
-  drive?: Personal): Promise<FileSource> {
+  drive?: Personal): Promise<DriveSource> {
   if (file.folder || file.downloadBlocked) throw new Error('网盘不允许下载此项目')
-  if (drive) {
-    const url = await drive.direct(file)
-    return { url, headers: drive.downloadHeaders(url) }
-  }
+  if (drive) return drive.direct(file)
   if (shareDownload(platform)) return session.direct(file)
   if (!file.download || !file.download.startsWith('https://') || !hostOf(file.download)) {
     throw new Error('网盘没有返回可用的文件地址')
@@ -30,19 +26,62 @@ export async function originalFile(platform: string, file: DriveFile, session: S
 // origin headers must never become input to the next authorization.
 function fileIdentity(row: DriveFile, baidu: boolean): DriveFile {
   return { id: row.id, name: row.name, folder: row.folder, bytes: row.bytes, exactBytes: row.exactBytes, download: '',
-    spaceId: row.spaceId, contentRevision: row.contentRevision, modified: row.modified,
+    space: row.space, spaceId: row.spaceId, readOnly: row.readOnly, contentRevision: row.contentRevision, modified: row.modified,
     md5: row.md5, grant: baidu ? row.grant : undefined }
 }
 
-function matchOriginal(rows: DriveFile[], selected: DriveFile): DriveFile {
+function matchOriginal(rows: DriveFile[], selected: DriveFile, strict: boolean = false): DriveFile {
   const matches = rows.filter((item: DriveFile) => item.id === selected.id && item.folder === selected.folder)
   const row = matches[0]
   if (matches.length !== 1 || !selected.id || row.downloadBlocked || row.name !== selected.name ||
     row.spaceId !== selected.spaceId || selected.grant && row.grant !== selected.grant ||
+    (strict && (!!row.space !== !!selected.space || !!row.readOnly !== !!selected.readOnly ||
+      row.modified !== selected.modified || row.contentRevision !== selected.contentRevision ||
+      row.md5 !== selected.md5)) ||
     (!selected.folder && (row.bytes !== selected.bytes || (selected.exactBytes !== false && row.exactBytes === false) ||
     selected.md5 && row.md5 !== selected.md5 || selected.modified && row.modified !== selected.modified ||
     selected.contentRevision && row.contentRevision !== selected.contentRevision))) throw new Error('文件已变化，请重新打开')
   return row
+}
+
+async function shareOriginal(session: ShareSession, path: DriveFile[], selected: DriveFile, authenticated: boolean,
+  check: () => void, download: string = ''): Promise<DriveFile> {
+  // Some providers bind a login only in prepareDownload. Once present it
+  // must never disappear; a guest may not be promoted at any point.
+  const strict = !!download
+  const guest = !authenticated && strict ? checkFor(download) : undefined
+  let bound = false
+  const verify = (ready: boolean): void => {
+    check()
+    if (!strict) return
+    const using = session.usesAccount()
+    if ((using && !authenticated) || (!using && (bound || ready && authenticated))) throw new Error('登录状态已变更')
+    bound = using
+  }
+  const parents: DriveFile[] = []
+  if (guest) {
+    if (await accountCookie(guest.origin)) throw new Error('登录状态已变更')
+    check()
+  }
+  let rows = authenticated ? await session.listAfterLogin('', parents) : await session.list('', parents)
+  verify(false)
+  for (const ancestor of path) {
+    const folder = matchOriginal(rows, ancestor, strict)
+    parents.push(folder)
+    rows = await session.list(folder.id, parents)
+    verify(false)
+  }
+  const fresh = matchOriginal(rows, selected, strict)
+  // A login may also arrive in the original browser profile while the
+  // folder list is loading, without replacing a stored account.
+  if (guest) {
+    if (await accountCookie(guest.origin)) throw new Error('登录状态已变更')
+    check()
+  }
+  const prepared = await session.prepareDownload(parents.length ? parents[parents.length - 1].id : '',
+    [fresh], authenticated, parents)
+  verify(true)
+  return matchOriginal(prepared, selected, strict)
 }
 
 export function mediaRefresh(link: Link, file: DriveFile, stack: DriveFile[], drive: Personal | undefined,
@@ -63,26 +102,111 @@ export function mediaRefresh(link: Link, file: DriveFile, stack: DriveFile[], dr
         check()
         fresh = matchOriginal(rows, selected)
       } else {
-        // An expired share grant can also refer to an expired ancestor.
-        // Walk a fresh path and use only the grants from this attempt.
-        const parents: DriveFile[] = []
-        let rows = authenticated ? await session.listAfterLogin('', parents) : await session.list('', parents)
+        fresh = await shareOriginal(session, path, selected, authenticated, check)
         check()
-        for (const ancestor of path) {
-          const folder = matchOriginal(rows, ancestor)
-          parents.push(folder)
-          rows = await session.list(folder.id, parents)
-          check()
-        }
-        fresh = matchOriginal(rows, selected)
-        const prepared = await session.prepareDownload(parents.length ? parents[parents.length - 1].id : '',
-          [fresh], authenticated, parents)
-        check()
-        fresh = matchOriginal(prepared, selected)
       }
       const source = await originalFile(link.platform, fresh, session, drive)
       check()
-      return { url: source.url, headers: source.headers, bytes: fresh.exactBytes === false ? 0 : fresh.bytes }
+      return { url: source.url, headers: source.headers, bytes: source.bytes ?? (fresh.exactBytes === false ? 0 : fresh.bytes) }
     } finally { session.cancel() }
+  }
+}
+
+function stableEntry(row: DriveFile, folder: boolean, baidu: boolean, personal: boolean): boolean {
+  if (row.folder !== folder || row.downloadBlocked || typeof row.name !== 'string' || !row.name.trim() ||
+    typeof row.id !== 'string' || !row.id.trim() || row.id === '0' || row.id.startsWith('@') ||
+    row.id === '.' || row.id === '..' || /[\\\x00-\x1f\x7f]/.test(row.id) ||
+    row.md5 && !contentMd5(row.md5) || row.modified !== undefined &&
+    (!Number.isSafeInteger(row.modified) || row.modified <= 0)) return false
+  if (!folder && (row.space || row.exactBytes === false || !Number.isSafeInteger(row.bytes) || row.bytes <= 0)) return false
+  // Baidu's directory and personal IDs are reusable paths. Only the original
+  // fs_id authorizes a re-open; its public file IDs are already fs_ids.
+  if (baidu) return /^[1-9]\d{0,31}$/.test(personal || folder ? row.grant ?? '' : row.id)
+  return !row.id.includes('/')
+}
+
+// This resolver is valid only in memory. Do not retain a closed Personal,
+// a live share grant, the original request headers or any page references.
+export function downloadRefresh(link: Link, file: DriveFile, stack: DriveFile[], personal: boolean,
+  authenticated: boolean, owner: string): MediaRefresh | undefined {
+  const platform = link.platform
+  const baidu = platform === 'baidu'
+  if (!nativeManagement(platform) || !stableEntry(file, false, baidu, personal) || stack.length > 64 ||
+    (personal ? !owner : authenticated !== !!owner || classify(hostOf(link.url)) !== platform) ||
+    (personal && platform === 'wopan' && !file.contentRevision)) return undefined
+  const seen = new Set<string>()
+  for (const folder of stack) {
+    if (!stableEntry(folder, true, baidu, personal) || seen.has(folder.id) ||
+      (folder.space && (!personal || seen.size !== 0)) ||
+      (folder.spaceId && file.spaceId && folder.spaceId !== file.spaceId)) return undefined
+    seen.add(folder.id)
+  }
+  const watching = AccountStore.watching(platform)
+  // A browser-profile download ID does not prove that its underlying
+  // browser cookies still identify the same user. Only use a stored owner.
+  const active = (): boolean => watching() && !AccountStore.expired(platform) &&
+    AccountStore.downloadId(platform) === owner && AccountStore.ownerId(platform) === owner
+  if (!active()) return undefined
+  const route: Link = { platform, url: personal ? '' : link.url, code: personal ? '' : link.code, name: '', label: '' }
+  const path = stack.map((row: DriveFile): DriveFile => fileIdentity(row, baidu))
+  const selected = fileIdentity(file, baidu && personal)
+  return async (current: () => boolean, register?: (cancel: () => void) => void): Promise<MediaSourceTicket> => {
+    let release: (() => void) | undefined = undefined
+    let closed = false
+    const close = (): void => {
+      closed = true
+      const stop = release
+      release = undefined
+      try { stop?.() } catch {}
+    }
+    const check = (): void => {
+      if (closed || !current() || !active()) throw new Error('登录状态已变更')
+    }
+    // A single list() can issue many page requests before resolving.
+    const timer = setInterval(() => { try { check() } catch { close() } }, 300)
+    try {
+      register?.(close)
+      check()
+      let ticket: DriveSource
+      if (personal) {
+        const drive = await DriveLogin.open(platform)
+        if (!drive) throw new Error('登录状态已变更')
+        // Cancellation may have arrived while opening. Install cleanup
+        // before checking so even that late handle is closed in finally.
+        release = (): void => drive.close()
+        check()
+        await drive.connect()
+        check()
+        let rows = await drive.list(path[0]?.space ? '@spaces' : '0')
+        check()
+        for (const ancestor of path) {
+          const folder = matchOriginal(rows, ancestor, true)
+          rows = await drive.list(folder.id)
+          check()
+        }
+        const fresh = matchOriginal(rows, selected, true)
+        ticket = await drive.direct(fresh)
+        check()
+      } else {
+        const session = new ShareSession(route)
+        release = (): void => session.cancel()
+        const fresh = await shareOriginal(session, path, selected, authenticated, check, platform)
+        check()
+        ticket = await originalFile(platform, fresh, session)
+        check()
+        if (session.usesAccount() !== authenticated) throw new Error('登录状态已变更')
+      }
+      if (ticket.bytes !== undefined && ticket.bytes !== selected.bytes) throw new Error('文件已变化，请重新打开')
+      if (!ticket.url.startsWith('https://') || !hostOf(ticket.url)) throw new Error('文件地址无效')
+      if ((platform === 'quark' || platform === 'uc') &&
+        !providerContent(ticket.url, [platform + '.cn'])) throw new Error('文件地址无效')
+      return { url: ticket.url, headers: ticket.headers, bytes: selected.bytes }
+    } catch {
+      // Provider failures may include signed addresses or extraction codes.
+      throw new Error('无法确认原文件或登录状态，请重新打开')
+    } finally {
+      clearInterval(timer)
+      close()
+    }
   }
 }

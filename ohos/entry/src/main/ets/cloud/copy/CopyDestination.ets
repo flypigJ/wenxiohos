@@ -4,7 +4,7 @@ import { touchFeedback } from '../../core/Feedback'
 import { driveIcon } from '../../core/DriveIcons'
 import { providers } from '../../core/Providers'
 import { Queue } from '../../transfers/Queue'
-import { AccountStore } from '../AccountStore'
+import { AccountStore, CopyBinding } from '../AccountStore'
 import { Destination } from '../Destination'
 import { DriveLogin } from '../DriveLogin'
 import { FileAction, selectionSize } from '../FileControls'
@@ -19,6 +19,8 @@ interface TargetAccount {
   platform: string
   label: string
   name: string
+  id: string
+  selected: boolean
   current: () => boolean
 }
 
@@ -36,20 +38,25 @@ export struct CopyDestination {
   @State private browsing: boolean = false
   private owner?: Personal
   private target?: TargetAccount
+  private binding?: CopyBinding
   private source: () => boolean = () => false
   private back?: () => boolean
   private disposed: boolean = false
   private submitting: boolean = false
 
   aboutToAppear(): void {
-    this.source = AccountStore.watching(this.platform)
+    const platform = this.platform
+    const owner = AccountStore.ownerId(platform)
+    const current = AccountStore.watching(platform)
+    this.source = (): boolean => !!owner && current() && AccountStore.ownerId(platform) === owner
     const options: TargetAccount[] = []
     for (const p of providers) {
-      if (p.id === this.platform || !UploadQueue.supports(p.id)) continue
-      const id = AccountStore.ownerId(p.id)
-      if (!id) continue
-      options.push({ platform: p.id, label: p.label, name: AccountStore.ownerTitle(p.id, id),
-        current: AccountStore.watching(p.id) })
+      if (!UploadQueue.supports(p.id)) continue
+      const accounts = AccountStore.copyRows(p.id, platform)
+      for (const row of accounts) {
+        options.push({ platform: p.id, label: p.label, name: row.title, id: row.id, selected: row.selected,
+          current: AccountStore.watching(p.id) })
+      }
     }
     this.entries = options
     this.onBackReady((): boolean => {
@@ -71,6 +78,7 @@ export struct CopyDestination {
     this.owner?.close()
     this.owner = undefined
     this.target = undefined
+    this.binding = undefined
     this.browsing = false
   }
 
@@ -80,16 +88,18 @@ export struct CopyDestination {
 
   private async choose(target: TargetAccount): Promise<void> {
     if (this.disposed || this.browsing || this.opening) return
-    this.opening = target.platform
+    this.opening = target.platform + ':' + target.id
     try {
       if (!this.source() || !target.current()) throw new Error('account')
-      const owner = await DriveLogin.open(target.platform)
-      if (this.disposed || !this.source() || !target.current()) {
+      const binding = AccountStore.bindCopy(target.platform, target.id, this.platform)
+      const owner = await DriveLogin.open(target.platform, binding)
+      if (this.disposed || !this.source() || !target.current() || !binding.valid()) {
         owner?.close()
         throw new Error('account')
       }
       if (!owner) throw new Error('login')
       this.owner = owner
+      this.binding = binding
       this.target = target
       this.browsing = true
     } catch {
@@ -99,11 +109,23 @@ export struct CopyDestination {
     }
   }
 
+  private async verify(owner: Personal): Promise<void> {
+    const binding = this.binding
+    if (this.disposed || !binding || this.owner !== owner || !binding.valid()) throw new Error('account')
+    if (binding.platform === 'ctfile' && !owner.uploadSpace()) throw new Error('space')
+    if (this.target?.selected) return
+    const subject = await owner.identify()
+    if (this.binding !== binding || this.disposed || !AccountStore.verifyCopy(binding, subject)) {
+      throw new Error('account')
+    }
+  }
+
   private async submit(destination: string, directory?: DriveFile): Promise<void> {
     const owner = this.owner
     const target = this.target
-    if (this.disposed || this.submitting || !owner || !target) return
-    if (!this.source() || !target.current()) {
+    const binding = this.binding
+    if (this.disposed || this.submitting || !owner || !target || !binding) return
+    if (!this.source() || !target.current() || !binding.valid()) {
       this.notify('账号已变更，请重新选择文件')
       this.close()
       return
@@ -114,9 +136,9 @@ export struct CopyDestination {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext
       const wifi = Queue.options().wifi
       const sources = this.selection.map((file: DriveFile): CopySource => file.folder ?
-        new CopyTree(context, this.platform, this.parent, file, wifi, this.source) :
-        new DriveCopy(context, this.platform, this.parent, file, wifi, this.source))
-      const count = await UploadQueue.copy(context, target.platform, destination, sources, owner.uploadSpace(directory))
+        new CopyTree(context, this.platform, this.parent, file, wifi, this.source, binding) :
+        new DriveCopy(context, this.platform, this.parent, file, wifi, this.source, binding))
+      const count = await UploadQueue.copy(context, target.platform, destination, sources, owner.uploadSpace(directory), binding)
       if (count && !this.disposed) {
         touchFeedback()
         this.onQueued(count)
@@ -132,10 +154,17 @@ export struct CopyDestination {
   build() {
     if (this.browsing && this.owner && this.target) {
       Destination({ owner: this.owner, platform: this.target.platform, copying: true, selection: this.selection,
+        verifyTarget: (owner: Personal) => this.verify(owner),
         title: this.target.label + (this.target.name ? ' · ' + this.target.name : ''),
         close: () => this.reset(), commit: (id: string, directory?: DriveFile) => this.submit(id, directory),
         onError: (err: Error) => {
-          if (DriveLogin.expired(err)) {
+          if (err.message === 'space') {
+            this.notify('请选择本人可写的网盘空间')
+            this.reset()
+          } else if (err.message === 'account') {
+            this.notify('无法核实目标账号，请重新登录')
+            this.reset()
+          } else if (DriveLogin.expired(err)) {
             this.notify('目标网盘登录已过期')
             this.reset()
           }
@@ -145,7 +174,7 @@ export struct CopyDestination {
       Column() {
         Row({ space: 8 }) {
           FileAction({ title: '取消', icon: $r('sys.symbol.xmark'), action: () => this.close() })
-          Text('复制到其他网盘').fontSize(20).fontWeight(FontWeight.Bold)
+          Text('选择目标账号').fontSize(20).fontWeight(FontWeight.Bold)
             .fontColor($r('app.color.ink')).layoutWeight(1)
         }.width('100%').height(68)
         Text(this.selection.length + ' 项  ' + (this.selection.some((item: DriveFile) => item.folder) ?
@@ -153,7 +182,9 @@ export struct CopyDestination {
           selectionSize(this.selection) + '，未能秒传时会缓存到本机后上传。'))
           .fontColor($r('app.color.muted')).fontSize(14).width('100%').padding({ left: 12, right: 12, bottom: 12 })
         if (!this.entries.length) {
-          Text('请先在“网盘”中登录另一个支持上传的网盘').fontSize(15)
+          Text(this.platform === 'xunlei' || this.platform === 'c139' ?
+            '此网盘暂不支持同盘账号间复制，请先登录其他网盘。' :
+            '没有可用的目标账号。请先在“网盘”中登录其他账号。').fontSize(15)
             .fontColor($r('app.color.muted')).margin(24)
           Blank()
         } else {
@@ -170,7 +201,7 @@ export struct CopyDestination {
                         .fontColor($r('app.color.muted'))
                     }
                   }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-                  if (this.opening === row.platform) {
+                  if (this.opening === row.platform + ':' + row.id) {
                     LoadingProgress().width(20).height(20)
                   } else {
                     SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(16).fontColor([$r('app.color.files_chevron')])
@@ -178,7 +209,7 @@ export struct CopyDestination {
                 }.width('100%').height(68).padding({ left: 12, right: 12 }).borderRadius(16)
                   .attributeModifier(pressLight).accessibilityGroup(true).onClick(() => this.choose(row))
               }
-            }, (row: TargetAccount) => row.platform)
+            }, (row: TargetAccount) => row.platform + ':' + row.id)
           }.width('100%').layoutWeight(1).enabled(!this.opening)
             .divider({ strokeWidth: 0.5, color: $r('app.color.files_divider'), startMargin: 60, endMargin: 12 })
         }

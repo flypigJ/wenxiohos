@@ -21,6 +21,27 @@ const stateFor=(platform='aliyun',opts={})=>{
     confirm:async v=>s.active && v===account,
     ownerId:()=>'fixture-owner',watching:()=>()=>s.active
   }
+  if(opts.bound){
+    s.usable=true
+    s.binding={platform,ownerId:'account-B',valid:()=>s.usable&&s.active}
+    store.active=()=>{throw new Error('must not read the active account')}
+    store.watchCopy=(binding,where)=>{
+      assert.equal(binding,s.binding)
+      assert.equal(platform,where)
+      return s.binding.valid
+    }
+    store.copyLogin=(binding,where)=>{
+      assert.equal(binding,s.binding)
+      assert.equal(platform,where)
+      if(!s.binding.valid())throw new Error('account')
+      return account
+    }
+    store.verifyCopy=(binding,subject)=>{
+      assert.equal(binding,s.binding)
+      s.checked=(s.checked||0)+1
+      return s.binding.valid()&&subject==='user'&&!s.mismatch
+    }
+  }
   const path=opts.folder?'desk/sub/report.txt':'report.txt'
   const tree=opts.folder?['desk','desk/sub','desk/empty',path]:[path]
   const table=new Map(tree.map((relative,i)=>['/data/docs/'+relative,{isDirectory:()=>relative!==path,
@@ -166,7 +187,7 @@ const stateFor=(platform='aliyun',opts={})=>{
     fileUri:{FileUri:class {isRemoteUri(){return false}}}
   })
   const context={getApplicationContext:()=>({on:(_,fn)=>s.lifecycle=fn,off(){}})}
-  s.copy=(...sources)=>q.copy(context,platform,s.dir,sources)
+  s.copy=(...sources)=>q.copy(context,platform,s.dir,sources,'',s.binding)
   s.source=(name='shared.txt',properties={})=>{
     const copy={name,bytes:s.bytes.length,active:true,prepares:0,disposals:0,cancels:0,
       valid(){return this.active},
@@ -848,4 +869,46 @@ test('uncertain folder writes lock both the root and a separate direct pick of t
   s.dir=source.plan.directories[1].remote
   await assert.rejects(s.copy(s.source('one.txt')),/未确认/)
   assert.equal(s.commits,1)
+})
+
+test('a bound destination survives retries without reading the active token, events are scoped to its owner',async()=>{
+  const s=stateFor('aliyun',{bound:true})
+  const saved=[]
+  s.q.onSaved((where,parent,owner)=>saved.push([where,parent,owner]))
+  const source=s.source('bound.txt',{failure:'copy-network'})
+  await s.copy(source)
+  const [retry]=await s.wait()
+  assert.ok(retry.retryable,JSON.stringify(retry))
+  assert.equal(s.writes,0)
+  assert.equal(retry.ownerId,'account-B')
+  source.failure=''
+  s.q.start(retry.id)
+  const [row]=await s.wait()
+  assert.ok(row.finished,JSON.stringify(row))
+  assert.deepEqual(saved,[['aliyun','11:root','account-B']])
+  assert.equal(s.commits,1)
+  assert.equal(s.checked,2)
+  assert.ok(!JSON.stringify(s.q.rows()).includes(access))
+})
+
+test('inactive recipient mismatch, removal and loss of confirmation never redirect or repeat a copy',async()=>{
+  for(const mode of ['subject','reading','committing']){
+    const s=stateFor('aliyun',{bound:true})
+    if(mode==='subject')s.mismatch=true
+    const file=s.source('private.txt')
+    const saved=[]
+    s.q.onSaved((...args)=>saved.push(args))
+    if(mode==='reading')file.whileReading=()=>{s.usable=false;s.tick()}
+    if(mode==='committing')s.onCommit=()=>{s.usable=false;s.tick()}
+    await s.copy(file)
+    const [row]=await s.wait()
+    assert.equal(row.finished,false,mode)
+    assert.equal(row.retryable,false,mode)
+    assert.equal(row.uncertain,mode==='committing',mode)
+    s.q.start(row.id)
+    assert.equal(s.commits,mode==='committing'?1:0)
+    assert.equal(file.prepares,mode==='subject'?0:1)
+    assert.equal(s.active,true)
+    assert.deepEqual(saved,[])
+  }
 })

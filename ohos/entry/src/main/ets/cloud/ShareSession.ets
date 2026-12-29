@@ -13,7 +13,7 @@ import { BaiduContent } from './BaiduContent'
 import { RestoreRequest } from './drives/Protocol'
 import { shareRestore } from './Capabilities'
 import { baiduMedia, publicContent, restoreAllowed, thumbnailUrl } from './ContentLinks'
-import { DriveFile, githubRoute, fileTime } from './Files'
+import { DriveFile, DriveSource, QuarkMetadata, githubRoute, fileTime, quarkFolder, quarkLength, ticketLength } from './Files'
 
 interface HubItem {
   updated_at?: string
@@ -27,7 +27,7 @@ interface HubItem {
 interface Release {
   assets: HubItem[]
 }
-interface QuarkFile {
+interface QuarkFile extends QuarkMetadata {
   thumbnail?: string
   thumb_url?: string
   thumbnail_url?: string
@@ -37,10 +37,6 @@ interface QuarkFile {
   fid: string
   file_name: string
   fname: string
-  dir: number | boolean
-  isdir: number
-  size: number
-  fsize: number
 }
 interface QuarkList { list: QuarkFile[] }
 interface QuarkData {
@@ -178,10 +174,6 @@ interface PublicReceipt {
   size: number
   url: string
 }
-interface ShareDownload {
-  url: string
-  headers: Record<string, string>
-}
 interface GuestRequest {
   fids: string[]
   fids_token: string[]
@@ -190,7 +182,7 @@ interface GuestRequest {
   speedup_session?: string
   token?: string
 }
-interface GuestFile { fid: string, size: number, download_url: string }
+interface GuestFile extends QuarkMetadata { fid: string, download_url: string }
 interface GuestResponse extends QuarkEnvelope { data: GuestFile[] }
 
 interface QuarkRequest {
@@ -620,7 +612,7 @@ export class ShareSession {
     return files
   }
 
-  publicDownload(file: DriveFile): ShareDownload {
+  publicDownload(file: DriveFile): DriveSource {
     if (this.disposed) throw new Error('已停止')
     if (this.aliRoute?.fast) throw new Error(FAST_ONLY)
     if (file.folder || !file.download || !file.download.startsWith('https://') || !hostOf(file.download)) {
@@ -711,7 +703,7 @@ export class ShareSession {
     return out
   }
   // Resolving a download never calls a save API.
-  private async baiduDownload(file: DriveFile): Promise<ShareDownload> {
+  private async baiduDownload(file: DriveFile): Promise<DriveSource> {
     if (file.folder || !/^\d{1,32}$/.test(file.id)) throw new Error('请选择百度分享的文件')
     if (file.downloadBlocked) throw new Error('该分享不允许下载')
     const extra = this.extra
@@ -740,7 +732,7 @@ export class ShareSession {
     } finally { this.baiduContent = undefined }
   }
 
-  async direct(file: DriveFile): Promise<ShareDownload> {
+  async direct(file: DriveFile): Promise<DriveSource> {
     if (this.disposed) throw new Error('已停止')
     if (this.aliRoute?.fast) throw new Error(FAST_ONLY)
     if (this.xunlei) {
@@ -796,7 +788,7 @@ export class ShareSession {
     if (code !== 0 || status !== 200) throw new Error('网盘未批准请求，请核对分享和文件权限')
   }
 
-  private async cookieDownload(file: DriveFile, renewed: boolean): Promise<ShareDownload> {
+  private async cookieDownload(file: DriveFile, renewed: boolean): Promise<DriveSource> {
     const q = this.link.platform === 'quark'
     if ((!q && this.link.platform !== 'uc') || file.folder || !file.id || !file.grant || !this.shareId || !this.token) {
       throw new Error('缺少分享凭据，请刷新目录')
@@ -834,14 +826,15 @@ export class ShareSession {
       throw new Error(this.identity ? '当前账号未获得下载地址' : '网盘未提供游客直链')
     }
     const row = reply.data[0]
-    const url = row.download_url || ''
-    if (row.fid !== file.id || (file.bytes > 0 && Number(row.size) !== file.bytes) ||
+    const url = row?.download_url || ''
+    if (row?.fid !== file.id || typeof url !== 'string' ||
       !/^https:\/\/[a-z0-9.-]+(?::443)?\//i.test(url) || !hostOf(url).endsWith(q ? '.quark.cn' : '.uc.cn')) {
       throw new Error('下载地址或文件信息不匹配，请刷新后重试')
     }
+    const bytes = ticketLength(row, file, true)
     await this.checkLogin()
     if (this.sessionCookies.size) headers['Cookie'] = this.cookieHeader()
-    return { url, headers }
+    return { url, headers, bytes }
   }
 
   private async quark(id: string, folder: string): Promise<DriveFile[]> {
@@ -885,21 +878,27 @@ export class ShareSession {
         (data?.detail_info && !restoreAllowed(data.detail_info))) this.restoreDenied = true
       const entries = data?.list ?? data?.detail_info?.list
       if (!Array.isArray(entries)) throw new Error('网盘未返回目录，请通过网页核对分享状态')
-      const count = out.length
       for (const f of entries) {
-        if (!f.fid || seen.has(f.fid)) continue
+        if (typeof f?.fid !== 'string' || !f.fid.trim() || seen.has(f.fid)) {
+          throw new Error('分享目录已变化，请刷新后重试')
+        }
         seen.add(f.fid)
-        const folder = f.dir === true || f.dir === 1 || f.isdir === 1
-        const file: DriveFile = { id: f.fid, name: f.file_name || f.fname, bytes: f.size || f.fsize || 0,
+        const folder = quarkFolder(f)
+        const size = folder ? undefined : quarkLength(f)
+        if (!folder && size === undefined && (f.size !== undefined || f.fsize !== undefined)) {
+          throw new Error('分享文件大小不匹配，请刷新后重试')
+        }
+        const file: DriveFile = { id: f.fid, name: f.file_name || f.fname, bytes: size ?? 0,
           modified: fileTime(f.updated_at ?? f.mtime), grant: f.share_fid_token, folder, download: '' }
         if (this.restoreDenied || !restoreAllowed(f)) file.restoreBlocked = true
         if (!folder) {
+          if (size === undefined || size === 0) file.exactBytes = size === 0
           this.parents.set(file.id, this.parent)
           file.thumbnail = thumbnailUrl(this.link.platform, [f.thumbnail ?? '', f.thumb_url ?? '', f.thumbnail_url ?? ''])
         }
         out.push(file)
       }
-      if (entries.length < limit || count === out.length) return out
+      if (entries.length < limit) return out
     }
     throw new Error('目录过大，请在网页中继续')
   }

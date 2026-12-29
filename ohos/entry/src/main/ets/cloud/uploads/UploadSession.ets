@@ -8,7 +8,7 @@ import { WebDisk } from '../WebDisk'
 import { CookieDrive } from '../CookieDrive'
 import { Mobile } from '../drives/Mobile'
 import { util } from '@kit.ArkTS'
-import { accountCookie, AccountStore } from '../AccountStore'
+import { accountCookie, AccountStore, CopyBinding } from '../AccountStore'
 import { Login } from '../drives/Protocol'
 import { Aliyun } from '../drives/Aliyun'
 import { Pan123 } from '../drives/Pan123'
@@ -161,32 +161,33 @@ export function uploadObjectRoute(platform: string, method: string, address: str
   return false
 }
 
-function activeUpload(platform: string, expected?: string): Login {
-  const login = AccountStore.active(platform)
+function activeUpload(platform: string, expected?: string, binding?: CopyBinding): Login {
+  const login = binding ? AccountStore.copyLogin(binding, platform) : AccountStore.active(platform)
   const usesCookie = platform === 'c139' || platform === 'tianyi' || platform === 'weiyun'
   if (!login || login.platform !== platform || login.cookie !== usesCookie || !login.access ||
     /[\x00-\x1f\x7f]/.test(login.access) || (!usesCookie && /\s/.test(login.access)) ||
-    !AccountStore.valid(login) || (expected !== undefined && login.access !== expected)) {
+    !AccountStore.valid(login, binding) || (expected !== undefined && login.access !== expected)) {
     throw new Error(expected === undefined ? 'login' : 'account')
   }
   return login
 }
 
-export async function uploadAccess(platform: string, expected?: string): Promise<string> {
-  if (platform === 'aliyun' || platform === 'pan123' || platform === 'c139' || driveUpload(platform)) return activeUpload(platform, expected).access
+export async function uploadAccess(platform: string, expected?: string, binding?: CopyBinding): Promise<string> {
+  if (platform === 'aliyun' || platform === 'pan123' || platform === 'c139' || driveUpload(platform)) return activeUpload(platform, expected, binding).access
   const check = checkFor(platform)
   if (!check || !uploadSupported(platform)) throw new Error('refused')
-  return accountCookie(check.origin, expected)
+  return accountCookie(check.origin, expected, binding)
 }
 
-export async function uploadParent(platform: string, parent: string, access: string): Promise<string> {
+export async function uploadParent(platform: string, parent: string, access: string,
+  binding?: CopyBinding): Promise<string> {
   if (!validParent(platform, parent)) throw new Error('replaced')
   if (platform !== 'aliyun') return parent
-  const login = activeUpload(platform, access)
+  const login = activeUpload(platform, access, binding)
   const ali = new Aliyun(login, new DriveTransport(login))
   try {
     const resolved = await ali.uploadTarget(parent)
-    if (!AccountStore.valid(login) || !validParent(platform, resolved) || resolved === '0') throw new Error('replaced')
+    if (!AccountStore.valid(login, binding) || !validParent(platform, resolved) || resolved === '0') throw new Error('replaced')
     return resolved
   } catch (err) {
     if (/已过期|请重新登录/.test((err as Error).message)) throw new Error('login')
@@ -201,6 +202,8 @@ export class UploadSession implements UploadState {
   private cookie: string
   private current: () => boolean
   private network?: () => boolean
+  private binding?: CopyBinding
+  private identified: boolean = false
   readonly workspace: string
   private drive: Personal | Aliyun | Pan123 | WebDisk | CookieDrive | Mobile | DriveV1 | Guangya | Wopan | RecordDisk | Tianyi | Weiyun
   readonly remote?: DriveUpload | WopanUpload | RecordUpload | TianyiUpload | WeiyunUpload
@@ -227,7 +230,9 @@ export class UploadSession implements UploadState {
   }
 
   constructor(platform: string, parent: string, access: string, current: () => boolean, workspace: string = '',
-    network?: () => boolean) {
+    network?: () => boolean, binding?: CopyBinding) {
+    if (binding) AccountStore.watchCopy(binding, platform)
+    this.binding = binding
     this.network = network
     this.workspace = workspace
     if (!validParent(platform, parent) || !current()) throw new Error('account')
@@ -236,7 +241,7 @@ export class UploadSession implements UploadState {
     this.cookie = access
     this.current = current
     if (platform === 'aliyun' || platform === 'pan123' || platform === 'c139' || driveUpload(platform)) {
-      const login = activeUpload(platform, access)
+      const login = activeUpload(platform, access, binding)
       this.api = ''
       if (driveUpload(platform)) {
         const sender: ObjectSender = (method: rcp.HttpMethod, address: string, headers: UploadFields,
@@ -267,12 +272,12 @@ export class UploadSession implements UploadState {
       this.api = check.origin
       if (platform === 'ctfile' || platform === 'lanzou') {
         if (platform === 'ctfile' && !workspace) throw new Error('space')
-        this.web = new WebDisk(platform, access)
+        this.web = new WebDisk(platform, access, binding)
         this.drive = this.web
       } else if (platform === 'pan115') {
-        this.disk115 = new CookieDrive(platform, access)
+        this.disk115 = new CookieDrive(platform, access, binding)
         this.drive = this.disk115
-      } else this.drive = new Personal(platform, undefined, access)
+      } else this.drive = new Personal(platform, undefined, access, binding)
     }
   }
 
@@ -285,7 +290,7 @@ export class UploadSession implements UploadState {
   async checkAccount(): Promise<void> {
     this.check()
     let value = ''
-    try { value = await uploadAccess(this.platform, this.cookie) } catch {}
+    try { value = await uploadAccess(this.platform, this.cookie, this.binding) } catch {}
     this.check()
     if (!value || value !== this.cookie) throw new Error('account')
   }
@@ -295,6 +300,7 @@ export class UploadSession implements UploadState {
     this.stopped = true
     this.changed = changed
     this.cookie = ''
+    this.binding = undefined
     this.storage = ''
     this.verifiedFolder = undefined
     this.drive.close()
@@ -347,6 +353,16 @@ export class UploadSession implements UploadState {
       throw new Error('list')
     }
     this.check()
+    // An inactive destination is never allowed to fall back to the account
+    // selected in the browser. Verify it after list initializes the adapter.
+    const target = this.binding
+    if (!this.identified && target && AccountStore.ownerId(this.platform) !== target.ownerId) {
+      let subject = ''
+      try { subject = await this.drive.identify() } catch { throw new Error('account') }
+      this.check()
+      if (!AccountStore.verifyCopy(target, subject)) throw new Error('account')
+      this.identified = true
+    }
     await this.verifyDestination()
     if (entries.some((row: DriveFile) => !row.id || !row.name || row.space || row.readOnly ||
       (this.platform === 'aliyun' && !row.id.startsWith(this.parent.split(':')[0] + ':')))) throw new Error('list')

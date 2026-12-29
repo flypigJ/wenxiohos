@@ -8,7 +8,7 @@ import { CopyCache } from './CopyCache'
 import { checkCopyContent, checkCopyTarget, copyable } from './CopyPolicy'
 import { DriveFile, contentMd5 } from '../Files'
 import { DriveLogin } from '../DriveLogin'
-import { AccountStore } from '../AccountStore'
+import { AccountStore, CopyBinding } from '../AccountStore'
 import { Personal } from '../Personal'
 import { personalDownload } from '../Capabilities'
 import { OnlineReader } from '../../media/OnlineReader'
@@ -45,6 +45,7 @@ export class DriveCopy implements CopySource {
   private readonly owner: string
   private readonly current: () => boolean
   private readonly requested: () => boolean
+  private readonly target?: CopyBinding
   private cache?: CopyCache
   private drive?: Personal
   private reader?: OnlineReader
@@ -56,7 +57,8 @@ export class DriveCopy implements CopySource {
   private cleanupWork?: Promise<void>
 
   constructor(context: common.UIAbilityContext, platform: string, parent: string, file: DriveFile,
-    wifi: boolean, valid: () => boolean) {
+    wifi: boolean, valid: () => boolean, target?: CopyBinding) {
+    this.target = target
     this.root = context.cacheDir
     this.platform = platform
     this.parent = parent
@@ -83,7 +85,8 @@ export class DriveCopy implements CopySource {
 
   valid(): boolean {
     try {
-      return !!this.owner && this.current() && this.requested() && this.owner === AccountStore.ownerId(this.platform)
+      return !!this.owner && this.current() && this.requested() && (!this.target || this.target.valid()) &&
+        this.owner === AccountStore.ownerId(this.platform)
     } catch { return false }
   }
 
@@ -136,6 +139,13 @@ export class DriveCopy implements CopySource {
     this.guard(check)
     const rows = await this.network(drive.list(this.parent))
     this.guard(check)
+    // Two local rows can belong to one human. Require a fresh provider
+    // identity on both sides for same-provider copies.
+    if (this.target && this.target.platform === this.platform) {
+      const subject = await this.network(drive.identify())
+      this.guard(check)
+      if (!AccountStore.verifyCopy(this.target, subject, true)) throw new Error('account')
+    }
     const matches = rows.filter((row: DriveFile) => !row.folder && row.id === this.id)
     const file = matches[0]
     if (matches.length !== 1 || !copyable(file) || file.name !== this.name || file.bytes !== this.bytes ||
@@ -201,9 +211,11 @@ export class DriveCopy implements CopySource {
         this.guard(check)
         fallback = 'copy-network'
       }
-      const url = await this.network(drive.direct(current))
+      const ticket = await this.network(drive.direct(current))
       this.guard(check)
-      const headers = drive.downloadHeaders(url)
+      if (ticket.bytes !== undefined && ticket.bytes !== this.bytes) throw new Error('copy-changed')
+      const url = ticket.url
+      const headers = ticket.headers
       checkCopyTarget(this.platform, url, headers)
       const reader = new OnlineReader(url, headers, true)
       this.reader = reader

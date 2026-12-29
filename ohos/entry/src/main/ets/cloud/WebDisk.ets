@@ -1,7 +1,7 @@
 // Personal file operations from ctfile_web.dart, ctfile.dart and uploads/lanzou_upload.dart.
 // The session belongs to one provider and one account for the lifetime of a directory tree.
 import { rcp } from '@kit.RemoteCommunicationKit'
-import { accountCookie } from './AccountStore'
+import { accountCookie, AccountStore, CopyBinding } from './AccountStore'
 import { DriveFile, fileTime } from './Files'
 import { thumbnailUrl } from './ContentLinks'
 import { LanzouContent, LanzouTicket } from './LanzouContent'
@@ -35,6 +35,8 @@ function sizeOf(size: string): number {
 
 export class WebDisk {
   private readonly pinned?: string
+  private readonly binding?: CopyBinding
+  private readonly bound?: () => boolean
   private ct: boolean
   private endpoint: string
   private cookie: string = ''
@@ -50,9 +52,11 @@ export class WebDisk {
   used: number = 0
   total: number = 0
 
-  constructor(id: string, cookie?: string) {
+  constructor(id: string, cookie?: string, binding?: CopyBinding) {
     this.pinned = cookie
+    this.binding = binding
     if (id !== 'lanzou' && id !== 'ctfile') throw new Error('未接入该网盘')
+    if (binding !== undefined) this.bound = AccountStore.watchCopy(binding, id, cookie)
     this.ct = id === 'ctfile'
     this.name = this.ct ? '城通网盘' : '蓝奏云'
     this.endpoint = this.ct ? 'https://api.ctfile.com/v4/' : 'https://pc.woozooo.com/'
@@ -68,9 +72,14 @@ export class WebDisk {
     try { this.client?.cancel() } catch {}
   }
 
-  private async call(path: string, fields: Fields): Promise<Fields> {
-    const cookie = await accountCookie(this.endpoint, this.pinned)
+  private ensureActive(): void {
     if (this.closed) throw new Error('操作已取消')
+    if (this.bound && !this.bound()) throw new Error('登录状态已变更，请重新打开网盘')
+  }
+
+  private async call(path: string, fields: Fields): Promise<Fields> {
+    const cookie = await accountCookie(this.endpoint, this.pinned, this.binding)
+    this.ensureActive()
     if (this.cookie && this.cookie !== cookie) throw new Error('登录状态已变更，请重新打开网盘')
     if (!cookie) throw new Error('请先登录网盘')
     this.cookie = cookie
@@ -104,7 +113,7 @@ export class WebDisk {
     this.client = client
     try {
       const reply = await client.fetch(new rcp.Request(this.endpoint + path, 'POST', headers, body))
-      if (this.closed) throw new Error('操作已取消')
+      this.ensureActive()
       if (reply.statusCode === 401) throw new Error('登录已过期，请重新登录')
       if (reply.statusCode !== 200) throw new Error('请求未完成，请回到官网核对')
       const text = reply.toString() ?? ''
@@ -131,9 +140,10 @@ export class WebDisk {
   }
 
   async identify(): Promise<string> {
-    if (this.closed) throw new Error('操作已取消')
+    this.ensureActive()
     if (this.ct) return this.user
-    const cookie = await accountCookie(this.endpoint, this.pinned)
+    const cookie = await accountCookie(this.endpoint, this.pinned, this.binding)
+    this.ensureActive()
     if (!this.cookie || this.cookie !== cookie || this.closed) throw new Error('登录状态已变更')
     const client = rcp.createSession({ requestConfiguration: {
       transfer: { autoRedirect: false, timeout: { connectMs: 4000, transferMs: 6500 } }
@@ -142,9 +152,10 @@ export class WebDisk {
     try {
       const response = await client.fetch(new rcp.Request(this.endpoint + 'mydisk.php?item=files&action=index', 'GET',
         { 'Cookie': cookie, 'Referer': this.endpoint + 'mydisk.php', 'Origin': 'https://pc.woozooo.com' }))
-      if (this.closed || this.cookie !== cookie || await accountCookie(this.endpoint, this.pinned) !== cookie) {
+      if (this.closed || this.cookie !== cookie || await accountCookie(this.endpoint, this.pinned, this.binding) !== cookie) {
         throw new Error('登录状态已变更，请重新打开网盘')
       }
+      this.ensureActive()
       if (response.statusCode === 401) throw new Error('登录已过期，请重新登录')
       if (response.statusCode !== 200) return ''
       const html = response.toString() ?? ''
@@ -172,11 +183,12 @@ export class WebDisk {
   }
 
   async connect(checkPresence: boolean = false): Promise<void> {
+    this.ensureActive()
     if (!this.ct) {
       // Opening a drive already verifies its root. A background status
       // check only needs the official dashboard's own identity metadata.
       if (!checkPresence) return
-      const cookie = await accountCookie(this.endpoint, this.pinned)
+      const cookie = await accountCookie(this.endpoint, this.pinned, this.binding)
       if (this.closed || (this.cookie && this.cookie !== cookie)) throw new Error('登录状态已变更')
       const expected = /(?:^|;\s*)ylogin=([1-9]\d{0,19})(?:;|$)/.exec(cookie)?.[1]
       if (!expected) throw new Error('暂时无法确认蓝奏云登录状态')
@@ -197,7 +209,7 @@ export class WebDisk {
     const selected = spaces.find((s: Fields) => s['is_default'] === true || Number(s['is_default']) === 1) ?? spaces[0]
     this.ownsWorkspace = false
     this.workspace = field(selected, 'id')
-    if (!/^[1-9]\d*$/.test(this.workspace)) throw new Error('城通空间标识无效')
+    if (!/^[1-9]\d{0,31}$/.test(this.workspace)) throw new Error('城通空间标识无效')
     this.name = field(selected, 'name') || '城通网盘'
     const top = field(auth, 'userid')
     const nested = field((auth['user'] as Fields) ?? {}, 'userid')
@@ -214,8 +226,12 @@ export class WebDisk {
     }
   }
 
+  readSpace(): string {
+    return !this.closed && (!this.bound || this.bound()) && this.ct && this.user && this.token ? this.workspace : ''
+  }
+
   uploadSpace(): string {
-    return !this.closed && this.ct && this.ownsWorkspace && this.user && this.token ? this.workspace : ''
+    return this.ownsWorkspace ? this.readSpace() : ''
   }
 
   async prepareUpload(space: string, parent: string, name: string, size: number, checksum: string): Promise<Fields> {
@@ -257,6 +273,7 @@ export class WebDisk {
         const name = (!this.ct && page > 0 ? field(row, 'name_all') : '') || field(row, 'name')
         const item: DriveFile = { id, name, folder: id.startsWith('d'), download: '', bytes: sizeOf(field(row, 'size')),
           modified: fileTime(field(row, 'mtime') || field(row, 'time')) }
+        if (this.ct) item.spaceId = this.workspace
         if (!item.folder && (!this.ct || !/^\d+$/.test(field(row, 'size')))) item.exactBytes = false
         if (!item.folder) item.thumbnail = thumbnailUrl(this.ct ? 'ctfile' : 'lanzou',
           [field(row, 'imgsrc'), field(row, 'thumbnail'), field(row, 'thumb_url'), field(row, 'thumb')])
@@ -294,6 +311,7 @@ export class WebDisk {
   }
 
   async createFolder(parent: string, name: string): Promise<string> {
+    if (this.ct && this.binding && !this.uploadSpace()) throw new Error('space')
     const id = folderId(parent, this.ct)
     const data = this.ct ? await this.call('file/manage/create-folder', { 'folder_id': id, 'name': name }) :
       await this.call('', { 'task': 2, 'parent_id': id, 'folder_name': name, 'folder_description': '' })
@@ -338,7 +356,7 @@ export class WebDisk {
 
   downloadHeaders(url: string): Record<string, string> {
     const ticket = this.issued
-    return !this.closed && ticket && ticket.url === url ? ticket.headers : {}
+    return !this.closed && (!this.bound || this.bound()) && ticket && ticket.url === url ? ticket.headers : {}
   }
 
   // Task 22 reads the file's existing link. No share is created or changed.
@@ -354,7 +372,8 @@ export class WebDisk {
     this.lanContent = lan
     try {
       const issued = await lan.direct(url, field(info, 'pwd'), item.name)
-      const cookie = await accountCookie(this.endpoint, this.pinned)
+      const cookie = await accountCookie(this.endpoint, this.pinned, this.binding)
+      this.ensureActive()
       if (this.closed || this.cookie !== cookie) throw new Error('登录状态已变更，请重新打开网盘')
       this.issued = issued
       return issued.url
@@ -364,6 +383,7 @@ export class WebDisk {
   async direct(item: DriveFile): Promise<string> {
     if (this.closed || item.folder) throw new Error('请选择文件')
     if (!this.ct) return this.lanzouDownload(item)
+    if (!item.spaceId || item.spaceId !== this.readSpace()) throw new Error('存储空间已变更，请刷新目录')
     const response = await this.call('file/browse/fetch-url', { 'file_id': fileId(item, true) })
     const url = field(response, 'download_url')
     if (!url.startsWith('https://') || !hostOf(url)) throw new Error('未获得有效下载地址')

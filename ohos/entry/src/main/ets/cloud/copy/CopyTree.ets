@@ -2,7 +2,7 @@
 // upload task owns the destination IDs and decides when a write is safe.
 import { common } from '@kit.AbilityKit'
 import { fileIo as fs } from '@kit.CoreFileKit'
-import { AccountStore } from '../AccountStore'
+import { AccountStore, CopyBinding } from '../AccountStore'
 import { personalDownload } from '../Capabilities'
 import { DriveLogin } from '../DriveLogin'
 import { DriveFile, contentMd5 } from '../Files'
@@ -22,13 +22,17 @@ const MAX_DIRECTORIES = 10000
 class TreeReader {
   private readonly platform: string
   private readonly current: () => boolean
+  private readonly target?: CopyBinding
   private drive?: Personal
   private pin?: Promise<boolean>
   private bound: boolean = false
   private reason?: Error
   private abort?: () => void
 
-  constructor(platform: string, current: () => boolean) {
+  private verified: boolean = false
+
+  constructor(platform: string, current: () => boolean, target?: CopyBinding) {
+    this.target = target
     this.platform = platform
     this.current = current
   }
@@ -109,6 +113,11 @@ class TreeReader {
     if (!this.drive || this.abort) throw new Error('stopped')
     const rows = await this.network(this.drive.list(id), check)
     if (!Array.isArray(rows)) throw new Error('copy-reply')
+    if (!this.verified && this.target && this.target.platform === this.platform) {
+      const subject = await this.network(this.drive.identify(), check)
+      if (!AccountStore.verifyCopy(this.target, subject, true)) throw new Error('account')
+      this.verified = true
+    }
     return rows
   }
 
@@ -157,6 +166,7 @@ export class CopyTree implements CopySource {
   private readonly wifi: boolean
   private readonly owner: string
   private readonly current: () => boolean
+  private readonly target?: CopyBinding
   private readonly requested: () => boolean
   private snapshot?: TreeSnapshot
   private reader?: TreeReader
@@ -164,7 +174,8 @@ export class CopyTree implements CopySource {
   private cleanup?: Promise<void>
 
   constructor(context: common.UIAbilityContext, platform: string, parent: string, file: DriveFile,
-    wifi: boolean, valid: () => boolean) {
+    wifi: boolean, valid: () => boolean, target?: CopyBinding) {
+    this.target = target
     this.context = context
     this.platform = platform
     this.parent = parent
@@ -178,7 +189,8 @@ export class CopyTree implements CopySource {
 
   valid(): boolean {
     try {
-      return !!this.owner && this.current() && this.requested() && this.owner === AccountStore.ownerId(this.platform)
+      return !!this.owner && this.current() && this.requested() && (!this.target || this.target.valid()) &&
+        this.owner === AccountStore.ownerId(this.platform)
     } catch { return false }
   }
 
@@ -305,7 +317,7 @@ export class CopyTree implements CopySource {
         } else {
           total += row.bytes
           if (files.length >= MAX_FILES || !Number.isSafeInteger(total)) throw new Error('tree')
-          const source = new DriveCopy(this.context, this.platform, parent.row.id, stable, this.wifi, () => this.valid())
+          const source = new DriveCopy(this.context, this.platform, parent.row.id, stable, this.wifi, () => this.valid(), this.target)
           files.push({ name: row.name, parent: parent.node, identity: '', remote: '', source,
             verify: (guard: () => void): Promise<void> => this.verify(parent, false, guard) })
         }
@@ -318,7 +330,7 @@ export class CopyTree implements CopySource {
   async scan(check: () => void): Promise<CopyPlan> {
     if (this.busy || this.cleanup) throw new Error('stopped')
     this.busy = true
-    const reader = this.reader ?? new TreeReader(this.platform, () => this.valid())
+    const reader = this.reader ?? new TreeReader(this.platform, () => this.valid(), this.target)
     this.reader = reader
     try {
       reader.guard(check)

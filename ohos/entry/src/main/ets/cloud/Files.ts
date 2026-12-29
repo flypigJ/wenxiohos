@@ -18,6 +18,50 @@ export interface DriveFile {
   spaceId?: string
   readOnly?: boolean
 }
+export interface DriveSource {
+  url: string
+  headers: Record<string, string>
+  bytes?: number
+}
+
+// Keep missing lengths distinct from empty files. Do not coerce booleans,
+// exponential notation or numbers too large to address exactly.
+export function exactLength(value: Object | undefined): number | undefined {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value))) return undefined
+  const length = Number(value)
+  return Number.isSafeInteger(length) && length >= 0 ? length : undefined
+}
+
+// Quark and UC use number, boolean and decimal string variants across
+// directory listings, personal tickets and public share tickets.
+export interface QuarkMetadata {
+  dir?: boolean | number | string
+  isdir?: boolean | number | string
+  size?: number | string
+  fsize?: number | string
+}
+
+export function quarkFolder(row: QuarkMetadata): boolean {
+  return row.dir === true || row.dir === 1 || row.dir === '1' || row.dir === 'true' ||
+    row.isdir === true || row.isdir === 1 || row.isdir === '1' || row.isdir === 'true'
+}
+
+export function quarkLength(row: QuarkMetadata): number | undefined {
+  const size = exactLength(row.size ?? row.fsize)
+  if (row.size !== undefined && row.fsize !== undefined && exactLength(row.fsize) !== size) return undefined
+  return size
+}
+
+export function ticketLength(row: QuarkMetadata, file: DriveFile, required: boolean): number | undefined {
+  const size = quarkLength(row)
+  if (quarkFolder(row) || (size === undefined ?
+    required || row.size !== undefined || row.fsize !== undefined :
+    (file.bytes > 0 || file.exactBytes === true) && size !== file.bytes)) {
+    throw new Error('下载文件大小不匹配，请刷新后重试')
+  }
+  return size
+}
+
 export function contentMd5(value: string): string {
   return typeof value === 'string' && /^[a-f0-9]{32}$/i.test(value) ? value.toLowerCase() : ''
 }

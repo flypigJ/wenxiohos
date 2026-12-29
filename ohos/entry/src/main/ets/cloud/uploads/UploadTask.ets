@@ -3,6 +3,7 @@
 import { fileIo as fs, hash } from '@kit.CoreFileKit'
 import { deviceInfo } from '@kit.BasicServicesKit'
 import { util } from '@kit.ArkTS'
+import { CopyBinding } from '../AccountStore'
 import { CopySource, CopyNode, CopyPlan } from '../copy/CopySource'
 import { copyByteLimit, UploadFile, UploadProgress, validName } from './UploadFile'
 import { UploadNode, UploadSelection } from './UploadSelection'
@@ -23,6 +24,7 @@ export interface UploadRow {
   skipped: number
   folder: boolean
   copying: boolean
+  ownerId: string
   active: boolean
   finished: boolean
   retryable: boolean
@@ -47,6 +49,8 @@ export class UploadTask {
   readonly folder: boolean
   readonly copying: boolean
   readonly target: string
+  readonly ownerId: string
+  private account?: CopyBinding
   running: boolean = false
   queued: boolean = true
   removed: boolean = false
@@ -77,7 +81,10 @@ export class UploadTask {
   private session?: UploadSession
 
   constructor(id: string, platform: string, parent: string, selection: UploadSelection | CopySource,
-    binding: string, owner: () => boolean, blocked: Set<string>, scope: string, workspace: string = '') {
+    binding: string, owner: () => boolean, blocked: Set<string>, scope: string, workspace: string = '',
+    account?: CopyBinding) {
+    this.account = account
+    this.ownerId = account?.ownerId ?? ''
     this.scope = scope
     this.workspace = workspace
     this.id = id
@@ -118,7 +125,7 @@ export class UploadTask {
 
   snapshot(): UploadRow {
     return { id: this.id, platform: this.platform, parent: this.parent, name: this.name, folder: this.folder,
-      copying: this.copying,
+      copying: this.copying, ownerId: this.ownerId,
       phase: this.phase, error: this.error, done: this.done, total: this.total, files: this.files,
       completed: this.completed, skipped: this.skipped, active: this.running || this.queued, finished: this.finished,
       retryable: this.pending() && !this.queued && !this.running && !this.uncertain, uncertain: this.uncertain }
@@ -152,6 +159,7 @@ export class UploadTask {
     this.workspace = ''
     this.selection = undefined
     this.source = undefined
+    this.account = undefined
     this.owner = () => false
   }
 
@@ -197,7 +205,7 @@ export class UploadTask {
   private async credentials(): Promise<string> {
     this.check()
     let value = ''
-    try { value = await uploadAccess(this.platform) } catch {}
+    try { value = await uploadAccess(this.platform, undefined, this.account) } catch {}
     this.check()
     if (!value || uploadKey(this.platform + '\n' + value) !== this.binding) throw new Error('account')
     return value
@@ -215,7 +223,7 @@ export class UploadTask {
     if (this.blocked.has(this.activeTarget)) throw new Error('pending')
     this.session?.close()
     const session = new UploadSession(this.platform, parent, cookie, this.owner, workspace,
-      this.source ? (): boolean => !this.networkInterrupted() : undefined)
+      this.source ? (): boolean => !this.networkInterrupted() : undefined, this.account)
     if (this.reservationTarget === this.activeTarget) session.reservation = this.reservation
     this.session = session
     return session

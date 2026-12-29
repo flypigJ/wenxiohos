@@ -16,13 +16,14 @@ const flush = () => new Promise(resolve => setImmediate(resolve))
 const folder = (id, name = id) => ({ name, id, folder: true, bytes: 0, download: '' })
 const file = (id, name = id, bytes = 5) => ({ name, id, folder: false, bytes, download: '', modified: 7 })
 
-function fixture(platform = 'quark', selected = folder('selected'), parent = '0', wifi = true) {
+function fixture(platform = 'quark', selected = folder('selected'), parent = '0', wifi = true, target) {
   const rows = new Map([[parent, [selected]], [selected.id, []]])
   const state = {
     book: {}, owner: 'one', current: true, opens: 0, closes: 0, pins: 0, releases: 0,
     wifi: true, list: [], requests: 0
   }
   const account = {
+    verifyCopy: (binding, id, source) => binding===target && id==='first' && source===true,
     ownerId: () => state.owner,
     watching() { const initial = state.book; return () => initial === state.book }
   }
@@ -33,6 +34,7 @@ function fixture(platform = 'quark', selected = folder('selected'), parent = '0'
       if (state.start) await state.start()
       return {
         async connect() { if (state.failure) throw new Error(state.failure) },
+        async identify() { return state.identity },
         async list(id) {
           state.list.push(id)
           if (state.enter) await state.enter(id)
@@ -49,7 +51,7 @@ function fixture(platform = 'quark', selected = folder('selected'), parent = '0'
     async release() { state.releases++ }
   }
   const { CopyTree, DriveCopy } = build(account, login, access)
-  const tree = new CopyTree({ cacheDir: '/synthetic' }, platform, parent, selected, wifi, () => state.current)
+  const tree = new CopyTree({ cacheDir: '/synthetic' }, platform, parent, selected, wifi, () => state.current, target)
   return { rows, state, tree, DriveCopy }
 }
 
@@ -271,4 +273,16 @@ test('cancel unwinds a hung operation and isolates late login results from the n
     assert.equal(state.releases, state.pins)
     assert.equal(state.closes, state.opens)
   }
+})
+
+test('same-provider trees check the current account before planning even an empty folder', async()=>{
+  const target={platform:'quark',ownerId:'two',valid:()=>true}
+  const {tree,state}=fixture('quark',folder('root'),'0',true,target)
+  state.identity='second'
+  await assert.rejects(tree.scan(noop),/account/)
+  assert.deepEqual(state.list,['0'])
+  state.identity='first'
+  const plan=await tree.scan(noop)
+  assert.equal(plan.directories.length,1)
+  await tree.dispose()
 })

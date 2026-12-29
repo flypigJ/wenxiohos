@@ -20,6 +20,7 @@ export struct Destination {
   selection: DriveFile[] = []
   source: string = ''
   copying: boolean = false
+  verifyTarget?: (owner: Personal) => Promise<void>
   title: string = ''
   wholePackage: boolean = false
   commit?: (parent: string, directory?: DriveFile, path?: DriveFile[]) => Promise<void>
@@ -84,6 +85,8 @@ export struct Destination {
       if (this.disposed) return
       const entries = await this.owner.list(this.parent())
       if (this.disposed) return
+      if (!this.levels.length && this.verifyTarget) await this.verifyTarget(this.owner)
+      if (this.disposed) return
       this.current = entries
       this.spaces = path.some((f: DriveFile) => f.readOnly) || entries.some((f: DriveFile) => f.space)
       this.issue = destinationIssue(this.selection, this.source, path, entries, this.wholePackage, this.copying)
@@ -109,6 +112,8 @@ export struct Destination {
     this.saving = true
     try {
       touchFeedback()
+      if (this.verifyTarget) await this.verifyTarget(this.owner)
+      if (this.disposed) return
       await this.owner.writeName(this.parent(), name, undefined, this.path[this.path.length - 1]?.grant)
     } catch (err) {
       if (!this.disposed) {

@@ -37,6 +37,11 @@ function node(platform: string, file: DriveFile, first: boolean): DriveFile {
     const parts = file.id.split(':')
     if (parts.length !== 2 || !/^[A-Za-z0-9_-]{1,128}$/.test(parts[0]) || !parts[1] ||
       file.spaceId !== parts[0] + ':root' || (parts[1] === 'root') !== !!file.space) throw new Error(invalid)
+  } else if (platform === 'ctfile') {
+    // Retain old unscoped bookmarks for editing/removal, but never infer
+    // the workspace from whichever one is currently the default.
+    if (file.space || (file.spaceId !== undefined &&
+      (typeof file.spaceId !== 'string' || !/^(?:0|[1-9]\d{0,31})$/.test(file.spaceId)))) throw new Error(invalid)
   } else if (file.space || (file.spaceId !== undefined && file.spaceId !== '0')) throw new Error(invalid)
   const clean: DriveFile = { id: file.id, name: file.name, folder: file.folder,
     bytes: file.folder ? 0 : file.bytes, download: '' }

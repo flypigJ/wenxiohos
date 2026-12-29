@@ -6,6 +6,7 @@ import { request } from '@kit.BasicServicesKit'
 import { fileIo as fs } from '@kit.CoreFileKit'
 import { ByteSlice, Download, lanesFor, Phase, rangeHeaders, sample, validResponse } from './TransferModel'
 import { WifiAccess } from './WifiAccess'
+import { DownloadSource, expiredStatus } from './DownloadSource'
 
 function headerValue(response: request.agent.HttpResponse, key: string): string {
   let result = ''
@@ -36,6 +37,7 @@ export class DriveRanges {
   private abort: Map<string, () => void> = new Map<string, () => void>()
   private stopped: boolean = false
   private failed: boolean = false
+  private changed: boolean = false
   private work?: Promise<boolean>
   private pool?: RangePool
   private checkpoint: string = ''
@@ -46,8 +48,12 @@ export class DriveRanges {
   private retained: boolean = false
   private restored: boolean = false
   private networkLost: boolean = false
+  private readonly source?: DownloadSource
+  private needsSource: boolean = false
 
-  constructor(ctx: common.UIAbilityContext, config: request.agent.Config, item: Download, lanes: number) {
+  constructor(ctx: common.UIAbilityContext, config: request.agent.Config, item: Download, lanes: number,
+    source?: DownloadSource) {
+    this.source = source
     this.ctx = ctx
     this.config = config
     this.item = item
@@ -55,8 +61,13 @@ export class DriveRanges {
     this.block = this.streamingBlock()
   }
 
-  // Keep checkpoint geometry tied to its original lane count. A costlier
-  // route may still run fewer workers against exactly the same offsets.
+  // A checkpoint keeps its original geometry. Its admission limit can
+  // recover independently, subject to the same global 64 MiB buffer budget.
+  private ceiling(): number {
+    if (this.item.rangeMode !== 'auto') return this.lanes
+    return Math.min(lanesFor(this.item.platform, 0, true), 64 * 1024 * 1024 / this.streamingBlock())
+  }
+
   routeLimit(path: string): number {
     if (this.item.rangeMode !== 'auto') return this.lanes
     const cap = lanesFor(this.item.platform, 0, WifiAccess.unmetered())
@@ -71,7 +82,7 @@ export class DriveRanges {
         }
       } catch {}
     }
-    return Math.min(this.lanes, cap)
+    return Math.min(this.ceiling(), cap)
   }
 
   // Count only admitted, in-flight HTTP requests. Waiting for a global
@@ -82,6 +93,13 @@ export class DriveRanges {
   }
 
   private failure(reason: string): void {
+    // A 200 after an If-Range is a failed version check. Never hand the
+    // original reservation an unconditional second chance at another file.
+    if (this.changed || reason === 'version-changed' || (reason === 'range-ignored' && this.validator)) {
+      this.changed = true
+      this.item.rangeReason = 'version-changed'
+      return
+    }
     if (reason === 'invalid' && ['no-validator', 'version-changed', 'content-encoding',
       'range-mismatch', 'range-ignored'].includes(this.item.rangeReason)) return
     this.item.rangeReason = ['denied', 'limited', 'offline', 'storage', 'transient', 'invalid',
@@ -114,6 +132,12 @@ export class DriveRanges {
 
   private check(status: number, coding: string, range: string, tag: string, modified: string,
     date: string, piece: ByteSlice): boolean {
+    const total = /\/(\d+)$/.exec(range)
+    if (this.changed || (status === 200 && this.validator) ||
+      (status === 206 && total && Number(total[1]) !== this.item.total)) {
+      this.failure('version-changed')
+      return false
+    }
     if (status !== 206) {
       this.item.rangeReason = status === 200 ? 'range-ignored' : 'invalid'
       return false
@@ -124,8 +148,8 @@ export class DriveRanges {
     const version = /^"[^"\x00-\x20\x7f]+"$/.test(tag) ? tag :
       (!tag && httpDate.test(modified) && httpDate.test(date) &&
         Date.parse(date) - Date.parse(modified) >= 60000 ? modified : '')
-    if (!version) this.item.rangeReason = 'no-validator'
-    else if (this.validator && this.validator !== version) this.item.rangeReason = 'version-changed'
+    if (this.validator && this.validator !== version) this.failure('version-changed')
+    else if (!version) this.item.rangeReason = 'no-validator'
     else if (coding && coding.toLowerCase() !== 'identity') this.item.rangeReason = 'content-encoding'
     else if (!validResponse(range, piece.last - piece.first + 1, piece, this.item.total)) {
       this.item.rangeReason = 'range-mismatch'
@@ -165,7 +189,7 @@ export class DriveRanges {
           this.progress.delete(key)
           this.complete.add(index)
           this.done += reply.bytes.byteLength
-        })
+        }, this.item.total)
         return
       } catch (error) {
         const message = (error as Error).message
@@ -209,7 +233,7 @@ export class DriveRanges {
         try { accepted = this.accepts(response, piece) } catch { accepted = false }
         if (!accepted) {
           const code = response.statusCode
-          finish(false, code === 401 || code === 403 ? 'denied' : code === 429 ? 'limited' :
+          finish(false, expiredStatus(code) ? 'denied' : code === 429 ? 'limited' :
             code === 408 || code >= 500 ? 'transient' : 'invalid')
         }
       })
@@ -235,12 +259,13 @@ export class DriveRanges {
   private async fetch(fd: number, index: number, piece: ByteSlice): Promise<void> {
     if (this.pool) return this.pooled(fd, index, piece, this.pool)
     const path = this.ctx.cacheDir + '/wenxi-range-' + this.item.tid + '-' + index
-    const headers = rangeHeaders((this.config.headers ?? {}) as Record<string, string>, this.validator)
+    const original = this.source?.headers() ?? (this.config.headers ?? {}) as Record<string, string>
+    const headers = rangeHeaders(original, this.validator)
     let task: request.agent.Task | undefined
     try {
       task = await request.agent.create(this.ctx, {
         action: request.agent.Action.DOWNLOAD, mode: request.agent.Mode.FOREGROUND,
-        url: this.config.url, headers, saveas: path, overwrite: true,
+        url: this.source?.url() ?? this.config.url, headers, saveas: path, overwrite: true,
         begins: piece.first, ends: piece.last, network: this.config.network, metered: this.config.metered,
         roaming: false, retry: false, redirect: false
       })
@@ -362,8 +387,9 @@ export class DriveRanges {
       const cap = this.routeLimit(path)
       if (cap >= 16) {
         const metered = this.item.rangeMode === 'auto' ? lanesFor(this.item.platform, 0, false) : 0
-        pool = new RangePool(this.config.url, (this.config.headers ?? {}) as Record<string, string>,
-          this.item.wifi, cap, metered, (delta: number) => this.activity(delta))
+        const headers = this.source?.headers() ?? (this.config.headers ?? {}) as Record<string, string>
+        pool = new RangePool(this.source?.url() ?? this.config.url, headers,
+          this.item.wifi, cap, metered, (delta: number) => this.activity(delta), this.ceiling())
         this.pool = pool
         if (!await pool.open()) {
           this.item.rangeReason = 'pool-unavailable'
@@ -383,7 +409,7 @@ export class DriveRanges {
         this.chooseBlock()
         if (!this.complete.has(-1)) await this.fetch(file.fd, -1, new ByteSlice(0, this.probe - 1))
         if (this.stopped) return false
-        const count = Math.min(this.pool ? cap : Math.min(cap, 8),
+        const count = Math.min(this.pool ? this.ceiling() : Math.min(cap, 8),
           Math.ceil((this.item.total - this.probe) / this.block))
         this.item.detail = ''
         const workers: Promise<void>[] = []
@@ -393,7 +419,9 @@ export class DriveRanges {
           if (i >= 16 && (i & (i - 1)) === 0) {
             await new Promise<void>((resolve) => setTimeout(resolve, 220))
           }
-          if (this.pool && i >= this.pool.limit()) break
+          // Slots.take allocates no payload buffer until admission. Queued
+          // workers can start when the route recovers without touching offsets.
+          if (this.failed || this.stopped) break
           workers.push(this.worker(file.fd))
         }
         await Promise.all(workers)
@@ -425,6 +453,71 @@ export class DriveRanges {
     }
   }
 
+  // Never change authorization while a previous worker may still write.
+  // run() settles every reader and closes the old descriptor before renewal.
+  private async attempts(path: string): Promise<boolean> {
+    const source = this.source
+    while (!this.stopped) {
+      if (this.needsSource && source) {
+        this.retained = true
+        if (!source.retire(this.item)) {
+          this.item.detail = '无法保存下载状态，请检查剩余空间'
+          return false
+        }
+        if (!source.canRenew()) return false
+        // A date alone cannot identify an original after reauthorization.
+        if (this.done && !this.validator.startsWith('"')) {
+          this.item.detail = '无法核实原文件版本，请重新解析'
+          return false
+        }
+        try {
+          const ticket = await source.next(this.item, () => !this.stopped)
+          if (this.stopped) return false
+          if (this.done && source.url() !== ticket.url) {
+            // ETags are scoped to the resource. Two CDNs may reuse a tag for
+            // different bytes. A different URL must supply every byte anew.
+            for (const path of [this.checkpoint, this.checkpoint + '.tmp']) {
+              if (fs.accessSync(path)) fs.unlinkSync(path)
+            }
+            this.complete = new VerifiedRanges()
+            this.saved = 0
+            this.done = 0
+            this.restored = true
+            this.item.rate = 0
+            this.item.received = 0
+            this.item.sampleTime = 0
+          }
+          source.accept(ticket)
+          this.needsSource = false
+          this.item.retries++
+        } catch (error) {
+          if ((error as Error).message === 'offline') this.networkLost = true
+          if (!this.stopped) this.item.detail = '无法更新下载地址，请重新解析'
+          return false
+        }
+      }
+      this.failed = false
+      this.cursor = 0
+      this.retained = false
+      this.item.rangeReason = ''
+      this.item.detail = ''
+      const complete = await this.run(path)
+      if (this.changed) {
+        this.retained = true
+        this.item.rangeReason = 'version-changed'
+        return false
+      }
+      // The OS reservation still has the original URL. Never fall back to
+      // that stale request after successfully reauthorizing the range job.
+      if (source?.replaced()) this.retained = true
+      if (complete || this.item.rangeReason !== 'denied') return complete
+      this.item.sourceExpired = true
+      if (!source) return false
+      this.needsSource = true
+    }
+    return false
+  }
+
   preserve(): boolean { return this.retained }
   disconnected(): boolean { return this.networkLost }
 
@@ -440,7 +533,8 @@ export class DriveRanges {
     this.item.phase = Phase.Running
     this.item.detail = ''
     this.item.sampleTime = 0
-    this.work = this.run(path)
+    this.source?.resetBudget()
+    this.work = this.attempts(path)
     return this.work
   }
 
@@ -448,6 +542,7 @@ export class DriveRanges {
 
   async pause(): Promise<void> {
     this.stopped = true
+    this.source?.cancel()
     this.pool?.cancel()
     this.abort.forEach((cancel: () => void) => cancel())
     if (this.work) await this.work

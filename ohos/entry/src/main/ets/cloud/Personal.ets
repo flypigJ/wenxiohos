@@ -4,26 +4,45 @@ import { Login, Adapter, RestoreRequest } from './drives/Protocol'
 import { createAdapter } from './drives/Factory'
 import { WebDisk } from './WebDisk'
 import { CookieDrive } from './CookieDrive'
-import { accountCookie, AccountStore } from './AccountStore'
+import { accountCookie, AccountStore, CopyBinding } from './AccountStore'
 import { checkShare, shareReceipt } from './ShareCapabilities'
 import { rcp } from '@kit.RemoteCommunicationKit'
-import { DriveFile, contentMd5, fileTime } from './Files'
+import { util } from '@kit.ArkTS'
+import { DriveFile, DriveSource, QuarkMetadata, contentMd5, fileTime, quarkFolder, quarkLength, ticketLength } from './Files'
 import { providerContent, thumbnailUrl } from './ContentLinks'
 import { hostOf } from '../core/Links'
 
-interface CloudRow {
+function ucTicketDigest(raw: Object | undefined): string {
+  if (raw === undefined || raw === null || raw === 0) return ''
+  if (typeof raw === 'string') {
+    const text = raw.trim().toLowerCase()
+    if (['', '0', 'null', 'none', 'undefined', '-', 'n/a', 'na'].includes(text)) return ''
+    const hex = /^(?:md5\s*[:=]\s*)?["']?([0-9a-f]{32})["']?$/.exec(text)
+    if (hex) return hex[1]
+    const encoded = raw.trim()
+    if (/^[A-Za-z0-9+/]{22}={0,2}$/.test(encoded)) {
+      try {
+        const bytes = new util.Base64Helper().decodeSync(encoded.padEnd(24, '='))
+        if (bytes.length === 16) {
+          let value = ''
+          for (let i = 0; i < bytes.length; i++) value += bytes[i].toString(16).padStart(2, '0')
+          return value
+        }
+      } catch {}
+    }
+  }
+  throw new Error('网盘返回的文件校验值无效，请刷新后重试')
+}
+
+interface CloudRow extends QuarkMetadata {
   updated_at?: number
   mtime?: number
   fid: string
   pdir_fid?: string | number
   file_name?: string
   fname?: string
-  fsize?: number
   modify_time?: number
   md5?: string
-  dir: boolean | number
-  isdir: number
-  size: number
   thumbnail?: string
   thumb_url?: string
   thumbnail_url?: string
@@ -83,6 +102,9 @@ interface Mutation {
 export class Personal {
   private readonly platform: string
   private readonly pinned?: string
+  private readonly login?: Login
+  private readonly binding?: CopyBinding
+  private readonly bound?: () => boolean
   private readonly extra?: Adapter
   private readonly other?: CookieDrive
   private readonly disk?: WebDisk
@@ -97,19 +119,86 @@ export class Personal {
   used: number = 0
   total: number = 0
 
-  constructor(platform: string, login?: Login, cookie?: string) {
+  constructor(platform: string, login?: Login, cookie?: string, binding?: CopyBinding) {
     this.platform = platform
     this.pinned = cookie
+    this.binding = binding
+    if (binding !== undefined) {
+      this.bound = AccountStore.watchCopy(binding, platform, cookie)
+      if (login && (cookie !== undefined || !AccountStore.valid(login, binding))) {
+        throw new Error('登录状态已变更，请重新打开网盘')
+      }
+    }
     if (login) {
       if (!login.access || login.platform !== platform) throw new Error('登录信息不匹配')
+      this.login = login
       this.extra = createAdapter(login)
-    } else if (platform === 'baidu' || platform === 'pan115') this.other = new CookieDrive(platform, cookie)
-    else if (platform === 'lanzou' || platform === 'ctfile') this.disk = new WebDisk(platform, cookie)
+    } else if (platform === 'baidu' || platform === 'pan115') this.other = new CookieDrive(platform, cookie, binding)
+    else if (platform === 'lanzou' || platform === 'ctfile') this.disk = new WebDisk(platform, cookie, binding)
     else if (platform !== 'quark' && platform !== 'uc') throw new Error('未接入该网盘')
     this.quark = platform === 'quark'
     this.base = this.quark ? 'https://drive-pc.quark.cn/1/clouddrive/' : 'https://pc-api.uc.cn/1/clouddrive/'
     this.origin = this.quark ? 'https://pan.quark.cn' : 'https://drive.uc.cn'
     this.query = this.quark ? '?pr=ucpro&fr=pc' : '?pr=UCBrowser&fr=pc'
+  }
+
+  // Use the browsing account's exact credentials, including legacy web
+  // sessions. An independent adapter lets Stop cancel pagination or direct().
+  forkReader(): Personal {
+    if (this.closed || this.binding !== undefined ||
+      (this.login ? !AccountStore.valid(this.login) : !this.pinned)) {
+      throw new Error('登录状态已变更，请重新打开网盘')
+    }
+    return new Personal(this.platform, this.login, this.pinned)
+  }
+
+  async downloadSelection(path: DriveFile[], selected: DriveFile[], current: () => boolean): Promise<DriveFile[]> {
+    const check = (): void => {
+      if (this.closed || !current()) throw new Error('已停止')
+    }
+    check()
+    if (this.platform === 'ctfile') {
+      await this.connect()
+      check()
+      const space = this.readWorkspace()
+      if (!space || path.some((folder: DriveFile) => folder.spaceId !== space) ||
+        selected.some((row: DriveFile) => row.spaceId !== space)) {
+        throw new Error('存储空间已变更，请刷新目录')
+      }
+    }
+    // Family IDs are local to a reader. Other adapters need the parent
+    // listing to issue fresh download grants. Stateless IDs need no extra I/O.
+    const scoped = path[0]?.space || path.some((row: DriveFile) => row.id.startsWith('@'))
+    if (!scoped && !['pan123', 'weiyun', 'wopan', 'aliyun', 'ctfile'].includes(this.platform)) return selected
+    const rows: Map<string, DriveFile> = new Map()
+    const key = (row: DriveFile): string => (row.folder ? 'd:' : 'f:') + row.id
+    const read = async (parent: string): Promise<void> => {
+      check()
+      const files = await this.list(parent)
+      check()
+      rows.clear()
+      for (const file of files) {
+        const id = key(file)
+        if (rows.has(id)) throw new Error('目录内容重复，请刷新后重试')
+        rows.set(id, file)
+      }
+    }
+    const confirm = (before: DriveFile): DriveFile => {
+      const fresh = rows.get(key(before))
+      if (!fresh || !before.id || fresh.name !== before.name || fresh.downloadBlocked ||
+        fresh.spaceId !== before.spaceId || !!fresh.space !== !!before.space || !!fresh.readOnly !== !!before.readOnly ||
+        (!before.folder && (fresh.bytes !== before.bytes || fresh.modified !== before.modified ||
+          fresh.contentRevision !== before.contentRevision || fresh.md5 !== before.md5 ||
+          (before.exactBytes !== false && fresh.exactBytes === false)))) {
+        throw new Error('目录或文件已变化，请刷新后重试')
+      }
+      return fresh
+    }
+    await read(scoped ? '@spaces' : path.length ? path[path.length - 1].id : '0')
+    if (scoped) {
+      for (const folder of path) await read(confirm(folder).id)
+    }
+    return selected.map((row: DriveFile) => row.downloadBlocked ? row : confirm(row))
   }
 
   close(): void {
@@ -121,8 +210,12 @@ export class Personal {
     try { this.client?.cancel() } catch {}
   }
 
+  readWorkspace(): string {
+    return this.disk?.readSpace() ?? ''
+  }
+
   uploadSpace(directory?: DriveFile): string {
-    if (this.closed) return ''
+    if (this.closed || this.bound && !this.bound()) return ''
     if (this.other && directory?.folder) return directory.grant ?? ''
     return this.disk?.uploadSpace() ?? ''
   }
@@ -150,8 +243,8 @@ export class Personal {
   private async send(path: string, more: string = '', body?: Mutation): Promise<Result> {
     if (this.closed) throw new Error('操作已取消')
     if (this.extra || this.other || this.disk) throw new Error('此网盘不支持该操作')
-    const current = AccountStore.watching(this.quark ? 'quark' : 'uc')
-    const cookie = await accountCookie(this.base, this.pinned)
+    const current = this.bound ?? AccountStore.watching(this.quark ? 'quark' : 'uc')
+    const cookie = await accountCookie(this.base, this.pinned, this.binding)
     if (!cookie || this.closed || !current()) throw new Error('请先在该网盘的官方网页登录')
     if (this.session && this.session !== cookie) throw new Error('登录状态已变更，请重新打开网盘')
     this.session = cookie
@@ -182,7 +275,7 @@ export class Personal {
       session.close()
     }
     if (this.closed) throw new Error('操作已取消')
-    if (!current() || cookie !== await accountCookie(this.base, this.pinned) || !current()) {
+    if (!current() || cookie !== await accountCookie(this.base, this.pinned, this.binding) || !current()) {
       throw new Error('登录状态已变更，请重新打开')
     }
     if (this.closed) throw new Error('操作已取消')
@@ -207,9 +300,10 @@ export class Personal {
     return response.data
   }
 
-  // Called once for an explicit, isolated login after successfully reading
-  // the native root. Never derive a user ID from a cookie or display name.
+  // Check the authenticated profile for isolated logins and copy destinations.
+  // Never derive a user ID from a cookie or display name.
   async identify(): Promise<string> {
+    if (this.bound && !this.bound()) throw new Error('登录状态已变更，请重新打开网盘')
     if (this.closed) throw new Error('操作已取消')
     if (this.extra) return this.extra.identify()
     if (this.other) return this.other.identify()
@@ -220,6 +314,7 @@ export class Personal {
   }
 
   async connect(includeQuota: boolean = false): Promise<void> {
+    if (this.bound && !this.bound()) throw new Error('登录状态已变更，请重新打开网盘')
     if (this.extra || (this.platform === 'baidu' && !includeQuota)) return
     const adapter = this.disk ?? this.other
     if (adapter) {
@@ -237,6 +332,7 @@ export class Personal {
   }
 
   async list(parent: string, firstPageOnly: boolean = false): Promise<DriveFile[]> {
+    if (this.bound && !this.bound()) throw new Error('登录状态已变更，请重新打开网盘')
     if (this.extra) return this.extra.list(parent)
     if (this.disk) return this.disk.list(parent)
     if (this.other) return this.other.list(parent, firstPageOnly)
@@ -254,14 +350,16 @@ export class Personal {
           throw new Error('网盘目录已变化，请刷新')
         }
         ids.add(row.fid)
-        const folder = row.dir === true || row.dir === 1 || row.isdir === 1
-        const size = Number(row.size ?? row.fsize)
+        const folder = quarkFolder(row)
+        const size = folder ? undefined : quarkLength(row)
         const file: DriveFile = { name: row.file_name || row.fname || '', id: row.fid,
-          bytes: Number.isSafeInteger(size) && size > 0 ? size : 0, download: '',
+          bytes: size ?? 0, download: '',
           modified: fileTime(row.updated_at ?? row.modify_time ?? row.mtime), folder }
+        if (!folder && (size === undefined || size === 0)) file.exactBytes = size === 0
+        if (!folder && size === undefined && (row.size !== undefined || row.fsize !== undefined)) file.downloadBlocked = true
         // Quark can return an identifier that does not describe the original bytes.
         const digest = !this.quark && !folder ? contentMd5(row.md5 ?? '') : ''
-        if (digest && (row.fsize === undefined || Number(row.fsize) === size)) file.md5 = digest
+        if (digest && !file.downloadBlocked) file.md5 = digest
         if (!folder) file.thumbnail = thumbnailUrl(this.quark ? 'quark' : 'uc',
           [row.thumbnail ?? '', row.thumb_url ?? '', row.thumbnail_url ?? ''])
         files.push(file)
@@ -356,6 +454,7 @@ export class Personal {
   }
 
   downloadHeaders(url: string): Record<string, string> {
+    if (this.bound && !this.bound()) return {}
     if (this.closed) return {}
     if (this.other) return this.other.downloadHeaders(url)
     if (this.extra) return this.extra.downloadHeaders(url)
@@ -373,18 +472,30 @@ export class Personal {
     return contentMd5(item.md5 ?? '')
   }
 
-  async direct(item: DriveFile): Promise<string> {
-    if (item.folder) throw new Error('请选择文件')
-    if (this.extra) return this.extra.direct(item)
-    if (this.disk) return this.disk.direct(item)
+  async direct(item: DriveFile): Promise<DriveSource> {
+    if (item.folder || item.downloadBlocked) throw new Error('请选择可下载的文件')
     if (this.other) return this.other.direct(item)
+    const adapter = this.extra ?? this.disk
+    if (adapter) {
+      const url = await adapter.direct(item)
+      return { url, headers: this.downloadHeaders(url) }
+    }
     const data = await this.send('file/download', '&sys=win32&ve=' + (this.quark ? '3.23.2' : '1.6.1'), { fids: [item.id] })
     const rows = (Array.isArray(data) ? data : [data]) as CloudRow[]
-    const row = rows.find((entry: CloudRow) => entry.fid === item.id) ?? (rows.length === 1 && !rows[0].fid ? rows[0] : undefined)
+    const matches = rows.filter((entry: CloudRow) => entry?.fid === item.id)
+    const row = matches.length === 1 ? matches[0] : rows.length === 1 &&
+      (rows[0]?.fid === undefined || rows[0]?.fid === '') ? rows[0] : undefined
     const url = row?.download_url || row?.url || ''
-    if (!url.startsWith('https://') || !hostOf(url) || (row?.size !== undefined && item.bytes > 0 &&
-      Number(row.size) !== item.bytes)) throw new Error('网盘未返回匹配的 HTTPS 直链')
-    return url
+    if (!row || !item.id || typeof url !== 'string' || !url.startsWith('https://') || !hostOf(url)) {
+      throw new Error('网盘未返回匹配的 HTTPS 直链')
+    }
+    const bytes = ticketLength(row, item, false)
+    if (!this.quark) {
+      const digest = ucTicketDigest(row.md5)
+      const expected = contentMd5(item.md5 ?? '')
+      if (digest && expected && digest !== expected) throw new Error('文件校验值不匹配，请刷新后重试')
+    }
+    return { url, headers: this.downloadHeaders(url), bytes }
   }
 
   async share(item: DriveFile, pass: string, days: number = 7): Promise<string> {

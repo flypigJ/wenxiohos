@@ -1,0 +1,352 @@
+// In-memory directory, account and queue fixtures. No network, filesystem
+// downloads or device sessions are used.
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { stripTypeScriptTypes } from 'node:module'
+import { test } from 'node:test'
+
+const source = path => readFileSync(new URL('../entry/src/main/ets/' + path, import.meta.url), 'utf8')
+  .replace(/^import .+$/gm, '').replace(/^export /gm, '')
+const page = source('cloud/CloudPanel.ets')
+const panel = ['stopBatch', 'finishScan', 'downloadBatch', 'savedKeys', 'locateFavorite'].map(name => {
+  const index = page.search(new RegExp('^  private (?:async )?' + name + '\\(', 'm'))
+  assert.ok(index >= 0, name)
+  return page.slice(index, page.indexOf('\n  }', index) + 4)
+}).join('\n')
+const original = source('cloud/Original.ets')
+const start = original.indexOf('async function originalFile(')
+assert.ok(start >= 0)
+const factory = new Function('AccountStore', 'createAdapter', 'ShareSession', 'DriveLogin', 'Queue', 'util',
+  'touchFeedback', 'downloadRefresh', 'shareDownload', 'rcp', 'accountCookie', 'thumbnailUrl', 'hostOf', 'fileKey',
+  stripTypeScriptTypes([
+    source('cloud/Files.ts'), source('cloud/WebDisk.ets'), source('cloud/FileFavorites.ets'),
+    source('cloud/Personal.ets'), source('transfers/Folder.ts'), original.slice(start, original.indexOf('\n}', start) + 2),
+    'class Panel {\n' + panel + '\n}'
+  ].join('\n'), { mode: 'transform' }) + '\nreturn {Panel, Personal, FileFavorites}')
+
+const file = { id: 'item', folder: false, name: 'a.bin', bytes: 9, download: '' }
+const dir = { id: 'dir', folder: true, name: 'D', bytes: 0, download: '' }
+const gate = () => {
+  let open
+  const wait = new Promise(resolve => { open = resolve })
+  return { wait, open }
+}
+function fixture(platform = 'xunlei', share = false, transport = {}) {
+  const state = { reads: [], sessions: [], tasks: [], summaries: [], effects: [], serial: 0, version: 1 }
+  const watching = () => {
+    const v = state.version
+    return () => v === state.version
+  }
+  const login = { platform, access: 'mock' }
+  const store = { watching, valid: candidate => candidate === login && state.version === 1,
+    downloadOwner: async () => 'owner' }
+  function adapter(auth) {
+    assert.equal(auth, login)
+    const handle = {
+      closed: 0, pages: [],
+      close() { this.closed++ },
+      async list(id) {
+        this.pages.push(id)
+        return state.list ? state.list(this, id) : [file]
+      },
+      async direct(row) { return state.direct ? state.direct(this, row) : 'https://invalid.test/item' },
+      downloadHeaders() { return {} }
+    }
+    state.reads.push(handle)
+    return handle
+  }
+  class ShareSession {
+    constructor() { state.sessions.push(this); this.closed = 0 }
+    fork() { return new ShareSession() }
+    cancel() { this.closed++ }
+    usesAccount() { return false }
+    async prepareDownload(parent, selected) { return state.prepare ? state.prepare(this, selected) : selected }
+    async direct() { return { url: 'https://invalid.test/share', headers: {}, bytes: state.bytes } }
+    async list() { return [file] }
+  }
+  const queue = {
+    async add(url, name, headers, batch, bytes, platform, owner, current) {
+      if (state.create) await state.create()
+      if (!current()) throw new Error('已停止')
+      state.tasks.push({ name, batch, owner, bytes })
+      if (state.tick) await state.tick()
+    },
+    finishBatch(id, result) { state.summaries.push({ id, ...result }) }
+  }
+  const { Panel, Personal, FileFavorites } = factory(store, adapter, ShareSession,
+    { expired: error => /登录已过期/.test(error.message) }, queue,
+    { generateRandomUUID: () => '00000000-0000-0000-0000-' + String(++state.serial).padStart(12, '0') },
+    () => state.effects.push('haptic'), () => undefined, () => true, transport.rcp, transport.accountCookie,
+    () => '', url => new URL(url).hostname, row => row.id)
+  const account = share ? undefined : transport.rcp ? new Personal(platform, undefined, 'pinned') : new Personal(platform, login)
+  const model = Object.assign(new Panel(), {
+    account, drive: !!account, session: share ? new ShareSession() : undefined,
+    link: { platform, label: '网盘' }, stack: [], listingCurrent: watching(),
+    picking: true, chosen: [dir.id], scanning: false,
+    toast(message) { state.effects.push(message) },
+    expired() { state.effects.push('expired') },
+    requestLogin() { state.effects.push('login') }
+  })
+  return { state, model, FileFavorites }
+}
+
+test('Quark cancels the actual scan transport, retaining the original pinned browser account', async () => {
+  const started = gate(), next = gate(), requests = [], cancelled = [], pins = []
+  const rcp = {
+    Request: class { constructor(url) { this.dir = new URL(url).searchParams.get('pdir_fid') } },
+    createSession: () => ({
+      async fetch(req) {
+        this.dir = req.dir
+        requests.push(req.dir)
+        if (req.dir === dir.id) { started.open(); await next.wait }
+        const list = req.dir === dir.id ? Array.from({ length: 100 }, (_, i) => ({ fid: String(i) })) : []
+        return { statusCode: 200, toString: () => JSON.stringify({ status: 200, code: 0, data: { list } }) }
+      },
+      close() {}, cancel() { cancelled.push(this.dir) }
+    })
+  }
+  const { model, state } = fixture('quark', false, {
+    rcp, accountCookie: async (origin, pin) => { pins.push(pin); return 'pinned' }
+  })
+  const scan = model.downloadBatch([dir])
+  await started.wait
+  model.stopBatch()
+  assert.deepEqual(cancelled, [dir.id])
+  assert.equal(model.scanning, false)
+  assert.deepEqual(await model.account.list('0'), [])
+  next.open()
+  await scan
+  assert.deepEqual(requests, [dir.id, '0'])
+  assert.deepEqual(pins, ['pinned', 'pinned', 'pinned'])
+  assert.equal(state.tasks.length, 0)
+})
+
+test('stop interrupts personal pagination immediately and never closes the browsing handle', async () => {
+  const { model, state } = fixture()
+  const started = gate(), next = gate()
+  state.list = async reader => {
+    started.open()
+    await next.wait
+    if (!reader.closed) reader.pages.push('next-page')
+    return [file]
+  }
+  const pending = model.downloadBatch([dir])
+  await started.wait
+  model.stopBatch()
+  assert.equal(model.scanning, false)
+  assert.equal(model.batchMessage, '')
+  assert.equal(state.reads[0].closed, 0)
+  assert.equal(state.reads[1].closed, 1)
+  next.open()
+  await pending
+  assert.deepEqual(state.reads[1].pages, [dir.id])
+  assert.equal(state.reads[1].closed, 1)
+  assert.deepEqual(state.effects, [])
+  assert.deepEqual(state.tasks, [])
+  assert.deepEqual(model.chosen, [dir.id])
+  state.list = undefined
+  assert.deepEqual(await model.account.list('0'), [file])
+})
+
+test('a late share listing cannot dismiss a replacement scan or prompt for login', async () => {
+  const { model, state } = fixture('quark', true)
+  const first = gate(), second = gate()
+  state.prepare = async (session, selected) => {
+    if (session === state.sessions[1]) {
+      await first.wait
+      session.loginRequired = true
+      throw new Error('登录已过期')
+    }
+    await second.wait
+    return selected
+  }
+  const old = model.downloadBatch([dir])
+  model.stopBatch()
+  const fresh = model.downloadBatch([file])
+  const message = model.batchMessage
+  first.open()
+  await old
+  assert.equal(model.scanning, true)
+  assert.equal(model.batchMessage, message)
+  assert.deepEqual(state.sessions.map(s => s.closed), [0, 1, 0])
+  assert.deepEqual(state.effects, [])
+  second.open()
+  await fresh
+  assert.equal(state.tasks.length, 1)
+  assert.equal(state.tasks[0].owner, '')
+  assert.deepEqual(state.sessions.map(s => s.closed), [0, 1, 1])
+})
+
+test('stop before reservation discards the late ticket, stop after commit keeps only the accepted task', async () => {
+  for (const stage of ['create', 'tick']) {
+    const { model, state } = fixture()
+    const started = gate(), next = gate()
+    state.list = async () => [file, { ...file, id: 'two', name: 'b.bin' }]
+    state[stage] = async () => { started.open(); await next.wait }
+    const pending = model.downloadBatch([dir])
+    await started.wait
+    model.stopBatch()
+    model.batchMessage = 'new'
+    next.open()
+    await pending
+    assert.equal(model.batchMessage, 'new')
+    assert.equal(state.tasks.length, stage === 'tick' ? 1 : 0)
+    assert.equal(state.summaries.length, state.tasks.length)
+    if (state.tasks.length) {
+      assert.equal(state.tasks[0].owner, 'owner')
+      assert.equal(state.summaries[0].id, state.tasks[0].batch.id)
+      assert.equal(state.summaries[0].stopped, true)
+    }
+    assert.deepEqual(state.effects, [])
+  }
+})
+
+test('reject a changed login both before opening a personal reader and while resolving a direct link', async () => {
+  const { model, state } = fixture()
+  const started = gate(), next = gate()
+  state.direct = async () => { started.open(); await next.wait; return 'https://invalid.test/late' }
+  const old = model.downloadBatch([file])
+  await started.wait
+  state.version++
+  next.open()
+  await old
+  assert.equal(model.scanning, false)
+  assert.deepEqual(state.reads.map(r => r.closed), [0, 1])
+  assert.deepEqual(state.effects, [])
+  assert.throws(() => model.account.forkReader(), /登录状态/)
+  await model.downloadBatch([file])
+  assert.equal(state.reads.length, 2)
+  assert.deepEqual(state.tasks, [])
+})
+
+test('a cancelled personal direct request cannot close a second reader or expire the browsing account', async () => {
+  const { model, state } = fixture()
+  const first = gate(), second = gate(), start = gate(), restart = gate()
+  state.direct = async reader => {
+    if (reader === state.reads[1]) {
+      start.open()
+      await first.wait
+      throw new Error('登录已过期')
+    }
+    restart.open()
+    await second.wait
+    return 'https://invalid.test/new'
+  }
+  const old = model.downloadBatch([file])
+  await start.wait
+  model.stopBatch()
+  const newer = model.downloadBatch([file])
+  await restart.wait
+  first.open()
+  await old
+  assert.equal(model.scanning, true)
+  assert.deepEqual(state.reads.map(r => r.closed), [0, 1, 0])
+  assert.deepEqual(state.effects, [])
+  second.open()
+  await newer
+  assert.equal(state.tasks.length, 1)
+  assert.equal(state.tasks[0].bytes, file.bytes)
+  assert.deepEqual(state.reads.map(r => r.closed), [0, 1, 1])
+  assert.deepEqual(state.reads[2].pages, [])
+})
+
+test('fresh directory grants must match the selected file and its original version', async () => {
+  for (const patch of [{}, { contentRevision: 'v2' }, { downloadBlocked: true }, { bytes: 7 }]) {
+    const { model, state } = fixture('wopan')
+    model.stack = [dir]
+    const selection = { ...file, contentRevision: 'v1', grant: 'old' }
+    state.list = async () => [{ ...selection, grant: 'fresh', ...patch }]
+    let sent
+    state.direct = async (reader, row) => { sent = row.grant; return 'https://invalid.test/fresh' }
+    await model.downloadBatch([selection])
+    const changed = Object.keys(patch).length > 0
+    assert.deepEqual(state.reads[1].pages, [dir.id])
+    assert.equal(sent, changed ? undefined : 'fresh')
+    assert.equal(state.tasks.length, changed ? 0 : 1)
+    assert.deepEqual(state.reads.map(r => r.closed), [0, 1])
+  }
+})
+
+test('a fresh reader must reopen the exact album or family path, never the default drive', async () => {
+  for (const platform of ['aliyun', 'c139']) {
+    for (const changed of [true, false]) {
+      const { model, state } = fixture(platform)
+      const spaceId = platform === 'aliyun' ? 'album:root' : '@c139:family'
+      const root = { ...dir, id: spaceId, spaceId, space: true, readOnly: true }
+      const child = { ...dir, id: spaceId + ':d:5', spaceId, readOnly: true }
+      const entry = { ...file, id: spaceId + ':f:7', spaceId, readOnly: true }
+      model.stack = [root, child]
+      state.list = async (reader, id) => {
+        if (id === '@spaces') return [{ ...root, spaceId: changed ? 'other' : spaceId }]
+        if (id === root.id) return [child]
+        if (id === child.id) return [entry]
+        throw new Error('unexpected parent')
+      }
+      await model.downloadBatch([entry])
+      assert.deepEqual(state.reads[1].pages, changed ? ['@spaces'] : ['@spaces', root.id, child.id])
+      assert.equal(state.tasks.length, changed ? 0 : 1)
+    }
+  }
+})
+
+test('a share ticket can supply an authoritative size when the directory had an estimate', async () => {
+  const { model, state } = fixture('quark', true)
+  state.bytes = 132
+  await model.downloadBatch([{ ...file, exactBytes: false }])
+  assert.equal(state.tasks[0].bytes, state.bytes)
+})
+
+test('CTFile changes of default workspace cannot reuse IDs from a different read-only space', async () => {
+  let space = '1'
+  const calls = []
+  const rcp = {
+    Request: class { constructor(url) { this.path = new URL(url).pathname } },
+    createSession: () => ({
+      async fetch(req) {
+        calls.push(req.path)
+        const data = req.path.endsWith('exchange-token') ? { token: 'session', userid: '7' } :
+          req.path.endsWith('workspace/manage/list') ? { workspaces: [{ id: space, owner_id: '8', read_only: 1 }] } :
+          req.path.endsWith('browse/list') ? { results: [{ fid: 'f5', name: 'doc', size: 9 }], totalNum: 1 } :
+          { download_url: 'https://invalid.test/item' }
+        return { statusCode: 200, toString: () => JSON.stringify({ code: 200, data }) }
+      },
+      close() {}
+    })
+  }
+  const { model, state, FileFavorites } = fixture('ctfile', false, { rcp, accountCookie: async () => 'pinned' })
+  await model.account.connect()
+  const [before] = await model.account.list('0')
+  assert.equal(before.spaceId, '1')
+  assert.equal(model.account.uploadSpace(), '')
+  await model.downloadBatch([before])
+  assert.equal(state.tasks.length, 1)
+  space = '2'
+  await model.downloadBatch([before])
+  assert.equal(state.tasks.length, 1)
+  assert.ok(calls.at(-1).endsWith('workspace/manage/list'))
+  const other = model.account.forkReader()
+  await other.connect()
+  const [after] = await other.list('0')
+  assert.equal(after.spaceId, '2')
+  await assert.rejects(other.direct(before), /空间/)
+  assert.equal(calls.filter(path => path.endsWith('fetch-url')).length, 1)
+
+  let raw = JSON.stringify([{ id: '11111111-1111-1111-1111-111111111111', path: [],
+    file: { ...before, spaceId: undefined }, note: 'legacy', createdAt: 1 }])
+  const shelf = new FileFavorites('ctfile', { valid: () => true, records: async change => {
+    if (change) raw = change(raw)
+    return raw
+  } })
+  const savedFiles = await shelf.save([], before)
+  assert.equal(savedFiles.length, 2)
+  assert.equal(savedFiles[1].note, 'legacy')
+  assert.equal(shelf.locate(savedFiles[0], [before]), before)
+  assert.equal(shelf.locate(savedFiles[0], [after]), undefined)
+  assert.equal(shelf.locate(savedFiles[1], [after]), undefined)
+  Object.assign(model, { mode: '收藏', shelf, savedFiles, favoritesReady: true, readOnly: () => false, parent: () => '0' })
+  assert.deepEqual(model.savedKeys(), [before.id])
+  model.account = other
+  assert.deepEqual(model.savedKeys(), [])
+  for (const saved of savedFiles) await model.locateFavorite(saved.id)
+  assert.equal(model.mode, '收藏')
+})

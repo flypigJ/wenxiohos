@@ -11,10 +11,14 @@ interface Location {
 }
 
 interface DeviceSession {
-  device: string
-  user: string
   signature: string
   until: number
+}
+
+interface DeviceSlot {
+  current?: DeviceSession
+  pending?: Promise<DeviceSession>
+  retryAfter: number
 }
 
 interface CopyGrant {
@@ -42,15 +46,16 @@ function copyReceipt(data: Json, source: Json, task: string, known: string = '')
   return id || known
 }
 
-let currentDevice: DeviceSession | undefined
-let pendingDevice: Promise<DeviceSession> | undefined
-let retryAfter: number = 0
+// Only the verified user and device share a registration, including its
+// in-flight request and cooldown. No access token is retained by the key.
+const deviceSlots = new Map<string, DeviceSlot>()
 
-function check(data: Json, album: boolean = false): Json {
+function check(data: Json, session?: DeviceSession, album: boolean = false): Json {
   const code = field(data, ['code'])
   if (['DeviceSessionSignatureInvalid', 'UserDeviceOffline', 'DeviceSessionNotFound',
     'SignatureInvalid', 'InvalidDeviceSession'].includes(code)) {
-    currentDevice = undefined
+    // A delayed rejection must not expire a newer session for this pair.
+    if (session) session.until = 0
     throw new Error('阿里云盘设备会话已过期，请重新打开网盘')
   }
   if ((code && code !== '0' && !(album && code === '200')) || data['success'] === false) throw new Error('阿里云盘未完成操作，请核对文件和登录状态')
@@ -103,16 +108,18 @@ function checkFastBundle(request: RestoreRequest): void {
 
 export class Aliyun extends Adapter {
   private user: string = ''
+  private connecting?: Promise<void>
   private spaces: DriveFile[] = []
   private album?: DriveFile
+  private pendingSpaces?: Promise<DriveFile[]>
   private revision: number = 0
   private lastPage: number = 0
   private savingFast: boolean = false
 
-  private async post(path: string, body: Json, signature: string, canary: string = WEB, shareToken: string = ''): Promise<Json> {
+  private async post(path: string, body: Json, session?: DeviceSession, canary: string = WEB, shareToken: string = ''): Promise<Json> {
     const headers: Fields = { 'Authorization': 'Bearer ' + this.login.access, 'X-Device-Id': this.login.device,
       'X-Canary': canary, 'X-Request-Id': util.generateRandomUUID(true) }
-    if (signature) headers['X-Signature'] = signature
+    if (session) headers['X-Signature'] = session.signature
     if (shareToken && (path === '/adrive/v4/batch' || path === FAST_SAVE)) headers['X-Share-Token'] = shareToken
     const data = await this.http.send({ path, headers, method: 'POST', body: JSON.stringify(body) })
     if (path === FAST_TOKEN || path === FAST_SAVE) {
@@ -124,37 +131,46 @@ export class Aliyun extends Adapter {
         throw new Error('阿里云盘登录已过期，请重新登录')
       }
     }
-    return check(data, path === '/adrive/v1/user/albums_info')
+    return check(data, session, path === '/adrive/v1/user/albums_info')
   }
 
   private async register(): Promise<DeviceSession> {
     const device = this.login.device
     const user = this.user
     const proof = await signDevice(device, user)
+    const session: DeviceSession = { signature: proof.signature, until: 0 }
     const data = await this.post('/users/v1/users/device/create_session', {
       'deviceName': '文析助手', 'modelName': 'HarmonyOS', 'pubKey': proof.publicKey
-    }, proof.signature)
+    }, session)
     if (data['result'] !== true) throw new Error('阿里云盘未确认设备会话，请检查设备管理')
-    return { device, user, signature: proof.signature, until: Date.now() + 24 * 60 * 1000 }
+    session.until = Date.now() + 24 * 60 * 1000
+    return session
   }
 
-  private async signature(): Promise<string> {
+  private async session(): Promise<DeviceSession> {
     if (!this.user || !this.login.device) throw new Error('请重新打开阿里云盘')
-    if (pendingDevice) await pendingDevice
-    if (currentDevice && currentDevice.device === this.login.device &&
-      currentDevice.user === this.user && currentDevice.until > Date.now()) return currentDevice.signature
-    if (Date.now() < retryAfter) throw new Error('请稍后再试或在官网检查设备管理')
-    retryAfter = Date.now() + 60000
-    pendingDevice = this.register()
+    const key = JSON.stringify([this.user, this.login.device])
+    const cached = deviceSlots.get(key)
+    if (cached?.pending) return cached.pending
+    const now = Date.now()
+    if (cached?.current && cached.current.until > now) return cached.current
+    if (cached && now < cached.retryAfter) throw new Error('请稍后再试或在官网检查设备管理')
+    deviceSlots.forEach((slot: DeviceSlot, id: string) => {
+      if (!slot.pending && (slot.current?.until ?? 0) <= now && slot.retryAfter <= now) deviceSlots.delete(id)
+    })
+    const pending = this.register()
+    const slot: DeviceSlot = { pending, retryAfter: now + 60000 }
+    deviceSlots.set(key, slot)
     try {
-      currentDevice = await pendingDevice
-      retryAfter = 0
-      return currentDevice.signature
-    } finally { pendingDevice = undefined }
+      const current = await pending
+      slot.current = current
+      slot.retryAfter = 0
+      return current
+    } finally { slot.pending = undefined }
   }
 
   private async api(path: string, body: Json, canary: string = WEB): Promise<Json> {
-    return this.post(path, body, await this.signature(), canary)
+    return this.post(path, body, await this.session(), canary)
   }
 
   async identify(): Promise<string> {
@@ -164,7 +180,14 @@ export class Aliyun extends Adapter {
 
   private async connect(): Promise<void> {
     if (this.user) return
-    const info = await this.post('/v2/user/get', {}, '')
+    if (this.connecting) return this.connecting
+    this.connecting = this.readProfile()
+    try { await this.connecting }
+    finally { this.connecting = undefined }
+  }
+
+  private async readProfile(): Promise<void> {
+    const info = await this.post('/v2/user/get', {})
     const user = field(info, ['user_id'])
     if (!user || (this.login.subject && user !== this.login.subject)) throw new Error('阿里云盘账号已变更，请重新登录')
     const resource = field(info, ['resource_drive_id'])
@@ -182,19 +205,27 @@ export class Aliyun extends Adapter {
     this.user = user
   }
 
-  // The optional photo-library service is queried only from the switcher.
-  // A failed album request cannot prevent ordinary account login or browsing.
+  // The switcher and readers restoring an album path use the same account
+  // lookup. Ordinary login and personal folders never depend on this service.
   private async spaceList(): Promise<DriveFile[]> {
+    const request = this.querySpaces()
+    this.pendingSpaces = request
+    try { return await request }
+    finally { if (this.pendingSpaces === request) this.pendingSpaces = undefined }
+  }
+
+  private async querySpaces(): Promise<DriveFile[]> {
     const revision = ++this.revision
     this.album = undefined
     try {
       const reply = await this.api('/adrive/v1/user/albums_info', {})
       const data = record(reply['data'])
       const id = field(data, ['driveId'])
-      const owner = field(data, ['userId', 'user_id'])
+      const mine = ['userId', 'user_id'].every((key: string) =>
+        data[key] === undefined || field(data, [key]) === this.user)
       if (revision !== this.revision) throw new Error('请重新选择空间')
       if (id && /^[a-zA-Z0-9_-]{1,128}$/.test(id) && !this.spaces.some((s: DriveFile) => s.id === id + ':root') &&
-        (!owner || owner === this.user) && data['canRead'] !== false && data['can_read'] !== false) {
+        mine && data['canRead'] !== false && data['can_read'] !== false) {
         const root = id + ':root'
         this.album = { id: root, spaceId: root, space: true, name: '相册', folder: true, bytes: 0, download: '',
           readOnly: data['readOnly'] === true || data['canWrite'] === false || data['can_write'] === false }
@@ -234,14 +265,22 @@ export class Aliyun extends Adapter {
     return location
   }
 
+  private async resolveSpace(parent: string, write: boolean = false): Promise<void> {
+    if (!/^[A-Za-z0-9_-]{1,128}:[A-Za-z0-9_-]{1,160}$/.test(parent)) return
+    const root = parent.split(':')[0] + ':root'
+    // An opaque parent is only a hint. Resolve it against the signed-in
+    // user's own space list before sending any file or folder identifier.
+    if (this.spaces.some((row: DriveFile) => row.id === root) || this.album?.id === root) return
+    if (this.pendingSpaces) await this.pendingSpaces
+    else if (write || this.revision === 0) await this.spaceList()
+  }
+
   // An upload queue opens a fresh adapter, so resolve its exact personal
   // space again before using a picker grant. Never guess a drive for "0".
   async uploadTarget(parent: string): Promise<string> {
     if (parent !== '0' && !/^[A-Za-z0-9_-]{1,128}:[A-Za-z0-9_-]{1,160}$/.test(parent)) throw new Error('replaced')
     await this.connect()
-    if (parent !== '0' && !this.roots().some((root: DriveFile) => root.id === parent.split(':')[0] + ':root')) {
-      await this.spaceList()
-    }
+    await this.resolveSpace(parent, true)
     const dst = this.location(parent, false, true)
     return dst.drive + ':' + dst.file
   }
@@ -280,17 +319,21 @@ export class Aliyun extends Adapter {
     await this.connect()
     if (parent === '@spaces') return this.spaceList()
     if (parent === '0' && this.roots().length > 1) return this.roots()
+    await this.resolveSpace(parent)
     const location = this.location(parent)
+    const album = this.album?.id === location.drive + ':root' ? this.album : undefined
     const listing = new Listing()
     let marker = ''
     do {
       const wait = 300 - (Date.now() - this.lastPage)
       if (wait > 0) await new Promise<void>((resolve) => setTimeout(resolve, wait))
+      if (album && this.album !== album) throw new Error('请重新选择空间')
       this.lastPage = Date.now()
       const data = await this.api('/adrive/v3/file/list', {
         'drive_id': location.drive, 'parent_file_id': location.file, 'limit': 200, 'marker': marker,
         'all': false, 'fields': '*', 'url_expire_sec': 14400, 'order_by': 'name', 'order_direction': 'ASC'
       })
+      if (album && this.album !== album) throw new Error('请重新选择空间')
       for (const item of dataRows(data['items'])) {
         const id = field(item, ['file_id'])
         const type = field(item, ['type'])
@@ -310,7 +353,7 @@ export class Aliyun extends Adapter {
     } while (marker)
     for (const file of listing.files) {
       file.spaceId = location.drive + ':root'
-      if (this.album?.id === file.spaceId && this.album?.readOnly) file.readOnly = true
+      if (album?.readOnly) file.readOnly = true
     }
     return listing.files
   }
@@ -388,7 +431,7 @@ export class Aliyun extends Adapter {
       throw new Error('阿里快传凭据无效，请重新打开分享')
     }
     const body: Json = { 'share_id': share, 'to_drive_id': target.drive, 'to_parent_file_id': target.file }
-    const data = await this.post(FAST_SAVE, body, await this.signature(), FAST_CANARY, token)
+    const data = await this.post(FAST_SAVE, body, await this.session(), FAST_CANARY, token)
     if (fastFailed(data) || field(data, ['to_drive_id']) !== target.drive ||
       field(data, ['to_parent_file_id']) !== target.file ||
       (data['share_id'] !== undefined && field(data, ['share_id']) !== share)) throw new Error(FAST_UNKNOWN)
@@ -457,8 +500,9 @@ export class Aliyun extends Adapter {
     const requests = bodies.map((value: Json, i: number): Json => {
       return { 'id': String(i), 'method': 'POST', 'url': path, 'headers': headers, 'body': value }
     })
+    const session = await this.session()
     const data = await this.post('/adrive/v4/batch', { 'resource': 'file', 'requests': requests },
-      await this.signature(), WEB, copy?.token ?? '')
+      session, WEB, copy?.token ?? '')
     if (copy && copyFailed(data)) throw new Error('阿里云盘未确认转存结果，请刷新核对')
     const replies = dataRows(data['responses'])
     const ids = new Set<string>()
@@ -468,7 +512,7 @@ export class Aliyun extends Adapter {
       if (!/^(0|[1-9]\d*)$/.test(key) || Number(key) >= requests.length || ids.has(key) ||
         !(status >= 200 && status < 300) || (copy && copyFailed(reply))) throw new Error('阿里云盘未全部成功，请刷新核对')
       ids.add(key)
-      const result = await this.finish(check(record(reply['body'])), copy ? bodies[Number(key)] : undefined)
+      const result = await this.finish(check(record(reply['body']), session), copy ? bodies[Number(key)] : undefined)
       if (copy) {
         if (result && copy.targets.includes(result)) throw new Error('阿里云盘返回了重复的转存结果，请刷新核对')
         copy.targets[Number(key)] = result
