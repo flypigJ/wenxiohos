@@ -363,10 +363,13 @@ export class Aliyun extends Adapter {
         if (!id || id === 'root' || id.includes(':') || (space && space !== location.drive) ||
           (item['parent_file_id'] !== undefined && field(item, ['parent_file_id']) !== location.file) ||
           !['file', 'folder'].includes(type)) throw new Error('阿里云盘目录项目不完整')
+        // An in-progress entry can already advertise the planned length and
+        // digest. Keep the name occupied without treating either as a receipt.
+        const available = type !== 'file' || item['status'] === undefined || item['status'] === 'available'
         listing.add(location.drive + ':' + id, field(item, ['name']), type === 'folder', field(item, ['size']),
-          field(item, ['updated_at', 'created_at']), thumbnail(this.login.platform, item))
-        if (!publicAllowed(item)) listing.files[listing.files.length - 1].downloadBlocked = true
-        if (type === 'file' && field(item, ['content_hash_name']).toLowerCase() === 'md5') {
+          field(item, ['updated_at', 'created_at']), thumbnail(this.login.platform, item), available)
+        if (!available || !publicAllowed(item)) listing.files[listing.files.length - 1].downloadBlocked = true
+        if (available && type === 'file' && field(item, ['content_hash_name']).toLowerCase() === 'md5') {
           const digest = contentMd5(item['content_hash'] as string)
           if (digest) listing.files[listing.files.length - 1].md5 = digest
         }

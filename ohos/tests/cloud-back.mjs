@@ -208,3 +208,56 @@ test('neither system entry mistakes an unmounted cloud route or an outstanding c
     assert.deepEqual(popped,[])
   }
 })
+
+test('queued expiry is scoped to the visible personal page and a resume can open only the same expired profile', () => {
+  const code = 'class Home {\n'+methods(index,'bindCloudLogin retryDownloadLogin')+
+    '\n}\nclass Drive {\n'+methods(cloud,'expireOriginal')+'\n}'
+  let current = true, handler
+  const item = {tid:'selected',file:'reservation',platform:'quark',owner:'same'}
+  const rows = [item]
+  const providers = [{id:'quark'}]
+  const queue = {onExpiredOriginal(fn) {handler=fn;return ()=>{handler=undefined}}, all:()=>rows}
+  const store = {ownerId:()=> 'same',expiredOwner:(platform,id)=>current&&id==='same'&&platform==='quark'}
+  const {Home, Drive}=new Function('Queue','AccountStore','providers',
+    stripTypeScriptTypes(code,{mode:'transform'})+'\nreturn { Home, Drive }')(queue,store,providers)
+  const displayed = [], opened = [], account = {}, names=['cloud']
+  const home=Object.assign(new Home(),{page:'cloud',tab:2,selected:{platform:'quark'},
+    routes:{getAllPathName:()=>names},drive:(...args)=>opened.push(args)})
+  const panel=Object.assign(new Drive(),{drive:true,account,link:{platform:'quark'},listingCurrent:()=>current,
+    expired:value=>displayed.push(value)})
+  const off = home.bindCloudLogin((...args)=>panel.expireOriginal(...args))
+  const issue = () => handler('quark','same')
+  assert.equal(issue(),true)
+  assert.equal(handler('quark','old'),false)
+  assert.equal(handler('baidu','same'),false)
+  names.push('media')
+  assert.equal(issue(),false)
+  names.pop()
+  home.mediaUrl='playing'
+  assert.equal(issue(),false)
+  home.mediaUrl=''
+  current=false
+  assert.equal(issue(),false)
+  current=true
+  for (const key of ['disposed','web','preparing']) {
+    panel[key]=true
+    assert.equal(issue(),false)
+    panel[key]=false
+  }
+  panel.drive=false
+  assert.equal(issue(),false)
+  off()
+  assert.deepEqual(displayed,[account])
+  assert.equal(home.retryDownloadLogin(item),false)
+  home.page=''
+  current=false
+  assert.equal(home.retryDownloadLogin(item),false)
+  current=true
+  assert.equal(home.retryDownloadLogin({...item,owner:'other'}),false)
+  assert.equal(home.retryDownloadLogin({...item,file:'changed'}),false)
+  home.tab=1
+  assert.equal(home.retryDownloadLogin(item),false)
+  home.tab=2
+  assert.equal(home.retryDownloadLogin(item),true)
+  assert.deepEqual(opened,[[providers[0],true,true,'same']])
+})

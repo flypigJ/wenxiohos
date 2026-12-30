@@ -55,8 +55,8 @@ function setup(platform = 'quark') {
     async download(row, fast, valid, create) {
       assert.equal(fast, true)
       assert.equal(valid(), true)
-      assert.equal(create, false)
-      state.events.push('existing')
+      assert.equal(create, state.create === true)
+      state.events.push(create ? 'self' : 'existing')
       return { ...await this.direct(row), fast: true }
     },
     close() { state.events.push('close') }
@@ -67,7 +67,7 @@ function setup(platform = 'quark') {
     if (state.insideOpen) await state.insideOpen()
     return drive
   }
-  const api = build(hash, util, accounts, { open }, nativeManagement, temporaryDownload, providerContent,
+  const api = build(hash, util, accounts, { open, expired: err => /登录已过期/.test(err.message) }, nativeManagement, temporaryDownload, providerContent,
     contentMd5, hasPikpakRevision)
   const stamp = (row, path = [], temporary = '') => api.originalStamp(platform, owner, path, row, temporary)
   const resume = (proof, temporary = '') => api.reopenOriginal(platform, owner, proof, 100, temporary)
@@ -386,4 +386,36 @@ test('the deepest valid path fits the queue; repeated ancestors and invalid exac
   assert.equal(s.stamp({...row,modified:undefined,md5:'0'.repeat(32)}), '')
   assert.equal(s.stamp({...row,md5:'1'.repeat(32),contentRevision:'2'.repeat(32)}), '')
   assert.equal(setup('baidu').stamp({...row, id:'/A',grant:123}), '')
+})
+
+test('a single live self-transfer intent cannot extend to a different request, folder or changed file', async () => {
+  for (const mode of ['first', 'stale', 'refresh', 'batch', 'ordinary','changed']) {
+    const s = setup()
+    const selected = metadata('1')
+    s.state.rows.set('0', [mode === 'changed' ? metadata('1',{modified:20}) : selected])
+    s.state.create = mode === 'first'
+    const open = s.reopenOriginal('quark',s.owner,s.stamp(selected),100,'',mode === 'batch' ? 'other' : '',
+      mode === 'refresh' ? undefined : () => mode !== 'stale')
+    if (mode === 'changed') {
+      await assert.rejects(open(live,undefined,true))
+      assert.ok(!s.state.used)
+    } else {
+      await open(live,undefined,mode !== 'ordinary')
+      assert.equal(s.state.events.includes('self'), s.state.create, mode)
+    }
+  }
+})
+
+test('an explicit expired login is distinguished from changed content only for a current owner',async()=>{
+  for(const mode of ['current','changed','network']){
+    const s=setup()
+    const row=metadata('1')
+    s.state.rows.set('0',[row])
+    s.state.insideDirect=()=>{
+      if(mode==='changed') s.state.generation++
+      throw new Error((mode==='network'?'网络中断':'登录已过期')+' https://invalid.test/private')
+    }
+    await assert.rejects(s.resume(s.stamp(row))(live),err=>
+      !/private/.test(err.message) && (mode==='current' ? err.message==='登录已过期' : quiet.test(err.message)))
+  }
 })

@@ -10,7 +10,7 @@ import { CopySource } from '../copy/CopySource'
 import { copyByteLimit, MAX_COPY_SELECTION, uploadSupported, validName, validParent } from './UploadFile'
 import { UploadSelection } from './UploadSelection'
 import { uploadError } from './PersonalUpload'
-import { UploadRow, UploadSlots, UploadTask, uploadKey, copyCurrent, FolderReport, UploadDetail as TaskDetail, UploadDetails as TaskDetails } from './UploadTask'
+import { UploadLocks, UploadRow, UploadSlots, UploadTask, uploadKey, copyCurrent, FolderReport, UploadDetail as TaskDetail, UploadDetails as TaskDetails } from './UploadTask'
 import { CopyRecovery } from './CopyRecovery'
 import { DriveFile } from '../Files'
 import { UploadLocation, uploadLocation } from './UploadLocation'
@@ -36,7 +36,7 @@ export class UploadQueue {
   private static resuming: boolean = false
   private static changes: Set<Changed> = new Set()
   private static saved: Set<Saved> = new Set()
-  private static unconfirmed: Set<string> = new Set()
+  private static unconfirmed: UploadLocks = new UploadLocks()
   private static serial: number = 0
   private static picking: boolean = false
   private static concurrency: number = 3
@@ -419,7 +419,7 @@ export class UploadQueue {
     if (!UploadQueue.foreground || !recovery || !context) return
     UploadQueue.observe(context)
     try {
-      const check = recovery.reopen(id, context, UploadQueue.unconfirmed, 0)
+      const check = recovery.reopen(id, context, 0)
       UploadQueue.publish()
       await check
     } finally {
@@ -472,7 +472,7 @@ export class UploadQueue {
   private static async reopen(id: string, context: common.UIAbilityContext, recovery: CopyRecovery): Promise<void> {
     UploadQueue.observe(context)
     try {
-      const opening = recovery.reopen(id, context, UploadQueue.unconfirmed, ++UploadQueue.serial, (task: UploadTask) => {
+      const opening = recovery.reopen(id, context, ++UploadQueue.serial, (task: UploadTask) => {
         if (!UploadQueue.foreground) throw new Error('background')
         if (recovery.local?.hasTarget(task.target) || UploadQueue.jobs.some((item: UploadTask) => item.target === task.target &&
           (item.pending() || item.running))) throw new Error('repeat')
@@ -487,17 +487,18 @@ export class UploadQueue {
     }
   }
 
-  static remove(id: string): void {
-    UploadQueue.interrupted.delete(id)
+  static remove(id: string, acknowledge: boolean = false): void {
     const task = UploadQueue.jobs.find((item: UploadTask) => item.id === id)
     if (!task) {
       try {
-        if (UploadQueue.recovery?.local?.has(id)) UploadQueue.recovery.local.remove(id)
-        else UploadQueue.recovery?.remove(id)
+        if (UploadQueue.recovery?.local?.has(id)) UploadQueue.recovery.local.remove(id, acknowledge)
+        else if (UploadQueue.recovery?.remove(id, acknowledge)) UploadQueue.interrupted.delete(id)
       } catch {}
       UploadQueue.refreshCopies()
       return
     }
+    if (acknowledge) return
+    UploadQueue.interrupted.delete(id)
     task.stop('remove')
     UploadQueue.collect()
     UploadQueue.publish()

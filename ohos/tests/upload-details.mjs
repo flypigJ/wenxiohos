@@ -58,7 +58,7 @@ function batch(outcomes, personal = true) {
   const folder = {folder:true, name:root.name, bytes:0, valid:current, cancel:noop, dispose:noop, scan:async()=>plan,
     origin:()=>personal ? {ownerId:Symbol()} : undefined}
   const task = new UploadTask('active', target.platform, '0', folder, uploadKey(target.platform + '\n' + metadata.length), current,
-    new Set(), '', '', target)
+    q.unconfirmed, '', '', target)
   task.bindDirectory = async node => {node.identity = node.remote = node.name}
   UploadTask.prototype.send = async function(session, _, stat, __, publish) {
     const index = names.indexOf(this.name)

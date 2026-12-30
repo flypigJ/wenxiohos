@@ -249,29 +249,144 @@ function ctName(value: string): string {
     .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').trim()
 }
 
+const ctApi: string = 'https://webapi.ctfile.com'
+
+interface CtMember {
+  parent: string
+  name: string
+  page: string
+  blocked: boolean
+  children?: string[]
+}
+
+function ctRootArgs(address: string, args: Fields): string {
+  let selected = ''
+  const query = address.split('?')
+  if (query.length > 2) throw new Error(BAD_LIST)
+  for (const part of (query[1] || '').split('#')[0].split('&')) {
+    const pair = part.split('=')
+    let key = ''
+    let value = ''
+    try {
+      key = decodeURIComponent(pair[0]).toLowerCase()
+      if (key !== 'd' && key !== 'fk') continue
+      value = decodeURIComponent(pair[1] || '')
+    } catch { throw new Error(BAD_LIST) }
+    if (pair.length !== 2) throw new Error(BAD_LIST)
+    if (key === 'd') {
+      if (selected) throw new Error(BAD_LIST)
+      selected = ctNumber(value, 'd', true)
+      args['folder_id'] = selected
+    } else {
+      if (args['fk'] || !/^[a-z0-9_-]{1,128}$/i.test(value)) throw new Error(BAD_LIST)
+      args['fk'] = value
+    }
+  }
+  return selected
+}
+
+function ctNumber(value: string, prefix: string, root: boolean = false): string {
+  const id = value.startsWith(prefix) ? value.slice(1) : value
+  if (root && id === '0') return id
+  if (!/^[1-9]\d{0,31}$/.test(id)) throw new Error(BAD_LIST)
+  return id
+}
+
+function ctSlug(value: string): string {
+  if (value.length > 512 || !/^[a-z0-9]+(?:[-_][a-z0-9]+)*$/i.test(value)) throw new Error(BAD_LIST)
+  const parts = value.split('-')
+  if (parts.slice(0, 2).some((part: string) => /^[df]?\d{33,}$/.test(part))) throw new Error(BAD_LIST)
+  return parts[1] || parts[0]
+}
+
+function ctAddress(source: string): string {
+  // Keep the server's signed query verbatim, replacing only paging and navigation fields.
+  const path = source.startsWith(ctApi + '/') ? source.slice(ctApi.length) : source
+  if (path.length > 8192 || /[#\\\s\x00-\x1f\x7f]/.test(path)) throw new Error(BAD_LIST)
+  const index = path.indexOf('?')
+  const route = index < 0 ? path : path.slice(0, index)
+  if (!/^\/?[a-z0-9_-][a-z0-9._-]*(?:\/[a-z0-9_-][a-z0-9._-]*)*$/i.test(route)) throw new Error(BAD_LIST)
+  const query: string[] = []
+  if (index >= 0) {
+    for (const part of path.slice(index + 1).split('&')) {
+      if (!part) continue
+      let key = ''
+      try { key = decodeURIComponent(part.split('=')[0]) } catch { throw new Error(BAD_LIST) }
+      if (!/^[a-z0-9_.-]+$/i.test(key)) throw new Error(BAD_LIST)
+      if (!/^(folder_id|iDisplayStart|iDisplayLength|sEcho)$/i.test(key)) query.push(part)
+    }
+  }
+  return ctApi + '/' + route.replace(/^\//, '') + (query.length ? '?' + query.join('&') : '')
+}
+
+function ctAttributes(tag: string): Fields {
+  const attrs: Fields = {}
+  const pattern = /(?:^|\s)([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+))/g
+  let attr = pattern.exec(tag)
+  while (attr) {
+    const key = attr[1].toLowerCase()
+    if (['href', 'title', 'onclick', 'value'].includes(key)) {
+      if (attrs[key] !== undefined) throw new Error(BAD_LIST)
+      attrs[key] = attr[2] ?? attr[3] ?? attr[4]
+    }
+    attr = pattern.exec(tag)
+  }
+  return attrs
+}
+
 function ctEntry(cells: Object[], listing: Directory, host: string): void {
   const html = cells.join(' ')
-  const anchor = /<a\s+([^>]{1,4096})>([\s\S]{1,4096}?)<\/a>/i.exec(html)
-  if (!anchor) throw new Error(BAD_LIST)
-  const title = /\btitle\s*=\s*["']([^"']+)["']/i.exec(anchor[1])
-  const name = ctName(title ? title[1] : anchor[2])
-  const sub = /\bload_subdir\(\s*(\d+)\s*,\s*['"][a-z0-9]+['"]\s*\)/i.exec(anchor[1])
-  if (sub) {
-    listing.add(sub[1], name, true, '')
-    return
+  if (html.length > 32768 || /<!--|<(?:script|style|template)\b/i.test(html)) throw new Error(BAD_LIST)
+  let hidden = ''
+  const inputs = /<input\s+([^>]{1,4096})>/gi
+  let input = inputs.exec(html)
+  while (input) {
+    const value = ctAttributes(input[1])['value']
+    if (value) {
+      if (!/^[df][1-9]\d{0,31}$/.test(value) || hidden && value !== hidden) throw new Error(BAD_LIST)
+      hidden = value
+    }
+    input = inputs.exec(html)
   }
-  const href = /\bhref\s*=\s*["']([^"']+)["']/i.exec(anchor[1])
-  if (!href) throw new Error(BAD_LIST)
-  const target = /^\/(?!\/)/.test(href[1]) ? 'https://' + host + href[1] : href[1]
-  const path = /^https?:\/\/[a-z0-9.-]+\/(f|file|d|dir|s)\/([a-zA-Z0-9_-]{1,512})\/?(?:[?#]|$)/i.exec(target)
-  if (!path || classify(hostOf(target)) !== 'ctfile') throw new Error(BAD_LIST)
-  const folder = !path[1].startsWith('f')
-  const hidden = /<input\s+[^>]*?\bvalue\s*=\s*["']([df])(\d+)["']/i.exec(html)
-  const parts = path[2].split('-')
-  const fileId = hidden && hidden[1] === (folder ? 'd' : 'f') ? hidden[2] : (parts[1] || parts[0])
-  if (!/^\d+$/.test(fileId)) throw new Error(BAD_LIST)
-  listing.add(fileId, name, folder, '')
-  if (!folder) listing.files[listing.files.length - 1].grant = 'https://' + hostOf(target) + '/' + path[1] + '/' + path[2]
+  // A row can have decoration and menu links before the actual file name.
+  // Only accept one distinct share target or an exact directory call, never arbitrary JS.
+  const anchors = /<a\s+([^>]{1,4096})>([\s\S]{0,4096}?)<\/a>/gi
+  let anchor = anchors.exec(html)
+  let key = ''
+  let name = ''
+  let page = ''
+  while (anchor) {
+    const attrs = ctAttributes(anchor[1])
+    const label = ctName(attrs['title'] || '') || ctName(anchor[2])
+    anchor = anchors.exec(html)
+    const href = attrs['href'] || ''
+    const target = /^(?:#\/|\/(?!\/))/.test(href) ? 'https://' + host + (href.startsWith('#') ? '/' : '') + href : href
+    const path = /^https?:\/\/[a-z0-9.-]+\/(?:#\/)?(f|file|d|dir|s)\/([a-z0-9_-]{1,512})\/?(?:[?#]|$)/i.exec(target)
+    const sub = /^\s*load_subdir\(\s*(\d{1,32})\s*,\s*(['"])[a-zA-Z0-9]{1,128}\2\s*\)\s*;?\s*$/.exec(attrs['onclick'] || '')
+    let found = ''
+    let grant = ''
+    if (path && classify(hostOf(target)) === 'ctfile') {
+      const prefix = path[1].toLowerCase().startsWith('f') ? 'f' : 'd'
+      const segment = ctSlug(path[2])
+      const id = /^[df]?\d+$/.test(segment) ? segment : hidden
+      found = prefix + ctNumber(id, prefix)
+      if (prefix === 'f') grant = 'https://' + hostOf(target) + '/' + path[1] + '/' + path[2]
+    }
+    if (sub) {
+      if (!found && href && !/^(?:#|javascript:void\(0\);?)$/i.test(href)) throw new Error(BAD_LIST)
+      const folder = 'd' + ctNumber(sub[1], 'd')
+      if (found && found !== folder) throw new Error(BAD_LIST)
+      found = folder
+    }
+    if (!found) continue
+    if (hidden && hidden !== found || key && (key !== found || page !== grant)) throw new Error(BAD_LIST)
+    key = found
+    page = grant
+    if (!name) name = label
+  }
+  if (!key) throw new Error(BAD_LIST)
+  listing.add(key.slice(1), name, key[0] === 'd', '')
+  if (page) listing.files[listing.files.length - 1].grant = page
 }
 
 export class ExtraShares {
@@ -301,6 +416,10 @@ export class ExtraShares {
   private panPages?: Pan123Listing
   private lanPages?: LanzouPages
   private woLink?: WopanShare
+  private ctSource: string = ''
+  private ctRoot: string = ''
+  private ctBusy: boolean = false
+  private ctMembers: Map<string, CtMember> = new Map()
 
   constructor(link: Link, account: string = '', content?: ShareContent, restoreBinding?: CopyBinding, woLink?: WopanShare) {
     this.link = link
@@ -332,6 +451,9 @@ export class ExtraShares {
     this.panPages?.close()
     this.lanPages = undefined
     this.account = ''
+    this.ctSource = ''
+    this.ctRoot = ''
+    this.ctMembers.clear()
     this.skyLogin = undefined
     this.woLink?.cancel()
     this.baiduState = undefined
@@ -413,7 +535,7 @@ export class ExtraShares {
       if (this.link.platform === 'lanzou' && ![NOT_AVAILABLE, '已停止', '服务限流，请稍后重试'].includes(message)) {
         throw new Error(this.stopped ? '已停止' : '蓝奏目录读取失败，请稍后重试')
       }
-      if (['feijipan', 'tianyi'].includes(this.link.platform) &&
+      if (['feijipan', 'tianyi', 'ctfile'].includes(this.link.platform) &&
         !['请先登录网盘', '登录已过期，请重新登录', '已停止', '服务限流，请稍后重试'].includes(message)) {
         throw new Error(NOT_AVAILABLE)
       }
@@ -435,6 +557,7 @@ export class ExtraShares {
 
   async direct(file: DriveFile): Promise<ShareTicket> {
     if (this.stopped || !this.content) throw new Error('请重新打开分享')
+    if (this.link.platform === 'ctfile') return this.ctTicket(file, this.content)
     return this.content.direct(file, this.pass,
       (url: string, headers: Fields, body: string) => this.fetch(url, headers, body))
   }
@@ -529,7 +652,12 @@ export class ExtraShares {
       if (!id || (folder && !/^\d+$/.test(folder))) throw new Error('请核对小飞机分享地址')
       return this.recordList(id, folder)
     }
-    if (this.link.platform === 'ctfile') return this.ctfile(route, folder)
+    if (this.link.platform === 'ctfile') {
+      if (this.ctBusy) throw new Error('正在读取分享目录，请稍后再试')
+      this.ctBusy = true
+      try { return await this.ctfile(route, folder) }
+      finally { this.ctBusy = false }
+    }
     if (this.link.platform === 'lanzou') return this.lanzou(folder || route, lanCurrent)
     if (this.link.platform === 'baidu') {
       const shortId = parameter(this.link.url, 'surl') || /^\/s\/1([a-zA-Z0-9_-]+)\/?$/.exec(route)?.[1]
@@ -1407,42 +1535,144 @@ export class ExtraShares {
     throw new Error(BAD_LIST)
   }
 
-  private async ctfile(route: string, folder: string): Promise<DriveFile[]> {
-    const match = /^\/(f|file|d|dir|s)\/([A-Za-z0-9_-]+)\/?$/.exec(route)
-    if (!match || !/^\d*$/.test(folder)) throw new Error('请核对城通分享链接')
-    const kind = match[1][0]
-    const base = 'https://webapi.ctfile.com'
-    const headers: Fields = { 'Referer': 'https://www.ctfile.com/' }
-    const args: Fields = { 'path': match[1], 'passcode': this.pass, 'url': this.link.url }
-    args[kind] = match[2]
-    const selected = parameter(this.link.url, 'd')
-    const fk = parameter(this.link.url, 'fk')
-    if (selected && /^\d+$/.test(selected)) args['folder_id'] = selected
-    if (fk) args['fk'] = fk
-    const end = kind === 'f' ? '/getfile.php' : kind === 'd' ? '/getdir.php' : '/getshare.php'
-    const info = await this.fetch(buildUrl(base + end, args), headers)
-    if (Number(info['code']) === 423) throw new Error('请在城通官网完成分享验证')
-    if (Number(info['code']) !== 200) throw new Error(NOT_AVAILABLE)
-    const file = unpack(info['file'])
-    const result = new Directory()
-    if (kind === 'f') {
-      result.add(field(file, ['file_id']), field(file, ['file_name', 'name']), false,
-        field(file, ['file_size_bytes', 'file_size', 'size']), undefined, 'ctfile', file)
-      return result.files
+  forkCtfile(): ExtraShares {
+    if (this.stopped || this.ctBusy || this.link.platform !== 'ctfile') throw new Error('请重新打开分享')
+    const copy = new ExtraShares(this.link)
+    copy.ctRoot = this.ctRoot
+    copy.ctSource = this.ctSource
+    // Receipts are immutable. Refreshing or cancelling a fork only affects its own map.
+    this.ctMembers.forEach((member: CtMember, key: string) => copy.ctMembers.set(key, member))
+    return copy
+  }
+
+  checkCtPath(folder: string, path: DriveFile[]): void {
+    if (path.length > 64 || folder && !this.ctMembers.has('d' + folder)) throw new Error(BAD_LIST)
+    if (!path.length) return
+    let parent = ''
+    for (const step of path) {
+      const entry = this.ctMembers.get('d' + step.id)
+      if (!step.folder || !step.id || !entry || entry.parent !== parent ||
+        entry.name !== step.name) throw new Error('分享目录已变化，请重新打开')
+      parent = step.id
     }
-    const source = field(file, ['url'])
-    const absolute = source.startsWith('/') && !source.startsWith('//') ? base + source : source
-    if (!absolute.startsWith(base + '/') || hostOf(absolute) !== 'webapi.ctfile.com') throw new Error(BAD_LIST)
-    const parts = absolute.split('#')[0].split('?')
-    const query = (parts[1] || '').split('&').filter((part: string) =>
-      !!part && !/^(folder_id|iDisplayStart|iDisplayLength|sEcho)=/.test(part))
-    const address = parts[0] + (query.length > 0 ? '?' + query.join('&') : '')
-    const parent = folder || field(file, ['folder_id']).replace(/^d/, '') || '0'
+    if (parent !== folder) throw new Error(BAD_LIST)
+  }
+
+  prepareCtfile(content: ShareContent, folder: string, path: DriveFile[], rows: DriveFile[]): void {
+    if (this.stopped || this.ctBusy || this.link.platform !== 'ctfile') throw new Error('请重新打开分享')
+    this.checkCtPath(folder, path)
+    for (const row of rows) {
+      if (row.downloadBlocked) throw new Error('该分享不允许下载')
+      if (!this.ctSource) continue // A single-file share is checked against its original link.
+      const member = this.ctMembers.get((row.folder ? 'd' : 'f') + row.id)
+      if (!member || member.parent !== folder || member.name !== row.name ||
+        member.page !== (row.grant || '')) throw new Error('分享内容已变化，请刷新目录后重新选择')
+      if (member.blocked) throw new Error('该分享不允许下载')
+    }
+    this.content = content
+  }
+
+  private async ctTicket(file: DriveFile, content: ShareContent): Promise<ShareTicket> {
+    if (file.folder || file.downloadBlocked) throw new Error('该分享不允许下载')
+    const key = 'f' + ctNumber(file.id, 'f')
+    const member = this.ctMembers.get(key)
+    const changed = '分享内容已变化，请重新打开'
+    let page = file.grant || ''
+    if (this.ctSource) {
+      if (!member || !page || member.page !== page || member.name !== file.name) throw new Error(changed)
+    } else {
+      const path = /^https?:\/\/[a-z0-9.-]+\/(?:#\/)?(file|f)\/([a-z0-9_-]{1,512})\/?(?:[?#]|$)/i.exec(this.link.url)
+      if (!path || classify(hostOf(this.link.url)) !== 'ctfile') throw new Error(changed)
+      ctSlug(path[2])
+      page = 'https://' + hostOf(this.link.url) + '/' + path[1] + '/' + path[2]
+      if (file.grant && file.grant !== page || this.ctMembers.size && !member) throw new Error(changed)
+    }
+    if (member?.blocked) throw new Error('该分享不允许下载')
+    const original: DriveFile = { id: file.id, name: file.name, bytes: file.bytes, folder: false, grant: page, download: '' }
+    const valid = (): void => {
+      if (this.stopped || this.ctBusy || this.content !== content || this.ctMembers.get(key) !== member ||
+        file.id !== original.id || file.name !== original.name || file.folder || file.downloadBlocked ||
+        (this.ctSource || file.grant) && file.grant !== page) throw new Error(changed)
+    }
+    // The listing grants access only to a share page. ShareContent still rechecks
+    // the file identity and time limits before requesting a fresh download ticket.
+    const ticket = await content.direct(original, this.pass, async (url: string, headers: Fields, body: string) => {
+      valid()
+      const data = await this.fetch(url, headers, body)
+      valid()
+      if (Number(data['code']) === 200 && (!publicAllowed(data) || data['file'] && !publicAllowed(data['file']))) {
+        throw new Error('该分享不允许下载')
+      }
+      return data
+    })
+    valid()
+    if (file.bytes && file.bytes !== original.bytes) throw new Error(changed)
+    file.bytes = original.bytes
+    return ticket
+  }
+
+  private async ctfile(route: string, folder: string): Promise<DriveFile[]> {
+    const match = /^\/(f|file|d|dir|s)\/([A-Za-z0-9_-]{1,512})\/?$/.exec(route)
+    if (!match || folder && !/^[1-9]\d{0,31}$/.test(folder)) throw new Error('请核对城通分享链接')
+    ctSlug(match[2])
+    const headers: Fields = { 'Referer': 'https://www.ctfile.com/' }
+    const result = new Directory()
+    let address = this.ctSource
+    let root = this.ctRoot
+    let blocked = false
+    if (!folder) {
+      this.ctMembers.clear()
+      this.ctSource = ''
+      this.ctRoot = ''
+      const kind = match[1][0]
+      const args: Fields = { 'path': match[1], 'passcode': this.pass, 'url': this.link.url }
+      args[kind] = match[2]
+      const selected = kind === 'f' ? '' : ctRootArgs(this.link.url, args)
+      const end = kind === 'f' ? '/getfile.php' : kind === 'd' ? '/getdir.php' : '/getshare.php'
+      const info = await this.fetch(buildUrl(ctApi + end, args), headers)
+      if (Number(info['code']) === 423) throw new Error('请在城通官网完成分享验证')
+      if (Number(info['code']) !== 200) throw new Error(NOT_AVAILABLE)
+      const file = unpack(info['file'])
+      blocked = !publicAllowed(info) || !publicAllowed(file)
+      if (kind === 'f') {
+        const id = field(file, ['file_id'])
+        const key = 'f' + ctNumber(id, 'f')
+        result.add(id, field(file, ['file_name', 'name']), false,
+          field(file, ['file_size_bytes', 'file_size', 'size']), undefined, 'ctfile', file)
+        if (blocked) result.files[0].downloadBlocked = true
+        if (this.link.url.includes('/#/')) {
+          result.files[0].grant = 'https://' + hostOf(this.link.url) + '/' + match[1] + '/' + match[2]
+        }
+        this.ctMembers.set(key, { parent: '', name: result.files[0].name, page: result.files[0].grant || '', blocked })
+        return result.files
+      }
+      if (typeof file['url'] !== 'string') throw new Error(BAD_LIST)
+      address = ctAddress(field(file, ['url']))
+      root = file['folder_id'] === undefined ? selected || '0' : ctNumber(field(file, ['folder_id']), 'd', true)
+      if (selected && selected !== root) throw new Error(BAD_LIST)
+    }
+    const branch = this.ctMembers.get('d' + folder)
+    if (folder) {
+      if (!branch || !address || !root) throw new Error('分享目录已变化，请重新打开')
+      blocked = branch.blocked
+      // An incomplete refresh cannot leave older descendants authorized.
+      const remove: string[] = branch.children?.slice() ?? []
+      while (remove.length) {
+        const key = remove.pop() ?? ''
+        const children = this.ctMembers.get(key)?.children
+        if (children) for (const child of children) remove.push(child)
+        this.ctMembers.delete(key)
+      }
+      this.ctMembers.set('d' + folder, { parent: branch.parent, name: branch.name, page: '', blocked })
+    }
+    const parent = folder || root
     for (let page = 1; page <= MAX_PAGES; page++) {
       const params: Fields = { 'folder_id': parent, 'iDisplayStart': result.files.length.toString(),
         'iDisplayLength': '100', 'sEcho': page.toString() }
       const response = await this.fetch(buildUrl(address, params), headers)
+      if (Number(response['code']) === 423) throw new Error('请在城通官网完成分享验证')
       if (Number(response['code'] ?? 200) !== 200) throw new Error(NOT_AVAILABLE)
+      if (!publicAllowed(response)) blocked = true
       const rows = response['aaData'] ?? response['data']
       if (!Array.isArray(rows)) throw new Error(BAD_LIST)
       for (const cells of rows as Object[]) {
@@ -1450,11 +1680,22 @@ export class ExtraShares {
         ctEntry(cells as Object[], result, hostOf(this.link.url))
       }
       const total = Number(response['iTotalDisplayRecords'] ?? response['recordsFiltered'] ?? -1)
-      if (total >= 0 && result.files.length >= total) return result.files
-      if ((rows as Object[]).length === 0) {
-        if (total > result.files.length) throw new Error(BAD_LIST)
-        return result.files
+      if (!Number.isSafeInteger(total) || total < -1 || total >= 0 && result.files.length > total) throw new Error(BAD_LIST)
+      if (total !== result.files.length && (rows as Object[]).length) continue
+      if (total > result.files.length || this.stopped) throw new Error(BAD_LIST)
+      // Publish only complete listings. Never derive a child address from its ID.
+      const keys = result.files.map((row: DriveFile) => (row.folder ? 'd' : 'f') + row.id)
+      if (keys.some((key: string) => key === 'd' + root || this.ctMembers.has(key))) throw new Error(BAD_LIST)
+      this.ctSource = address
+      this.ctRoot = root
+      if (branch) {
+        this.ctMembers.set('d' + folder, { parent: branch.parent, name: branch.name, page: '', blocked, children: keys })
       }
+      result.files.forEach((row: DriveFile, index: number) => {
+        if (blocked) row.downloadBlocked = true
+        this.ctMembers.set(keys[index], { parent: folder, name: row.name, page: row.grant || '', blocked })
+      })
+      return result.files
     }
     throw new Error(BAD_LIST)
   }

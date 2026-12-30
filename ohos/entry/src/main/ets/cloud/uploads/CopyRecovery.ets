@@ -17,7 +17,7 @@ import { DriveCopy } from '../copy/DriveCopy'
 import { CopyCheckpoint, CopyRecord, itemFingerprint } from './CopyCheckpoint'
 import { copyByteLimit } from './UploadFile'
 import { uploadAccess, uploadParent } from './UploadSession'
-import { UploadRow, UploadTask, uploadKey, uploadTarget } from './UploadTask'
+import { UploadLocks, UploadRow, UploadTask, uploadKey, uploadTarget } from './UploadTask'
 import { uploadError } from './PersonalUpload'
 import { LocalRecovery } from './LocalRecovery'
 
@@ -98,6 +98,7 @@ function verifiedOwners(entry: CopyRecord): boolean {
 export class CopyRecovery {
   local?: LocalRecovery
   private db: relationalStore.RdbStore
+  private blocked: UploadLocks
   private dormant: Map<string, CopyCheckpoint> = new Map()
   private live: Map<UploadTask, CopyCheckpoint> = new Map()
   private owners: WeakMap<UploadTask, CopyRecord> = new WeakMap()
@@ -105,16 +106,19 @@ export class CopyRecovery {
   private errors: Map<string, string> = new Map()
   private checked: Map<string, CopyRecord> = new Map()
 
-  private constructor(db: relationalStore.RdbStore) { this.db = db }
+  private constructor(db: relationalStore.RdbStore, blocked: UploadLocks) {
+    this.db = db
+    this.blocked = blocked
+  }
 
-  static async open(context: common.UIAbilityContext, blocked: Set<string>): Promise<CopyRecovery> {
+  static async open(context: common.UIAbilityContext, blocked: UploadLocks): Promise<CopyRecovery> {
     const config: relationalStore.StoreConfig = {
       name: 'wenxi_copies.db', encrypt: true, securityLevel: relationalStore.SecurityLevel.S4, allowRebuild: false
     }
     const db = await relationalStore.getRdbStore(context, config)
     await db.executeSql('CREATE TABLE IF NOT EXISTS copies (id TEXT PRIMARY KEY, state TEXT NOT NULL)')
     await db.executeSql('CREATE TABLE IF NOT EXISTS receipts (job TEXT, slot TEXT, state TEXT NOT NULL, PRIMARY KEY(job, slot))')
-    const recovery = new CopyRecovery(db)
+    const recovery = new CopyRecovery(db, blocked)
     const jobs = await db.querySql('SELECT id, state FROM copies ORDER BY rowid')
     try {
       while (jobs.goToNextRow()) {
@@ -181,6 +185,7 @@ export class CopyRecovery {
   }
 
   private attach(task: UploadTask, checkpoint: CopyCheckpoint): void {
+    task.lockOwner = checkpoint.entry.id
     task.restoreProgress(checkpoint, checkpoint.entry.total, checkpoint.entry.files)
     this.owners.set(task, checkpoint.entry)
     this.live.set(task, checkpoint)
@@ -223,7 +228,7 @@ export class CopyRecovery {
         total: entry.total, files: entry.files, completed: checkpoint.completed, skipped: 0,
         phase: active ? '核对网盘和目录' : uncertain ? '结果未确认' : '复制已中断',
         error: active ? '' : this.errors.get(entry.id) || fallback,
-        active, finished: false, retryable: !active && !uncertain, uncertain, checkable })
+        active, finished: false, retryable: !active && !uncertain, uncertain, checkable, acknowledge: uncertain && !active })
     }
     return rows.reverse()
   }
@@ -235,8 +240,9 @@ export class CopyRecovery {
     else for (const probe of this.checking.values()) probe.cancel()
   }
 
-  async reopen(id: string, context: common.UIAbilityContext, blocked: Set<string>, group: number,
+  async reopen(id: string, context: common.UIAbilityContext, group: number,
     accept?: (task: UploadTask) => void): Promise<void> {
+    const blocked = this.blocked
     const checkpoint = this.dormant.get(id)
     if (!checkpoint || this.checking.has(id) || !visible(checkpoint.entry)) return
     // No accept callback means a read-only comparison. A normal resume
@@ -282,9 +288,7 @@ export class CopyRecovery {
         if (!checkpoint.matchesContent(origin.item.md5 ?? '', attempt.targetDigest)) throw new Error('no-match')
         this.erase(checkpoint)
         this.checked.set(entry.id, entry)
-        // A nested directory job can also hold a reservation on this name.
-        blocked.delete(entry.target)
-        for (const pending of this.dormant.values()) pending.uncertain(blocked)
+        blocked.release(id)
         return
       }
       if (source.bytes > copyByteLimit(entry.platform, deviceInfo.sdkApiVersion)) throw new Error('large')
@@ -328,13 +332,16 @@ export class CopyRecovery {
     this.dormant.delete(id)
   }
 
-  remove(id: string): void {
+  remove(id: string, acknowledge: boolean = false): boolean {
     const checked = this.checked.get(id)
-    if (checked && visible(checked)) this.checked.delete(id)
+    if (checked) return !acknowledge && visible(checked) && this.checked.delete(id)
     const checkpoint = this.dormant.get(id)
-    if (!checkpoint || !visible(checkpoint.entry)) return
+    if (!checkpoint || !visible(checkpoint.entry) || checkpoint.uncertain() !== acknowledge ||
+      (acknowledge && this.checking.has(id))) return false
     this.pause(id)
     this.erase(checkpoint)
+    if (acknowledge) this.blocked.release(id)
+    return true
   }
 
   // Demote an expired binding to a dormant copy. No page callback, stale
@@ -345,7 +352,7 @@ export class CopyRecovery {
     // Cleanup may fail after a single file was already acknowledged. Report
     // that failure, but never offer the user a second transfer of the file.
     const terminal = task.finished || !checkpoint.entry.folder && checkpoint.completed === 1
-    if (terminal || task.removed) this.erase(checkpoint)
+    if (terminal || task.removed && !checkpoint.uncertain()) this.erase(checkpoint)
     else {
       const id = checkpoint.entry.id
       this.dormant.set(id, checkpoint)

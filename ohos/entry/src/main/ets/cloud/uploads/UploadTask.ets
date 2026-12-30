@@ -26,6 +26,29 @@ export interface LocalJournal {
   uncertain(): boolean
 }
 
+// A single name can be held by a file and by a child of a separate folder
+// upload. Only release the job that was checked, never the name itself.
+export class UploadLocks {
+  private owners: Map<string, Set<string>> = new Map()
+
+  has(target: string): boolean { return this.owners.has(target) }
+
+  hold(job: string, target: string): void {
+    let jobs = this.owners.get(target)
+    if (!jobs) {
+      jobs = new Set<string>()
+      this.owners.set(target, jobs)
+    }
+    jobs.add(job)
+  }
+
+  release(job: string): void {
+    this.owners.forEach((jobs: Set<string>, target: string) => {
+      if (jobs.delete(job) && !jobs.size) this.owners.delete(target)
+    })
+  }
+}
+
 // These failures affect only one file and have no outstanding write.
 // A retry is always explicit. Authorization, quota, throttling, identity
 // and uncertain receipts instead stop dispatching the whole directory.
@@ -58,6 +81,7 @@ export interface UploadRow {
   retryable: boolean
   uncertain: boolean
   checkable?: boolean
+  acknowledge?: boolean
   reselect?: boolean
   detailCount?: number
   uploadRate?: number
@@ -210,6 +234,7 @@ export function uploadTarget(scope: string, platform: string, workspace: string,
 
 export class UploadTask {
   readonly id: string
+  lockOwner: string
   readonly platform: string
   readonly parent: string
   readonly name: string
@@ -239,7 +264,7 @@ export class UploadTask {
   readonly scope: string
   readonly group: number
   private workspace: string
-  private blocked: Set<string>
+  private blocked: UploadLocks
   private activeTarget: string = ''
   private reservations: Map<string, string> = new Map()
   private workers: Set<UploadTask> = new Set()
@@ -259,7 +284,7 @@ export class UploadTask {
   private session?: UploadSession
 
   constructor(id: string, platform: string, parent: string, selection: UploadSelection | CopySource,
-    binding: string, owner: () => boolean, blocked: Set<string>, scope: string, workspace: string = '',
+    binding: string, owner: () => boolean, blocked: UploadLocks, scope: string, workspace: string = '',
     account?: CopyBinding, group: number = 0, ownerId: string = '') {
     this.group = group
     this.account = account
@@ -267,6 +292,7 @@ export class UploadTask {
     this.scope = scope
     this.workspace = workspace
     this.id = id
+    this.lockOwner = id
     this.platform = platform
     this.parent = parent
     this.binding = binding
@@ -463,7 +489,9 @@ export class UploadTask {
     this.check()
     if (!parent) throw new Error('replaced')
     this.activeTarget = this.targetKey(parent, name)
-    if (this.blocked.has(this.activeTarget)) throw new Error('pending')
+    // A folder may hit a name reserved by another job. We have not
+    // submitted this child, so it must not acquire a pending receipt.
+    if (this.blocked.has(this.activeTarget)) throw new Error('reserved')
     this.session?.close()
     const local = this.local
     local?.begin()
@@ -748,8 +776,8 @@ export class UploadTask {
     }
     if (!worker.session?.submitted && !worker.local?.uncertain() && reason !== 'pending') return
     this.uncertain = true
-    this.blocked.add(this.target)
-    if (worker.activeTarget) this.blocked.add(worker.activeTarget)
+    this.blocked.hold(this.lockOwner, this.target)
+    if (worker.activeTarget) this.blocked.hold(this.lockOwner, worker.activeTarget)
   }
 
   private async localFile(node: UploadNode, cookie: string, publish: () => void,

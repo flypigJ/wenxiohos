@@ -207,6 +207,30 @@ test('the receipt control is separate from start and ignores stale, busy and alr
   assert.deepEqual(events, [['check','one']])
 })
 
+test('only a current, idle journal receipt can be acknowledged in the removal dialog', () => {
+  const pending = row('original', {copying:true, retryable:false, uncertain:true, acknowledge:true})
+  const {list, queue, events, update, switchAccount} = panel([pending])
+  let dialog
+  list.getUIContext = () => ({showAlertDialog(data) {dialog = data}})
+  queue.remove = (id, acknowledge) => events.push([id, acknowledge])
+  for (const change of [{acknowledge:false}, {active:true}, {uncertain:false}, {finished:true}]) {
+    list.remove(list.rows[0])
+    update([{...pending, ...change}])
+    dialog.secondaryButton.action()
+    update([pending])
+  }
+  list.remove(list.rows[0])
+  switchAccount()
+  dialog.secondaryButton.action()
+  assert.deepEqual(events, [])
+  update([pending])
+  list.remove(list.rows[0])
+  assert.match(dialog.message, /同名/)
+  assert.match(dialog.secondaryButton.value, /已核对/)
+  dialog.secondaryButton.action()
+  assert.deepEqual(events, [['original', true]])
+})
+
 test('only explicit re-selection can resume a local file after a restart', async () => {
   const reselect = row('local', {copying:false, reselect:true})
   const {list,queue,events,update} = panel([reselect,row('normal')],3)

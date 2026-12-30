@@ -237,6 +237,7 @@ export struct TransferPanel {
   @State private reviews: TemporaryReview[] = []
   private viewCopy?: TemporaryReview
   onTemporary: (platform: string, id: string) => void = () => {}
+  onRetryLogin?: (item: Download) => boolean
   onOpen: (platform: string, id: string) => void = () => {}
   onCopy: (value: string) => Promise<boolean> = () => Promise.resolve(false)
   @State private inspecting: boolean = false
@@ -433,6 +434,8 @@ export struct TransferPanel {
     try {
       const result = await Queue.batch(items, action)
       if (selecting) this.selected = result.retained
+      if (result.login && !selecting && action === 'resume' && items.length === 1 && this.activeTab &&
+        this.onRetryLogin?.(items[0])) return
       if (selecting || result.failed) {
         const label = action === 'pause' ? '已暂停' : action === 'remove' ? '已删除' : '已加入队列'
         const summary = label + ' ' + result.applied + ' 项'

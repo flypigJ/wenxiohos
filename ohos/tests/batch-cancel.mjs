@@ -68,7 +68,10 @@ function fixture(platform = 'xunlei', share = false, transport = {}) {
     options: () => ({ quarkGuest: true, temporaryShares: true, quarkFast: false }),
     async pickFolder(valid) { state.picks = (state.picks ?? 0) + 1; return state.pick?.(valid) },
     async closeFolder(id) { (state.closedFolders ??= []).push(id) },
-    async addOriginalBatch(...args) { return state.plan ? state.plan(...args) : false },
+    async planOriginal(...args) {
+      const plan = args[3] ? state.plan : state.singlePlan
+      return plan ? plan(...args) : false
+    },
     async add(url, name, headers, batch, bytes, platform, owner, current, ...tail) {
       if (tail[5]) (state.destinations ??= []).push(tail[5])
       if (state.create) await state.create()
@@ -556,4 +559,26 @@ test('failed reservations never toast success and partial results keep a reason'
   assert.equal(await model.downloadBatch([file, {...file,id:'other',name:'other.bin'}]), true)
   assert.match(model.batchMessage, /1 项未加入/)
   assert.ok(!state.effects.includes('已加入下载列表'))
+})
+
+test('a verified personal selection commits before a ticket request and falls back only for unsupported originals',async()=>{
+  const {model,state}=fixture()
+  let ready=true
+  let called=0
+  state.singlePlan=(platform,owner,hint,batch,valid)=>{
+    assert.equal(batch,undefined)
+    assert.ok(valid())
+    assert.equal(hint.file.id,file.id)
+    assert.equal(platform,'xunlei')
+    called++
+    return ready
+  }
+  assert.equal(await model.downloadBatch([file]),true)
+  assert.equal(called,1)
+  assert.equal(state.tasks.length,0)
+  assert.deepEqual(state.effects,['haptic','已加入下载列表'])
+  ready=false
+  assert.equal(await model.downloadBatch([file]),true)
+  assert.equal(state.tasks.length,1)
+  assert.equal(called,2)
 })

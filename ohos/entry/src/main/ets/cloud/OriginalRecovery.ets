@@ -73,7 +73,8 @@ export class OriginalRecovery {
         !Number.isInteger(item.integrity.lanes) || item.integrity.lanes < 0 || item.fast)) return false
       if (route === 'planned') {
         if (!item.tid.startsWith('plan-') || !Number.isInteger(item.plannedLanes) ||
-          ((!item.batchId || item.temporary) && !item.integrity) || item.integrity && item.integrity.lanes !== item.plannedLanes ||
+          typeof item.batchId !== 'string' || item.temporary && !item.integrity ||
+          item.integrity && item.integrity.lanes !== item.plannedLanes ||
           item.fast || item.sourceExpired || item.publishing || item.rangeLanes || item.received) return false
       } else if (item.tid.startsWith('plan-') || item.plannedLanes !== undefined || parts.length !== 3 &&
         (parts.length !== 4 || item.platform !== 'quark' || (route !== 'ranges' && route !== 'single'))) return false
@@ -124,7 +125,15 @@ export class OriginalRecovery {
     return this.bind(item, tid, file, parts[0], parts[1])
   }
 
-  refresh(item: Download, unique: () => boolean): MediaRefresh | undefined {
+  firstFastRanges(item: Download): string {
+    if (item.platform !== 'quark' || !item.fast || item.rangeLanes <= 1 || item.limit || item.temporary ||
+      item.batchId || item.expectedSize < 16 * 1024 * 1024 || !this.valid(item)) return ''
+    const parts = item.original!.split('#')
+    if (parts.length !== 3) return ''
+    return this.bind(item, item.tid, item.file, parts[0], parts[1], 'ranges')
+  }
+
+  refresh(item: Download, unique: () => boolean, firstSelf?: () => boolean): MediaRefresh | undefined {
     if (!this.valid(item)) return undefined
     const platform = item.platform
     const owner = item.owner
@@ -147,7 +156,10 @@ export class OriginalRecovery {
       check()
       const group = item.plannedLanes !== undefined && item.batchId && !temporary ?
         JSON.stringify([item.batchId, item.wifi]) : ''
-      const renew = reopenOriginal(platform, owner, stamp, size, temporary, group)
+      const clicked = fast && platform === 'quark' && !temporary && !item.batchId &&
+        item.plannedLanes !== undefined ? firstSelf : undefined
+      firstSelf = undefined
+      const renew = reopenOriginal(platform, owner, stamp, size, temporary, group, clicked)
       if (!renew) throw new Error('无法确认原文件')
       const ticket = await renew(eligible, register, fast)
       check()

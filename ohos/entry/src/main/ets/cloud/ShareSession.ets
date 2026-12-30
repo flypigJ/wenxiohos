@@ -239,6 +239,9 @@ export class ShareSession {
 
   constructor(link: Link, restoreBinding?: CopyBinding) {
     this.link = link
+    if (link.platform === 'ctfile') {
+      this.link = { platform: link.platform, url: link.url, name: link.name, label: link.label, code: link.code }
+    }
     // A manual save may target a second account without changing the active
     // drive. Its share grants must be minted by that same account.
     this.restoreBinding = restoreBinding
@@ -261,6 +264,7 @@ export class ShareSession {
     copy.fastVersion = this.fastVersion
     if (this.xunlei) copy.xunlei = this.xunlei.fork()
     if (this.link.platform === 'baidu' && this.extra) copy.extra = this.extra.forkBaidu()
+    if (this.link.platform === 'ctfile' && this.extra) copy.extra = this.extra.forkCtfile()
     if (this.link.platform === 'c139' && this.shareId && this.extra) copy.extra = this.extra.forkMobile()
     copy.token = this.token
     copy.restoreDenied = this.restoreDenied
@@ -392,8 +396,17 @@ export class ShareSession {
             throw new Error((error as Error).message)
           }
         }
-        if (this.link.platform === 'ctfile' || this.link.platform === 'guangya') {
-          // These services issue a fresh per-file grant when resolving the file itself.
+        if (this.link.platform === 'ctfile') {
+          // Keep the original directory scope while resolving fresh per-file tickets.
+          if (!this.extra && !/^https?:\/\/[a-z0-9.-]+\/(?:#\/)?(?:file|f)\//i.test(this.link.url)) {
+            await this.list(parent, path)
+          }
+          if (this.disposed) throw new Error('已停止')
+          if (!this.extra) this.extra = new ExtraShares(this.link)
+          this.extra.prepareCtfile(this.content, parent, path, selected)
+          return selected
+        }
+        if (this.link.platform === 'guangya') {
           this.extra?.cancel()
           this.extra = new ExtraShares(this.link, '', this.content)
           return selected
@@ -774,6 +787,27 @@ export class ShareSession {
     return files
   }
 
+  private async ctDirectory(folder: string, path: DriveFile[]): Promise<DriveFile[]> {
+    if (folder && !this.extra) {
+      // Reopening a nested view requires an unbroken, freshly listed path.
+      if (!path.length || path.length > 64 || path[path.length - 1].id !== folder) throw new Error('请重新打开分享目录')
+      const seen = new Set<string>()
+      for (const step of path) {
+        if (!step.folder || !/^[1-9]\d{0,31}$/.test(step.id) || seen.has(step.id)) throw new Error('请重新打开分享目录')
+        seen.add(step.id)
+      }
+      let rows = await this.list('')
+      for (const step of path) {
+        const current = this.reselect([step], rows)[0]
+        rows = await this.list(current.id)
+      }
+      return rows
+    }
+    if (!this.extra) this.extra = new ExtraShares(this.link, '', this.content)
+    this.extra.checkCtPath(folder, path)
+    return this.extra.list(folder)
+  }
+
   async list(folder: string, path: DriveFile[] = []): Promise<DriveFile[]> {
     if (this.disposed) throw new Error('已停止')
     if (this.link.platform === 'aliyun') {
@@ -794,6 +828,7 @@ export class ShareSession {
       finally { this.loginRequired = this.xunlei.loginRequired }
     }
     if (canList(this.link.platform)) {
+      if (this.link.platform === 'ctfile') return this.ctDirectory(folder, path)
       if (this.link.platform === 'c139' && /[?&]linkCode=/.test(this.link.url)) {
         if (this.disposed) throw new Error('已停止')
         if (!this.extra) this.extra = new ExtraShares(this.link, '', undefined, this.restoreBinding)

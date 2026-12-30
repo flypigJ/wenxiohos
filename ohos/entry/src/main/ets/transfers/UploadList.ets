@@ -317,15 +317,19 @@ export struct UploadList {
 
   private remove(view: UploadView): void {
     const item = this.live(view)
-    if (!item || this.continuing) return
+    if (!item || this.continuing || (item.uncertain && item.active)) return
+    const acknowledge = item.acknowledge === true
     const operation = item.copying ? '复制' : '上传'
     this.getUIContext().showAlertDialog({
-      title: '移除' + operation + (item.finished ? '记录？' : '任务？'),
-      message: item.copying ? '原文件和已复制到目标网盘的文件会保留。' : '已上传的内容和本机原文件会保留。',
+      title: acknowledge ? '移除结果未确认的任务？' : '移除' + operation + (item.finished ? '记录？' : '任务？'),
+      message: acknowledge ? '请先核对目标网盘。移除后会解除此任务的同名限制，原文件和已传文件都会保留。' :
+        item.copying ? '原文件和已复制到目标网盘的文件会保留。' : '已上传的内容和本机原文件会保留。',
       primaryButton: { value: '取消', action: () => {} },
-      secondaryButton: { value: '移除', fontColor: $r('app.color.danger'), action: () => {
-        if (!this.live(view) || this.continuing) return
-        UploadQueue.remove(item.id)
+      secondaryButton: { value: acknowledge ? '已核对并移除' : '移除', fontColor: $r('app.color.danger'), action: () => {
+        const now = this.live(view)
+        if (!now || this.continuing || now.uncertain !== item.uncertain || now.active !== item.active ||
+          now.finished !== item.finished || (now.acknowledge === true) !== acknowledge) return
+        UploadQueue.remove(item.id, acknowledge)
         touchFeedback()
       } }
     })

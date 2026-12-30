@@ -4,7 +4,7 @@ import { relationalStore } from '@kit.ArkData'
 import { DriveFile, contentMd5 } from '../Files'
 import { CopyJournal, CopyNode, CopyPlan } from '../copy/CopySource'
 import { validName, validParent } from './UploadFile'
-import { uploadKey } from './UploadTask'
+import { UploadLocks, uploadKey } from './UploadTask'
 
 export interface CopyRecord {
   id: string
@@ -115,11 +115,11 @@ export class CopyCheckpoint implements CopyJournal {
     }
   }
 
-  uncertain(blocked?: Set<string>): boolean {
+  uncertain(blocked?: UploadLocks): boolean {
     if (blocked && this.writing) {
-      blocked.add(this.entry.target)
+      blocked.hold(this.entry.id, this.entry.target)
       for (const item of this.receipts.values()) {
-        if (item.bytes === -1) blocked.add(item.target)
+        if (item.bytes === -1) blocked.hold(this.entry.id, item.target)
       }
     }
     return this.writing > 0

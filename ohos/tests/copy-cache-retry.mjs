@@ -82,7 +82,7 @@ function state() {
   }
   CopyCache.prototype.checkDir = noop
   const source = new DriveCopy({}, 'uc', '0', row, true, current, target)
-  const task = new UploadTask('1', target.platform, '0', source, '', current, new Set(), '', '', target)
+  const task = new UploadTask('1', target.platform, '0', source, '', current, UploadQueue.unconfirmed, '', '', target)
   task.journal = {confirmed: noop}
   task.credentials = noop
   task.openTarget = () => {

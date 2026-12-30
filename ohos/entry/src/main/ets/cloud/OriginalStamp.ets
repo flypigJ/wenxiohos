@@ -289,7 +289,7 @@ async function reread(drive: Personal, platform: string, owner: string, parts: s
 // Resolve lazily at admission or on resume. Keep only the local owner and
 // digest chain, never a Personal, a login or a signed download address.
 export function reopenOriginal(platform: string, owner: string, stamp: string, bytes: number,
-  temporary: string = '', batch: string = ''): MediaRefresh | undefined {
+  temporary: string = '', batch: string = '', firstSelf?: () => boolean): MediaRefresh | undefined {
   if (!validOriginalStamp(stamp)) return undefined
   const parts = stamp.split('.')
   const matches = (): boolean =>
@@ -298,6 +298,8 @@ export function reopenOriginal(platform: string, owner: string, stamp: string, b
   const watching = AccountStore.watching(platform)
   return async (current: () => boolean, register?: (cancel: () => void) => void,
     allowFast: boolean = false): Promise<MediaSourceTicket> => {
+    const click = firstSelf
+    firstSelf = undefined
     let release: (() => void) | undefined = undefined
     let closed = false
     const active = (): boolean => !closed && current() && watching() && signedIn(platform, owner)
@@ -323,7 +325,9 @@ export function reopenOriginal(platform: string, owner: string, stamp: string, b
       const file = await reread(drive, platform, owner, parts, bytes, temporary, check, listings)
       check()
       const reuse = allowFast === true && platform === 'quark'
-      const ticket = reuse ? await drive.download(file, true, active, false) : await drive.direct(file)
+      const create = reuse && !batch && !temporary && click?.() === true
+      const live = (): boolean => active() && (!create || click?.() === true)
+      const ticket = reuse ? await drive.download(file, true, live, create) : await drive.direct(file)
       check()
       if (!matches() || ticket.bytes !== undefined && ticket.bytes !== bytes || ticket.fast && !reuse ||
         !ticket.url.startsWith('https://') || !hostOf(ticket.url) ||
@@ -332,8 +336,11 @@ export function reopenOriginal(platform: string, owner: string, stamp: string, b
       }
       const result: MediaSourceTicket = { url: ticket.url, headers: ticket.headers, bytes }
       if (ticket.fast === true) result.fast = true
+      else if (reuse && ticket.fastReason) result.fastReason = ticket.fastReason
       return result
-    } catch {
+    } catch (error) {
+      // Keep only an explicit login verdict for the still-selected profile.
+      if (active() && DriveLogin.expired(error as Error)) throw new Error('登录已过期')
       // Provider messages can contain one-time authorizations.
       throw new Error(unavailable)
     } finally {

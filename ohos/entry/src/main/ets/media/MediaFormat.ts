@@ -20,6 +20,7 @@ export interface MediaSourceTicket {
   bytes: number
   // Set only when the renewed original actually used Quark self transfer.
   fast?: boolean
+  fastReason?: string
 }
 
 export type MediaRefresh = (current: () => boolean, register?: (cancel: () => void) => void,

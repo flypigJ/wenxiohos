@@ -13,7 +13,7 @@ import { UploadLocation, uploadLocation } from './UploadLocation'
 import { uploadError } from './PersonalUpload'
 import { UploadSelection } from './UploadSelection'
 import { uploadAccess, uploadParent } from './UploadSession'
-import { LocalJournal, UploadRow, UploadTask, uploadKey } from './UploadTask'
+import { LocalJournal, UploadLocks, UploadRow, UploadTask, uploadKey } from './UploadTask'
 
 interface LocalRecord {
   id: string
@@ -214,18 +214,18 @@ class LocalAttempt {
 
 export class LocalRecovery {
   private db: relationalStore.RdbStore
-  private blocked: Set<string>
+  private blocked: UploadLocks
   private dormant: Map<string, LocalRecord> = new Map()
   private owners: WeakMap<UploadTask, LocalRecord> = new WeakMap()
   private errors: Map<string, string> = new Map()
   private attempt?: LocalAttempt
 
-  private constructor(db: relationalStore.RdbStore, blocked: Set<string>) {
+  private constructor(db: relationalStore.RdbStore, blocked: UploadLocks) {
     this.db = db
     this.blocked = blocked
   }
 
-  static async open(db: relationalStore.RdbStore, blocked: Set<string>): Promise<LocalRecovery> {
+  static async open(db: relationalStore.RdbStore, blocked: UploadLocks): Promise<LocalRecovery> {
     const local = new LocalRecovery(db, blocked)
     await db.executeSql('CREATE TABLE IF NOT EXISTS local_uploads (id TEXT PRIMARY KEY, state TEXT NOT NULL)')
     const rows = await db.querySql('SELECT id, state FROM local_uploads ORDER BY rowid')
@@ -233,7 +233,7 @@ export class LocalRecovery {
       while (rows.goToNextRow()) {
         const entry = JSON.parse(rows.getString(1)) as LocalRecord
         if (!localShape(entry) || entry.id !== rows.getString(0)) throw new Error('local-history')
-        if (entry.pending) blocked.add(entry.target)
+        if (entry.pending) blocked.hold(entry.id, entry.target)
         local.dormant.set(entry.id, entry)
       }
     } finally { rows.close() }
@@ -243,6 +243,7 @@ export class LocalRecovery {
   private attach(task: UploadTask, entry: LocalRecord): void {
     const current = AccountStore.watching(entry.platform)
     this.owners.set(task, entry)
+    task.lockOwner = entry.id
     task.local = new LocalProgress(this.db, entry, (): boolean =>
       !task.removed && this.owners.get(task) === entry && current() && localOwner(entry))
   }
@@ -291,7 +292,7 @@ export class LocalRecovery {
       const active = this.attempt?.id === e.id
       results.push({ id: e.id, name: e.name, platform: e.platform, ownerId: e.owner, parent: '', folder: false,
         copying: false, total: e.size, done: 0, completed: 0, skipped: 0, files: 1, finished: false, active,
-        uncertain: e.pending, reselect: !e.pending, retryable: !active && !e.pending,
+        uncertain: e.pending, acknowledge: e.pending && !active, reselect: !e.pending, retryable: !active && !e.pending,
         phase: active ? this.attempt?.picking ? '选择原文件' : '核对文件和网盘' : e.pending ? '结果未确认' : '上传已中断',
         error: active ? '' : e.pending ? uploadError('pending', true) : this.errors.get(e.id) ?? '' })
     }
@@ -378,18 +379,20 @@ export class LocalRecovery {
     this.errors.delete(entry.id)
   }
 
-  remove(id: string): void {
+  remove(id: string, acknowledge: boolean = false): void {
     const entry = this.dormant.get(id)
-    if (entry && localOwner(entry)) {
+    if (entry && localOwner(entry) && entry.pending === acknowledge && !(acknowledge && this.attempt?.id === id)) {
       this.pause(id)
       this.erase(entry)
+      if (acknowledge) this.blocked.release(id)
     }
   }
 
   retire(task: UploadTask): boolean {
     const entry = this.owners.get(task)
     if (!entry || task.running || task.pending()) return false
-    if (task.removed) this.erase(entry)
+    // Stopping a live upload never acknowledges an as-yet unseen receipt.
+    if (task.removed && !entry.pending) this.erase(entry)
     else if (!task.finished && entry.proof) {
       this.dormant.set(entry.id, entry)
       if (!entry.pending) this.errors.set(entry.id, task.snapshot().error)

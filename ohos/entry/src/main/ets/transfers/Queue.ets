@@ -30,6 +30,11 @@ export interface QueueResult {
   login: boolean
 }
 
+interface FirstSelfTransfer {
+  current: () => boolean
+  lanes: number
+}
+
 interface FolderSelection {
   folder: SaveFolder
   current: () => boolean
@@ -62,6 +67,10 @@ export class Queue {
   private static drafts: Map<string, OriginalBatch> = new Map()
   private static draftKeys: Set<string> = new Set()
   private static preparing: Map<Download, SourceRequest> = new Map()
+  // Bound to the clicked object, never serialized or rearmed by a retry.
+  private static firstSelf: WeakMap<Download, FirstSelfTransfer> = new WeakMap()
+  private static selfPreference: number = 0
+  private static originalLogin?: (platform: string, owner: string) => boolean
   private static foreground: boolean = false
   private static checking: boolean = false
   private static checks: Map<Download, OriginalFileCheck> = new Map()
@@ -86,6 +95,13 @@ export class Queue {
   static observeSaved(listener: (items: Download[]) => void): void {
     Queue.observer = listener
     if (Queue.initialized && !Queue.damaged && !Queue.warning) listener(Queue.index.items)
+  }
+
+  static onExpiredOriginal(handler: (platform: string, owner: string) => boolean): () => void {
+    Queue.originalLogin = handler
+    return (): void => {
+      if (Queue.originalLogin === handler) Queue.originalLogin = undefined
+    }
   }
 
   private static retries(value: number): number {
@@ -248,8 +264,14 @@ export class Queue {
   }
 
   private static validPlan(item: Download): boolean {
-    return item.plannedLanes !== undefined && item.plannedLanes >= 0 &&
-      limitsFor(item.platform).includes(item.plannedLanes) &&
+    const lanes = item.plannedLanes
+    if (lanes === undefined || lanes < 0) return false
+    const limits = limitsFor(item.platform)
+    // Older content proofs bind the global choice. Preserve its exact
+    // value for verification; configureRanges still applies the drive cap.
+    const legacy = limits.length > 0 && lanes > limits[limits.length - 1] &&
+      item.integrity?.lanes === lanes && connectionChoices.includes(lanes)
+    return (limits.includes(lanes) || legacy) &&
       (canPause(item.phase) || canResume(item.phase)) && Queue.originals?.valid(item) === true
   }
 
@@ -711,6 +733,7 @@ export class Queue {
   static configureSources(quarkFast: boolean, quarkGuest: boolean, ucGuest: boolean, temporaryShares: boolean): void {
     if (!Queue.initialized) return
     const config = Queue.options()
+    if (config.quarkFast && !quarkFast) Queue.selfPreference++
     config.quarkFast = quarkFast
     config.quarkGuest = quarkGuest
     config.ucGuest = ucGuest
@@ -727,7 +750,10 @@ export class Queue {
 
   private static configuredLanes(profile: string): number {
     const setting = Queue.connectionSetting(profile)
-    return setting < 0 ? Queue.options().driveConnections : setting
+    if (setting >= 0) return setting
+    const globalLimit = Queue.options().driveConnections
+    const limits = limitsFor(profile)
+    return limits.length ? Math.min(globalLimit, limits[limits.length - 1]) : globalLimit
   }
 
   static setConnections(platform: string, count: number): void {
@@ -767,30 +793,28 @@ export class Queue {
     }
   }
 
-  // FolderJob calls finishBatch once after enumeration. Stage only rows
-  // with a reproducible personal-file fingerprint. No path objects, headers,
-  // provider session, or view callback are retained in the batch.
-  static async addOriginalBatch(platform: string, owner: string, hint: OriginalHint, batch: Batch,
+  // Single originals commit immediately. A folder commits its staged items
+  // together in finishBatch. Neither retains the listing or its access data.
+  static async planOriginal(platform: string, owner: string, hint: OriginalHint, batch: Batch | undefined,
     valid: () => boolean, destination?: string): Promise<boolean> {
     if (!Queue.initialized) throw new Error('下载服务尚未就绪')
     const recovery = Queue.originals
     const row = hint.file
     if (!valid()) throw new Error('已停止')
     if (row.folder || row.downloadBlocked) throw new Error('网盘不允许下载此项目')
-    if (!recovery || !owner || !batch.id || !batch.safePath?.length || row.exactBytes === false ||
+    if (!recovery || !owner || batch && (!batch.id || !batch.safePath?.length) || row.exactBytes === false ||
       !Number.isSafeInteger(row.bytes) || row.bytes <= 0) return false
-    const draft = Queue.drafts.get(batch.id)
+    const draft = batch ? Queue.drafts.get(batch.id) : undefined
     if (draft && draft.items.length % 64 === 0) await new Promise<void>((done) => setTimeout(done, 0))
     if (!valid() || AccountStore.downloadId(platform) !== owner || draft && (!draft.current() ||
-      draft.items[0].platform !== platform || draft.items[0].owner !== owner || Queue.drafts.get(batch.id) !== draft)) {
+      draft.items[0].platform !== platform || draft.items[0].owner !== owner || !batch || Queue.drafts.get(batch.id) !== draft)) {
       throw new Error('账号已变更或下载已停止')
     }
-    // The legacy web login cannot reopen a stable personal original. A
-    // Quark self-transfer must stay on the existing user-initiated path:
-    // a queued retry or cold resume must never create a new message.
+    // Legacy accounts and explicit Quark folder transfers use the live path.
     if (!AccountStore.ownerId(platform)) return false
     if (!Queue.selectedOwner(platform, owner)) throw new Error('账号已变更或下载已停止')
-    if (platform === 'quark' && Queue.options().quarkFast) return false
+    const self = platform === 'quark' && Queue.options().quarkFast
+    if (batch && self) return false
     const selection = destination === undefined ? undefined : Queue.selections.get(destination)
     if (destination !== undefined && (!selection || !selection.current() ||
       !Queue.index.folders.includes(selection.folder))) throw new Error('目录选择已失效，请重新选择')
@@ -801,10 +825,12 @@ export class Queue {
     item.name = safeName(row.name, '')
     item.file = util.generateRandomUUID(true) + '_' + item.name
     item.tid = 'plan-' + util.generateRandomUUID(true)
-    item.batchId = batch.id
-    item.batchTitle = batch.title
-    item.relativePath = batch.path
-    item.safePath = batch.safePath.slice()
+    if (batch) {
+      item.batchId = batch.id
+      item.batchTitle = batch.title
+      item.relativePath = batch.path
+      item.safePath = batch.safePath?.slice()
+    }
     item.expectedSize = row.bytes
     item.total = row.bytes
     item.limit = Queue.options().limit
@@ -817,9 +843,25 @@ export class Queue {
     if (Queue.draftKeys.has(key) || Queue.index.items.some((other: Download) =>
       !terminal(other.phase) && !!other.original?.startsWith(key))) throw new Error('文件已在下载列表')
     assignFolder(item, selection ? selection.folder.id : Queue.options().downloadFolder)
-    if (draft) draft.items.push(item)
-    else Queue.drafts.set(batch.id, { items: [item], current: AccountStore.watching(platform) })
-    Queue.draftKeys.add(key)
+    if (batch) {
+      if (draft) draft.items.push(item)
+      else Queue.drafts.set(batch.id, { items: [item], current: AccountStore.watching(platform) })
+      Queue.draftKeys.add(key)
+      return true
+    }
+    Queue.index.items.push(item)
+    if (!Queue.save()) {
+      Queue.index.items.pop()
+      throw new Error('任务未保存，请检查剩余空间')
+    }
+    if (selection) Queue.unassigned.delete(selection.folder)
+    if (self) {
+      const signed = AccountStore.watching(platform)
+      const enabled = Queue.selfPreference
+      Queue.firstSelf.set(item, { current: () => enabled === Queue.selfPreference && signed(),
+        lanes: Queue.configuredLanes('quark_fast') })
+    }
+    Queue.schedule(0)
     return true
   }
 
@@ -1433,6 +1475,10 @@ export class Queue {
     const configured = item.plannedLanes
     const watching = AccountStore.watching(item.platform)
     const pending = new SourceRequest()
+    const self = Queue.firstSelf.get(item)
+    Queue.firstSelf.delete(item)
+    const userAction = (): boolean => !!self && self.current() && Queue.options().quarkFast &&
+      !item.batchId && !item.temporary && item.platform === 'quark'
     const owns = (): boolean => Queue.preparing.get(item) === pending
     const current = (): boolean => owns() && watching() && item.tid === tid && item.file === file &&
       item.original === original && !Queue.controls.has(item) && Queue.allowed(item)
@@ -1444,7 +1490,11 @@ export class Queue {
       const recovery = Queue.originals
       const refresh = recovery?.refresh(item, () => Queue.unique(item))
       if (!recovery || !refresh || configured === undefined || !current()) throw new Error('original')
-      const source = await pending.resolve(item, current, refresh)
+      // Only the initial, still-current selection may submit a self transfer.
+      // The long-lived resolver below is read-only even when fast is enabled.
+      const initial = userAction() ? recovery.refresh(item, () => Queue.unique(item), userAction) : refresh
+      if (!initial) throw new Error('original')
+      const source = await pending.resolve(item, current, initial, userAction)
       if (!current() || !Queue.bound(item)) throw new Error('original')
       const next = util.generateRandomUUID(true) + '_' + item.name
       if (Queue.index.items.some((row: Download) => row.file === next)) throw new Error('reservation')
@@ -1457,7 +1507,7 @@ export class Queue {
       const renamed = recovery.renamed(item, reservation, next)
       if (!renamed) throw new Error('reservation')
       const resolver = new DownloadSource(source.url, source.headers, item.expectedSize, refresh,
-        () => Queue.save(), item.retryLimit, configured)
+        () => Queue.save(), item.retryLimit, configured, () => Queue.options().quarkFast)
       item.tid = reservation
       item.file = next
       item.original = renamed
@@ -1465,8 +1515,16 @@ export class Queue {
       item.requireOwner = true
       item.phase = Phase.Ready
       item.detail = ''
-      configureRanges(item, source.url, configured)
-      const ranges = item.rangeLanes ? new DriveRanges(Queue.ctx, config, item, item.rangeLanes, resolver) : undefined
+      item.fast = source.fast === true
+      item.fastReason = source.fastReason ?? ''
+      configureRanges(item, source.url, item.fast && self ? self.lanes : configured)
+      if (item.fast && item.rangeLanes > 1) {
+        const rangesMark = recovery.firstFastRanges(item)
+        if (!rangesMark) throw new Error('original')
+        item.original = rangesMark
+      }
+      const ranges = item.rangeLanes ? new DriveRanges(Queue.ctx, config, item, item.rangeLanes, resolver,
+        () => Queue.markSingle(item)) : undefined
       if (!Queue.save()) throw new Error('storage')
       reservation = ''
       Queue.sources.set(item.tid, resolver)
@@ -1477,6 +1535,8 @@ export class Queue {
       item.file = file
       item.original = original
       item.plannedLanes = configured
+      item.fast = false
+      item.fastReason = ''
       item.requireOwner = undefined
       item.rangeLanes = 0
       item.rangeMode = ''
@@ -1484,10 +1544,17 @@ export class Queue {
       item.transport = ''
       const reason = (error as Error).message
       const changed = !watching() || !Queue.allowed(item)
-      item.phase = changed || reason === 'offline' ? Phase.Paused : Phase.Failed
-      item.detail = changed ? '请切换到下载时使用的账号' : reason === 'offline' ? '请连接非计费 Wi-Fi 后继续' :
+      const expired = !changed && reason === '登录已过期'
+      item.phase = changed || expired || reason === 'offline' ? Phase.Paused : Phase.Failed
+      item.detail = changed ? '请切换到下载时使用的账号' : expired ? '登录已过期，请重新登录' :
+        reason === 'offline' ? '请连接非计费 Wi-Fi 后继续' :
         reason === 'storage' ? '任务未保存，请检查剩余空间' : '未能获取原文件，请重试'
       Queue.save()
+      if (expired && watching() && Queue.selectedOwner(item.platform, item.owner)) {
+        let visible = false
+        try { visible = Queue.foreground && Queue.originalLogin?.(item.platform, item.owner) === true } catch {}
+        if (!visible && watching()) AccountStore.expire(item.platform).catch(() => {})
+      }
     } finally {
       if (reservation) {
         try { await request.agent.remove(reservation) } catch {}
@@ -1501,6 +1568,7 @@ export class Queue {
   }
 
   private static interrupt(item: Download): void {
+    Queue.firstSelf.delete(item)
     const pending = Queue.preparing.get(item)
     if (pending) {
       // A late create() may return after a user has already retried. Its
@@ -1869,6 +1937,19 @@ export class Queue {
     const next = 'plan-' + util.generateRandomUUID(true)
     const original = Queue.originals?.redownload(item, next)
     if (!original || Queue.index.items.some((row: Download) => row.tid === next)) throw new Error('无法核对原下载任务')
+    const rebind = (row: Download): void => {
+      row.tid = next
+      row.original = original
+      row.integrity = { expected: proof.expected, lanes: proof.lanes }
+      row.plannedLanes = proof.lanes
+      row.phase = Phase.Ready
+      row.received = 0
+    }
+    // Check the exact replacement before retiring the old reservation
+    // or removing any bytes. Never publish the trial state to observers.
+    const planned = JSON.parse(JSON.stringify(item)) as Download
+    rebind(planned)
+    if (!Queue.validPlan(planned)) throw new Error('无法核对原下载任务')
     const path = Queue.path(item)
     const same = (): boolean => !fs.accessSync(path) || OriginalFileCheck.same(item, path, proof.file!)
     if (!same()) throw new Error('本地文件已变化，请重新下载')
@@ -1876,14 +1957,10 @@ export class Queue {
     try {
       if (item.transport === 'system' && !await Queue.retireTask(item)) return
       if (!Queue.bound(item) || !Queue.selectedOwner(item.platform, item.owner) ||
+        Queue.index.items.some((row: Download) => row.tid === next) ||
         original !== Queue.originals?.redownload(item, next) || !same()) throw new Error('无法核对原下载任务')
       if (fs.accessSync(path)) fs.unlinkSync(path)
-      item.tid = next
-      item.original = original
-      item.integrity = { expected: proof.expected, lanes: proof.lanes }
-      item.plannedLanes = proof.lanes
-      item.phase = Phase.Ready
-      item.received = 0
+      rebind(item)
       item.retries = 0
       item.detail = ''
       item.transport = ''
@@ -2000,6 +2077,13 @@ export class Queue {
       Queue.save()
     } finally {
       item.busy = false
+      // A failed removal may have cancelled the only local reader. Keep
+      // the original pinned and wait for an explicit retry, even on restart.
+      if (item.integrity?.file && active(item.phase) && Queue.index.items.includes(item)) {
+        item.phase = Phase.Paused
+        item.detail = '移除失败，可重试或点开始重新校验'
+        Queue.save()
+      }
       Queue.schedule(0)
     }
   }

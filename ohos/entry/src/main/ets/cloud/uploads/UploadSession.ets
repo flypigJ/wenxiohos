@@ -549,6 +549,7 @@ export class UploadSession implements UploadState {
   }
 
   private sameSize(entry: DriveFile, size: number): boolean {
+    if (this.platform === 'aliyun' && entry.exactBytes === false) return false
     // Lanzou reports rounded labels, so require an exact provider-issued ID
     // and name. The opaque ID, not a rounded size, identifies a prior upload.
     if (Number(entry.bytes) === size) return true

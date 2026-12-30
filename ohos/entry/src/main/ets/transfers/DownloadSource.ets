@@ -79,6 +79,9 @@ export class SourceRequest {
       if (received.fast === true) {
         if (!allowFast || !fastEnabled()) throw new Error('denied')
         ticket.fast = true
+      } else if (allowFast && received.fastReason &&
+        ['conversation', 'history', 'message', 'send', 'token', 'ticket', 'origin', 'size'].includes(received.fastReason)) {
+        ticket.fastReason = received.fastReason
       }
       return ticket
     } finally {

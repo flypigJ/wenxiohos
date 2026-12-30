@@ -214,6 +214,8 @@ export struct CloudPanel {
   private controller: webview.WebviewController = new webview.WebviewController()
   onBackReady: (handler: () => boolean) => () => void = () => () => {}
   private releaseBack?: () => void
+  onOriginalExpired?: (handler: (platform: string, owner: string) => boolean) => () => void
+  private releaseExpiry?: () => void
 
   private saveDisplay(): void {
     try {
@@ -233,6 +235,7 @@ export struct CloudPanel {
     this.domain = hostOf(this.link.url)
     this.terms.bind(AccountStore.watching(this.link.platform))
     this.releaseBack = this.onBackReady(() => this.disposed || this.previous(false))
+    this.releaseExpiry = this.onOriginalExpired?.((platform: string, owner: string) => this.expireOriginal(platform, owner))
     this.accountPage = this.personal
     if (UploadQueue.supports(this.link.platform)) {
       this.stopUploads = UploadQueue.onSaved((platform: string, parent: string, ownerId: string) => {
@@ -251,6 +254,8 @@ export struct CloudPanel {
     this.disposed = true
     this.releaseBack?.()
     this.releaseBack = undefined
+    this.releaseExpiry?.()
+    this.releaseExpiry = undefined
     this.terms.clear()
     if (this.highlightTimer >= 0) clearTimeout(this.highlightTimer)
     this.driveRead++
@@ -1187,6 +1192,13 @@ export struct CloudPanel {
     }
   }
 
+  private expireOriginal(platform: string, owner: string): boolean {
+    if (this.disposed || !this.drive || !this.account || this.web || this.preparing || !this.listingCurrent?.() ||
+      !owner || this.link.platform !== platform || AccountStore.ownerId(platform) !== owner) return false
+    this.expired(this.account)
+    return true
+  }
+
   private continueExpiry(): void {
     if (this.pending || this.scanning || !this.deferredExpiry) return
     const account = this.deferredExpiry
@@ -1671,12 +1683,10 @@ export struct CloudPanel {
             if (!valid()) { job.cancel(); throw new Error('已停止') }
             const path = ancestors.concat(batch.parents ?? [])
             let owner = ''
-            if (!single && drive) {
+            if (drive) {
               owner = await AccountStore.downloadOwner(platform)
               if (!valid()) { job.cancel(); throw new Error('已停止') }
-              // Bind eligible originals before the queue fills. Quark's
-              // opt-in self-transfer stays on the explicit user action path.
-              if (await Queue.addOriginalBatch(platform, owner, { file: row, path }, batch, valid, destination)) return
+              if (await Queue.planOriginal(platform, owner, { file: row, path }, single ? undefined : batch, valid, destination)) return
               if (!valid()) { job.cancel(); throw new Error('已停止') }
             }
             const issued = route ? await route.ticket(row, path) : undefined
@@ -1705,7 +1715,7 @@ export struct CloudPanel {
                 source.bytes ?? measured?.bytes ?? (row.exactBytes === false ? 0 : row.bytes), platform, owner, valid, refresh,
                 source.fast === true, issued?.lease?.id ?? '', source.fastReason ?? '', original, destination)
             } finally { issued?.lease?.release() }
-          }, (n: number) => { if (listing && valid()) this.batchMessage = '已加入 ' + n + ' 个文件' }, valid,
+          }, (n: number) => { if (listing && valid()) this.batchMessage = '已处理 ' + n + ' 个文件' }, valid,
           (error: Error) => {
             if (DriveLogin.expired(error)) expired = true
             return expired || session.loginRequired || /过于频繁|请求受限|限流/.test(error.message)

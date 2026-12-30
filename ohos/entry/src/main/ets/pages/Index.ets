@@ -416,6 +416,23 @@ struct Index {
     this.routes.pop()
   }
 
+  private bindCloudLogin(handler: (platform: string, owner: string) => boolean): () => void {
+    return Queue.onExpiredOriginal((platform: string, owner: string): boolean => {
+      const names = this.routes.getAllPathName()
+      return this.page === 'cloud' && !this.mediaUrl && names[names.length - 1] === 'cloud' &&
+        this.selected.platform === platform && handler(platform, owner)
+    })
+  }
+
+  private retryDownloadLogin(item: Download): boolean {
+    if (this.tab !== 2 || this.page || this.mediaUrl || !AccountStore.expiredOwner(item.platform, item.owner)) return false
+    const provider = providers.find((p: Provider) => p.id === item.platform)
+    if (!provider || Queue.all().filter((row: Download) => row.tid === item.tid && row.file === item.file &&
+      row.platform === item.platform && row.owner === item.owner).length !== 1) return false
+    this.drive(provider, true, true, item.owner)
+    return true
+  }
+
   private bindCloudBack(handler: () => boolean): () => void {
     this.cloudBack = handler
     return (): void => {
@@ -1513,6 +1530,7 @@ struct Index {
           bottomInset: this.floating() ? 92 + this.edgeBottom : 8,
           onPlay: (url: string, name: string) => this.play(url, name, false),
           onCopy: (name: string) => this.copy(name, true),
+          onRetryLogin: (item: Download): boolean => this.retryDownloadLogin(item),
           onOpen: (platform: string, id: string) => {
             if (this.page || this.mediaUrl || this.tab !== 2) return
             const provider = providers.find((p: Provider) => p.id === platform)
@@ -1582,6 +1600,7 @@ struct Index {
             onCapacity: (id: string, used: number, total: number) => this.setCapacity(id, used, total),
             onPresence: (id: string, state: Presence) => this.noteLogin(id, state),
             onBackReady: (handler: () => boolean) => this.bindCloudBack(handler),
+            onOriginalExpired: (handler: (platform: string, owner: string) => boolean) => this.bindCloudLogin(handler),
             onCopy: (value: string, local?: boolean) =>
               this.copy(value, local === true || this.parsedCommand?.matches(this.selected) === true),
             onDownload: (url: string, title: string) => { this.add(url, title) },

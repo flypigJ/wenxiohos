@@ -646,6 +646,11 @@ export class AccountStore {
     return login
   }
 
+  static expiredOwner(platform: string, owner: string): boolean {
+    return !!owner && AccountStore.books.get(platform)?.active === owner &&
+      AccountStore.expired(platform) && AccountStore.canRelogin(platform, owner)
+  }
+
   static expired(platform: string): boolean {
     const book = AccountStore.books.get(platform)
     if (!book) return false

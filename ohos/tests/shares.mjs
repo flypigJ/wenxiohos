@@ -180,6 +180,109 @@ test('CTFile restricts server-provided addresses and decodes table rows without 
   assert.equal(files[1].name, 'A & B')
 })
 
+// The paths, row IDs and link forms follow a2d9f03 test/ctfile_test.dart.
+const ctLink = 'https://url.ctfile.com/d/12-34-abcdef?p=1234'
+const ctRoot = { code: 200, file: { folder_id: 34, url: '/api.php?ids=d34&folder_id=0&k=signature' } }
+const ctSub = { iTotalDisplayRecords: 1, aaData: [
+  ['<input value="d56">', '<a href="javascript:void(0)" onclick="load_subdir(56, \'abc123\')">子目录</a>']
+] }
+const ctChild = { iTotalDisplayRecords: 1, aaData: [
+  ['<input value="f78">', '<a href="#/f/tempdir-ABc123_456">sample.bin</a>']
+] }
+
+test('CTFile keeps the signed listing URL for a listed descendant in a fork and after preparing a folder download', async () => {
+  const { share, calls } = browse(ctLink, [ctRoot, ctSub, ctChild])
+  const [dir] = await share.list('')
+  const child = share.fork()
+  share.cancel()
+  await child.prepareDownload('', [dir], false)
+  const [file] = await child.list(dir.id, [dir])
+  assert.deepEqual([file.id, file.name, file.grant, file.download],
+    ['78', 'sample.bin', 'https://url.ctfile.com/f/tempdir-ABc123_456', ''])
+  assert.deepEqual(calls.map(c => c.url.pathname), ['/getdir.php', '/api.php', '/api.php'])
+  assert.deepEqual(calls.slice(1).map(c => c.url.searchParams.getAll('folder_id')), [['34'], ['56']])
+  for (const { url } of calls.slice(1)) {
+    assert.equal(url.searchParams.get('ids'), 'd34')
+    assert.equal(url.searchParams.get('k'), 'signature')
+    assert.equal(url.searchParams.has('passcode'), false)
+  }
+})
+
+test('CTFile uses the requested root when metadata omits it and reads only unambiguous anchors', async () => {
+  const { session, calls } = browse(ctLink + '&d=56&fk=abc123', [
+    { code: 200, file: { url: '/api.php?ids=d34&k=a%2Bb%3D&folder_id=0&sEcho=5&iDisplayStart=100' } },
+    { iTotalDisplayRecords: 2, data: [
+      ['<a href="/help">帮助</a>', ...ctSub.aaData[0].map(v => v.replaceAll('56','67'))],
+      ['<input value="f78">', '<a href="#">菜单</a><a href="#/f/tempdir-ABc123_456" title="A &amp; B">…</a>']
+    ] }
+  ])
+  const rows = await session.list('')
+  assert.deepEqual(rows.map(f => [f.id, f.name, f.folder]), [['67','子目录',true], ['78','A & B',false]])
+  assert.equal(calls[0].url.searchParams.get('folder_id'), '56')
+  assert.equal(calls[0].url.searchParams.get('fk'), 'abc123')
+  assert.deepEqual(Object.fromEntries(calls[1].url.searchParams), {
+    ids:'d34', k:'a+b=', folder_id:'56', iDisplayStart:'0', iDisplayLength:'100', sEcho:'1'
+  })
+})
+
+test('CTFile rebuilds only a matching branch from the root and refuses unlisted children before requesting them', async () => {
+  const dir = {id:'56',folder:true,name:'子目录',bytes:0}
+  const { share, calls } = browse(ctLink, [ctRoot, ctSub, ctChild])
+  await assert.rejects(share.list('56'))
+  assert.equal(calls.length, 0)
+  assert.equal((await share.list('56', [dir]))[0].id, '78')
+  await assert.rejects(share.list('78'))
+  await assert.rejects(share.list('56', [{...dir, name:'其他目录'}]))
+  assert.equal(calls.length, 3)
+  const moved = browse(ctLink, [ctRoot, ctSub])
+  await assert.rejects(moved.share.list('56', [{...dir, name:'其他目录'}]))
+  assert.equal(moved.calls.length, 2)
+})
+
+test('CTFile authenticates all pages of a folder before exposing its children and retires them on root refresh', async () => {
+  const original = 'https://url69.ctfile.com/f/66485969-17569901563698-90650b'
+  const root = {code:200,file:{folder_id:'d34',
+    url:'https://webapi.ctfile.com/list.php?share=abc&folder%5Fid=0&iDisplayLength=5'}}
+  const page = {iTotalDisplayRecords:2,aaData:[['<input value="f17569901563698">',
+    '<a href="' + original + '">sample.bin</a>', '400 B']]}
+  const { share, calls } = browse(ctLink, [root, page, {...ctSub, iTotalDisplayRecords:2}, ctRoot, {iTotalDisplayRecords:0,aaData:[]}])
+  const [file,dir] = await share.list('')
+  assert.equal(file.grant, original)
+  assert.equal(dir.id,'56')
+  assert.deepEqual(calls.slice(1).map(({url})=>[
+    url.searchParams.getAll('folder_id'),url.searchParams.get('share'),url.searchParams.get('iDisplayStart'),
+    url.searchParams.get('iDisplayLength'),url.searchParams.get('sEcho')
+  ]),[[['34'],'abc','0','100','1'],[['34'],'abc','1','100','2']])
+  assert.deepEqual(await share.list(''),[])
+  await assert.rejects(share.list(dir.id))
+  await assert.rejects(share.prepareDownload('',[file],false))
+  assert.equal(calls.length,5)
+})
+
+test('CTFile rejects ambiguous, foreign or oversized folder and file references without granting partial rows', async () => {
+  const long = '8'.repeat(33)
+  for (const suffix of ['&d=' + long, '&d=11&d=12', '&d=bad']) {
+    const bad = browse(ctLink + suffix, [])
+    await assert.rejects(bad.share.list(''))
+    assert.equal(bad.calls.length, 0)
+  }
+  for (const file of [{url:'/'}, {url:'//foreign.invalid/api.php'}, {url:'https://webapi.ctfile.com.evil/api.php'},
+    {url:'/api.php',folder_id:long}]) {
+    const bad = browse(ctLink, [{code:200,file}])
+    await assert.rejects(bad.share.list(''))
+    assert.equal(bad.calls.length, 1)
+  }
+  for (const cell of ['<input value="d12"><a onclick="load_subdir(23,\'abc\')">目录</a>',
+    '<a onclick="other();load_subdir(23,\'abc\')">目录</a>', '<a href="https://foreign.invalid/f/5-42">文件</a>',
+    '<input value="f12"><a href="/f/5-42">文件</a>', '<a href="/f/5-42">文件</a><a href="/d/5-43">目录</a>',
+    '<input value="f' + long + '"><a href="#/f/tempdir-ABc123_456">文件</a>', '<a href="/d/5-' + long + '">目录</a>']) {
+    const bad = browse(ctLink, [ctRoot, {iTotalDisplayRecords:2,aaData:[ctSub.aaData[0],[cell]]}])
+    await assert.rejects(bad.share.list(''))
+    await assert.rejects(bad.share.list('56'))
+    assert.equal(bad.calls.length, 2)
+  }
+})
+
 test('Canceled sessions stay offline and never reveal the passcode', async () => {
   const { session, calls } = browse('https://cloud.189.cn/t/test', [], '123')
   session.cancel()

@@ -28,6 +28,7 @@ function setup(t) {
   const db = {
     async executeSql(sql) {sqlite.exec(sql)},
     executeSync(sql, args = []) {
+      if (s.rejectErase && sql.startsWith('DELETE FROM local_uploads WHERE id')) throw new Error('disk')
       if (s.rejectCommit && sql.includes('INSERT') && JSON.parse(args[1]).pending) throw new Error()
       sqlite.prepare(sql).run(...args)
     },
@@ -91,6 +92,7 @@ function setup(t) {
       if (s.failure === 'network') throw new Error('network')
       session.submitted = true
       s.submissions++
+      s.onSubmit?.()
       if (s.failure === 'decline') session.submitted = false
       if (s.failure) throw new Error('network')
       return file.name
@@ -208,6 +210,56 @@ test('a missing preflight digest or failed pending journal cannot dispatch a wri
     assert.equal(s.submissions, 0)
     assert.ok(records().every(r => !r.pending))
   }
+})
+
+test('only an acknowledged, committed removal frees that exact local target without replaying it', async t => {
+  const {s, choose, boot, idle, records} = setup(t)
+  s.failure = 'receipt'
+  const initial = await choose()
+  const entry = records()[0]
+  for (const q of [initial, await boot()]) {
+    const item = q.rows()[0]
+    assert.equal(item.acknowledge, true)
+    assert.ok(q.unconfirmed.has(entry.target))
+  }
+  const q = await boot()
+  const context = {getApplicationContext: () => ({on:noop, off:noop})}
+  const pick = () => q.pick(context, s.platform, '0', false, '', [])
+  q.remove(entry.id)
+  assert.equal(q.rows().length, 1)
+  s.rejectErase = true
+  q.remove(entry.id, true)
+  await assert.rejects(pick(), /pending/)
+  assert.equal(q.rows().length, 1)
+  assert.equal(records().length, 1)
+  s.rejectErase = false
+  q.remove(entry.id, true)
+  assert.equal(q.rows().length, 0)
+  assert.equal(records().length, 0)
+  assert.equal(q.unconfirmed.has(entry.target), false)
+  assert.equal(s.submissions, 1)
+  s.failure = ''
+  await pick()
+  await idle(q)
+  assert.equal(s.submissions, 2)
+  assert.ok(q.rows()[0].finished)
+})
+
+test('removing an in-flight upload cannot acknowledge a receipt that was not yet shown', async t => {
+  const {s, boot, idle, records} = setup(t)
+  const q = await boot()
+  s.onSubmit = () => q.remove(q.rows()[0].id)
+  s.failure = 'receipt'
+  await q.pick({getApplicationContext: () => ({on:noop, off:noop})}, s.platform, '0', false, '', [])
+  await idle(q)
+  const entry = records()[0]
+  assert.ok(entry?.pending)
+  assert.ok(q.unconfirmed.has(entry.target))
+  assert.equal(q.rows()[0].acknowledge, true)
+  q.remove(entry.id, true)
+  assert.equal(q.unconfirmed.has(entry.target), false)
+  assert.equal(records().length, 0)
+  assert.equal(s.submissions, 1)
 })
 
 test('manual selection cannot resurrect a removed, cancelled, expired or cleared upload', async t => {

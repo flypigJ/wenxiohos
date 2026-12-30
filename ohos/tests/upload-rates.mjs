@@ -10,7 +10,7 @@ const source=['UploadSession','UploadTask'].map(name=>readFileSync(new URL(
   '../entry/src/main/ets/cloud/uploads/'+name+'.ets',import.meta.url),'utf8')
   .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
 const load=new Function('Date','rcp','sendFile','UploadFile','UploadSelection','hash','util','supportsRapid','reuseOriginal',
-  stripTypeScriptTypes(source,{mode:'transform'})+'\nreturn {UploadTask,UploadSession}')
+  stripTypeScriptTypes(source,{mode:'transform'})+'\nreturn {UploadTask,UploadSession,UploadLocks}')
 const gate=()=>{
   let finish
   const pending=new Promise(resolve=>{finish=resolve})
@@ -26,14 +26,14 @@ function state(){
     calls.push({emit:httpEventsHandler.onUploadProgress,finish})
     return {fetch:async()=>{await pending;throw Error('ended')},close(){}}
   }}
-  const {UploadTask,UploadSession}=load(clock,rcp,
+  const {UploadTask,UploadSession,UploadLocks}=load(clock,rcp,
     (session,file)=>{session.progress=file.progress;return session.gate.pending},
     class {constructor(_handle,_stat,_check,progress){this.progress=progress}},
     class {},{createHash:()=>({update(){},digest:()=>''})},{TextEncoder:class {encodeInto(){return {}}}},()=>true,async()=>true)
   const live=()=>valid
   const task=(owner='',binding=undefined)=>{
     const data={name:'',bytes:65536,valid:live,cancel(){}}
-    const row=new UploadTask('','','',data,'',live,new Set(),'','',binding,0,owner)
+    const row=new UploadTask('','','',data,'',live,new UploadLocks(),'','',binding,0,owner)
     row.running=true
     row.queued=false
     return row

@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID, createHash } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
-import { loadDrive } from './support/drive.mjs'
+import { driveFixture, loadDrive } from './support/drive.mjs'
 
 const tick = () => new Promise(resolve => setImmediate(resolve))
 const modules = ['Capabilities.ts', 'copy/CopyPolicy.ets', 'copy/CopySource.ets', 'copy/DriveCopy.ets',
@@ -131,7 +131,7 @@ function setup(t, from = 'uc', to = 'pan123') {
     q.setConcurrency(1)
     s.q = q
     s.enqueue = () => q.copy(context, to, '0', [new CopyTree(context, from, '0', root, false, binding.valid, binding)], '', binding)
-    s.single = () => q.copy(context, to, '0',
+    s.single = (parent = '0') => q.copy(context, to, parent,
       [new DriveCopy(context, from, root.id, entries[1], false, binding.valid, binding)], '', binding)
     s.resume = async () => {
       const id = q.rows()[0].id
@@ -208,6 +208,66 @@ test('a lost receipt keeps the root locked and never resubmits after a restart',
   await assert.rejects(s.enqueue(), /pending/)
   assert.deepEqual(s.checks, [])
   assert.deepEqual(s.writes, ['root','a','b'])
+})
+
+test('acknowledging a folder releases only its own root and child claims after the journal commits', async t => {
+  for (const cold of [false, true]) {
+    const s = setup(t)
+    await s.restart()
+    s.phase = 'during'
+    await s.enqueue()
+    await tick()
+    if (cold) await s.restart()
+    const row = s.q.rows()[0]
+    assert.ok(row.uncertain && row.acknowledge)
+    const data = s.saved().map(value => JSON.parse(value.state))
+    const root = data.find(value => value.folder).target
+    const nested = data.find(value => value.bytes === -1).target
+    assert.notEqual(root, nested)
+    const locks = s.q.unconfirmed
+    assert.ok(locks.has(root) && locks.has(nested))
+    locks.hold('other', nested)
+    locks.hold('other', 'elsewhere')
+    s.q.remove(row.id)
+    assert.equal(s.q.rows().length, 1)
+    s.eraseFailure = true
+    s.q.remove(row.id, true)
+    assert.equal(s.q.rows().length, 1)
+    assert.ok(locks.has(root) && locks.has(nested))
+    s.eraseFailure = false
+    s.q.remove(row.id, true)
+    assert.deepEqual(s.q.rows(), [])
+    assert.deepEqual(s.saved(), [])
+    assert.equal(locks.has(root), false)
+    assert.ok(locks.has(nested) && locks.has('elsewhere'))
+    locks.release('other')
+    assert.equal(locks.has(nested), false)
+    assert.deepEqual(s.writes, ['root','a','b'])
+  }
+})
+
+test('a merged folder blocked before submission does not inherit the unresolved child receipt', async t => {
+  const s = setup(t)
+  await s.restart()
+  s.phase = 'during'
+  await s.single('31')
+  await tick()
+  const old = s.q.rows()[0]
+  assert.ok(old.uncertain && old.acknowledge)
+  s.phase = 'ok'
+  await s.enqueue()
+  await tick()
+  const folder = s.q.rows().find(item => item.folder)
+  assert.equal(folder.uncertain, false)
+  assert.equal(folder.retryable, true)
+  assert.deepEqual(s.writes, ['b','root','a'])
+  s.q.remove(old.id, true)
+  await tick()
+  assert.deepEqual(s.writes, ['b','root','a'])
+  s.q.start(folder.id)
+  await tick()
+  assert.equal(s.q.rows()[0].finished, true)
+  assert.deepEqual(s.writes, ['b','root','a','b'])
 })
 
 test('an explicit miss releases only a provisional marker and a single file can continue manually', async t => {
@@ -431,6 +491,41 @@ test('read-only reconciliation rejects ambiguous, denied or weak matches, accoun
   assert.deepEqual(s.writes, ['b'])
 })
 
+test('a successful read-only receipt check cannot unlock a different job at the same name', async t => {
+  const s = await lostSingle(t)
+  const target = JSON.parse(s.saved()[0].state).target
+  const locks = s.q.unconfirmed
+  locks.hold('other', target)
+  await s.check()
+  assert.ok(s.q.rows()[0].finished)
+  assert.ok(locks.has(target))
+  await assert.rejects(s.single(), /pending/)
+  locks.release('other')
+  assert.equal(locks.has(target), false)
+  assert.deepEqual(s.writes, ['b'])
+})
+
+test('a delayed acknowledgement cannot remove a busy, hidden or successfully checked copy', async t => {
+  const s = await lostSingle(t)
+  const {id} = s.q.rows()[0]
+  const original = s.owner
+  s.owner = randomUUID()
+  s.q.remove(id, true)
+  s.owner = original
+  assert.equal(s.saved().length, 2)
+  let done
+  s.wait = new Promise(resolve => { done = resolve })
+  const checking = s.check()
+  await tick()
+  s.q.remove(id, true)
+  assert.equal(s.saved().length, 2)
+  done()
+  await checking
+  s.q.remove(id, true)
+  assert.ok(s.q.rows()[0].finished)
+  assert.deepEqual(s.writes, ['b'])
+})
+
 test('a Baidu receipt requires verified full file metadata, and a mismatch with submitted bytes is never accepted', async t => {
   const s = await lostSingle(t, 'uc', 'baidu')
   s.targetRows[0].id = '/b'
@@ -446,6 +541,36 @@ test('a Baidu receipt requires verified full file metadata, and a mismatch with 
   await wrong.check()
   assert.equal(wrong.q.rows()[0].uncertain, true)
   assert.deepEqual(wrong.writes, ['b'])
+})
+
+test('an unavailable Aliyun file cannot authorize a rapid copy or settle a lost receipt by its declared digest', async t => {
+  const s = setup(t, 'uc', 'aliyun')
+  s.phase = 'during'
+  await s.restart()
+  await s.single('11:root')
+  await tick()
+  await s.restart()
+  const {id} = s.q.rows()[0]
+  const {Aliyun, copySelection} = loadDrive(['drives/Aliyun.ets', 'uploads/UploadFile.ets', 'copy/CopyPolicy.ets'],
+    ['Aliyun', 'copySelection'], {signDevice: async () => ({signature:'fixture',publicKey:'fixture'})})
+  const listing = {drive_id:'11', parent_file_id:'root', type:'file', file_id:'uploaded', name:'b',
+    size:11, content_hash_name:'md5', content_hash:s.entries[1].md5}
+  const states = ['uploading', 'failed', null, 'available']
+  const {drive} = driveFixture(Aliyun, 'aliyun', [{user_id:'destination', resource_drive_id:'11'}, {result:true},
+    ...states.map(status => ({items:[{...listing,status}]})), {items:[listing]}], {subject:'destination'})
+  for (const status of states) {
+    s.targetRows = await drive.list('11:root')
+    await s.q.checkReceipt(id)
+    const valid = status === 'available'
+    assert.equal(s.q.rows()[0].finished, valid)
+    assert.equal(s.saved().length, valid ? 0 : 2)
+    assert.equal(copySelection(s.targetRows[0], 'aliyun'), valid)
+    assert.equal(s.targetRows[0].md5, valid ? listing.content_hash : undefined)
+  }
+  const [legacy] = await drive.list('11:root')
+  assert.ok(copySelection(legacy, 'aliyun'))
+  assert.equal(legacy.md5, listing.content_hash)
+  assert.deepEqual(s.writes, ['b'])
 })
 
 test('pause, background and changed owner cancel an in-flight receipt check and keep the original reservation', async t => {

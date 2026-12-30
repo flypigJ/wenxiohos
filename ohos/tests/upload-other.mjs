@@ -245,6 +245,14 @@ const stateFor=(platform='aliyun',opts={})=>{
   return s
 }
 
+test('Aliyun rejects a provisional listing after commit even at the expected ID, name and length',async()=>{
+  const s=stateFor('aliyun')
+  s.onCommit=()=>{s.remote.get(s.root)[0].status='uploading'}
+  const row=await s.run()
+  assert.ok(row.uncertain&&!row.finished&&!row.retryable)
+  assert.equal(s.commits,1)
+})
+
 for(const platform of ['aliyun','pan123']){
   test(platform+' uploads a folder tree into the resolved account space, including empty directories',async()=>{
     const s=stateFor(platform,{folder:true})

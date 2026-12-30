@@ -13,7 +13,7 @@ const code=['transfers/TransferModel.ts','transfers/DownloadSource.ets','transfe
   .map(src).join('\n')
 const build=new Function('request','AccountStore','hash','util','fs','WifiAccess','TemporaryCopies',
   'originalStamp','validOriginalStamp','reopenOriginal','RangePool',
-  stripTypeScriptTypes(code,{mode:'transform'})+'\nreturn {Queue,Download,OriginalRecovery,Phase,DriveRanges}')
+  stripTypeScriptTypes(code,{mode:'transform'})+'\nreturn {Queue,Download,OriginalRecovery,Phase,DriveRanges,SourceRequest}')
 const bytes=184544
 const unchanged='o1r'+('.'+'a'.repeat(64)).repeat(3)
 const sibling='o1r'+('.'+'b'.repeat(64)).repeat(3)
@@ -31,6 +31,7 @@ async function scenario({copy=false,original=true,range=false,expired=true,fast=
     readTextSync:key=>data.get(key),statSync:key=>({size:data.get(key).length}),
     renameSync(a,b){data.set(b,data.get(a));data.delete(a)},unlinkSync:p=>{throw Error('must not erase a partial')}}
   const store={onRevoked(){},ownerId:()=>s.legacy?'':s.active,downloadId:()=>s.active,expired:()=>false,
+    async expire(platform){ (s.expired ??= []).push(platform) },
     watching(){const before=s.active,revision=s.revision;return ()=>before===s.active&&revision===s.revision},ownerAvailable:()=>true}
   const State={INITIALIZED:1,PAUSED:2,FAILED:3,COMPLETED:4,STOPPED:5,REMOVED:6,WAITING:7,RUNNING:8,RETRYING:9}
   s.states=State
@@ -57,12 +58,13 @@ async function scenario({copy=false,original=true,range=false,expired=true,fast=
   const wifi={valid:()=>s.pin===1,unmetered:()=>false,async acquire(){if(s.offline)return false;s.pin++;return true},async release(){s.pin--}}
   function fresh(){return build({agent},store,hash,util,fs,wifi,{originalReceipt:()=>s.receipt},
     (_p,_o,_dirs,row)=>row.id==='second'?sibling:row.id==='unknown'?'':unchanged,k=>k===unchanged||k===sibling,
-    (platform,oid,stamp,size,temp)=>async (current,register,reuse)=>{
+    (platform,oid,stamp,size,temp,_batch,first)=>async (current,register,reuse)=>{
       assert.equal(platform,'quark');assert.equal(oid,owner);assert.ok(stamp===unchanged||stamp===sibling)
       assert.equal(temp,s.temp);assert.equal(size,bytes);assert.ok(current());assert.equal(s.pin,1)
       register?.(()=>s.cancelled++)
       s.requests++
       s.grants.push(reuse)
+      if (reuse && first?.()) s.sends = (s.sends ?? 0) + 1
       await s.during?.()
       return {url:s.url??'https://cdn.quark.cn/new',headers:{'X-Test':'fresh-header'},bytes:s.size??bytes,fast:s.forceFast}
     },{cooling:()=>false})}
@@ -117,7 +119,7 @@ async function personalBatch() {
   q.options().retryLimit=0
   s.add=(id='first',destination,extra={})=>{
     const name=id+'.pdf'
-    return q.addOriginalBatch('quark',owner,
+    return q.planOriginal('quark',owner,
       {file:{id,bytes:32*1024*1024,name,grant:'private-item',...extra},path:[{id:'private-folder'}]},
       {id:'group',title:'Folder',path:'Folder/'+name,safePath:['Folder',name]},()=>true,destination)
   }
@@ -644,5 +646,122 @@ test('an OS handoff retires the original fast range proof before start, or stops
     assert.equal(recovery.rangeOwner(s.item),fail)
     assert.ok(recovery.valid(s.item))
     if(!fail)assert.equal(recovery.rangeOwner(JSON.parse(s.read()).items[0]),false)
+  }
+})
+
+async function selectOriginal(s, id = 'first') {
+  return s.Queue.planOriginal('quark', owner, {
+    file:{id,bytes:32*1024*1024,name:'one.pdf',grant:'private-item'},path:[{id:'private-folder'}]
+  }, undefined, () => true)
+}
+
+test('a single selection is durable and visible before any address lookup, without becoming a group',async()=>{
+  const s=await personalBatch()
+  const q=s.Queue
+  assert.equal(await selectOriginal(s,'unknown'),false)
+  s.fail=true
+  await assert.rejects(selectOriginal(s), /保存|空间/)
+  assert.equal(q.all().length,0)
+  s.fail=false
+  assert.equal(await selectOriginal(s),true)
+  const row=q.all()[0]
+  assert.equal(row.batchId,'')
+  assert.equal(row.phase,s.Phase.Ready)
+  assert.equal(row.systemFolder,true)
+  assert.ok(q.originals.valid(row))
+  assert.equal(s.requests+s.configs.size+q.drafts.size,0)
+  assert.ok(!/private-item|private-folder|https:|fresh-header/.test(s.read()))
+  await assert.rejects(selectOriginal(s),/下载列表/)
+  await q.tick()
+  await tick()
+  assert.equal(row.tid,'job0')
+  assert.equal(row.fast,false)
+  assert.deepEqual(s.grants,[false])
+  assert.equal(q.originals.valid(row),true)
+})
+
+test('a foreground Quark selection can use its initial self transfer exactly once and retains the fast lane setting',async()=>{
+  const s=await personalBatch()
+  const q=s.Queue
+  q.options().quarkFast=true
+  s.forceFast=true
+  assert.equal(await selectOriginal(s),true)
+  const row=q.all()[0]
+  assert.equal(s.sends,undefined)
+  q.options().byDrive.quark_fast=1
+  await q.tick()
+  await tick()
+  assert.equal(s.sends,1)
+  assert.equal(row.fast,true)
+  assert.equal(row.rangeLanes,8)
+  assert.ok(q.originals.rangeOwner(row))
+  assert.equal(q.fast.has(row.tid),true)
+  assert.equal(q.originals.valid(row),true)
+  const refresh=q.originals.refresh(row,()=>true)
+  await new s.SourceRequest().resolve(row,()=>true,refresh,()=>true)
+  assert.equal(s.sends,1)
+  assert.deepEqual(s.grants,[true,true])
+})
+
+test('a saved plan cannot give a retry, a later login or a restored process permission to send',async()=>{
+  for(const mode of ['restart','pause','login','disabled','rejected','reconfigured']){
+    const s=await personalBatch()
+    const q=s.Queue
+    q.options().quarkFast=true
+    assert.equal(await selectOriginal(s),true)
+    const row=q.all()[0]
+    if(mode==='restart'){
+      s.snapshot()
+      await s.restart()
+      assert.equal(s.item.phase,s.Phase.Paused)
+      await s.Queue.resume(s.item)
+    }else if(mode==='pause'){
+      await q.pause(row)
+      await q.resume(row)
+    }else if(mode==='rejected'){
+      s.size=1
+      await q.tick()
+      await tick()
+      assert.equal(s.sends,1)
+      assert.equal(row.phase,s.Phase.Failed)
+      s.size=undefined
+      await q.resume(row)
+    }else{
+      if(mode==='login')s.revision++
+      if(mode==='disabled')q.options().quarkFast=false
+      if(mode==='reconfigured'){
+        q.configureSources(false,false,true,true)
+        q.configureSources(true,false,true,true)
+      }
+      await q.tick()
+    }
+    await tick()
+    assert.equal(s.sends??0,mode==='rejected'?1:0,mode)
+    assert.equal(s.grants.at(-1),false,mode)
+    assert.equal(s.Queue.all()[0].tid,'job0',mode)
+  }
+})
+
+test('a confirmed expiry pauses the pending original and targets only its live screen or selected account',async()=>{
+  for(const mode of ['matching','other','background','switched','generic','removed']){
+    const s=await personalBatch()
+    const q=s.Queue
+    q.foreground=mode!=='background'
+    const events=[]
+    const old=q.onExpiredOriginal(()=>assert.fail('obsolete page'))
+    const stop=q.onExpiredOriginal((platform,id)=>{
+      events.push([platform,id])
+      return mode==='matching'
+    })
+    old()
+    if(mode==='removed')stop()
+    s.during=()=>{if(mode==='switched')s.revision++;throw new Error(mode==='generic'?'网络超时':'登录已过期')}
+    assert.equal(await selectOriginal(s),true)
+    await q.tick()
+    await tick()
+    assert.equal(s.configs.size,0)
+    assert.equal(q.all()[0].phase,mode==='generic'?s.Phase.Failed:s.Phase.Paused,mode)
+    assert.deepEqual(events,['matching','other'].includes(mode)?[['quark',owner]]:[],mode)
+    assert.deepEqual(s.expired??[],['other','removed','background'].includes(mode)?['quark']:[],mode)
   }
 })

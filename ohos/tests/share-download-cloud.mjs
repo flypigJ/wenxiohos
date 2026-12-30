@@ -172,6 +172,57 @@ test('CTFile resolves the actual selected child, rechecks metadata, preserves se
   assert.deepEqual(Object.fromEntries(calls[3].url.searchParams),{uid:'27',fid:'42',file_chk:'check&grant',start_time:'123',wait_seconds:'0'})
 })
 
+test('CTFile rechecks the listed fragment link and refuses changed grants, names, permission and stale children', async()=>{
+  const branch={iTotalDisplayRecords:1,aaData:[['<a onclick="load_subdir(56,\'abc123\')">子目录</a>']]}
+  const row={iTotalDisplayRecords:1,aaData:[['<input value="f42">','<a href="#/f/tempdir-ABc123_456">sample.zip</a>']]}
+  for(const mode of ['file','moved','denied','check','refresh']){
+    const reply=mode==='check'?{code:423}:{code:200,file:{...ctInfo,
+      file_name:mode==='moved'?'other.zip':ctInfo.file_name,allowDownload:mode!=='denied'}}
+    const {share,calls}=open(ct,[ctFolder[0],branch,row,mode==='refresh'?{code:423}:reply,ctReply])
+    const [dir]=await share.list('')
+    const [file]=await share.list(dir.id,[dir])
+    await assert.rejects(share.fork().prepareDownload('',[file],false))
+    await share.prepareDownload(dir.id,[file],false,[dir])
+    await assert.rejects(share.direct({...file,grant:'https://url.ctfile.com/f/another'}))
+    assert.equal(calls.length,3)
+    if(mode==='refresh'){
+      await assert.rejects(share.list(dir.id,[dir]),/验证/)
+      await assert.rejects(share.direct(file))
+      assert.equal(calls.length,4)
+      continue
+    }
+    if(mode==='file'){
+      assert.equal((await share.direct(file)).url,cdn)
+      assert.equal(file.bytes,250)
+      assert.equal(calls.length,5)
+    }else{
+      await assert.rejects(share.direct(file),mode==='check'?/验证/:mode==='denied'?/不允许/:/变化/)
+      assert.equal(calls.length,4)
+    }
+    assert.equal(calls[3].url.pathname,'/getfile.php')
+    assert.equal(calls[3].url.searchParams.get('f'),'tempdir-ABc123_456')
+    assert.equal(calls[3].url.searchParams.get('url'),'https://www.ctfile.com/f/tempdir-ABc123_456')
+  }
+})
+
+test('CTFile legacy single-file and fragment routes recheck the original page without directory arguments',async()=>{
+  for(const link of ['https://url.ctfile.com/#/file/5-42?p=1664','https://url.ctfile.com/file/5-42#1664']){
+    const info={code:200,file:ctInfo}
+    const {share,calls}=open(link,[info,info,ctReply])
+    const files=await share.list('')
+    const [file]=await share.prepareDownload('',files,false)
+    assert.equal((await share.direct(file)).url,cdn)
+    for(const {url} of calls.slice(0,2)){
+      assert.equal(url.pathname,'/getfile.php')
+      assert.equal(url.searchParams.get('path'),'file')
+      assert.equal(url.searchParams.get('passcode'),'1664')
+      assert.equal(url.searchParams.has('folder_id'),false)
+      assert.equal(url.searchParams.has('fk'),false)
+    }
+    assert.equal(calls[1].url.searchParams.get('url'),'https://url.ctfile.com/file/5-42')
+  }
+})
+
 test('CTFile stops for verification, mismatches, hostile anchors and cancelled countdowns',async()=>{
   const link='https://www.ctfile.com/f/5-42'
   for (const [reply,reason] of [[{code:423},/验证/],[{code:200,file:{...ctInfo,file_id:88}},/变化/],

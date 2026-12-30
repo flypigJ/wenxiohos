@@ -45,7 +45,7 @@ async function setup(size = block * 2 + 21) {
       return { tid, action: 1, saveas: task.config.saveas, progress: { state: task.state, sizes: [size],
         processed: task.state === State.COMPLETED ? size : 0 } }
     },
-    async remove(tid) { tasks.delete(tid); s.duringRemoval?.() }
+    async remove(tid) { s.duringRemoval?.(); tasks.delete(tid) }
   }
   const fs = {
     OpenMode: {}, accessSync: name => files.has(name), openSync: fd => ({ fd }), fsyncSync() {}, closeSync() {},
@@ -68,7 +68,7 @@ async function setup(size = block * 2 + 21) {
     },
     async close(fd) { assert.equal(s.descriptors.delete(fd), true); s.closed++ },
     unlinkSync(name) { s.deletes.push(name); files.delete(name) },
-    async unlink(name) { this.unlinkSync(name) }
+    async unlink(name) { s.beforeUnlink?.(); this.unlinkSync(name) }
   }
   const store = { onRevoked() {}, ownerId: () => s.active, downloadId: () => s.active, expired: () => !s.online,
     ownerAvailable: (_, id) => s.online && id === s.active, watching: () => () => s.online && s.active === owner }
@@ -101,9 +101,9 @@ async function setup(size = block * 2 + 21) {
     api.Queue.index.folders = [{ id: 'group' }]
   }
   s.snapshot = () => files.get(journal)
-  s.add = async (temporary = '') => {
+  s.add = async (temporary = '', platform = 'uc') => {
     const name = 'item-' + s.serial + '.bin'
-    await s.Queue.add('https://example.invalid/private', name, {}, undefined, size, 'uc', owner, () => true,
+    await s.Queue.add('https://example.invalid/private', name, {}, undefined, size, platform, owner, () => true,
       async () => {}, false, temporary, '', { file: { id: 'example', name, bytes: size, md5: digest(bytes) }, path: [] })
     return s.Queue.all()[0]
   }
@@ -235,6 +235,75 @@ test('mismatch waits for explicit retry and obtains a fresh original without reu
   }
 })
 
+test('global connection choices respect provider caps when staging personal originals', async () => {
+  const s = await setup()
+  const queue = s.Queue
+  queue.setConnections('', 128)
+  assert.equal(queue.configuredLanes('tianyi'), 64)
+  assert.equal(queue.configuredLanes('uc'), 128)
+  queue.setConnections('xunlei', 4)
+  assert.equal(queue.configuredLanes('xunlei'), 4)
+  const file = {name:'item.bin', bytes:s.bytes.length, md5:digest(s.bytes)}
+  const group = {id:'batch', title:'items', path:file.name, safePath:[file.name]}
+  assert.equal(await queue.planOriginal('aliyun', owner, {file, path:[]}, group, () => true), true)
+  assert.equal(queue.finishBatch(group.id,{added:1, failed:0, stopped:false, emptyPaths:[]}), true)
+  const row = queue.all()[0]
+  assert.equal(row.plannedLanes, 8)
+  assert.equal(row.integrity.lanes, 8)
+  assert.equal(s.renewed, 0)
+})
+
+test('retrying a mismatch preserves old signed global limits and accepts new provider-capped limits after restart', async () => {
+  for (const legacy of [false, true]) {
+    const s = await setup()
+    s.Queue.setConnections('', 64)
+    // Older queues captured the global preference before applying the drive limit.
+    if (legacy) s.Queue.configuredLanes = () => 64
+    let row = await s.add('', 'aliyun')
+    assert.equal(row.integrity.lanes, legacy ? 64 : 8)
+    s.Queue.setForeground(true)
+    await s.finish(row, true)
+    await s.idle()
+    await s.restart()
+    row = s.Queue.all()[0]
+    assert.equal(row.integrity.mismatch, true)
+    // Simulate a restart between committing the replacement and admitting it.
+    s.Queue.tick = async () => {}
+    await s.Queue.resume(row)
+    assert.equal(s.deletes.length, 1)
+    assert.equal(s.renewed, 0)
+    assert.equal(s.Queue.validPlan(row), true)
+    await s.restart()
+    row = s.Queue.all()[0]
+    assert.equal(row.phase, s.Phase.Paused)
+    assert.equal(s.renewed, 0)
+    await s.Queue.resume(row)
+    await s.idle()
+    assert.equal(s.renewed, 1)
+    await s.Queue.tick()
+    s.Queue.setForeground(true)
+    await s.finish(row)
+    await s.idle()
+    assert.equal(row.phase, s.Phase.Done)
+  }
+})
+
+test('an unsupported lane setting cannot retire or unlink a mismatched file on retry', async () => {
+  const s = await setup()
+  s.Queue.configuredLanes = () => 17
+  const row = await s.add('', 'aliyun')
+  s.Queue.setForeground(true)
+  await s.finish(row, true)
+  await s.idle()
+  const tid = row.tid
+  let retired = 0
+  s.duringRemoval = () => { retired++ }
+  await assert.rejects(s.Queue.resume(row), /核对原下载任务/)
+  assert.equal(row.tid, tid)
+  assert.equal(row.integrity.mismatch, true)
+  assert.equal(s.deletes.length + retired + s.renewed, 0)
+})
+
 test('an unreadable sandbox original retries only local checks, with bounded short reads and low-power pacing', async () => {
   const s = await setup(4 * block + 11)
   s.charge = 12
@@ -271,6 +340,41 @@ test('a blocked local read releases network admission; removing it cannot publis
   await s.idle()
   assert.equal(s.descriptors.size, 0)
   assert.deepEqual(s.exports, [second.tid])
+})
+
+test('failed removal while verifying pauses the file through restart until explicit local verification', async () => {
+  for (const point of ['duringRemoval', 'beforeUnlink']) {
+    const s = await setup()
+    let row = await s.add(randomUUID())
+    const lease = row.temporary
+    let release
+    s.duringRead = () => new Promise(resolve => { release = resolve })
+    s.Queue.setForeground(true)
+    await s.finish(row)
+    assert.equal(s.descriptors.size, 1)
+    s[point] = () => { throw Error('busy') }
+    await assert.rejects(s.Queue.remove(row), /未能停止|busy/)
+    s[point] = s.duringRead = undefined
+    release()
+    await s.idle()
+    assert.equal(row.phase, s.Phase.Paused)
+    assert.match(row.detail, /移除/)
+    assert.equal(s.descriptors.size + s.exports.length + s.deletes.length, 0)
+    assert.equal(s.Queue.checks.size, 0)
+    await s.restart()
+    row = s.Queue.all()[0]
+    s.Queue.setForeground(true)
+    await s.idle()
+    assert.equal(row.phase, s.Phase.Paused)
+    assert.equal(row.temporary, lease)
+    assert.equal(s.exports.length, 0)
+    await s.Queue.resume(row)
+    await s.idle()
+    assert.equal(row.phase, s.Phase.Done)
+    assert.deepEqual(s.exports, [row.tid])
+    assert.equal(s.starts.length, 1)
+    assert.equal(s.renewed + s.deletes.length, 0)
+  }
 })
 
 test('a split-file publication requires the same proof and waits for foreground after restart', async () => {
