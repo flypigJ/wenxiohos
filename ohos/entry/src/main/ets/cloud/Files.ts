@@ -156,6 +156,10 @@ export function changeDirection(before: number, after: number): number {
   return after > before ? 1 : -1
 }
 
+export function fileKey(item: DriveFile): string {
+  return (item.folder ? 'd:' : 'f:') + item.id
+}
+
 export function sameFile(left: DriveFile, right: DriveFile): boolean {
   return left.folder === right.folder && left.id === right.id
 }

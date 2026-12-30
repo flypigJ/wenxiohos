@@ -419,3 +419,38 @@ test('a paused automatic task can use a better route without changing its checkp
     assert.equal(files.get('/x.part.ranges'),'map')
   }
 })
+
+test('when lanes are occupied a seek promotes only a queued request from the same file', async () => {
+  const order = [], pending = []
+  const api = {
+    Request: class { constructor(url,method,headers){ this.range = headers.Range } },
+    createSession: () => ({cancel(){},close(){},
+      async fetch(req) {
+        order.push(req.range)
+        await new Promise(resolve => pending.push(resolve))
+        req.destination(new Uint8Array([7]).buffer)
+        return {statusCode:206,headers:{}}
+      }
+    })
+  }
+  const {RangePool} = fixture({}, undefined, api)
+  const pool = new RangePool(cdn, {}, false, 1)
+  assert.ok(await pool.open())
+  const tasks = Array.from({length:5}, (_, i) => pool.get({first:i,last:i}, '', () => {}, async () => {}))
+  const flush = () => new Promise(resolve => setImmediate(resolve))
+  await flush()
+  assert.deepEqual(order, ['bytes=0-0'])
+  pool.needed = () => [4]
+  pending.shift()()
+  await flush()
+  assert.deepEqual(order, ['bytes=0-0','bytes=4-4'])
+  pool.needed = () => []
+  while (pending.length) {
+    assert.equal(pending.length, 1)
+    pending.shift()()
+    await flush()
+  }
+  await Promise.all(tasks)
+  assert.deepEqual(order.slice().sort(),Array.from({length:5}, (_, i) => 'bytes='+i+'-'+i))
+  await pool.close()
+})

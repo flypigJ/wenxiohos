@@ -25,12 +25,12 @@ import { Link, parseLinks, kind, libraryLink, displayUrl } from '../core/Links'
 import { Provider, providers } from '../core/Providers'
 import { Library, colors } from '../core/Library'
 import { CloudPanel } from '../cloud/CloudPanel'
-import { MediaRefresh } from '../media/MediaFormat'
+import { DownloadPlayback, MediaRefresh } from '../media/MediaFormat'
 import { MediaPanel, MediaItem } from '../media/MediaPanel'
 import { TransferPanel } from '../transfers/TransferPanel'
 import { Queue } from '../transfers/Queue'
 import { DriveCopy } from '../cloud/copy/DriveCopy'
-import { Phase, displaySize } from '../transfers/TransferModel'
+import { Download, Phase, displaySize } from '../transfers/TransferModel'
 
 const tabs: string[] = ['解析', '网盘', '传输', '我的']
 const symbols: Resource[] = [$r('sys.symbol.doc_text_badge_magnifyingglass'), $r('sys.symbol.icloud'),
@@ -62,6 +62,7 @@ struct Index {
   private mediaCloud: boolean = false
   private mediaValid: () => boolean = () => true
   private renewMedia?: MediaRefresh
+  private downloading?: DownloadPlayback
   @State private mediaTitle: string = ''
   @State private preview: boolean = false
   @State private playlist: MediaItem[] = []
@@ -252,6 +253,7 @@ struct Index {
       this.mediaCloud = false
       this.mediaValid = () => true
       this.renewMedia = undefined
+      this.downloading = undefined
       this.playlist = []
     }
     const page = names.includes('cloud') ? 'cloud' : names.includes('search') ? 'search' : ''
@@ -299,22 +301,28 @@ struct Index {
     }
   }
 
+  private inputCurrent(revision: number): boolean {
+    return revision === this.openRevision && this.tab === 0 && !this.page && !this.mediaUrl && !this.routes.size()
+  }
+
   private async paste(): Promise<void> {
+    const revision = ++this.openRevision
     try {
       const data = await pasteboard.getSystemPasteboard().getData()
+      if (!this.inputCurrent(revision)) return
       const text = data.getPrimaryText()
       if (text) this.fill(text)
       else this.toast('剪贴板里没有文字')
-    } catch { this.toast('请在输入框中长按粘贴') }
+    } catch { if (this.inputCurrent(revision)) this.toast('请在输入框中长按粘贴') }
   }
 
   private async scan(): Promise<void> {
     if (!canIUse('SystemCapability.Multimedia.Scan.ScanBarcode')) { this.toast('当前设备不支持扫码'); return }
-    const before = this.raw
+    const revision = ++this.openRevision
     try {
       const result = await scanBarcode.startScanForResult(this.context(), { enableAlbum: true })
-      if (result.originalValue && this.raw === before) this.fill(result.originalValue)
-    } catch { this.toast('未取得扫码内容') }
+      if (result.originalValue && this.inputCurrent(revision)) this.fill(result.originalValue)
+    } catch { if (this.inputCurrent(revision)) this.toast('未取得扫码内容') }
   }
 
   private async add(url: string, name: string, headers: Record<string, string> = {}): Promise<void> {
@@ -337,11 +345,22 @@ struct Index {
     this.toast('已加入 ' + done + ' / ' + direct.length + ' 个下载任务')
   }
 
+  private playDuringDownload(item: Download): void {
+    // Acquiring a new window retires the previous one. Reject a second tap
+    // while Navigation is still presenting the player, before asking the queue.
+    if (this.tab !== 2 || this.page || this.mediaUrl || this.routes.size()) return
+    const stream = Queue.playback(item)
+    if (stream) this.play('wenxi://transfer/active', item.name, false, {}, stream.bytes, stream.valid, undefined, stream)
+    else if (item.phase === Phase.Done && Queue.verify(item)) this.play(Queue.path(item), item.name, false)
+    else this.toast('暂时无法播放，请稍后重试')
+  }
+
   private play(url: string, title: string, preview: boolean, headers?: Record<string, string>, bytes: number = 0,
-    valid: () => boolean = () => true, refresh?: MediaRefresh): void {
+    valid: () => boolean = () => true, refresh?: MediaRefresh, download?: DownloadPlayback): void {
     if (this.mediaUrl || !valid()) return
     this.mediaValid = valid
     this.renewMedia = refresh
+    this.downloading = download
     this.mediaHeaders = headers ?? {}
     this.mediaSize = bytes
     this.mediaCloud = headers !== undefined
@@ -934,7 +953,7 @@ struct Index {
         ForEach(this.favorites, (item: Link) => {
           Column() { this.linkCard(item) }.width('100%').borderRadius(18)
             .bindContextMenu(this.favoriteMenu(item), ResponseType.LongPress, { preview: MenuPreviewMode.IMAGE,
-              onAppear: () => touchFeedback() })
+              hapticFeedbackMode: HapticFeedbackMode.AUTO })
         }, (_item: Link, i: number) => 'favorite:' + this.favoriteRevision + ':' + i)
       }.alignItems(HorizontalAlign.Start).width('100%')
         .padding({ top: 16, left: 16, right: 16, bottom: this.floating() ? 92 + this.edgeBottom : 16 }).constraintSize({ maxWidth: 850 })
@@ -972,6 +991,7 @@ struct Index {
         TransferPanel({ revision: this.revision, activeTab: this.tab === 2 && !this.page,
           bottomInset: this.floating() ? 92 + this.edgeBottom : 8,
           onPlay: (url: string, name: string) => this.play(url, name, false),
+          onPlayDuringDownload: (item: Download) => this.playDuringDownload(item),
           onPreview: (path: string, title: string) => this.play(path, title, true) })
       } else {
         Button('重试初始化传输').attributeModifier(pressLight).onClick(() => this.start())
@@ -1026,7 +1046,7 @@ struct Index {
         } else if (name === 'media') {
           MediaPanel({ url: this.mediaUrl, title: this.mediaTitle, preview: this.preview, playlist: this.playlist,
             headers: this.mediaHeaders, bytes: this.mediaSize, cloud: this.mediaCloud, valid: this.mediaValid,
-            refresh: this.renewMedia,
+            refresh: this.renewMedia, download: this.downloading,
             onClose: () => this.routeBack('media') })
         }
       }.width('100%').height('100%')

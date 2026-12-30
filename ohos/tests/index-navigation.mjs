@@ -12,10 +12,12 @@ const method = name => {
   return index.slice(start, index.indexOf('\n  }', start) + 4)
 }
 const code = [read('core/Providers.ts'), read('core/Links.ts'),
-  'class Index {', ...['go','routeBack','syncRoute','saved','open','searchResult','fill','switchTab'].map(method), '}']
+  'class Index {', ...['go','routeBack','syncRoute','saved','open','searchResult','fill','switchTab','inputCurrent','paste','scan','receive'].map(method), '}']
   .join('\n').replace(/^import .+$/gm, '').replace(/^export /gm, '')
-const { Index, parseLinks } = new Function('canList',
-  stripTypeScriptTypes(code, { mode: 'transform' }) + '\nreturn {Index,parseLinks}')(id => id === 'quark')
+const board = {getSystemPasteboard: () => board}
+const scanner = {}
+const { Index, parseLinks } = new Function('canList','pasteboard','scanBarcode','canIUse',
+  stripTypeScriptTypes(code, { mode: 'transform' }) + '\nreturn {Index,parseLinks}')(id => id === 'quark', board, scanner, () => true)
 const url = 'https://pan.quark.cn/s/fixture'
 const flush = () => new Promise(resolve => setImmediate(resolve))
 
@@ -84,4 +86,65 @@ test('a newly chosen result takes precedence over a pending favorite', async () 
   assert.deepEqual(names, ['search','cloud'])
   assert.equal(model.selected.url, url + '2')
   assert.equal(writes.length, 1)
+})
+
+test('a late paste or scan cannot replace a new share, input, tab or search navigation', async () => {
+  for (const op of ['paste', 'scan']) {
+    for (const action of ['text', 'share', 'search', 'cloud', 'tab', 'failure', 'current']) {
+      const { model, names } = view('')
+      let resolve, reject
+      const data = new Promise((yes, no) => { resolve = yes; reject = no })
+      const messages = []
+      board.getData = scanner.startScanForResult = () => data
+      model.context = () => ({})
+      model.toast = value => messages.push(value)
+      model.fill('before')
+      const pending = model[op]()
+      if (action === 'text') model.fill('new input')
+      if (action === 'share') { model.received = 'new share'; model.receive() }
+      if (['search', 'cloud', 'failure'].includes(action)) model.go('search')
+      if (action === 'cloud') model.searchResult(url + '2')
+      if (action === 'tab') { model.switchTab(2); model.switchTab(0) }
+      const stack = names.slice()
+      const text = action === 'current' ? url : model.raw
+      if (action === 'failure') reject(new Error('cancelled'))
+      else resolve({ getPrimaryText: () => url, originalValue: url })
+      await pending
+      assert.equal(model.raw, text, op + '/' + action)
+      assert.deepEqual(names, stack)
+      assert.deepEqual(messages, [])
+    }
+  }
+})
+
+test('a second tap while opening a downloading video cannot revoke the first playback window', () => {
+  let revision = 0
+  const queue = {
+    playback() {
+      const id = ++revision
+      return { bytes: 8192, valid: () => revision === id }
+    }
+  }
+  const body = ['playDuringDownload','play','syncRoute','go','routeBack'].map(method).join('\n')
+  const Page = new Function('Queue', stripTypeScriptTypes('class Page {\n' + body + '\n}', {mode:'transform'}) +
+    ';return Page')(queue)
+  const {model, names} = view('')
+  const page = Object.assign(new Page(), model, {tab:2})
+  const item = {name:'test.mp4'}
+  page.playDuringDownload(item)
+  const first = page.downloading
+  page.playDuringDownload(item)
+  assert.deepEqual(names,['media'])
+  assert.equal(revision,1)
+  assert.ok(first.valid())
+  assert.equal(page.mediaSize,8192)
+  assert.ok(page.mediaCloud)
+  assert.deepEqual(page.playlist,[])
+  page.routeBack('media')
+  page.syncRoute()
+  assert.equal(page.downloading,undefined)
+  page.playDuringDownload(item)
+  assert.equal(revision,2)
+  assert.equal(first.valid(),false)
+  assert.ok(page.downloading.valid())
 })

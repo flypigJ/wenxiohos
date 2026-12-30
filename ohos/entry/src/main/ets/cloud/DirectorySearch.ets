@@ -3,7 +3,7 @@
 import { AccountStore } from './AccountStore'
 import { DriveLogin } from './DriveLogin'
 import { directoryTypes, DirectoryGroup, DirectoryProgress, matchesDirectory } from './DirectorySearchModel'
-import { DriveFile } from './Files'
+import { DriveFile, fileKey } from './Files'
 import { Personal } from './Personal'
 import { ShareSession } from './ShareSession'
 
@@ -135,8 +135,9 @@ export class DirectorySearch {
             this.check()
           }
           if (!usable(file)) { state.partial = true; continue }
-          if (seen.has(file.id)) continue
-          seen.add(file.id)
+          const key = fileKey(file)
+          if (seen.has(key)) continue
+          seen.add(key)
           if (file.folder) {
             if (known.has(file.id)) continue
             if (queue.length >= MAX_DIRECTORIES || path.length - first.length >= MAX_DEPTH) {

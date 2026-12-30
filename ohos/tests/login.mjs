@@ -61,10 +61,44 @@ test('expired cookies or leaving during validation cannot redirect the user',asy
   }
 })
 
+test('Quark and UC leave login after a validated first page and continue large roots in native mode',async()=>{
+  const source = readFileSync(new URL('../entry/src/main/ets/cloud/CloudPanel.ets',import.meta.url),'utf8')
+  const watch = source.match(/^  private watchLogin\(\)[^]*?\n  }/m)[0]
+  const create = new Function('providers','hostOf','loginUrl','needsPage','DriveLogin','Presence','AccountStore',
+    stripTypeScriptTypes('class Panel {\n'+watch+'\n}',{mode:'transform'})+';return new Panel()')
+  for (const [platform,size] of [['uc',50],['quark',100]]) {
+    for (const count of [size-1,size]) {
+      const events = []
+      class Drive {
+        loginPageSize = size
+        async connect(){events.push('member')}
+        async list(parent,firstOnly) {
+          events.push([parent,firstOnly])
+          return Array.from({length:count},(_,i)=>({id:String(i+1)}))
+        }
+        close(){events.push('close')}
+      }
+      const Login = load({WebCookieManager:{fetchCookie:async()=> '__pus=one; __puus=two'}},Drive,()=>1,()=>{})
+      const panel = Object.assign(create([{id:platform,home:'home'}],v=>v,(_,home)=>home,()=>false,
+        Login,{Active:'active'},{watching:()=>()=>true}), {
+        web:true,accountPage:true,domain:'home',link:{platform},nativeDrive:()=>true,folderStamp:0,
+        onPresence(){},terms:{bind(){}},onCapacity(){},accountInfo:()=>'',bindFavorites(){},resumeStack:[],
+        capacity(){events.push('done')},loadDrive(path){events.push(['full',path,this.web,this.drive])}
+      })
+      panel.watchLogin()
+      await flush()
+      assert.equal(panel.web,false)
+      assert.equal(panel.drive,true)
+      assert.deepEqual(events,['member',['0',true],count===size?['full',[],false,true]:'done'])
+    }
+  }
+})
+
 test('Baidu requires a valid first directory page, while optional quota is absent from the login path',async()=>{
   for(const failed of [true,false]) {
     let directory=0,attempts=0,accepted=0
     class Drive {
+      loginPageSize = 100
       async connect(){attempts++; throw Error('quota unavailable')}
       async list(id,firstOnly) {
         assert.equal(id,'0')

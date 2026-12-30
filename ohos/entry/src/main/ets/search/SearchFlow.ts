@@ -1,4 +1,4 @@
-import { SearchHit, Source, validSharePass } from './Lookup'
+import { SearchHit, Source, searchSharePass } from './Lookup'
 import { nativeShare, SEARCH_BATCH, SearchHealth } from './SearchProbe'
 
 export interface SearchJob {
@@ -117,11 +117,12 @@ export class SearchFlow {
         advanced = true
       }
       const existing = this.positions.get(hit.link)
+      const pass = source.kind === 'disk' ? searchSharePass(hit.link, hit.pass) : ''
       if (existing !== undefined) {
         const row = this.rows[existing]
         // Preserve the exact object held by an in-flight health probe.
-        if (!row.pass && source.kind === 'disk' && validSharePass(hit.pass)) {
-          row.pass = hit.pass
+        if (!row.pass && pass) {
+          row.pass = pass
           this.codeUpdates++
         }
         continue
@@ -131,8 +132,7 @@ export class SearchFlow {
       this.positions.set(hit.link, position)
       if ((position - first) % SEARCH_BATCH === 0) this.batch++
       this.rows.push({ stamp: this.stamp, title: hit.title, info: hit.info, link: hit.link,
-        pass: source.kind === 'disk' && validSharePass(hit.pass) ? hit.pass : '', origin: hit.origin,
-        position, batch: this.batch, native: source.kind === 'disk' && nativeShare(hit.link),
+        pass, origin: hit.origin, position, batch: this.batch, native: source.kind === 'disk' && nativeShare(hit.link),
         health: SearchHealth.Unchecked, rank: 1 })
     }
     if (advanced && job.page < 10 && paged(source) && this.rows.length < 600) {

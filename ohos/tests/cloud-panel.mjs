@@ -34,25 +34,101 @@ test('multi-select download follows the selected rows, independent of unselected
   }
 })
 function panel() {
-  const names = ['showWeb','mutate','expired','loadDrive','loginContext','parent','closeSheet','clearSelection','clearFavorites','continueExpiry','restorePath']
+  const names = ['showWeb','mutate','expired','loadDrive','loginContext','parent','closeSheet','clearSelection','clearFavorites','continueExpiry','restorePath',
+    'load','previous','setDirection','folderFrame','refreshFolder','folderAction','liveFile','openHit']
   const owner = { close() {}, async list() { throw new Error('expired') } }
   const events = []
   const store = {
+    watching: () => () => true,
     ownerId: () => 'fixture-owner',
     expire: async () => events.push('expire'),
     prepareLogin: async () => events.push('login')
   }
-  const source = 'class Panel {\n' + names.map(method).join('\n') + '\n}'
-  const Panel = new Function('AccountStore','DriveLogin','touchFeedback','Presence','webview',
-    stripTypeScriptTypes(source, {mode:'transform'})+'; return Panel')(store,
+  const read = file => readFileSync(new URL('../entry/src/main/ets/cloud/'+file,import.meta.url),'utf8')
+  const trail = read('DirectoryTrail.ets').replace(/^import .+$/gm,'').replace(/^export /gm,'')
+  const direction = read('Files.ts').match(/function changeDirection\([^]*?\n\}/)[0]
+  const key = read('Files.ts').match(/function fileKey\([^]*?\n\}/)[0]
+  const source = [trail,direction,key,'class Panel {',...names.map(method),'}'].join('\n')
+  const {Panel, DirectoryTrail} = new Function('AccountStore','DriveLogin','touchFeedback','Presence','webview',
+    stripTypeScriptTypes(source, {mode:'transform'})+'; return {Panel,DirectoryTrail}')(store,
       {expired: e => e.message === 'expired'},()=>{},{Check:'check'}, { WebviewController:class{} })
   const model = Object.assign(new Panel(),{
     link:{platform:'quark'}, owner, account:owner, drive:true, info:'ready', pending:false, web:false,
     driveRead:0, webRevision:0, busy:false, disposed:false, stack:[{id:'here'}], items:[{id:'old'}], error:'',
-    history:{clear(){}}, stopSearch(){}, onPresence(){}, capacity(){}, toast(){}, failure(e){ throw e }
+    history:new DirectoryTrail(), folderStamp:1, refreshingStamp:-1, folderDirection:0, scrollOffset:0,
+    getUIContext:()=>({animateTo:(_options,fn)=>fn()}), action:(name,[row])=>events.push([name,row]),
+    stopSearch(){}, onPresence(){}, capacity(){}, bindFavorites(){}, toast(){}, failure(e){ throw e }
   })
   return { model, events, store, owner }
 }
+
+test('back during a slow pull never exposes files from the child in an uncached parent',async()=>{
+  const {model,owner,events}=panel()
+  const calls=[]
+  owner.list=id=>new Promise(resolve=>calls.push({id,resolve}))
+  const child=model.folderFrame()
+  const row=model.items[0]
+  const pull=model.refreshFolder(child.stamp)
+  assert.equal(model.items[0],row)
+  model.folderAction(child.stamp,'删除',row)
+  assert.equal(model.previous(false),true)
+  const root=model.folderFrame()
+  assert.deepEqual(calls.map(call=>call.id),['here','0'])
+  assert.equal(root.depth,0)
+  assert.notEqual(model.refreshingStamp,root.stamp)
+  assert.deepEqual(model.items,[])
+  model.folderAction(root.stamp,'删除',row)
+  assert.deepEqual(events,[])
+  calls[0].resolve([row])
+  await pull
+  assert.equal(model.busy,true)
+  assert.deepEqual(model.items,[])
+  calls[1].resolve([{id:'root'}])
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(model.items,[{id:'root'}])
+  assert.equal(model.busy,false)
+})
+
+test('cached back and sibling navigation isolate delayed pull events, actions and refresh completion',async()=>{
+  const {model,owner,events}=panel()
+  const calls=[]
+  owner.list=id=>new Promise(resolve=>calls.push({id,resolve}))
+  const sibling={id:'sibling',folder:true}
+  const row={id:'same',name:'same.txt',bytes:1,modified:1,contentRevision:'v1',spaceId:'space'}
+  model.history.remember([],[sibling,row],24,undefined,()=>true)
+  const old=model.folderFrame()
+  const first=model.refreshFolder(old.stamp)
+  model.previous(false)
+  assert.equal(model.items[1],row)
+  assert.equal(model.busy,false)
+  await model.refreshFolder(old.stamp)
+  const loading=model.load([sibling])
+  assert.deepEqual(model.items,[])
+  assert.deepEqual(calls.map(call=>call.id),['here','sibling'])
+  calls[1].resolve([row])
+  await loading
+  const current=model.folderFrame()
+  model.folderAction(old.stamp,'删除',row)
+  const second=model.refreshFolder(current.stamp)
+  await model.refreshFolder(current.stamp)
+  calls[0].resolve([{id:'late'}])
+  await first
+  assert.equal(model.refreshingStamp,current.stamp)
+  assert.equal(model.busy,true)
+  assert.deepEqual(model.items,[row])
+  assert.deepEqual(calls.map(call=>call.id),['here','sibling','sibling'])
+  const fresh={...row,contentRevision:'v2',grant:'new'}
+  calls[2].resolve([fresh])
+  await second
+  assert.equal(model.refreshingStamp,-1)
+  assert.equal(model.busy,false)
+  for (const stale of [row,{...fresh,modified:2},{...fresh,spaceId:'other'}]) {
+    model.folderAction(current.stamp,'删除',stale)
+  }
+  assert.deepEqual(events,[])
+  model.folderAction(current.stamp,'下载',{...fresh,grant:'old'})
+  assert.deepEqual(events,[['下载',fresh]])
+})
 
 test('a login expiry on the post-mutation listing cannot strand a signed-out drive',async () => {
   const {model, events} = panel()
@@ -127,7 +203,9 @@ function sharedPanel() {
     async expire(){events.push('expire');state.generation++;state.expired=true;state.onExpiry?.()}
   }
   const body=['renewShareLogin','requestLogin','resumeShare','endLogin'].map(method).join('\n')
-  const Model=new Function('AccountStore','Presence',stripTypeScriptTypes('class P{\n'+body+'\n}',{mode:'transform'})+
+  const key = readFileSync(new URL('../entry/src/main/ets/cloud/Files.ts', import.meta.url),'utf8')
+    .match(/function fileKey\([^]*?\n\}/)[0]
+  const Model=new Function('AccountStore','Presence',stripTypeScriptTypes(key+'\nclass P{\n'+body+'\n}',{mode:'transform'})+
     ';return P')(store,{Check:'check'})
   const file={id:'123',name:'x.pdf',bytes:120,grant:'old',folder:false,modified:17}
   const model=Object.assign(new Model(),{
@@ -178,5 +256,52 @@ test('after sign-in, only a matching row from a new session resumes the chosen a
     await model.resumeShare(action==='save'?[]:[file],action==='preview'?file:undefined,action==='save'?[file]:[])
     assert.deepEqual(events,['switched','left'].includes(action)?['refresh']:
       ['denied','changed','duplicate'].includes(action)?['refresh','notice']:['refresh',action+':fresh'])
+  }
+})
+
+test('a reused Baidu path or changed original cannot redirect a search or an old menu to a replacement', async () => {
+  const hit = {name:'same.mp4', id:'/sub/same.mp4', folder:false, bytes:4096, modified:15, grant:'111'}
+  const {model,events} = panel()
+  model.link.platform = 'baidu'
+  model.searching = true
+  model.reveal = () => {}
+  model.load = async path => { model.stack = path; model.items = [{...hit,grant:'222'}] }
+  await model.openHit('下载', [{id:'/'},{id:'/sub'}], hit)
+  model.folderAction(model.folderStamp,'删除',hit)
+  assert.deepEqual(events, [])
+  const current = model.items[0]
+  for (const old of [{...current,md5:'2'},{...current,contentRevision:'old'},{...current,grant:undefined}]) {
+    model.folderAction(model.folderStamp,'删除',old)
+  }
+  assert.deepEqual(events, [])
+  model.folderAction(model.folderStamp,'下载',{...current})
+  assert.deepEqual(events,[['下载',current]])
+  model.drive = false
+  const folder = {...hit, folder:true}
+  model.items = [{...folder, grant:'222'}]
+  assert.equal(model.liveFile(folder),undefined)
+  const file = {...hit,id:'111',grant:undefined}
+  model.items = [{...file}]
+  assert.equal(model.liveFile(file), model.items[0])
+  model.items.push({...file})
+  assert.equal(model.liveFile(file), undefined)
+})
+
+test('resuming a share after login rejects a different Baidu folder or original digest and preserves file kind', async () => {
+  for (const change of ['id','digest','duplicate','same-id-folder']) {
+    const {model,state,file,events} = sharedPanel()
+    if (change === 'id') {
+      model.link.platform = 'baidu'
+      Object.assign(file, {id:'/a',folder:true,name:'a',bytes:0,grant:'21'})
+      state.rows = [{...file,grant:'22'}]
+    }
+    if (change === 'digest') {
+      file.md5 = 'a'.repeat(32)
+      state.rows = [{...file,md5:'b'.repeat(32)}]
+    }
+    if (change === 'duplicate') state.rows = [file,{...file},{...file}]
+    if (change === 'same-id-folder') state.rows = [{...file,folder:true},{...file,grant:'fresh'}]
+    await model.resumeShare([file],undefined,[])
+    assert.deepEqual(events,['refresh',change === 'same-id-folder' ? 'download:fresh':'notice'])
   }
 })

@@ -15,7 +15,8 @@ import { common, ApplicationStateChangeCallback } from '@kit.AbilityKit'
 import { preferences } from '@kit.ArkData'
 import { PiPWindow, window, LengthMetrics } from '@kit.ArkUI'
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit'
-import { MediaItem, MediaRefresh, MediaSourceTicket, Caption, clock, extension, mimeOf, parseCaptions, captionAt } from './MediaFormat'
+import { DownloadPlayback, MediaItem, MediaRefresh, MediaSourceTicket, Caption, clock, extension, mimeOf, parseCaptions,
+  captionAt } from './MediaFormat'
 import { DocumentPreview, online, openOutside, readBytes, decodeBytes } from './Preview'
 
 export { MediaItem }
@@ -45,6 +46,7 @@ export struct MediaPanel {
   cloud: boolean = false
   valid: () => boolean = () => true
   refresh?: MediaRefresh
+  download?: DownloadPlayback
   private checkAccount: () => boolean = () => true
   private accountTimer: number = -1
   private expired: boolean = false
@@ -57,6 +59,7 @@ export struct MediaPanel {
   @State private playhead: number = 0
   @State private duration: number = 0
   @State private error: string = ''
+  @State private retryAllowed: boolean = true
   @State private speed: number = 1
   @State private holdRate: number = 2
   @State private activeRate: number = 1
@@ -131,7 +134,7 @@ export struct MediaPanel {
 
   private authorized(): boolean {
     if (this.expired || this.gone) return false
-    try { if (this.checkAccount()) return true } catch {}
+    try { if (this.checkAccount() && (!this.download || this.download.valid())) return true } catch {}
     this.expired = true
     clearInterval(this.accountTimer)
     this.keepOn(false)
@@ -176,14 +179,20 @@ export struct MediaPanel {
   }
 
   aboutToAppear(): void {
-    this.checkAccount = this.valid
+    const download = this.download
+    const account = this.valid
+    const path = this.url
+    // Both the player and the loader check the queue grant at the point of
+    // use. Only run an additional account check when it is a different guard.
+    this.checkAccount = download ? (): boolean => this.download === download && this.url === path &&
+      (account === download.valid || account()) : account
     if (!this.authorized()) return
-    if (this.cloud || Object.keys(this.headers).length > 0) {
+    if (this.download || this.cloud || Object.keys(this.headers).length > 0) {
       this.accountTimer = setInterval(() => { this.authorized() }, 1000)
     }
     this.currentUrl = this.url
     this.currentTitle = this.title
-    if (this.preview) {
+    if (this.preview && !this.download) {
       return
     }
     try { this.context().getApplicationContext().on('applicationStateChange', this.lifecycle) } catch {}
@@ -200,7 +209,7 @@ export struct MediaPanel {
       this.resumeEnabled = this.prefs.getSync('resumeEnabled', true) === true
     } catch (_) {}
     this.activeRate = this.speed
-    if (!this.cloud && !Object.keys(this.headers).length) {
+    if (!this.download && !this.cloud && !Object.keys(this.headers).length) {
       this.currentIndex = this.playlist.findIndex((item: MediaItem) => item.url === this.url)
       this.reorder(this.episodeOrder)
     }
@@ -216,7 +225,7 @@ export struct MediaPanel {
     this.gone = true
     clearInterval(this.accountTimer)
     this.cancelScrub()
-    if (!this.preview) {
+    if (!this.preview || this.download) {
       try { this.context().getApplicationContext().off('applicationStateChange', this.lifecycle) } catch {}
     }
     this.generation++
@@ -248,7 +257,7 @@ export struct MediaPanel {
   }
 
   private protectedMedia(): boolean {
-    return online(this.currentUrl) && privateSource(this.currentUrl, this.headers, this.cloud)
+    return this.download !== undefined || (online(this.currentUrl) && privateSource(this.currentUrl, this.headers, this.cloud))
   }
 
   // A preference key must never contain address parameters or a user's playback token.
@@ -285,7 +294,7 @@ export struct MediaPanel {
   }
 
   private async captureFrame(): Promise<void> {
-    if (this.capturing || online(this.currentUrl) || !this.authorized()) {
+    if (this.capturing || this.download || online(this.currentUrl) || !this.authorized()) {
       return
     }
     this.capturing = true
@@ -301,7 +310,7 @@ export struct MediaPanel {
   }
 
   private hasEpisodes(): boolean {
-    return this.currentIndex >= 0 && this.playlist.length > 1 && !this.cloud && !Object.keys(this.headers).length
+    return !this.download && this.currentIndex >= 0 && this.playlist.length > 1 && !this.cloud && !Object.keys(this.headers).length
   }
 
   private reorder(order: number): void {
@@ -442,13 +451,14 @@ export struct MediaPanel {
   }
 
   private async load(path: string, name: string, retry: boolean = false): Promise<void> {
-    if (retry && !this.error) return
-    if (!this.authorized() || ((this.cloud || Object.keys(this.headers).length > 0) && path !== this.url)) return
+    if (retry && (!this.error || !this.retryAllowed)) return
+    if (!this.authorized() || ((this.download || this.cloud || Object.keys(this.headers).length > 0) && path !== this.url)) return
     const serial = ++this.generation
-    const refresh = retry && this.cloud && online(path) ? this.refresh : undefined
+    const download = this.download
+    const refresh = retry && !download && this.cloud && online(path) ? this.refresh : undefined
     this.cancelScrub()
     // Preserve a failed seek across unsuccessful manual attempts, in memory only.
-    this.retryAt = refresh ? this.playhead || this.retryAt : 0
+    this.retryAt = refresh || (download && retry) ? this.playhead || this.retryAt : 0
     this.persist(this.playhead)
     this.ready = false
     this.playing = false
@@ -462,6 +472,7 @@ export struct MediaPanel {
     this.zoom = 1
     this.savedAt = 0
     this.error = ''
+    this.retryAllowed = true
     this.panel = ''
     this.caption = ''
     this.showControls = true
@@ -552,22 +563,22 @@ export struct MediaPanel {
           this.caption = item.text ?? ''
         }
       })
-      if (online(path)) {
-        if (this.protectedMedia()) {
-          const stream = new CloudPlayback(ticket.url, ticket.headers, ticket.bytes, extension(name, path), (reason: string) => {
+      if (download || this.protectedMedia()) {
+        const stream = new CloudPlayback(ticket.url, ticket.headers, ticket.bytes, extension(name, path),
+          (reason: string, retryable: boolean = true) => {
             if (serial === this.generation) {
               this.error = reason
+              this.retryAllowed = retryable
               this.ready = false
               this.playing = false
               this.keepOn(false)
             }
-          }, this.checkAccount)
-          this.stream = stream
-          if (this.hidden()) stream.suspend()
-          await p.setMediaSource(stream.source())
-        } else {
-          p.url = path
-        }
+          }, this.checkAccount, download)
+        this.stream = stream
+        if (this.hidden()) stream.suspend()
+        await p.setMediaSource(stream.source())
+      } else if (online(path)) {
+        p.url = path
       } else {
         const handle = await fs.open(path, fs.OpenMode.READ_ONLY)
         if (serial !== this.generation) {
@@ -580,7 +591,8 @@ export struct MediaPanel {
     } catch (error) {
       if (serial === this.generation) {
         this.stream?.close()
-        if (!this.error) this.error = this.protectedMedia() ? previewError((error as Error).message) :
+        if (!this.error) this.error = download ? '暂时无法播放，请稍后重试' :
+          this.protectedMedia() ? previewError((error as Error).message) :
           '媒体无法打开，请检查文件或访问权限'
       }
     }
@@ -1019,7 +1031,7 @@ export struct MediaPanel {
           PlayerIcon({ label: '设置', glyph: $r('sys.symbol.gearshape'),
             selected: this.panel === '设置', action: () => this.flip('设置') })
           if (!this.isAudio && this.ready) {
-            if (!online(this.currentUrl)) {
+            if (!this.download && !online(this.currentUrl)) {
               PlayerIcon({ label: '截图', glyph: $r('sys.symbol.camera'), action: () => { this.captureFrame() } })
             }
             PlayerIcon({ label: this.pipActive ? '回到应用' : '画中画', glyph: $r('sys.symbol.rectangle_on_rectangle'),
@@ -1225,7 +1237,11 @@ export struct MediaPanel {
       if (this.error.length > 0) {
         Column({ space: 16 }) {
           Text(this.error).fontColor(Color.White).fontSize(16).textAlign(TextAlign.Center)
-          PlayerChip({ label: '重试', selected: true, action: () => { this.load(this.currentUrl, this.currentTitle, true) } })
+          if (this.retryAllowed) {
+            PlayerChip({ label: '重试', selected: true, action: () => { this.load(this.currentUrl, this.currentTitle, true) } })
+          } else {
+            PlayerChip({ label: '返回传输', selected: true, action: () => this.onClose() })
+          }
         }.padding(15)
       } else if (!this.ready) {
         LoadingProgress().color('#97B9FF').width(44).height(44)
@@ -1266,7 +1282,7 @@ export struct MediaPanel {
   }
 
   build() {
-    if (this.preview) {
+    if (this.preview && !this.download) {
       DocumentPreview({ title: this.title, url: this.url, headers: this.headers, bytes: this.bytes, cloud: this.cloud,
         valid: this.checkAccount, refresh: this.refresh, onClose: this.onClose })
     } else {

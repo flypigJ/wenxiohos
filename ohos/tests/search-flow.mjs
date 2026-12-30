@@ -10,7 +10,7 @@ const code=[read('../core/Providers.ts'),read('../core/Links.ts'),read('Lookup.t
   read('SearchClient.ets'),'class SearchPanel'+view+'}'].join('\n')
   .replace(/^import .+$/gm,'').replace(/^export /gm,'').replace(/@(State|Prop) /g,'')
 const load=new Function('rcp','util','preferences','Scroller','Edge','pasteboard',stripTypeScriptTypes(code,{mode:'transform'})+
-  '\nreturn {SearchFlow,SearchPanel,searchTerm,SearchHealth}')
+  '\nreturn {SearchFlow,SearchPanel,searchTerm,SearchHealth,parseLinks}')
 const flush=()=>new Promise(resolve=>setImmediate(resolve))
 const source=(key,kind='disk')=>({key,name:key,kind,baseUrl:'https://'+key+'.example.org',search:{
   request:{path:'/s?q=$'+'{keyword}&p=$'+'{page}'},response:{type:'json'},list:{path:'items'},
@@ -29,13 +29,13 @@ function mock(reply,db=new Map(),clipboard=()=>{throw Error('Read denied')}) {
   }}
   const preferences={getPreferencesSync:()=>({getSync:(key,other)=>db.get(key)??other,
     putSync:(key,value)=>db.set(key,value),flush:async()=>{}})}
-  const {SearchPanel,SearchFlow,searchTerm,SearchHealth}=load(rcp,
+  const {SearchPanel,SearchFlow,searchTerm,SearchHealth,parseLinks}=load(rcp,
     {TextDecoder:{create:()=>({decodeToString:data=>new TextDecoder().decode(data)})}},
     preferences,class{scrollEdge(){}},{Top:0},{getSystemPasteboard:()=>({getData:clipboard})})
   const panel=new SearchPanel()
   panel.getUIContext=()=>({getHostContext:()=>({})})
   panel.aboutToAppear()
-  return {panel,calls,SearchFlow,searchTerm,SearchHealth,db}
+  return {panel,calls,SearchFlow,searchTerm,SearchHealth,parseLinks,db}
 }
 
 test('first use keeps the keyword, filters rules by channel, enables one explicitly and sends no automatic search',async()=>{
@@ -378,6 +378,48 @@ test('a late exact-link code updates a visible result without reordering or expo
   assert.deepEqual(opened,[empty.link+' 提取码: Z7jk'])
 })
 
+test('only a code that will open the exact result can claim it before a later source',async()=>{
+  for(const [link,first,later] of [
+    ['https://pan.quark.cn/s/example','12345','Z7jk'],
+    ['https://pan.baidu.com/s/1example','none1','Bb66'],
+    ['https://mypikpak.com/s/example','abc','longCode']
+  ]){
+    let release
+    const row={...hit('example'),link,pass:first}
+    const {panel,parseLinks}=mock(url=>url.hostname.startsWith('early.')?{items:[row]}:
+      new Promise(resolve=>{release=resolve}))
+    panel.rules=[source('early'),source('late')]
+    const opened=[]
+    panel.onLink=value=>opened.push(...parseLinks(value))
+    panel.submit('example')
+    await flush()
+    assert.equal(panel.found[0].pass,'')
+    release({items:[{...row,pass:later}]})
+    await flush()
+    assert.equal(panel.found.length,1)
+    assert.equal(panel.found[0].pass,later)
+    panel.choose(panel.found[0])
+    assert.deepEqual(opened.map(item=>[item.url,item.code]),[[link,later]])
+  }
+})
+
+test('embedded codes win before same-page deduplication, with no duplicate label on copy or open',async()=>{
+  const plain=hit('plain')
+  const embedded={...hit('embedded'),link:'https://pan.quark.cn/s/embedded?pwd=Z7jk'}
+  const ali={...hit('alias'),link:'https://www.alipan.com/s/alias?accessCode=A912'}
+  const fast={...hit('transfer'),link:'https://www.alipan.com/t/transfer'}
+  const {panel,parseLinks}=mock(()=>({items:[{...plain,pass:'12345'},plain,embedded,ali,fast]}))
+  panel.rules=[source('one')]
+  panel.submit('example')
+  await flush()
+  assert.deepEqual(panel.found.map(row=>row.pass),['Ab12','Z7jk','A912',''])
+  const values=[]
+  panel.onLink=value=>values.push(value)
+  for(const row of panel.found)panel.choose(row)
+  assert.deepEqual(values,[plain.link+' 提取码: Ab12',embedded.link,ali.link,fast.link])
+  assert.deepEqual(values.map(text=>parseLinks(text)[0].code),panel.found.map(row=>row.pass))
+})
+
 test('same-page, later-page and in-flight results preserve the first valid pass and probe identity',async()=>{
   const empty={...hit('original'),pass:''}
   const enriched={...empty,title:'duplicate',pass:'Se42'}
@@ -389,7 +431,7 @@ test('same-page, later-page and in-flight results preserve the first valid pass 
   assert.equal(panel.found.length,1)
   const flow=new SearchFlow()
   const [a,b]=flow.start('test',[source('a'),source('b')])
-  flow.receive(a,[empty],true)
+  flow.receive(a,[{...empty,pass:'12345'}],true)
   const probe=flow.rows[0]
   flow.receive(b,[{...empty,pass:'malformed!'}],true)
   assert.equal(probe.pass,'')

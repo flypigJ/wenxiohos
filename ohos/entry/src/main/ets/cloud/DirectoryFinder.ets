@@ -1,5 +1,4 @@
 import { pressLight } from '../core/TouchLight'
-import { touchFeedback } from '../core/Feedback'
 import { EmptyList } from '../core/Controls'
 import { DirectoryHistory, DirectoryProgress, directoryTypes, matchesDirectory } from './DirectorySearchModel'
 import { DirectorySearch } from './DirectorySearch'
@@ -171,7 +170,7 @@ export struct DirectoryFinder {
     }.padding({ top: 9, bottom: 9, left: 16, right: 16 }).width('100%').constraintSize({ minHeight: 60 })
       .attributeModifier(pressLight).onClick(() => this.open('打开', hit))
       .bindContextMenu(this.menu(hit), ResponseType.LongPress,
-        { preview: MenuPreviewMode.IMAGE, onAppear: () => touchFeedback() })
+        { preview: MenuPreviewMode.IMAGE, hapticFeedbackMode: HapticFeedbackMode.AUTO })
   }
 
   build() {

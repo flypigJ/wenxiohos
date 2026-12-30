@@ -132,6 +132,7 @@ function download({platform='quark', personal=false, account=true, selected=file
     usesAccount(){return state.logged}
     async direct(row){record('direct');assert.equal(row.download,state.source.url);return state.source}
     publicDownload(row){record('public');return state.source}
+    async pan123Download(row){return this.publicDownload(row)}
     cancel(){record('cancel')}
   }
   class Drive {

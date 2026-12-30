@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
-const src=['DirectorySearchModel.ts','DirectorySearch.ets'].map(name=>
+const src=['Files.ts','DirectorySearchModel.ts','DirectorySearch.ets'].map(name=>
   readFileSync(new URL('../entry/src/main/ets/cloud/'+name,import.meta.url),'utf8')
     .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
 const load=new Function('AccountStore','DriveLogin',stripTypeScriptTypes(src,{mode:'transform'})+
@@ -165,4 +165,14 @@ test('history is opt-in, scoped to the page and active identity, bounded, privat
   a.setEnabled(false)
   a.setEnabled(true)
   assert.deepEqual(a.list(),[])
+})
+
+test('a file and a folder with the same numeric ID are independent in either order', async () => {
+  const rows = [file('42','demo.txt'), folder('42','sub')]
+  for (const root of [rows, rows.slice().reverse()]) {
+    const drive = {list: async id => {assert.equal(id, '42'); return [file('43', 'demo-child.txt')]}}
+    const state = await new DirectorySearch('pan123', drive).start([], root, 'demo')
+    assert.equal(state.partial, false)
+    assert.deepEqual(state.groups.map(group => group.files[0].name), ['demo.txt','demo-child.txt'])
+  }
 })

@@ -8,6 +8,7 @@ import { http } from '@kit.NetworkKit'
 import { util } from '@kit.ArkTS'
 import { Link, hostOf, AliyunShareRoute, aliyunShareRoute, aliyunFastError } from '../core/Links'
 import { Pan115Content } from './Pan115Content'
+import { Pan123Content, pan123Headers } from './Pan123Content'
 import { LanzouContent } from './LanzouContent'
 import { BaiduContent } from './BaiduContent'
 import { RestoreRequest } from './drives/Protocol'
@@ -200,6 +201,7 @@ export class ShareSession {
   private extra?: ExtraShares
   private baiduContent?: BaiduContent
   private panContent?: Pan115Content
+  private pan123Content?: Pan123Content
   private lanContent?: LanzouContent
   private link: Link
   private aliRoute?: AliyunShareRoute
@@ -273,6 +275,7 @@ export class ShareSession {
     this.extra?.cancel()
     this.baiduContent?.cancel()
     this.panContent?.cancel()
+    this.pan123Content?.cancel()
     this.lanContent?.cancel()
     this.disposed = true
     this.fastVersion = ''
@@ -633,13 +636,25 @@ export class ShareSession {
     if (!receipt || receipt.name !== file.name || receipt.size !== file.bytes || receipt.url !== file.download) {
       throw new Error('分享内容已变化，请刷新目录后重新选择')
     }
-    if (this.link.platform === 'aliyun' || this.link.platform === 'pan123') {
-      const ali = this.link.platform === 'aliyun'
-      headers['Referer'] = ali ? 'https://www.aliyundrive.com/' : 'https://yun.123pan.cn/'
+    if (this.link.platform === 'pan123') return { url: receipt.url, headers: pan123Headers() }
+    if (this.link.platform === 'aliyun') {
+      headers['Referer'] = 'https://www.aliyundrive.com/'
       headers['User-Agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
-        '(KHTML, like Gecko) Chrome/' + (ali ? '131' : '127') + '.0.0.0 Safari/537.36'
+        '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
     }
     return { url: receipt.url, headers }
+  }
+
+  async pan123Download(file: DriveFile): Promise<DriveSource> {
+    if (this.link.platform !== 'pan123' || this.pan123Content) throw new Error('请重新选择 123 分享文件')
+    const ticket = this.publicDownload(file)
+    const content = new Pan123Content()
+    this.pan123Content = content
+    try {
+      const url = await content.resolve(ticket.url, file)
+      this.publicDownload(file)
+      return { url, headers: ticket.headers }
+    } finally { this.pan123Content = undefined }
   }
 
   async list(folder: string, path: DriveFile[] = []): Promise<DriveFile[]> {

@@ -10,6 +10,19 @@ function mutable(file: DriveFile): boolean {
     !(file.folder && ['0', '-10', '-12', '-13', '-14', '-15', '-16'].includes(file.id))
 }
 
+function checkTianyiResponse(data: Json, failure: string): void {
+  // The first non-success code is authoritative, including permission errors.
+  for (const key of ['errorCode', 'res_code', 'code']) {
+    const code = field(data, [key])
+    if (['', '0', 'success'].includes(code.toLowerCase())) continue
+    if (['401', 'UserNotLogin', 'InvalidSessionKey', 'CommonInvalidSessionKey', 'SafeAccessLoginTimeout',
+      'InvalidAccessToken', 'AccessTokenHasExpired', 'AccessTokenHasExired'].includes(code)) {
+      throw new Error('登录已过期，请重新登录')
+    }
+    throw new Error(failure)
+  }
+}
+
 export class Tianyi extends Adapter {
   private spaces: FamilySpaces = new FamilySpaces('tianyi')
 
@@ -17,14 +30,7 @@ export class Tianyi extends Adapter {
     const args = query(params)
     const data = await this.http.send({ method: 'GET', headers: {},
       path: '/open/family/' + path + '.action' + (args ? '?' + args : '') })
-    for (const key of ['errorCode', 'res_code', 'code']) {
-      const code = field(data, [key])
-      if (['401', 'UserNotLogin', 'InvalidSessionKey', 'CommonInvalidSessionKey', 'SafeAccessLoginTimeout',
-        'InvalidAccessToken', 'AccessTokenHasExpired', 'AccessTokenHasExired'].includes(code)) {
-        throw new Error('登录已过期，请重新登录')
-      }
-      if (!['', '0', 'success'].includes(code.toLowerCase())) throw new Error('天翼家庭云暂不可用，请重新选择空间')
-    }
+    checkTianyiResponse(data, '天翼家庭云暂不可用，请重新选择空间')
     if (data['success'] === false || data['familyId'] && params['familyId'] &&
       field(data, ['familyId']) !== params['familyId']) throw new Error('天翼家庭空间已变化，请重新选择')
     return data
@@ -37,11 +43,7 @@ export class Tianyi extends Adapter {
     const data = await this.http.send({ method: post ? 'POST' : 'GET',
       path: '/api/open/' + path + '.action?noCache=' + Date.now() + (post ? '' : '&' + query(params)),
       tianyiCookie, body: jsonBody ? JSON.stringify(jsonBody) : post ? query(params) : undefined, headers })
-    for (const key of ['errorCode', 'res_code', 'code']) {
-      if (!['', '0', 'success'].includes(field(data, [key]).toLowerCase())) {
-        throw new Error('天翼云盘请求失败，请核对账号权限和文件状态')
-      }
-    }
+    checkTianyiResponse(data, '天翼云盘请求失败，请核对账号权限和文件状态')
     return data
   }
 

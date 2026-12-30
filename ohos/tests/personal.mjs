@@ -44,6 +44,24 @@ function fixture(platform, data) {
 }
 
 for (const platform of ['quark','uc']) {
+  test(platform+' validates a single login page, then reads the complete native root', async()=>{
+    const size = platform === 'quark' ? 100 : 50
+    const page = {list:Array.from({length:size}, (_, i) =>
+      ({fid:String(i+1), file_name:'file-'+i, size:12, dir:0}))}
+    const end = {list:[{fid:'last', file_name:'last.txt', size:7, dir:0}]}
+    const {account,calls} = fixture(platform,[page,page,end])
+    const first = await account.list('0',true)
+    assert.equal(first.length,size)
+    assert.equal(calls.length,1)
+    assert.equal(account.loginPageSize,size)
+    const files = await account.list('0')
+    assert.equal(files.length,size+1)
+    assert.equal(files.at(-1).id,'last')
+    assert.deepEqual(calls.map(r=>r.url.searchParams.get('_page')),['1','1','2'])
+    assert.ok(calls.every(r=>r.url.searchParams.get('_size')===String(size)))
+    await assert.rejects(fixture(platform,[{list:[page.list[0],page.list[0]]}]).account.list('0',true),/目录已变化/)
+  })
+
   test(platform+' rejects business errors, incomplete receipts and expired logins without replaying writes',async()=>{
     for(const envelope of [{status:200,code:41060,data:{}},{status:'200',code:'-1',data:{}},
       {status:200,code:null,data:{}},{status:200,code:false,data:{}},{status:200},{status:200,data:null},

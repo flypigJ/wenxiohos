@@ -170,11 +170,11 @@ export class DriveLogin {
       attempted = auth
       const account = new Personal(platform, login, pinned)
       this.pending = account
-      // Baidu authenticates against the root listing. Quota is optional
-      // and a large root must not keep the browser open until its last page.
+      // Baidu authenticates without quota. Validate only the first page
+      // where supported, leaving full pagination to the native directory.
       if (platform !== 'baidu') await account.connect()
       if (this.stopped) return
-      const files = await account.list('0', platform === 'baidu')
+      const files = await account.list('0', account.loginPageSize > 0)
       if (this.stopped || this.pending !== account) return
       // The account seen by the provider must belong to the very same
       // credentials as the root listing. Recheck the page after both calls.

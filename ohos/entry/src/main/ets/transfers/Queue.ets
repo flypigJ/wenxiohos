@@ -1,7 +1,7 @@
 import { AccountStore } from '../cloud/AccountStore'
 import { Batch, BatchResult } from './Folder'
 import { DownloadSource } from './DownloadSource'
-import { MediaRefresh } from '../media/MediaFormat'
+import { DownloadPlayback, MediaRefresh } from '../media/MediaFormat'
 import { Hls } from './Hls'
 import { DriveRanges } from './DriveRanges'
 import { Parallel } from './Parallel'
@@ -11,7 +11,7 @@ import { request } from '@kit.BasicServicesKit'
 import { util } from '@kit.ArkTS'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { fileIo as fs, picker } from '@kit.CoreFileKit'
-import { connectionChoices, lanesFor, limitsFor, driveLimits, active, canPause, canResume, checkedUrl, Download, Options, Phase, safeName, sample, terminal } from './TransferModel'
+import { connectionChoices, lanesFor, limitsFor, driveLimits, active, isMedia, canPause, canResume, checkedUrl, Download, Options, Phase, safeName, sample, terminal } from './TransferModel'
 
 class Index {
   options: Options = new Options()
@@ -365,6 +365,22 @@ export class Queue {
 
   static path(item: Download): string {
     return Queue.dir + '/' + item.file
+  }
+
+  static playback(item: Download): DownloadPlayback | undefined {
+    // Resolve the live record rather than trusting a stale or proxied row.
+    const row = Queue.index.items.find((task: Download) => task.tid === item.tid && task.file === item.file)
+    if (!row || row.phase !== Phase.Running || row.transport !== 'stream' || !isMedia(row.name)) return undefined
+    const job = Queue.fast.get(row.tid)
+    if (!(job instanceof DriveRanges)) return undefined
+    const account = row.owner ? AccountStore.watching(row.platform) : (): boolean => true
+    const tid = row.tid
+    const file = row.file
+    const available = (): boolean => row.tid === tid && row.file === file && (!row.busy || row.publishing) &&
+      (!row.owner || (account() && AccountStore.downloadId(row.platform) === row.owner && Queue.allowed(row))) &&
+      (row.phase === Phase.Done ? Queue.index.items.includes(row) :
+        row.phase === Phase.Running && Queue.fast.get(tid) === job)
+    return job.playback(Queue.path(row), available)
   }
 
   static verify(item: Download): boolean {

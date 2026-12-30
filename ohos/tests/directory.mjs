@@ -81,3 +81,32 @@ test('lazy list refresh swaps the target of an unchanged row and detaches a remo
   assert.equal(calls, 2)
   assert.equal(rows.totalCount(), 0)
 })
+
+test('animating the old folder out freezes its list, including while the next folder loads',()=>{
+  const code=readFileSync(new URL('../entry/src/main/ets/cloud/DirectoryList.ets',import.meta.url),'utf8')
+  const changed=code.match(/^  private changed\(\): void \{[\s\S]*?\n  }/m)[0]
+  const View=new Function(stripTypeScriptTypes('class View {\n'+changed+'\n}',{mode:'transform'})+'\nreturn View')()
+  let stamp=1
+  const view=key=>Object.assign(new View(),{current:()=>key===stamp,data:new DirectoryRows()})
+  const parent=view(1)
+  parent.rows=[dir('original')]
+  parent.changed()
+  const key=parent.data.key(0)
+  ++stamp
+  const child=view(2)
+  for (const next of [[],[dir('child')]]) {
+    for (const page of [parent,child]) {page.rows=next;page.changed()}
+    assert.equal(parent.data.getData(0).id,'original')
+    assert.equal(parent.data.key(0),key)
+    assert.equal(parent.empty,false)
+    assert.equal(child.empty,next.length===0)
+    assert.equal(child.data.totalCount(),next.length)
+  }
+  ++stamp
+  const restored=view(3)
+  restored.rows=child.rows=[dir('original')]
+  restored.changed()
+  child.changed()
+  assert.equal(child.data.getData(0).id,'child')
+  assert.equal(restored.data.getData(0).id,'original')
+})

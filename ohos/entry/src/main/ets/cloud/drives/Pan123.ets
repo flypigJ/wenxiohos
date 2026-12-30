@@ -1,6 +1,8 @@
 import { util } from '@kit.ArkTS'
 import { cryptoFramework } from '@kit.CryptoArchitectureKit'
-import { contentMd5, DriveFile } from '../Files'
+import { contentMd5, DriveFile, fileKey } from '../Files'
+import { publicAllowed } from '../ContentLinks'
+import { Pan123Content, pan123Headers, pan123Original } from '../Pan123Content'
 import { RestoreRequest, RestoreDetail } from './Protocol'
 import { checkRestoreSelection, RestoreTransport } from './RestoreTransport'
 import { shareReceipt, wrongExpiry } from '../ShareCapabilities'
@@ -26,17 +28,24 @@ export function webChecksum(path: string, seconds: number, nonce: number): Field
 }
 
 function unpack(wrapped: string): string {
-  const params = /[?&]params=([^&#]+)/.exec(wrapped)
-  if (!params && wrapped.includes('://')) {
-    if (wrapped.includes('download-v2')) throw new Error('无法识别下载地址')
-    return checkLink(wrapped)
+  if (!wrapped || wrapped.length > 32768) throw new Error('无法识别下载地址')
+  let encoded = wrapped
+  if (wrapped.includes('://')) {
+    checkLink(wrapped)
+    if (!/^https:\/\/yun\.123pan\.cn(?::443)?\/download-v2\?/i.test(wrapped)) return wrapped
+    const params = wrapped.slice(wrapped.indexOf('?') + 1).split('&').filter((part: string) => part.startsWith('params='))
+    if (params.length !== 1 || wrapped.includes('#')) throw new Error('无法识别下载地址')
+    encoded = params[0].slice(7)
   }
-  const value = decodeURIComponent(params ? params[1] : wrapped).replace(/-/g, '+').replace(/_/g, '/')
-  const bytes = new util.Base64Helper().decodeSync(value.padEnd(Math.ceil(value.length / 4) * 4, '='))
-  return checkLink(util.TextDecoder.create('utf-8').decodeToString(bytes))
+  try {
+    const value = decodeURIComponent(encoded).replace(/-/g, '+').replace(/_/g, '/')
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(value) || value.length % 4 === 1) throw new Error('format')
+    const bytes = new util.Base64Helper().decodeSync(value.padEnd(Math.ceil(value.length / 4) * 4, '='))
+    return checkLink(util.TextDecoder.create('utf-8').decodeToString(bytes))
+  } catch { throw new Error('无法识别下载地址') }
 }
 
-interface Location { name: string, etag: string, s3: string }
+interface Location { name: string, etag: string, s3: string, blocked: boolean }
 
 // Only the original 123 Etag can supply a content digest. An alias may
 // invalidate a conflicting response, but cannot promote an absent Etag.
@@ -131,11 +140,13 @@ function checkPanTask(data: Json, task: string, source: PanSave, target: string)
 
 export class Pan123 extends Adapter {
   private restoring?: RestoreTransport
+  private content?: Pan123Content
   private retired: boolean = false
 
   close(): void {
     this.retired = true
     this.restoring?.close()
+    this.content?.cancel()
     super.close()
   }
 
@@ -206,11 +217,18 @@ export class Pan123 extends Adapter {
     headers['loginuuid'] = this.uuid
     const response = await this.http.send({ method: body ? 'POST' : 'GET', path: route + (params ? '?' + query(params) : ''),
       headers, body: body ? JSON.stringify(body) : undefined })
-    if (field(response, ['code']) !== '0' || response['success'] === false) {
+    const code = field(response, ['code'])
+    if (code === '401' || code === '20101') throw new Error('123 登录已失效，请重新登录')
+    if (code !== '0' || response['success'] === false) {
       throw new Error('123 网盘拒绝请求，请检查登录和文件状态')
     }
     if (route === '/b/api/file/upload_request') checkPanUploadEnvelope(response)
-    return response['data'] ? record(response['data']) : {}
+    const data: Json = response['data'] ? record(response['data']) : {}
+    if (route === '/api/file/download_info' && (!publicAllowed(response) || !publicAllowed(data))) {
+      throw new Error('网盘不允许下载此文件')
+    }
+    if (route === '/b/api/file/list/new' && !publicAllowed(response)) data['CanDownload'] = false
+    return data
   }
 
   async share(items: DriveFile[], pass: string, days: number): Promise<string> {
@@ -246,6 +264,8 @@ export class Pan123 extends Adapter {
 
   async list(parent: string): Promise<DriveFile[]> {
     const result = new Listing()
+    const locations: Location[] = []
+    let restricted = false
     let cursor = '0'
     do {
       result.next(cursor)
@@ -254,6 +274,7 @@ export class Pan123 extends Adapter {
         'parentFileId': parent, 'trashed': 'false', 'SearchData': '', 'Page': '1', 'OnlyLookAbnormalFile': '0',
         'event': 'homeListFile', 'operateType': '1', 'inDirectSpace': 'false'
       })
+      if (!publicAllowed(data)) restricted = true
       const raw = data['InfoList'] ?? data['infoList']
       const rows = dataRows(Array.isArray(raw) ? raw : record(raw)['list'])
       for (const row of rows) {
@@ -263,13 +284,21 @@ export class Pan123 extends Adapter {
         if (owner && owner !== parent) throw new Error('123 网盘返回了其他目录')
         result.add(id, name, Number(row['Type']) === 1, field(row, ['Size']), field(row, ['UpdateAt']), thumbnail(this.login.platform, row))
         const etag = field(row, ['Etag'])
-        this.metadata.set(id, { name, etag, s3: field(row, ['S3KeyFlag']) })
         const file = result.files[result.files.length - 1]
+        locations.push({ name, etag, s3: field(row, ['S3KeyFlag']), blocked: !publicAllowed(row) })
         const md5 = contentMd5(etag)
         if (panFileMatches(row, parent, file.id, file.bytes, md5)) file.md5 = md5
       }
       cursor = field(data, ['Next'])
-      if (!rows.length || !cursor || cursor === '-1') return result.files
+      if (!rows.length || !cursor || cursor === '-1') {
+        result.files.forEach((file: DriveFile, index: number) => {
+          const meta = locations[index]
+          if (restricted) meta.blocked = true
+          if (meta.blocked) file.downloadBlocked = true
+          this.metadata.set(fileKey(file), meta)
+        })
+        return result.files
+      }
       await new Promise<void>((resolve) => setTimeout(resolve, 200))
     } while (true)
   }
@@ -313,7 +342,7 @@ export class Pan123 extends Adapter {
   }
 
   private location(item: DriveFile): Location {
-    const data = this.metadata.get(item.id)
+    const data = this.metadata.get(fileKey(item))
     if (!data || data.name !== item.name) throw new Error('文件已变更，请刷新目录')
     return data
   }
@@ -335,9 +364,22 @@ export class Pan123 extends Adapter {
   }
 
   async direct(item: DriveFile): Promise<string> {
+    if (this.retired || item.folder || item.downloadBlocked) throw new Error('请选择可下载的文件')
     const meta = this.location(item)
+    if (meta.blocked) throw new Error('网盘不允许下载此文件')
     const data = await this.call('/api/file/download_info', { 'driveId': 0, 'type': 0, 'etag': meta.etag,
       'fileId': idNumber(item.id), 's3keyFlag': meta.s3, 'fileName': item.name, 'size': item.bytes })
-    return unpack(field(data, ['DownloadUrl']))
+    if (this.retired || this.content || this.location(item) !== meta) throw new Error('请重新打开文件')
+    const content = new Pan123Content()
+    this.content = content
+    try {
+      const url = await content.resolve(unpack(field(data, ['DownloadUrl'])), item)
+      if (this.retired || this.location(item) !== meta) throw new Error('请重新打开文件')
+      return url
+    } finally { this.content = undefined }
+  }
+
+  downloadHeaders(url: string): Fields {
+    return !this.retired && pan123Original(url) ? pan123Headers() : {}
   }
 }

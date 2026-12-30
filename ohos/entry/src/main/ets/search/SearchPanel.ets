@@ -9,7 +9,7 @@ import { common } from '@kit.AbilityKit'
 import { pasteboard } from '@kit.BasicServicesKit'
 import { SearchClient } from './SearchClient'
 import { SEARCH_BATCH, SearchHealth } from './SearchProbe'
-import { filterHits, githubSource, readSources, SearchHit, Source } from './Lookup'
+import { filterHits, githubSource, readSources, searchSharePass, SearchHit, Source } from './Lookup'
 
 @Component
 struct SearchChip {
@@ -404,7 +404,8 @@ export struct SearchPanel {
   }
 
   private raw(row: SearchHit): string {
-    return row.link + (row.pass ? ' 提取码: ' + row.pass : '')
+    if (!row.pass || searchSharePass(row.link, '') === row.pass) return row.link
+    return row.link + ' 提取码: ' + row.pass
   }
 
   private async copy(row: SearchRow): Promise<void> {
@@ -558,7 +559,8 @@ export struct SearchPanel {
           }
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       }.layoutWeight(1).attributeModifier(pressLight)
-        .onClick(() => this.choose(hit)).bindContextMenu(this.resultActions(hit), ResponseType.LongPress)
+        .onClick(() => this.choose(hit)).bindContextMenu(this.resultActions(hit), ResponseType.LongPress,
+          { preview: MenuPreviewMode.IMAGE, hapticFeedbackMode: HapticFeedbackMode.AUTO })
       IconAction({ glyph: $r('sys.symbol.doc_text_on_doc_text'), label: '复制链接', action: () => { this.copy(hit) } })
     }.padding({ left: 16, right: 8, top: 12, bottom: 12 }).borderRadius(18)
       .backgroundColor($r('app.color.surface')).width('100%')

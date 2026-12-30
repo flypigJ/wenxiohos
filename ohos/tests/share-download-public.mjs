@@ -5,11 +5,11 @@ import { stripTypeScriptTypes } from 'node:module'
 import { readFileSync } from 'node:fs'
 
 const source = ['core/Providers.ts','core/Links.ts','cloud/Files.ts','cloud/ContentLinks.ts',
-  'cloud/ExtraShares.ets','cloud/ShareSession.ets'].map(path =>
+  'cloud/Pan123Content.ets','cloud/ExtraShares.ets','cloud/ShareSession.ets','cloud/Capabilities.ts','cloud/Original.ets'].map(path =>
   readFileSync(new URL('../entry/src/main/ets/'+path,import.meta.url),'utf8')
     .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
-const build = new Function('rcp','util',stripTypeScriptTypes(source,{mode:'transform'})+
-  '\nreturn {ShareSession,parseLinks}')
+const build = new Function('rcp','util','deviceInfo',stripTypeScriptTypes(source,{mode:'transform'})+
+  '\nreturn {ShareSession,parseLinks,originalFile}')
 function provider(address,...responses) {
   const calls=[]
   function respond(url,headers,body) {
@@ -28,11 +28,11 @@ function provider(address,...responses) {
       },close(){},cancel(){}
     })
   }
-  const {ShareSession,parseLinks}=build(rcp,{generateRandomUUID:()=>'fixture',
-    TextDecoder:{create:()=>({decodeToString:buf=>new TextDecoder().decode(buf)})}})
+  const {ShareSession,parseLinks,originalFile}=build(rcp,{generateRandomUUID:()=>'fixture',
+    TextDecoder:{create:()=>({decodeToString:buf=>new TextDecoder().decode(buf)})}},{sdkApiVersion:26})
   const session=new ShareSession(parseLinks(address)[0])
   session.read=async (address,headers,body)=>respond(address,headers,body)
-  return {session,calls}
+  return {session,calls,originalFile}
 }
 const link123='https://www.123pan.com/s/Test'
 const source123='https://cdn.123pan.cn/original/b.jpg?sign=short'
@@ -59,6 +59,31 @@ test('123 exposes an explicit original, never thumbnails, wrapper URLs, restrict
   assert.equal(ticket.headers.Referer,'https://yun.123pan.cn/')
   assert.deepEqual(Object.keys(ticket.headers).sort(),['Referer','User-Agent'])
   assert.deepEqual(calls.map(c=>c.url.pathname),['/b/api/share/get'])
+})
+
+test('123 public originals follow only a verified listing and approved handoffs, without account headers',async()=>{
+  const start='https://cdn.123pan.cn/start?auto_redirect=0&sign=a%2bb'
+  const end='https://edge.123pan.cn/original?sign=b%2fc&key=1&key=2'
+  const original={demo:'public'}
+  const listed={...row123,FileName:'demo.json',DownloadUrl:start,Size:Buffer.byteLength(JSON.stringify(original))}
+  for(const url of [end,'https://cdn.123pan.cn.foreign.invalid/f']){
+    const {session,calls,originalFile}=provider(link123,list123([listed]),{code:0,data:{redirect_url:url}},original)
+    const [item]=await session.list('')
+    await assert.rejects(originalFile('pan123',{...item,download:end},session))
+    assert.equal(calls.length,1)
+    const pending=originalFile('pan123',item,session.fork())
+    if(url===end){
+      const ticket=await pending
+      assert.equal(ticket.url,end)
+      assert.deepEqual(Object.keys(ticket.headers).sort(),['Referer','User-Agent'])
+      assert.equal(calls.length,3)
+    } else {
+      await assert.rejects(pending,/地址/)
+      assert.equal(calls.length,2)
+    }
+    for(const call of calls.slice(1))assert.deepEqual(Object.keys(call.headers).sort(),
+      ['Accept-Encoding','Range','Referer','User-Agent'])
+  }
 })
 
 test('recursive forks retain sibling receipts and reject forged or revoked file metadata',async()=>{

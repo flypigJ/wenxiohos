@@ -3,6 +3,13 @@ export interface MediaItem {
   title: string
 }
 
+// Only the transfer queue can identify which local bytes are safe to decode.
+export interface DownloadPlayback {
+  bytes: number
+  valid: () => boolean
+  read: (offset: number, length: number, current: () => boolean) => Promise<ArrayBuffer>
+}
+
 // A ticket applies to just one attempt. Never merge it with an earlier
 // request's credentials or put it in a playlist or preferences.
 export interface MediaSourceTicket {

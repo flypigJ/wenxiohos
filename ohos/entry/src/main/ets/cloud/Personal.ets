@@ -115,6 +115,8 @@ export class Personal {
   private closed: boolean = false
   private client?: rcp.Session
   private session: string = ''
+  // Zero means the adapter only exposes complete directory listings.
+  readonly loginPageSize: number
   name: string = ''
   used: number = 0
   total: number = 0
@@ -137,6 +139,7 @@ export class Personal {
     else if (platform === 'lanzou' || platform === 'ctfile') this.disk = new WebDisk(platform, cookie, binding)
     else if (platform !== 'quark' && platform !== 'uc') throw new Error('未接入该网盘')
     this.quark = platform === 'quark'
+    this.loginPageSize = platform === 'uc' ? 50 : (this.quark || platform === 'baidu' ? 100 : 0)
     this.base = this.quark ? 'https://drive-pc.quark.cn/1/clouddrive/' : 'https://pc-api.uc.cn/1/clouddrive/'
     this.origin = this.quark ? 'https://pan.quark.cn' : 'https://drive.uc.cn'
     this.query = this.quark ? '?pr=ucpro&fr=pc' : '?pr=UCBrowser&fr=pc'
@@ -338,7 +341,7 @@ export class Personal {
     if (this.other) return this.other.list(parent, firstPageOnly)
     const files: DriveFile[] = []
     const ids = new Set<string>()
-    const count = this.quark ? 100 : 50
+    const count = this.loginPageSize
     for (let page = 1; page <= 100; page++) {
       const data = await this.send('file/sort', '&pdir_fid=' + encodeURIComponent(parent || '0') +
         '&_page=' + page + '&_size=' + count + '&_fetch_total=1&_sort=file_type%3Aasc%2Cupdated_at%3Adesc')
@@ -364,7 +367,7 @@ export class Personal {
           [row.thumbnail ?? '', row.thumb_url ?? '', row.thumbnail_url ?? ''])
         files.push(file)
       }
-      if (data.list.length < count) return files
+      if (firstPageOnly || data.list.length < count) return files
     }
     throw new Error('目录文件数超限，请使用网页')
   }

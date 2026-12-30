@@ -7,12 +7,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
 
-const source = ['TransferModel.ts', 'Parallel.ets', 'WifiAccess.ets', 'DownloadSource.ets', 'RangePool.ets', 'RangeCheckpoint.ts', 'DriveRanges.ets', 'Queue.ets'].map(name =>
+const source = ['TransferModel.ts', 'Parallel.ets', 'WifiAccess.ets', 'DownloadSource.ets', 'RangePool.ets', 'RangeCheckpoint.ts', 'PlaybackWindow.ets', 'DriveRanges.ets', 'Queue.ets'].map(name =>
   sys.readFileSync(new URL('../entry/src/main/ets/transfers/' + name, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
 const factory = new Function('hash', 'AccountStore', 'request', 'http', 'fs', 'util', 'setTimeout', 'clearTimeout', 'picker', 'rcp', 'connection', 'deviceInfo', 'setInterval', 'clearInterval',
   stripTypeScriptTypes(source, { mode: 'transform' }) +
-  '\nreturn { checkedUrl, safeName, sliceAt, validResponse, rangeTotal, Queue, Phase, Download, sample, Parallel, DriveRanges, WifiAccess, RangePool }')
+  '\nreturn { checkedUrl, safeName, sliceAt, validResponse, rangeTotal, Queue, Phase, Download, sample, Parallel, DriveRanges, WifiAccess, RangePool, PlaybackWindow, VerifiedRanges }')
 const fs = {
   ...sys,
   accessSync: sys.existsSync,
@@ -40,7 +40,7 @@ const fs = {
 }
 function load(agent, http, picker, rcp, connection, timers = {}) {
   const wait = (fn, ms) => {
-    if (rcp && ms >= 200 && ms < 1000) setImmediate(fn)
+    if (ms === 60 || (rcp && ms >= 200 && ms < 1000)) setImmediate(fn)
     return 1
   }
   const accounts = timers.accounts ?? {onRevoked(){},ownerId(){return ''},ownerAvailable(){return false}}
@@ -1050,4 +1050,96 @@ test('stalled range tasks lose stale speed without inflating the next sample', a
   sample(item, 8192 + 7 * MiB, clock)
   sample(item, 8192 + 8 * MiB, clock + 1000)
   assert.equal(item.rate, MiB)
+})
+
+test('playback reads contiguous verified extents, ignores sparse holes and expires cancelled seek demands', async t => {
+  const root = sys.mkdtempSync(join(tmpdir(), 'wenxi-playing-'))
+  t.after(() => sys.rmSync(root, { recursive: true, force: true }))
+  const path = join(root, 'sample.mp4')
+  const input = Buffer.from('abcdefghijklmnopqr')
+  sys.writeFileSync(path + '.part', input)
+  const { VerifiedRanges, PlaybackWindow } = load()
+  const verified = new VerifiedRanges()
+  verified.add(-1)
+  verified.add(0)
+  verified.add(2)
+  let active = true
+  const reader = new PlaybackWindow(path, input.length, verified, 4, 2, () => active, () => false)
+  const current = () => true
+  const read = async (...args) => Buffer.from(await reader.read(...args, current)).toString()
+  assert.equal(await read(0, 18), 'abcdef')
+  assert.equal(await read(3, 11), 'def')
+  assert.equal(await read(10, 16), 'klmn')
+  for (const [offset, length] of [[-1, 1], [0, 0], [18, 1], [0.1, 2], [4, Infinity]]) {
+    await assert.rejects(read(offset, length), /invalid/)
+  }
+  let seeking = true
+  const stale = Array.from({length: 4}, () => assert.rejects(reader.read(7, 1, () => seeking), /cancelled/))
+  await assert.rejects(read(8, 1), /buffering/)
+  seeking = false
+  const next = read(7, 12)
+  assert.equal(reader.priority(0, new Set()), 1)
+  assert.equal(reader.priority(0, new Set([1])), 3)
+  assert.equal(reader.priority(4, new Set()), undefined)
+  verified.add(1)
+  assert.equal(await next, 'hijklmn')
+  await Promise.all(stale)
+  assert.equal(reader.priority(0, new Set()), undefined)
+  const pending = read(16, 2)
+  active = false
+  await assert.rejects(pending, /changed/)
+  await assert.rejects(read(0, 1), /changed/)
+  assert.equal(reader.waiting.length, 0)
+})
+
+test('seeking near EOF reuses the existing workers, never duplicates a slot and keeps playing after publication', async t => {
+  const filesDir = sys.mkdtempSync(join(tmpdir(), 'wenxi-seek-'))
+  t.after(() => sys.rmSync(filesDir, { recursive: true, force: true }))
+  const input = Buffer.alloc(18 * 1024 * 1024 + 37)
+  for (let i = 0; i < input.length; i++) input[i] = i % 239
+  const { task, agent } = singleTask()
+  agent.remove = async () => {}
+  const rcp = rangeService(input)
+  let epoch = 0, active = 'original'
+  const accounts = {
+    onRevoked() {}, ownerAvailable: () => true, downloadId: () => active,
+    watching() { const version = epoch; return () => version === epoch }
+  }
+  const { Queue, Phase } = load(agent, null, null, rcp, wifiNetwork(), {accounts})
+  await Queue.init({ filesDir, cacheDir: filesDir })
+  Queue.configure(1, true, 0, false, 0)
+  await Queue.add('https://cdn.test/fake', 'sample.mp4', {Cookie:'fixture-only'}, undefined, input.length, 'baidu', active)
+  const row = Queue.all()[0]
+  assert.equal(Queue.playback(row), undefined)
+  const job = Queue.fast.get(row.tid)
+  const flush = () => new Promise(resolve => setImmediate(resolve))
+  for (let i = 0; i < 6 && !job.complete.has(-1); i++) await flush()
+  assert.equal(row.phase, Phase.Running)
+  assert.equal(Queue.playback({...row, file:'other.mp4'}), undefined)
+  const stale = Queue.playback({...row})
+  assert.equal(stale.valid(), true)
+  active = 'second'
+  epoch++
+  assert.equal(Queue.playback(row), undefined)
+  active = 'original'
+  assert.equal(stale.valid(), false)
+  const view = Queue.playback(row)
+  assert.equal(view.bytes, input.length)
+  const tail = await view.read(input.length - 10, 80, () => true)
+  assert.deepEqual(Buffer.from(tail), input.subarray(-10))
+  assert.ok(rcp.trace.seen.length < 60)
+  assert.equal(task.started, 0)
+  await job.work
+  await flush()
+  assert.equal(row.phase, Phase.Done)
+  assert.equal(new Set(rcp.trace.seen).size, rcp.trace.seen.length)
+  assert.equal(rcp.trace.seen.length, 1 + Math.ceil((input.length - 8192) / 131072))
+  assert.equal(rcp.trace.cap, 8)
+  assert.ok(rcp.trace.peak <= 8)
+  assert.deepEqual(sys.readFileSync(task.path), input)
+  assert.equal(view.valid(), true)
+  assert.deepEqual(Buffer.from(await view.read(726, 20001, () => true)), input.subarray(726,20727))
+  await Queue.remove(row)
+  assert.equal(view.valid(), false)
+  await assert.rejects(view.read(0, 4, () => true), /changed/)
 })

@@ -14,7 +14,7 @@ import { ActionTile, FileAction, NameDialog, fileMaterial, fileSummary, selectio
 import { EmptyList, Sections } from '../core/Controls'
 import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { canCreateShare, serverShareCode, shareLimit, sharePeriods } from './ShareCapabilities'
-import { DirectoryList, fileKey } from './DirectoryList'
+import { DirectoryList } from './DirectoryList'
 import { DirectoryTrail } from './DirectoryTrail'
 import { DirectoryFinder } from './DirectoryFinder'
 import { DirectoryHistory } from './DirectorySearchModel'
@@ -39,11 +39,13 @@ import { common } from '@kit.AbilityKit'
 import { displaySize } from '../transfers/TransferModel'
 import { driveIcon } from '../core/DriveIcons'
 import { Link, hostOf, leaf, kind, libraryLink, correctShareCode, aliyunShareRoute } from '../core/Links'
-import { DriveFile, filterFiles, FileOrder, fileType, fileDate, changeDirection } from './Files'
+import { DriveFile, fileKey, filterFiles, FileOrder, fileType, fileDate, changeDirection } from './Files'
 import { ShareSession } from './ShareSession'
 
 import { MediaRefresh } from '../media/MediaFormat'
 import { downloadRefresh, mediaRefresh, originalFile } from './Original'
+
+interface FolderFrame { stamp: number, depth: number }
 
 const DESKTOP_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36'
@@ -101,7 +103,7 @@ export struct CloudPanel {
   @State private domain: string = ''
   @State private busy: boolean = false
   private trail: Scroller = new Scroller()
-  @State private refreshing: boolean = false
+  @State private refreshingStamp: number = -1
   @State private grid: boolean = false
   @State private folderDirection: number = 0
   private history: DirectoryTrail = new DirectoryTrail()
@@ -241,12 +243,28 @@ export struct CloudPanel {
     this.load([])
   }
 
+  private setDirection(direction: number): void {
+    if (this.folderDirection === direction) return
+    // Commit the outgoing effect before ForEach retires the old stamp.
+    // The transition itself has its own duration on both sides.
+    this.getUIContext().animateTo({ duration: 0 }, () => { this.folderDirection = direction })
+  }
+
+  private async refreshFolder(stamp: number): Promise<void> {
+    if (stamp !== this.folderStamp || this.refreshingStamp === stamp || this.busy || this.disposed || this.web ||
+      this.pending || this.scanning || this.picking || this.searching || this.mode) return
+    // A departing Refresh can outlive a back gesture and the next folder's pull.
+    this.refreshingStamp = stamp
+    try { await this.load(this.stack) }
+    finally { if (!this.disposed && this.refreshingStamp === stamp) this.refreshingStamp = -1 }
+  }
+
   private async load(path: DriveFile[], afterLogin: boolean = false): Promise<void> {
     if (this.pending || this.mode || this.scanning || this.disposed ||
       (this.busy && path.length >= this.stack.length)) return
     const direction = changeDirection(this.stack.length, path.length)
     this.highlight = ''
-    this.folderDirection = direction
+    this.setDirection(direction)
     const child = direction > 0 && !this.drive ? this.session?.fork() : undefined
     if (direction > 0) {
       const valid = this.link.platform === 'github' ? (): boolean => true : AccountStore.watching(this.link.platform)
@@ -482,7 +500,7 @@ export struct CloudPanel {
     }
     this.closeSheet()
     this.history.clear()
-    this.folderDirection = changeDirection(this.stack.length, saved.path.length)
+    this.setDirection(changeDirection(this.stack.length, saved.path.length))
     this.folderStamp++
     this.scrollOffset = 0
     this.highlight = ''
@@ -505,6 +523,22 @@ export struct CloudPanel {
     this.highlightTimer = setTimeout(() => { this.highlight = '' }, 1400)
   }
 
+  // A path may be reused after a search or while a context menu is open.
+  // Baidu uses the path as the row key but the stable fs_id as its grant.
+  // Other providers may instead rotate a temporary download token.
+  private liveFile(selected: DriveFile): DriveFile | undefined {
+    const key = fileKey(selected)
+    const rows = this.items.filter((file: DriveFile) => fileKey(file) === key)
+    if (rows.length !== 1) return undefined
+    const current = rows[0]
+    if (current.name !== selected.name || current.bytes !== selected.bytes || current.spaceId !== selected.spaceId ||
+      current.modified !== selected.modified || current.contentRevision !== selected.contentRevision ||
+      current.md5 !== selected.md5 || !!current.space !== !!selected.space || !!current.readOnly !== !!selected.readOnly ||
+      (this.link.platform === 'baidu' && (this.drive || selected.folder) &&
+        (!selected.grant || selected.grant !== current.grant))) return undefined
+    return current
+  }
+
   private async openHit(name: string, path: DriveFile[], hit: DriveFile): Promise<void> {
     if (!this.searching || this.disposed || this.busy || this.pending) return
     if (name === '复制名称') { this.onCopy(hit.name); return }
@@ -519,9 +553,8 @@ export struct CloudPanel {
     // the current parent's live grant after checking the full path again.
     if (this.disposed || this.busy || this.web || this.error || this.account !== account ||
       this.stack.length !== path.length || path.some((p: DriveFile, n: number) => this.stack[n].id !== p.id)) return
-    const current = this.items.find((f: DriveFile) => fileKey(f) === fileKey(hit))
-    if (!current || current.name !== hit.name || current.bytes !== hit.bytes ||
-      current.spaceId !== hit.spaceId || (current.modified && hit.modified && current.modified !== hit.modified)) {
+    const current = this.liveFile(hit)
+    if (!current) {
       this.toast('文件已变化，请重新搜索')
       return
     }
@@ -681,7 +714,7 @@ export struct CloudPanel {
       const same = this.resumeOwner && this.resumeOwner === AccountStore.ownerId(this.link.platform)
       this.resumeOwner = ''
       if (same && previous.length) this.restorePath(account, previous)
-      else if (this.link.platform === 'baidu' && files.length >= 100) this.loadDrive([])
+      else if (account.loginPageSize > 0 && files.length >= account.loginPageSize) this.loadDrive([])
       else this.capacity(account)
     }, needsPage(this.link.platform) ? () => this.pageLogin() : undefined, this.isolated, (available: boolean) => {
       if (!this.disposed && this.login === watch && this.web) this.loginRetry = available
@@ -705,10 +738,16 @@ export struct CloudPanel {
     const requested = preview ? [preview] : files.length ? files : save
     if (!requested.length) return
     const verified: DriveFile[] = []
+    const listing = new Map<string, DriveFile | undefined>()
+    for (const item of this.items) {
+      const key = fileKey(item)
+      listing.set(key, listing.has(key) ? undefined : item)
+    }
     for (const before of requested) {
-      const rows = this.items.filter((row: DriveFile) => row.id === before.id && row.folder === before.folder)
-      const row = rows[0]
-      if (rows.length !== 1 || !before.id || before.name !== row.name || before.bytes !== row.bytes ||
+      const row = listing.get(fileKey(before))
+      if (!row || !before.id || before.name !== row.name || before.bytes !== row.bytes ||
+        (before.spaceId && before.spaceId !== row.spaceId) || (before.md5 && before.md5 !== row.md5) ||
+        (before.folder && this.link.platform === 'baidu' && (!before.grant || before.grant !== row.grant)) ||
         (!row.folder && before.modified && before.modified !== row.modified) ||
         (before.contentRevision && before.contentRevision !== row.contentRevision) ||
         (save.length ? row.restoreBlocked : row.downloadBlocked)) {
@@ -778,7 +817,7 @@ export struct CloudPanel {
       this.busy = true
       this.error = ''
       this.stack = path
-      if (!this.refreshing) this.items = []
+      if (this.refreshingStamp !== this.folderStamp) this.items = []
     }
     try {
       if (!this.info) {
@@ -1159,7 +1198,7 @@ export struct CloudPanel {
     this.accountPage = true
     this.drive = true
     this.driveRead++
-    this.folderDirection = 1
+    this.setDirection(1)
     this.folderStamp++
     this.scrollOffset = 0
     this.stack = path
@@ -1509,12 +1548,13 @@ export struct CloudPanel {
       } else if (this.fastShare()) {
         if (this.canSaveShare() && !this.error) { this.shareStar() }
       } else {
-        if (this.selectable() && this.items.length && !this.error) {
-          FileAction({ title: '多选', pill: true, active: !this.scanning && !this.pending,
+        if (this.selectable() && !this.error && (this.items.length || this.busy)) {
+          FileAction({ title: '多选', pill: true, active: !this.busy && !this.scanning && !this.pending,
             action: () => this.beginSelection([]) })
         }
         FileAction({ icon: $r('sys.symbol.magnifyingglass'), title: '搜索', active: !this.busy && !this.scanning && !this.pending && !this.error,
           action: () => {
+            this.setDirection(0)
             this.getUIContext().animateTo({ duration: 190, curve: Curve.EaseOut }, () => { this.searching = true })
           } })
       }
@@ -1630,9 +1670,9 @@ export struct CloudPanel {
   private fileToolbar() {
     Row() {
       if (this.drive && !this.readOnly() && !this.items.some((f: DriveFile) => f.space)) {
-        FileAction({ icon: $r('sys.symbol.folder_badge_plus'), title: '新建文件夹', action: () => this.nameItem() })
+        FileAction({ icon: $r('sys.symbol.folder_badge_plus'), title: '新建文件夹', active: !this.busy, action: () => this.nameItem() })
       } else {
-        FileAction({ icon: $r('sys.symbol.rectangle_on_rectangle'), title: '原网页', action: () => this.showWeb() })
+        FileAction({ icon: $r('sys.symbol.rectangle_on_rectangle'), title: '原网页', active: !this.busy, action: () => this.showWeb() })
       }
       Blank()
       Button() {
@@ -1703,11 +1743,20 @@ export struct CloudPanel {
 
   private directoryMotion(): TransitionEffect {
     if (!this.folderDirection) return TransitionEffect.OPACITY.animation({ duration: 100 })
-    return TransitionEffect.asymmetric(
-      TransitionEffect.translate({ x: this.folderDirection < 0 ? '-28%' : '55%' }).combine(TransitionEffect.OPACITY)
-        .animation({ duration: 260, curve: Curve.EaseOut }),
-      TransitionEffect.translate({ x: this.folderDirection > 0 ? '48%' : '-24%' }).combine(TransitionEffect.OPACITY)
-        .animation({ duration: 180, curve: Curve.EaseOut }))
+    const front = TransitionEffect.translate({ x: '100%' }).animation({ duration: 280, curve: Curve.EaseOut })
+    const back = TransitionEffect.translate({ x: '-26%' }).combine(TransitionEffect.opacity(0.68))
+      .animation({ duration: 280, curve: Curve.EaseOut })
+    return this.folderDirection < 0 ? TransitionEffect.asymmetric(back, front) : TransitionEffect.asymmetric(front, back)
+  }
+
+  private folderFrame(): FolderFrame {
+    return { stamp: this.folderStamp, depth: this.stack.length }
+  }
+
+  private folderAction(stamp: number, name: string, item: DriveFile): void {
+    if (stamp !== this.folderStamp || this.busy || this.web || this.disposed) return
+    const current = this.liveFile(item)
+    if (current) this.action(name, [current])
   }
 
   @Builder
@@ -1730,22 +1779,8 @@ export struct CloudPanel {
   }
 
   @Builder
-  private directory() {
-    if (!this.fastShare()) {
-      Row() { this.pathBar() }.padding({ left: 16, right: 16, top: 8, bottom: 8 }).width('100%')
-    }
-    if (this.link.platform === 'github' && !this.link.url.includes('/releases') && !this.link.url.includes('/blob/')) {
-      RepoExport({ source: this.link.url, folder: this.stack.length > 0 ? this.parent() : '' })
-    }
-    if (this.scanning || this.batchMessage) {
-      Row({ space: 8 }) {
-        if (this.scanning) { LoadingProgress().width(20).height(20) }
-        Text(this.batchMessage).fontColor($r('app.color.muted')).fontSize(13).layoutWeight(1)
-        FileAction({ icon: $r('sys.symbol.xmark'), title: this.scanning ? '停止添加' : '关闭',
-          action: () => { if (this.scanning) this.stopBatch(); else this.batchMessage = '' } })
-      }.padding({ left: 16, right: 16 }).width('100%')
-    }
-    if (this.busy && !this.refreshing) {
+  private folderBody(frame: FolderFrame) {
+    if (this.busy && this.refreshingStamp !== frame.stamp) {
       LoadingProgress().width(32).height(32).margin({ top: 60 })
       Blank()
     } else if (this.error) {
@@ -1771,33 +1806,58 @@ export struct CloudPanel {
     } else if (this.fastShare() && this.items.length === 1) {
       this.fastPackage()
     } else {
-      Stack({ alignContent: Alignment.Bottom }) {
-        ForEach([this.folderStamp], (stamp: number) => {
-          Refresh({ refreshing: $$this.refreshing }) {
-            DirectoryList({ rows: $visible, grid: this.grid, picking: this.picking, chosen: this.chosen, drive: this.drive,
-              restoreOffset: this.scrollOffset, onOffset: (value: number) => { if (stamp === this.folderStamp) this.scrollOffset = value },
-              platform: this.link.platform, downloadable: this.downloadable(), share: this.canShare(),
-              highlight: this.highlight, selectable: this.selectable(),
-                canCopy: this.canCopy(), canSave: this.favoritesReady && !this.readOnly(), saved: this.savedKeys(),
-              action: (name: string, item: DriveFile) => {
-                if (stamp !== this.folderStamp) return
-                const current = this.items.find((row: DriveFile) => fileKey(row) === fileKey(item))
-                if (current && current.name === item.name && current.bytes === item.bytes) this.action(name, [current])
-              } })
-          }.width('100%').height('100%').enabled(!this.pending && !this.scanning)
-            .pullToRefresh(!this.picking && !this.searching)
-            .onRefreshing(() => { this.load(this.stack).finally(() => { this.refreshing = false }) })
-            .transition(this.directoryMotion())
-        }, (stamp: number) => String(stamp))
-        if (!this.scanning && !this.pending) {
-          Row().width('100%').height(74).hitTestBehavior(HitTestMode.None)
-            .linearGradient({ direction: GradientDirection.Bottom, colors: [
-              [$r('app.color.files_fade'), 0], [$r('app.color.files_background'), 0.72] ] })
-          if (this.picking) { this.multiTools() }
-          else { this.fileToolbar() }
-        }
-      }.width('100%').layoutWeight(1).clip(true)
+      Refresh({ refreshing: this.refreshingStamp === frame.stamp }) {
+        DirectoryList({ rows: $visible, current: () => frame.stamp === this.folderStamp, grid: this.grid,
+          picking: this.picking, chosen: this.chosen, drive: this.drive,
+          restoreOffset: this.scrollOffset, onOffset: (value: number) => {
+            if (frame.stamp === this.folderStamp) this.scrollOffset = value
+          },
+          platform: this.link.platform, downloadable: this.downloadable(), share: this.canShare(),
+          highlight: this.highlight, selectable: this.selectable(),
+          canCopy: this.canCopy(), canSave: this.favoritesReady && !this.readOnly(), saved: this.savedKeys(),
+          action: (name: string, item: DriveFile) => this.folderAction(frame.stamp, name, item) })
+      }.width('100%').height('100%').enabled(!this.pending && !this.scanning)
+        .pullToRefresh(!this.picking && !this.searching)
+        .onRefreshing(() => { this.refreshFolder(frame.stamp) })
     }
+  }
+
+  @Builder
+  private directory() {
+    if (!this.fastShare()) {
+      Row() { this.pathBar() }.padding({ left: 16, right: 16, top: 8, bottom: 8 }).width('100%')
+    }
+    if (this.link.platform === 'github' && !this.link.url.includes('/releases') && !this.link.url.includes('/blob/')) {
+      RepoExport({ source: this.link.url, folder: this.stack.length > 0 ? this.parent() : '' })
+    }
+    if (this.scanning || this.batchMessage) {
+      Row({ space: 8 }) {
+        if (this.scanning) { LoadingProgress().width(20).height(20) }
+        Text(this.batchMessage).fontColor($r('app.color.muted')).fontSize(13).layoutWeight(1)
+        FileAction({ icon: $r('sys.symbol.xmark'), title: this.scanning ? '停止添加' : '关闭',
+          action: () => { if (this.scanning) this.stopBatch(); else this.batchMessage = '' } })
+      }.padding({ left: 16, right: 16 }).width('100%')
+    }
+    Stack({ alignContent: Alignment.Bottom }) {
+      Stack() {
+        ForEach([this.folderFrame()], (frame: FolderFrame) => {
+          Column() {
+            this.folderBody(frame)
+          }.width('100%').height('100%').backgroundColor($r('app.color.files_background'))
+            .zIndex(frame.depth).transition(this.directoryMotion(), (entering: boolean) => {
+              if (entering && frame.stamp === this.folderStamp) this.folderDirection = 0
+            })
+        }, (frame: FolderFrame) => String(frame.stamp))
+      }.width('100%').height('100%')
+      if (!this.scanning && !this.pending && (!this.busy || this.stack.length > 0 || this.refreshingStamp === this.folderStamp) &&
+        !this.error && !this.fastShare()) {
+        Row().width('100%').height(74).hitTestBehavior(HitTestMode.None)
+          .linearGradient({ direction: GradientDirection.Bottom, colors: [
+            [$r('app.color.files_fade'), 0], [$r('app.color.files_background'), 0.72] ] })
+        if (this.picking) { this.multiTools() }
+        else { this.fileToolbar() }
+      }
+    }.width('100%').layoutWeight(1).clip(true)
   }
 
   build() {

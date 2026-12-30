@@ -19,6 +19,7 @@ export async function originalFile(platform: string, file: DriveFile, session: S
   if (!file.download || !file.download.startsWith('https://') || !hostOf(file.download)) {
     throw new Error('网盘没有返回可用的文件地址')
   }
+  if (platform === 'pan123') return session.pan123Download(file)
   return session.publicDownload(file)
 }
 

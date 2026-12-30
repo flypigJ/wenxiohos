@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { readSources, githubSource, queryFor, filterHits, hits, originOK } from '../entry/src/main/ets/search/Lookup.ts'
+import { readFileSync } from 'node:fs'
+import { stripTypeScriptTypes } from 'node:module'
+
+const code = ['core/Providers.ts','core/Links.ts','search/Lookup.ts'].map(file =>
+  readFileSync(new URL('../entry/src/main/ets/'+file,import.meta.url),'utf8')
+    .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
+const { readSources, githubSource, queryFor, filterHits, hits, originOK } = new Function(
+  stripTypeScriptTypes(code,{mode:'transform'})+'\nreturn {readSources,githubSource,queryFor,filterHits,hits,originOK}')()
 
 const base = {
   key: 'demo', name: '示例站点', kind: 'disk', baseUrl: 'https://lookup.example.org',

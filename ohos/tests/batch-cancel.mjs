@@ -17,7 +17,7 @@ const original = source('cloud/Original.ets')
 const start = original.indexOf('async function originalFile(')
 assert.ok(start >= 0)
 const factory = new Function('AccountStore', 'createAdapter', 'ShareSession', 'DriveLogin', 'Queue', 'util',
-  'touchFeedback', 'downloadRefresh', 'shareDownload', 'rcp', 'accountCookie', 'thumbnailUrl', 'hostOf', 'fileKey',
+  'touchFeedback', 'downloadRefresh', 'shareDownload', 'rcp', 'accountCookie', 'thumbnailUrl', 'hostOf',
   stripTypeScriptTypes([
     source('cloud/Files.ts'), source('cloud/WebDisk.ets'), source('cloud/FileFavorites.ets'),
     source('cloud/Personal.ets'), source('transfers/Folder.ts'), original.slice(start, original.indexOf('\n}', start) + 2),
@@ -77,7 +77,7 @@ function fixture(platform = 'xunlei', share = false, transport = {}) {
     { expired: error => /登录已过期/.test(error.message) }, queue,
     { generateRandomUUID: () => '00000000-0000-0000-0000-' + String(++state.serial).padStart(12, '0') },
     () => state.effects.push('haptic'), () => undefined, () => true, transport.rcp, transport.accountCookie,
-    () => '', url => new URL(url).hostname, row => row.id)
+    () => '', url => new URL(url).hostname)
   const account = share ? undefined : transport.rcp ? new Personal(platform, undefined, 'pinned') : new Personal(platform, login)
   const model = Object.assign(new Panel(), {
     account, drive: !!account, session: share ? new ShareSession() : undefined,
@@ -344,7 +344,7 @@ test('CTFile changes of default workspace cannot reuse IDs from a different read
   assert.equal(shelf.locate(savedFiles[0], [after]), undefined)
   assert.equal(shelf.locate(savedFiles[1], [after]), undefined)
   Object.assign(model, { mode: '收藏', shelf, savedFiles, favoritesReady: true, readOnly: () => false, parent: () => '0' })
-  assert.deepEqual(model.savedKeys(), [before.id])
+  assert.deepEqual(model.savedKeys(), ['f:' + before.id])
   model.account = other
   assert.deepEqual(model.savedKeys(), [])
   for (const saved of savedFiles) await model.locateFavorite(saved.id)

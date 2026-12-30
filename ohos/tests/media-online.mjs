@@ -55,9 +55,9 @@ function range(req, input, version = '"first"') {
   } }
 }
 
-function mediaTarget(f, total, accept, valid, headers = auth) {
+function mediaTarget(f, total, accept, valid, headers = auth, download) {
   const errors = [], replies = [], results = [], output = []
-  const stream = new f.CloudPlayback(title, headers, total, 'mp4', error => errors.push(error), valid)
+  const stream = new f.CloudPlayback(title, headers, total, 'mp4', error => errors.push(error), valid, download)
   const { url, loader } = stream.source()
   assert.doesNotMatch(url, /cdn|temporary|fixture/)
   assert.equal(loader.open({url: 'https://outside.example.test/d'}), -1)
@@ -287,6 +287,199 @@ test('private playback never passes a manifest or its child URLs to AVPlayer', a
   assert.match(p.errors[0], /播放列表/)
 })
 
+const transferCode = ['RangeCheckpoint.ts', 'PlaybackWindow.ets']
+  .map(name => readFileSync(new URL('../entry/src/main/ets/transfers/' + name, import.meta.url), 'utf8'))
+  .join('\n').replace(/^import .+$/gm, '').replace(/^export /gm, '')
+const queueReader = new Function('fs', stripTypeScriptTypes(transferCode, {mode:'transform'}) +
+  '\nreturn {VerifiedRanges, PlaybackWindow, PROBE_SIZE, BLOCK_SIZE}')
+
+test('a split first request or initial seek never sends a queued playlist or error page to AVPlayer', async () => {
+  for (const [text, start, fragment] of [
+    ['#EXTM3U\nhttps://a.test/c.ts\n', 0, 256],
+    ['#EXTM3U\nhttps://a.test/c.ts\n', 4, 2],
+    ['<?xml version="1.0"?><MPD></MPD>', 512, 256],
+    ['\uFEFF  <!DOCTYPE html><html>login</html>', 300, 3],
+    ['  {"error":"login"}', 5, 256],
+    ['\n[{"status":403}]', 0, 256]
+  ]) {
+    const f = fixture()
+    const input = new TextEncoder().encode(text)
+    const reads = []
+    const {VerifiedRanges, PlaybackWindow, PROBE_SIZE, BLOCK_SIZE} = queueReader({
+      OpenMode:{READ_ONLY:0}, async open(){return {fd:1}}, async close(){},
+      async read(fd, target, {offset,length}) {
+        reads.push([offset,length])
+        new Uint8Array(target).set(input.subarray(offset, offset+length))
+        return length
+      }
+    })
+    const verified = new VerifiedRanges()
+    verified.add(-1)
+    const total = start >= 256 ? PROBE_SIZE : input.length
+    const window = new PlaybackWindow('fixture.mp4', total, verified, BLOCK_SIZE, PROBE_SIZE, () => true, () => false)
+    const p = mediaTarget(f, total, undefined, undefined, {}, {
+      bytes: total, valid: window.valid,
+      read: (offset,length,current) => window.read(offset, Math.min(length,fragment), current)
+    })
+    p.loader.read(p.id, start, 4)
+    await flush()
+    if (!start) {
+      p.loader.read(p.id, 4, total-4)
+      await flush()
+    }
+    assert.deepEqual(p.output, [])
+    assert.deepEqual(p.replies, [])
+    assert.deepEqual(p.results, [2])
+    assert.equal(p.errors.length, 1)
+    assert.equal(reads[0][0], 0)
+    assert.equal(reads.at(-1)[0]+reads.at(-1)[1], Math.min(total,256))
+    assert.equal(f.options.length, 0)
+    p.stream.close()
+  }
+})
+
+test('download playback reads only verified queue bytes, including short blocks and seeks at EOF', async () => {
+  const f = fixture()
+  const data = Uint8Array.of(2, 3, 4, 8, 9, 10, 42, 48)
+  const reads = []
+  const download = {
+    bytes: data.length, valid: () => true,
+    async read(offset, length, current) {
+      assert.ok(current())
+      reads.push([offset, length])
+      return data.slice(offset, offset + Math.min(2, length)).buffer
+    }
+  }
+  const p = mediaTarget(f, data.length, () => 1, undefined, auth, download)
+  p.loader.read(p.id, 2, 3)
+  assert.deepEqual(reads, [])
+  await flush()
+  p.loader.read(p.id, 6, -1)
+  await flush()
+  p.loader.read(p.id, 7, 512)
+  await flush()
+  p.loader.read(p.id, 8, -1)
+  await flush()
+  assert.deepEqual(reads, [[0,8],[2,6],[4,4],[6,2]])
+  assert.deepEqual(p.replies.map(h => h['Content-Range']), ['bytes 2-4/8', 'bytes 6-7/8', 'bytes 7-7/8'])
+  assert.deepEqual(p.results, [0, 0, 0, 0])
+  assert.deepEqual(p.output.map(([offset, data]) => [offset, ...data]), [[2,4],[3,8],[4,9],[6,42],[7,48],[7,48]])
+  assert.deepEqual(p.errors, [])
+  assert.equal(f.options.length, 0)
+  p.stream.close()
+})
+
+test('a valid tail seek inspects one prefix, then a backward seek crosses that boundary without replaying bytes', async () => {
+  const f = fixture()
+  const data = new Uint8Array(512).map((_,i) => i % 241)
+  const reads = []
+  let active = true
+  const download = {
+    bytes: data.length, valid: () => active,
+    async read(offset,length,current) {
+      assert.ok(current())
+      reads.push([offset,length])
+      return data.slice(offset,offset + Math.min(length, 103)).buffer
+    }
+  }
+  const p = mediaTarget(f, data.length, undefined, undefined, {}, download)
+  p.loader.read(p.id, 500, -1)
+  await flush()
+  p.loader.read(p.id, 250, 15)
+  await flush()
+  assert.deepEqual(reads, [[0,256],[103,153],[206,50],[500,12],[256,9]])
+  assert.deepEqual(p.replies.map(h => h['Content-Range']), ['bytes 500-511/512','bytes 250-264/512'])
+  assert.deepEqual(p.output.map(([offset]) => offset), [500,250,256])
+  assert.ok(Buffer.concat(p.output.map(row => row[1])).equals(Buffer.concat([data.slice(500),data.slice(250,265)])))
+  active = false
+  p.loader.read(p.id, 1, 4)
+  await flush()
+  assert.deepEqual(p.results, [0,0])
+  assert.equal(p.output.length, 3)
+  assert.equal(f.options.length, 0)
+  p.stream.close()
+})
+
+test('pending download reads lose their authority on seek, suspend, release, close or account change', async () => {
+  for (const reason of ['seek', 'suspend', 'release', 'close', 'account']) {
+    const f = fixture()
+    const waiting = []
+    let valid = true
+    const download = { bytes: 9, valid: () => valid, read: (offset, length, current) =>
+      new Promise(resolve => waiting.push({ offset, length, current, resolve })) }
+    const p = mediaTarget(f, 9, undefined, undefined, {}, download)
+    p.loader.read(p.id, 1, 3)
+    await flush()
+    assert.ok(waiting[0].current())
+    if (reason === 'seek') p.loader.read(p.id, 8, 6)
+    if (reason === 'suspend') p.stream.suspend()
+    if (reason === 'release') p.loader.close(p.id)
+    if (reason === 'close') p.stream.close()
+    if (reason === 'account') valid = false
+    assert.equal(waiting[0].current(), false)
+    waiting[0].resolve(Uint8Array.of(99, 99, 99).buffer)
+    await flush()
+    assert.deepEqual([p.output, p.replies, p.errors, p.results], [[], [], [], []])
+    if (reason === 'suspend') p.stream.resume()
+    await flush()
+    if (reason === 'seek' || reason === 'suspend') {
+      const next = waiting[1]
+      assert.equal(next.offset, 0)
+      assert.equal(next.length, 9)
+      next.resolve(new Uint8Array(next.length).buffer)
+      await flush()
+      assert.deepEqual(p.results, [0])
+      assert.deepEqual(p.output.map(row => row[0]), [reason === 'seek' ? 8 : 1])
+      assert.equal(next.current(), false)
+    }
+    p.stream.close()
+    assert.equal(f.options.length, 0)
+  }
+})
+
+test('invalid or mismatched download results never enter the player or trigger any network session', async () => {
+  for (const reason of ['empty', 'excess', 'changed', 'cancelled', 'manifest', 'unexpected']) {
+    const f = fixture()
+    const download = {
+      bytes: 14, valid: () => true,
+      async read() {
+        if (reason === 'empty') return new ArrayBuffer(0)
+        if (reason === 'excess') return new ArrayBuffer(15)
+        if (reason === 'manifest') return new TextEncoder().encode('#EXTM3U\n').buffer
+        throw new Error(reason === 'unexpected' ? '/data/fixture/file.mp4' : reason)
+      }
+    }
+    const p = mediaTarget(f, 14, undefined, undefined, {}, download)
+    p.loader.read(p.id, 0, -1)
+    await flush()
+    assert.deepEqual(p.output, [])
+    assert.deepEqual(p.results, [2])
+    assert.equal(p.errors.length, 1)
+    assert.doesNotMatch(p.errors[0], /fixture|https:|网络|网盘|cookie/i)
+    assert.equal(f.options.length, 0)
+    p.stream.close()
+  }
+})
+
+test('each queued media delegate serves only its own object and rejects playlists or an inconsistent length', async () => {
+  const f = fixture()
+  const errors = []
+  const download = { bytes: 64, valid: () => true, async read() { assert.fail('unexpected read') } }
+  const create = (size, ext) => new f.CloudPlayback('/data/fixture/final.mp4', {}, size, ext,
+    (message, retry) => errors.push([message, retry]), undefined, download)
+  const old = create(64, 'mp4').source()
+  const next = create(64, 'mp4').source()
+  assert.equal(next.loader.open({url: old.url}), -1)
+  assert.equal(old.loader.open({url: next.url}), -1)
+  assert.deepEqual(errors, [])
+  for (const [size, ext] of [[63, 'mp4'], [0, 'mp4'], [64, 'm3u8'], [64, 'txt']]) {
+    const {url, loader} = create(size, ext).source()
+    assert.equal(loader.open({url}), -1)
+    assert.equal(errors.at(-1)[1], false)
+  }
+  assert.equal(f.options.length, 0)
+})
+
 // Exercise the document controller through the ArkUI lifecycle without
 // evaluating its declarative build tree or handing anything to another app.
 const ui = readFileSync(new URL('../entry/src/main/ets/media/Preview.ets', import.meta.url), 'utf8')
@@ -408,7 +601,7 @@ const playerSource = readFileSync(new URL('../entry/src/main/ets/media/MediaPane
 const playback = readFileSync(new URL('../entry/src/main/ets/media/PlaybackModel.ts', import.meta.url), 'utf8')
   .replace(/^export /gm, '')
 const playerClass = new Function('media', 'deviceInfo', 'Scroller', 'XComponentController', 'CloudPlayback',
-  'OnlineReader', 'privateSource', 'previewError', 'online',
+  'OnlineReader', 'privateSource', 'previewError', 'online', 'window',
   stripTypeScriptTypes([formats, playback, playerSource].join('\n'), { mode: 'transform' }) + '\nreturn MediaPanel')
 
 function playerFixture(f) {
@@ -421,12 +614,87 @@ function playerFixture(f) {
       }
     }
   }, { sdkApiVersion: 26 }, class {}, class {}, f.CloudPlayback, f.OnlineReader, f.privateSource,
-  f.previewError, url => /^https?:/.test(url))
+    f.previewError, url => /^https?:/.test(url), { getLastWindow: async () => ({setWindowKeepScreenOn: async () => {}}) })
   const p = new Panel()
   Object.assign(p, { title: 'clip.mp4', url: title, cloud: true, bytes: 4, headers: auth,
     readTracks() {}, bindSession() {}, showHint() {} })
   return { p, actions }
 }
+
+test('in-progress download stays in one private player and manual retry resumes the failed seek', async () => {
+  const f = fixture()
+  const {p, actions} = playerFixture(f)
+  const bytes = Uint8Array.of(5, 6, 7, 8)
+  let attempts = 0
+  const download = {
+    bytes: bytes.length, valid: () => true,
+    async read(offset, length, current) {
+      assert.ok(current())
+      if (++attempts < 3) throw new Error('buffering')
+      return bytes.slice(offset, offset + length).buffer
+    }
+  }
+  const path = '/data/fixture/final.mp4'
+  Object.assign(p, { url: path, download, headers: {}, valid: download.valid,
+    playlist: [{url: path}, {url: '/data/fixture/other.mp4'}],
+    refresh: async () => { assert.fail('never request network playback') } })
+  const read = async () => {
+    const {url, loader} = p.player.source
+    assert.doesNotMatch(url, /fixture|final/)
+    assert.equal(p.player.url, undefined)
+    assert.equal(p.player.fdSrc, undefined)
+    const id = loader.open({url, respondHeader() {}, respondData: (_, __, data) => data.byteLength, finishLoading() {}})
+    loader.read(id, 0, 4)
+    await flush()
+  }
+  await p.load(path, p.title)
+  assert.equal(p.protectedMedia(), true)
+  assert.equal(p.hasEpisodes(), false)
+  assert.equal(p.progressKey(), 'private-media')
+  p.ready = true
+  p.playhead = 41500
+  await read()
+  assert.match(p.error, /下载尚未到达此处/)
+  await p.load(path, p.title, true)
+  await read()
+  assert.match(p.error, /下载尚未到达此处/)
+  await p.load(path, p.title, true)
+  await read()
+  assert.equal(p.error, '')
+  await p.onState(p.player, 'prepared', p.generation)
+  assert.deepEqual(actions, ['release', 'release', 41500, 'play'])
+  assert.equal(f.options.length, 0)
+  await p.release()
+})
+
+test('a changed queue item cannot be retried as a different file or opened by a stale component', async () => {
+  const f = fixture()
+  const {p, actions} = playerFixture(f)
+  const path = '/data/fixture/final.mp4'
+  const download = { bytes: 4, valid: () => true, async read() { throw new Error('changed') } }
+  let closed = 0
+  Object.assign(p, { url: path, headers: {}, download, valid: download.valid,
+    onClose() { closed++ }, context: () => ({getApplicationContext: () => ({on() {}, off() {}})}) })
+  try {
+    p.aboutToAppear()
+    await p.load(path, p.title)
+    const {url, loader} = p.player.source
+    const id = loader.open({url, finishLoading() {}})
+    loader.read(id, 0, 4)
+    await flush()
+    assert.match(p.error, /已变化/)
+    assert.equal(p.retryAllowed, false)
+    await p.load(path, p.title, true)
+    assert.deepEqual(actions, [])
+    p.url = '/data/fixture/other.mp4'
+    assert.equal(p.authorized(), false)
+    assert.equal(closed, 1)
+    assert.deepEqual(actions, ['release'])
+    assert.equal(f.options.length, 0)
+  } finally {
+    p.aboutToDisappear()
+  }
+})
 
 test('cloud playback retries with a new reader and restores this session after a failed renewal', async () => {
   const f = fixture(req => req.url === title ? { statusCode: 403, headers: {} } :

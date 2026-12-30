@@ -4,7 +4,13 @@ import { test } from 'node:test'
 import { driveFixture, loadDrive } from './support/drive.mjs'
 
 const {DriveV1, Guangya, Pan123, webChecksum} = loadDrive(
-  ['drives/DriveV1.ts','drives/Guangya.ts','drives/Pan123.ets'],['DriveV1','Guangya','Pan123','webChecksum'])
+  ['drives/DriveV1.ts','drives/Guangya.ts','Pan123Content.ets','drives/Pan123.ets'],
+  ['DriveV1','Guangya','Pan123','webChecksum'],{deviceInfo:{sdkApiVersion:26},rcp:{
+    Request:class{},createSession:()=>({close(){},async fetch(request){
+      request.destination(new ArrayBuffer(25))
+      return {statusCode:206,headers:{'content-range':'bytes 0-24/25'}}
+    }})
+  }})
 
 for (const platform of ['xunlei','pikpak']) {
   test(platform+' traverses cursors, creates, renames and moves a selection without implicit transfer',async()=>{
@@ -65,7 +71,7 @@ test('123 retains exact file metadata and rejects unsafe numbers or non-HTTPS UR
   const dir={FileId:42,FileName:'test',Type:1}
   const row={FileId:'5',FileName:'hello.txt',Type:0,Size:25,S3KeyFlag:'flag',Etag:'tag'}
   const ok={code:0}
-  const fileUrl='https://download.example.org/hello.txt?foo=bar'
+  const fileUrl='https://download.123pan.cn/hello.txt?foo=bar'
   const {drive,calls}=driveFixture(Pan123,'pan123',[
     {code:0,data:{InfoList:[dir],Next:'2'}}, {code:0,data:{InfoList:{list:[row]},Next:'-1'}},
     {code:0,data:{DownloadUrl:Buffer.from(fileUrl).toString('base64url')}},
@@ -116,6 +122,31 @@ for(const platform of ['ilanzou','feijipan']) {
     await assert.rejects(drive.list('d:../'),/目录/)
   })
 }
+
+test('Tianyi personal and family listings, account checks and writes agree on explicit login expiry',async()=>{
+  const {Tianyi,DriveLogin}=loadDrive(['drives/Tianyi.ts','DriveLogin.ets'],['Tianyi','DriveLogin'])
+  const cases=[
+    {errorCode:'UserNotLogin'}, {errorCode:'0',res_code:'CommonInvalidSessionKey'},
+    {res_code:'success',code:'AccessTokenHasExpired'}, {code:'AccessTokenHasExired'},
+    {code:401}, {errorCode:'InvalidSessionKey'}, {code:'SafeAccessLoginTimeout'}, {res_code:'InvalidAccessToken'}
+  ]
+  for (const response of cases) {
+    const {drive,calls}=driveFixture(Tianyi,'tianyi',Array(5).fill(response))
+    for (const run of [()=>drive.list('0'),()=>drive.list('@spaces'),()=>drive.identify(),
+      ()=>drive.capacity(),()=>drive.writeName('0','new')]) {
+      await assert.rejects(run,err=>DriveLogin.expired(err),JSON.stringify(response))
+    }
+    assert.equal(calls.length,5)
+    assert.equal(calls.filter(call=>call.method==='POST').length,1)
+  }
+  for (const response of [{code:403},{errorCode:'PermissionDenied'},{res_code:'InvalidDeviceStatus'},
+    {code:'FileTooLarge'}, {code:429}, {errorCode:'PermissionDenied',code:'UserNotLogin'}]) {
+    const {drive,calls}=driveFixture(Tianyi,'tianyi',[response,response])
+    await assert.rejects(drive.list('0'),err=>!DriveLogin.expired(err)&&/核对账号权限/.test(err.message))
+    await assert.rejects(drive.list('@spaces'),err=>!DriveLogin.expired(err)&&/家庭云暂不可用/.test(err.message))
+    assert.equal(calls.length,2)
+  }
+})
 
 test('Tianyi protects system folders, checks all completed items, and rejects partial batch failure',async()=>{
   const {Tianyi}=loadDrive(['drives/Tianyi.ts'],['Tianyi'])

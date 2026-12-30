@@ -1,5 +1,7 @@
 // Small data-only interpreter for search rules. No JavaScript, arbitrary
 // regular expressions, credentials or detail-page executors are accepted.
+import { parseLinks } from '../core/Links'
+
 export interface Field {
   path?: string
   selector?: string
@@ -276,8 +278,14 @@ function extractHtml(html: string, nodes: Tag[], parent: number, f: Field | unde
   return fieldOf(value, f, base)
 }
 
-export function validSharePass(pass: string): boolean {
-  return /^[A-Za-z0-9]{1,12}$/.test(pass)
+export function searchSharePass(link: string, pass: string): string {
+  // Use the same provider and embedded-code rules as opening a search result.
+  // A rejected label must not prevent another source from filling in the code.
+  const label = typeof pass === 'string' && /^[A-Za-z0-9]{1,12}$/.test(pass) ? pass : ''
+  const parsed = parseLinks(label ? link + ' 提取码: ' + label : link)
+  if (parsed.length !== 1) return ''
+  // External result pages are copied as text, without a native provider parser.
+  return parsed[0].platform === 'direct' ? label : parsed[0].code
 }
 
 function addHit(results: SearchHit[], source: Source, title: string, link: string, pass: string, info: string): void {
@@ -295,7 +303,7 @@ function addHit(results: SearchHit[], source: Source, title: string, link: strin
     if (!origin || !originOK(origin[0])) return
   }
   const existing = results.find((r: SearchHit) => r.link === url)
-  const code = source.kind === 'disk' && validSharePass(pass) ? pass : ''
+  const code = source.kind === 'disk' ? searchSharePass(url, pass) : ''
   if (existing) {
     if (code && !existing.pass) existing.pass = code
     return

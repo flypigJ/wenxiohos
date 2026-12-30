@@ -37,6 +37,7 @@ export struct TransferPanel {
   @Prop bottomInset: number = 8
   @Prop @Watch('refresh') revision: number = 0
   onPlay: (url: string, title: string) => void = () => {}
+  onPlayDuringDownload: (item: Download) => void = () => {}
   onPreview: (path: string, title: string) => void = () => {}
   @State private rows: Download[] = []
   @State private buckets: TransferSection[] = []
@@ -136,6 +137,10 @@ export struct TransferPanel {
 
   private toast(message: string): void {
     this.getUIContext().getPromptAction().showToast({ message: message })
+  }
+
+  private playable(item: Download): boolean {
+    return item.phase === Phase.Running && item.transport === 'stream' && item.received > 0 && isMedia(item.name)
   }
 
   private async open(item: Download, outside: boolean): Promise<void> {
@@ -379,7 +384,7 @@ export struct TransferPanel {
     if (!this.selected.length && view.item.phase === Phase.Done) {
       Column() { this.taskRow({ item: view.item }) }.width('100%').borderRadius(20)
         .bindContextMenu(this.fileMenu(view.item), ResponseType.LongPress, {
-          preview: MenuPreviewMode.IMAGE, onAppear: () => touchFeedback()
+          preview: MenuPreviewMode.IMAGE, hapticFeedbackMode: HapticFeedbackMode.AUTO
         })
     } else {
       Column() { this.taskRow({ item: view.item }) }.width('100%')
@@ -389,47 +394,60 @@ export struct TransferPanel {
 
   @Builder
   private taskRow(view: TaskView) {
-    Row({ space: 10 }) {
-      if (this.selected.length) {
-        Checkbox({ name: view.item.tid }).select(this.selected.includes(view.item.tid)).selectedColor('#0A59F7')
-          .width(20).height(20).onChange((checked: boolean) => {
-            if (checked !== this.selected.includes(view.item.tid)) this.toggle(view.item.tid)
-          })
-      } else {
-        FileGlyph({ name: view.item.name, folder: false, extent: 36 })
+    Column({ space: 8 }) {
+      Row({ space: 10 }) {
+        if (this.selected.length) {
+          Checkbox({ name: view.item.tid }).select(this.selected.includes(view.item.tid)).selectedColor($r('app.color.link'))
+            .width(20).height(20).onChange((checked: boolean) => {
+              if (checked !== this.selected.includes(view.item.tid)) this.toggle(view.item.tid)
+            })
+        } else {
+          FileGlyph({ name: view.item.name, folder: false, extent: 36 })
+            .accessibilityDescription(this.playable(view.item) ? '点按任务边下边播' : '')
+        }
+        Column({ space: 4 }) {
+          Text(view.item.relativePath || view.item.name).fontWeight(FontWeight.Medium).fontSize(16)
+            .fontColor($r('app.color.ink')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (view.item.phase === Phase.Done || view.item.owner) {
+            Row({ space: 6 }) {
+              if (view.item.phase === Phase.Done) {
+                Text(displaySize(view.item.received)).fontSize(12).fontColor($r('app.color.muted')).maxLines(1)
+                SymbolGlyph($r('sys.symbol.checkmark')).fontColor([$r('app.color.done')]).fontSize(14)
+              }
+              if (view.item.owner) {
+                Text(Queue.ownerTitle(view.item)).fontSize(12).fontColor($r('app.color.muted')).layoutWeight(1)
+                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+            }.width('100%')
+          }
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+        if (!this.selected.length) { this.transferActions(() => [view.item]) }
+      }.width('100%')
+      if (view.item.phase !== Phase.Done) {
+        Column({ space: 6 }) {
+          if (active(view.item.phase) || view.item.phase === Phase.Paused) {
+            Progress({ value: view.item.total ? Math.min(100, view.item.received * 100 / view.item.total) : 0, total: 100 })
+              .color($r('app.color.link')).backgroundColor($r('app.color.track')).width('100%')
+          }
+          Row({ space: 8 }) {
+            Text(displaySize(view.item.received) + (view.item.total > 0 ? ' / ' + displaySize(view.item.total) : ''))
+              .fontSize(12).fontColor($r('app.color.muted')).layoutWeight(1).maxLines(2)
+            if (view.item.phase === Phase.Running && view.item.rate > 0) {
+              Text(displaySize(view.item.rate) + '/s').fontColor($r('app.color.link')).fontSize(13).maxLines(1)
+            }
+          }.width('100%')
+          if (view.item.phase === Phase.Failed || view.item.phase === Phase.Invalid || view.item.phase === Phase.Lost) {
+            Text(view.item.phase + (view.item.detail ? '  ' + view.item.detail : '')).fontSize(12)
+              .fontColor($r('app.color.danger')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+        }.alignItems(HorizontalAlign.Start).width('100%').padding({ right: 6 })
       }
-      Column({ space: 7 }) {
-        Text(view.item.relativePath || view.item.name).fontWeight(FontWeight.Medium).fontSize(16)
-          .fontColor($r('app.color.ink')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-        if (active(view.item.phase) || view.item.phase === Phase.Paused) {
-          Progress({ value: view.item.total ? Math.min(100, view.item.received * 100 / view.item.total) : 0, total: 100 })
-            .color($r('app.color.link')).backgroundColor($r('app.color.track')).width('100%')
-        }
-        Row({ space: 4 }) {
-          Text(displaySize(view.item.received) + (view.item.total > 0 && view.item.phase !== Phase.Done ?
-            ' / ' + displaySize(view.item.total) : '')).fontSize(12).fontColor($r('app.color.muted'))
-          if (view.item.owner) {
-            Text(Queue.ownerTitle(view.item)).fontSize(12).fontColor($r('app.color.muted'))
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: '32%' })
-          }
-          Blank()
-          if (view.item.phase === Phase.Running && view.item.rate > 0) {
-            Text(displaySize(view.item.rate) + '/s').fontColor($r('app.color.link')).fontSize(13)
-          } else if (view.item.phase === Phase.Done) {
-            SymbolGlyph($r('sys.symbol.checkmark')).fontColor([$r('app.color.done')]).fontSize(15)
-          }
-        }.width('100%')
-        if (view.item.phase === Phase.Failed || view.item.phase === Phase.Invalid || view.item.phase === Phase.Lost) {
-          Text(view.item.phase + (view.item.detail ? '  ' + view.item.detail : '')).fontSize(12)
-            .fontColor($r('app.color.danger')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      if (!this.selected.length) { this.transferActions(() => [view.item]) }
-    }.padding({ top: 16, bottom: 16, left: 16, right: 10 }).width('100%').borderRadius(20)
+    }.padding({ top: 12, bottom: 12, left: 16, right: 10 }).width('100%').borderRadius(20)
       .backgroundColor($r('app.color.surface'))
       .onClick(() => {
         if (this.selected.length) this.toggle(view.item.tid)
         else if (view.item.phase === Phase.Done) this.open(view.item, kind(view.item.name) === 'file')
+        else if (this.playable(view.item)) this.onPlayDuringDownload(view.item)
       })
       .attributeModifier(pressLight)
   }
@@ -491,7 +509,7 @@ export struct TransferPanel {
           Column() { this.groupHeader({ group: view.group }) }.width('100%').borderRadius(20)
             .backgroundColor($r('app.color.surface'))
             .bindContextMenu(this.groupMenu(view.group), ResponseType.LongPress, {
-              preview: MenuPreviewMode.IMAGE, onAppear: () => touchFeedback()
+              preview: MenuPreviewMode.IMAGE, hapticFeedbackMode: HapticFeedbackMode.AUTO
             })
         } else {
           Column() { this.groupHeader({ group: view.group }) }.width('100%')

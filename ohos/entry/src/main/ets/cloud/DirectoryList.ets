@@ -1,7 +1,6 @@
 import { pressLight } from '../core/TouchLight'
-import { touchFeedback } from '../core/Feedback'
 import { SymbolGlyphModifier } from '@kit.ArkUI'
-import { DriveFile } from './Files'
+import { DriveFile, fileKey } from './Files'
 import { copySelection } from './copy/CopyPolicy'
 import { DirectoryRows } from './DirectoryRows'
 import { FileGlyph } from './FileIcons'
@@ -10,14 +9,12 @@ import { ActionTile, fileMaterial, fileSummary } from './FileControls'
 import { kind } from '../core/Links'
 import { EmptyList } from '../core/Controls'
 
-export function fileKey(item: DriveFile): string {
-  return (item.folder ? 'd:' : 'f:') + item.id
-}
-
 @Component
 export struct DirectoryList {
   @Link @Watch('changed') rows: DriveFile[]
   private data: DirectoryRows<DriveFile> = new DirectoryRows<DriveFile>()
+  @State private empty: boolean = true
+  current: () => boolean = () => true
 
   private previews?: ThumbnailSession
 
@@ -27,7 +24,13 @@ export struct DirectoryList {
   }
 
   aboutToDisappear(): void { this.previews?.close() }
-  private changed(): void { this.data.replace(this.rows) }
+  private changed(): void {
+    // A departing Refresh stays alive until its transition ends. It must
+    // keep displaying its own rows even as the new folder finishes loading.
+    if (!this.current()) return
+    this.empty = this.rows.length === 0
+    this.data.replace(this.rows)
+  }
   @Prop grid: boolean
   @Prop picking: boolean
   @Prop chosen: string[]
@@ -47,11 +50,11 @@ export struct DirectoryList {
   private scroller: ListScroller = new ListScroller()
 
   private reveal(): void {
-    if (!this.highlight) return
+    if (!this.current() || !this.highlight) return
     const index = this.rows.findIndex((file: DriveFile) => fileKey(file) === this.highlight)
     if (index < 0) return
     this.getUIContext().postFrameCallback({ onIdle: () => {}, onFrame: () => {
-      if (this.highlight && index < this.rows.length) this.scroller.scrollToIndex(index, false, ScrollAlign.CENTER)
+      if (this.current() && this.highlight && index < this.rows.length) this.scroller.scrollToIndex(index, false, ScrollAlign.CENTER)
     } })
   }
 
@@ -211,7 +214,7 @@ export struct DirectoryList {
 
   build() {
     List({ scroller: this.scroller }) {
-      if (!this.rows.length) {
+      if (this.empty) {
         ListItem() { EmptyList({ label: '目录为空' }) }
       }
       LazyForEach(this.data, (item: DriveFile) => {
@@ -220,18 +223,18 @@ export struct DirectoryList {
           else {
             Column() { this.entry(item) }.width('100%').borderRadius(16)
               .bindContextMenu(this.fileMenu(item), ResponseType.LongPress, { preview: MenuPreviewMode.IMAGE,
-                onAppear: () => touchFeedback() })
+                hapticFeedbackMode: HapticFeedbackMode.AUTO })
           }
         }
       }, (_item: DriveFile, index: number) => this.data.key(index))
-    }.lanes(this.grid && this.rows.length ? this.lanes : 1).cachedCount(4)
+    }.lanes(this.grid && !this.empty ? this.lanes : 1).cachedCount(4)
       .divider(this.grid ? undefined : { strokeWidth: 0.5, color: $r('app.color.files_divider'), startMargin: 62, endMargin: 8 })
       .padding({ left: 8, right: 8 }).contentEndOffset(76).height('100%').width('100%')
       .onAppear(() => {
         if (this.highlight) { this.reveal(); return }
         const y = this.restoreOffset
         if (y > 0) this.getUIContext().postFrameCallback({ onIdle: () => {}, onFrame: () => {
-          this.scroller.scrollTo({ xOffset: 0, yOffset: y, animation: false })
+          if (this.current()) this.scroller.scrollTo({ xOffset: 0, yOffset: y, animation: false })
         } })
       })
       .onDidScroll(() => this.onOffset(Math.max(0, this.scroller.currentOffset().yOffset)))

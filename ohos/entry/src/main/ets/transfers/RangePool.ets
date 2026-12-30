@@ -18,6 +18,7 @@ export interface RangeReply {
 // Waiters from other files take turns as connections are released.
 interface WaitingRange {
   owner: RangePool
+  offset: number
   size: number
   ready: () => void
   cancel: () => void
@@ -29,10 +30,10 @@ class Slots {
   private static bytes: number = 0
   private static queue: WaitingRange[] = []
 
-  static async take(owner: RangePool, size: number): Promise<void> {
+  static async take(owner: RangePool, size: number, offset: number): Promise<void> {
     if (!Number.isSafeInteger(size) || size < 1 || size > 256 * 1024) throw new Error('invalid')
     await new Promise<void>((resolve, reject) => {
-      Slots.queue.push({ owner, size, ready: resolve, cancel: () => reject(new Error('cancelled')) })
+      Slots.queue.push({ owner, size, offset, ready: resolve, cancel: () => reject(new Error('cancelled')) })
       Slots.admit()
     })
   }
@@ -53,6 +54,18 @@ class Slots {
       const index = Slots.queue.findIndex((w: WaitingRange) =>
         (Slots.live.get(w.owner) ?? 0) < w.owner.limit() && Slots.bytes + w.size <= 64 * 1024 * 1024)
       if (index < 0) return
+      const first = Slots.queue[index]
+      const needed = first.owner.needed?.()
+      if (needed?.length && !needed.includes(first.offset)) {
+        // Swap only this owner's waiting slots. Other files keep their exact
+        // place, and the replacement must fit the remaining memory budget.
+        const preferred = Slots.queue.findIndex((w: WaitingRange) => w.owner === first.owner &&
+          needed.includes(w.offset) && Slots.bytes + w.size <= 64 * 1024 * 1024)
+        if (preferred >= 0) {
+          Slots.queue[index] = Slots.queue[preferred]
+          Slots.queue[preferred] = first
+        }
+      }
       const next = Slots.queue.splice(index, 1)[0]
       Slots.live.set(next.owner, (Slots.live.get(next.owner) ?? 0) + 1)
       Slots.bytes += next.size
@@ -103,6 +116,7 @@ export class RangePool {
   }
   private rateLimited: boolean = false
   disconnected: boolean = false
+  needed?: () => number[]
 
   constructor(source: string, headers: Record<string, string>, wifi: boolean, cap: number,
     meteredCap: number = 0, activity: (delta: number) => void = () => {}, maximum: number = 0) {
@@ -164,7 +178,7 @@ export class RangePool {
     consume: (reply: RangeReply) => Promise<void>, expectedSize: number = 0): Promise<void> {
     const size = piece.last - piece.first + 1
     if (this.stopped || this.rateLimited) throw new Error('cancelled')
-    await Slots.take(this, size)
+    await Slots.take(this, size, piece.first)
     try {
       const session = this.session
       if (!session || this.stopped || this.rateLimited) throw new Error('cancelled')

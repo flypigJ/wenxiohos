@@ -1,10 +1,11 @@
 import { RangePool, RangeReply } from './RangePool'
 import { VerifiedRanges, PROBE_SIZE, BLOCK_SIZE, CHECKPOINT_LIMIT, encodeRanges, decodeRanges } from './RangeCheckpoint'
+import { PlaybackWindow } from './PlaybackWindow'
 import { util } from '@kit.ArkTS'
 import { common } from '@kit.AbilityKit'
 import { request } from '@kit.BasicServicesKit'
 import { fileIo as fs } from '@kit.CoreFileKit'
-import { ByteSlice, Download, lanesFor, Phase, rangeHeaders, sample, validResponse } from './TransferModel'
+import { ByteSlice, Download, isMedia, lanesFor, Phase, rangeHeaders, sample, validResponse } from './TransferModel'
 import { WifiAccess } from './WifiAccess'
 import { DownloadSource, expiredStatus } from './DownloadSource'
 
@@ -40,6 +41,9 @@ export class DriveRanges {
   private changed: boolean = false
   private work?: Promise<boolean>
   private pool?: RangePool
+  private playing?: PlaybackWindow
+  private playbackRevision: number = 0
+  private reserved: Set<number> = new Set()
   private checkpoint: string = ''
   private saved: number = 0
   private flushing: boolean = false
@@ -303,8 +307,13 @@ export class DriveRanges {
   private async worker(fd: number): Promise<void> {
     try {
       while (!this.stopped && !this.failed) {
-        const index = this.complete.nextMissing(this.cursor)
-        this.cursor = index + 1
+        const priority = this.pool ? this.playing?.priority(this.cursor, this.reserved) : undefined
+        let index = priority ?? this.complete.nextMissing(this.cursor)
+        if (priority !== undefined) this.reserved.add(index)
+        else {
+          while (this.reserved.has(index)) index = this.complete.nextMissing(index + 1)
+          this.cursor = index + 1
+        }
         const start = this.probe + index * this.block
         if (start >= this.item.total) return
         // Reserve the entire missing run before awaiting so a second worker
@@ -313,13 +322,20 @@ export class DriveRanges {
           const end = Math.min(this.item.total, start + BLOCK_SIZE)
           while (this.probe + this.cursor * this.block < end && !this.complete.has(this.cursor)) this.cursor++
         }
-        const end = Math.min(this.item.total, this.probe + this.cursor * this.block)
-        await this.fetch(fd, index, new ByteSlice(start, end - 1))
+        const next = priority === undefined ? this.cursor : index + 1
+        const end = Math.min(this.item.total, this.probe + next * this.block)
+        try {
+          await this.fetch(fd, index, new ByteSlice(start, end - 1))
+        } finally {
+          if (priority !== undefined) this.reserved.delete(index)
+        }
         if (!this.failed && !this.stopped) await this.save(fd, false)
       }
     } catch (error) {
       if (this.stopped || this.failed) return
       this.failed = true
+      this.playbackRevision++
+      this.playing = undefined
       const message = (error as Error).message
       this.failure(message)
       if (this.saved > 0 || this.done > this.probe || !!this.pool || message === 'denied' || message === 'limited') {
@@ -385,7 +401,7 @@ export class DriveRanges {
     let pool: RangePool | undefined
     try {
       const cap = this.routeLimit(path)
-      if (cap >= 16) {
+      if (cap >= 16 || (cap > 1 && isMedia(this.item.name))) {
         const metered = this.item.rangeMode === 'auto' ? lanesFor(this.item.platform, 0, false) : 0
         const headers = this.source?.headers() ?? (this.config.headers ?? {}) as Record<string, string>
         pool = new RangePool(this.source?.url() ?? this.config.url, headers,
@@ -479,6 +495,7 @@ export class DriveRanges {
             for (const path of [this.checkpoint, this.checkpoint + '.tmp']) {
               if (fs.accessSync(path)) fs.unlinkSync(path)
             }
+            this.playing = undefined
             this.complete = new VerifiedRanges()
             this.saved = 0
             this.done = 0
@@ -521,7 +538,23 @@ export class DriveRanges {
   preserve(): boolean { return this.retained }
   disconnected(): boolean { return this.networkLost }
 
+  playback(path: string, available: () => boolean): PlaybackWindow | undefined {
+    if (!this.pool || this.item.phase !== Phase.Running || !this.validator || !this.complete.has(-1) ||
+      this.stopped || this.failed || this.changed || !available()) return undefined
+    const complete = this.complete
+    const tag = this.validator
+    const revision = ++this.playbackRevision
+    const valid = (): boolean => revision === this.playbackRevision && !this.stopped && !this.failed &&
+      !this.changed && this.complete === complete && this.validator === tag && available()
+    this.playing = new PlaybackWindow(path, this.item.total, complete, this.block, this.probe, valid,
+      (): boolean => this.item.phase === Phase.Done)
+    this.pool.needed = (): number[] => this.playing?.needed() ?? []
+    return this.playing
+  }
+
   start(path: string): Promise<boolean> {
+    this.playbackRevision++
+    this.playing = undefined
     this.stopped = false
     this.failed = false
     this.retained = false
