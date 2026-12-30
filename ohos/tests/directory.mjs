@@ -230,3 +230,14 @@ test('date uses the selected direction for missing dates while ties keep source 
     assert.deepEqual(namesOf(filterFiles(rows, '', '大小', desc, unnecessary)), namesOf(rows))
   }
 })
+
+test('long press previews the touched native row without executing a detached builder', () => {
+  const controls = readFileSync(new URL('../entry/src/main/ets/cloud/FileControls.ets', import.meta.url), 'utf8')
+  const code = controls.match(/^export function fileMenuOptions\([^]*?^\}/m)[0].replace(/^export /, '')
+  const options = new Function('MenuPreviewMode', 'Placement', 'HapticFeedbackMode', 'fileMaterial', '$r',
+    stripTypeScriptTypes(code, { mode: 'transform' }) + '\nreturn fileMenuOptions')(
+      { IMAGE: 1 }, { BottomLeft: 2 }, { AUTO: 0 }, () => ({}), k => k)
+  const preview = options(() => { throw new Error('no render owner') }).preview
+  assert.equal(preview, 1)
+  assert.equal(options().preview, preview)
+})

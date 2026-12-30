@@ -1,6 +1,6 @@
 import { pressLight } from '../core/TouchLight'
 import { EmptyList } from '../core/Controls'
-import { FileAction, fileCommandIcon, fileMenuOptions, fileMenuPreview } from './FileControls'
+import { FileAction, fileCommandIcon, fileMenuOptions } from './FileControls'
 import { DriveFile } from './Files'
 import { FavoriteChange, FavoriteFolder, FavoriteSort, FileFavorite, moveFavorite, visibleFavorites } from './FileFavorites'
 import { FileGlyph } from './FileIcons'
@@ -214,7 +214,7 @@ export struct SavedFiles {
       Row() { this.entry(item) }.layoutWeight(1).borderRadius(14).attributeModifier(pressLight)
         .onClick(() => this.locate(item.id))
         .bindContextMenu(this.entryMenu(item), ResponseType.LongPress,
-          fileMenuOptions(() => { fileMenuPreview(item.file) }))
+          fileMenuOptions())
       Button({ type: ButtonType.Circle }) {
         SymbolGlyph($r('sys.symbol.ellipsis_circle')).fontSize(21).fontColor([$r('app.color.muted')])
       }.attributeModifier(pressLight).width(40).height(40).padding(0).backgroundColor(Color.Transparent)

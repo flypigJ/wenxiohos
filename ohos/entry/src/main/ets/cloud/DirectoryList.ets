@@ -5,7 +5,7 @@ import { shareCopySelection } from './copy/ShareCopy'
 import { DirectoryRows } from './DirectoryRows'
 import { FileGlyph } from './FileIcons'
 import { ThumbnailSession } from './ThumbnailSession'
-import { ActionTile, fileCommandIcon, fileMaterial, fileMenuOptions, fileMenuPreview, fileSummary } from './FileControls'
+import { ActionTile, fileCommandIcon, fileMenuOptions, fileSummary } from './FileControls'
 import { kind } from '../core/Links'
 import { EmptyList } from '../core/Controls'
 import { ucVideo } from './UcContent'
@@ -155,15 +155,6 @@ export struct DirectoryList {
   }
 
   @Builder
-  private download(item: DriveFile) {
-    Button({ type: ButtonType.Circle }) {
-      SymbolGlyph($r('sys.symbol.arrow_down_circle')).fontSize(22).fontColor([$r('app.color.link')])
-    }.attributeModifier(pressLight).height(40).width(40).padding(0).backgroundColor(Color.Transparent)
-      .accessibilityText('下载 ' + item.name)
-      .onClick(() => this.action('下载', item))
-  }
-
-  @Builder
   private check(item: DriveFile) {
     Checkbox().width(20).height(20).margin({ left: 8, right: 8 }).select(this.chosen.includes(fileKey(item)))
       .hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
@@ -195,9 +186,7 @@ export struct DirectoryList {
         this.check(item)
       } else if (item.folder) {
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(16).fontColor([$r('app.color.files_chevron')])
-      } else if (this.direct(item)) {
-        this.download(item)
-      } else {
+      } else if (!this.direct(item)) {
         SymbolGlyph(this.drive ? $r('sys.symbol.ellipsis_circle') : $r('sys.symbol.rectangle_on_rectangle'))
           .fontSize(20).fontColor([$r('app.color.muted')]).margin({ right: 5 })
       }
@@ -211,10 +200,6 @@ export struct DirectoryList {
         Row() { this.icon(item, 90) }.width('100%').justifyContent(FlexAlign.Center)
         if (this.picking) {
           Row() { this.check(item) }.height(30).borderRadius(16).backgroundColor($r('app.color.files_background'))
-        } else if (!item.folder && this.direct(item)) {
-          Row() { this.download(item) }.width(40).height(40).borderRadius(20)
-            .backgroundColor($r('app.color.files_glass')).backgroundEffect(fileMaterial())
-            .border({ width: 0.5, radius: 20, color: $r('app.color.files_edge') })
         }
       }.width('100%').height(90)
       Text(item.name).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
@@ -260,7 +245,7 @@ export struct DirectoryList {
           else {
             Column() { this.entry(item) }.width('100%').borderRadius(16)
               .bindContextMenu(this.fileMenu(item), ResponseType.LongPress,
-                fileMenuOptions(() => { fileMenuPreview(item, this.previews) }))
+                fileMenuOptions())
           }
         }
       }, (_item: DriveFile, index: number) => this.data.key(index))

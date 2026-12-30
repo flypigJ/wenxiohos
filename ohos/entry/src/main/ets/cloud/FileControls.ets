@@ -1,8 +1,6 @@
 import { SymbolGlyphModifier } from '@kit.ArkUI'
 import { pressLight } from '../core/TouchLight'
 import { DriveFile, fileDate } from './Files'
-import { FileGlyph } from './FileIcons'
-import { ThumbnailSession } from './ThumbnailSession'
 import { displaySize } from '../transfers/TransferModel'
 
 // A tint and a fine rim keep the control distinct even when the system
@@ -20,26 +18,10 @@ export function fileSummary(item: DriveFile): string {
   return date || size || (item.folder ? '文件夹' : '文件')
 }
 
-// Keep a non-interactive summary distinct from the actionable row. A snapshot
-// of a grid cell also includes the download button and can obscure the name.
-@Builder
-export function fileMenuPreview(item: DriveFile, previews?: ThumbnailSession) {
-  Row({ space: 14 }) {
-    FileGlyph({ name: item.name, folder: item.folder, extent: 34, thumbnail: item.thumbnail ?? '', previews })
-    Column({ space: 3 }) {
-      Text(item.name).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).ellipsisMode(EllipsisMode.CENTER)
-      Text(fileSummary(item)).fontSize(12).fontColor($r('app.color.muted'))
-        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-    }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-  }.width('100%').constraintSize({ minHeight: 57, maxWidth: 388 })
-    .padding({ left: 8, right: 14, top: 7, bottom: 7 }).borderRadius(16)
-    .backgroundColor($r('app.color.files_glass')).backgroundEffect(fileMaterial())
-    .border({ width: 0.5, radius: 16, color: $r('app.color.files_edge') }).hitTestBehavior(HitTestMode.None)
-}
-
-export function fileMenuOptions(preview: CustomBuilder): ContextMenuOptions {
-  return { preview, placement: Placement.BottomLeft, layoutRegionMargin: { top: 12, bottom: 12, left: 26, right: 26 },
+// The system captures the touched row or grid tile in its own render context.
+// Deferring a free @Builder through an options callback loses that context.
+export function fileMenuOptions(): ContextMenuOptions {
+  return { preview: MenuPreviewMode.IMAGE, placement: Placement.BottomLeft, layoutRegionMargin: { top: 12, bottom: 12, left: 26, right: 26 },
     backgroundColor: $r('app.color.files_glass'), backgroundEffect: fileMaterial(),
     previewAnimationOptions: { scale: [0.94, 1] }, hapticFeedbackMode: HapticFeedbackMode.AUTO }
 }

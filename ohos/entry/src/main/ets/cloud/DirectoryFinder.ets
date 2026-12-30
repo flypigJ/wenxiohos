@@ -7,7 +7,7 @@ import { DirectoryGroup, DirectoryHistory, DirectoryHit, DirectoryProgress, dire
 import { DirectoryCache, DirectorySearch } from './DirectorySearch'
 import { DirectoryRows } from './DirectoryRows'
 import { DriveFile } from './Files'
-import { FileAction, fileCommandIcon, fileMaterial, fileMenuOptions, fileMenuPreview, fileSummary } from './FileControls'
+import { FileAction, fileCommandIcon, fileMaterial, fileMenuOptions, fileSummary } from './FileControls'
 import { FileGlyph } from './FileIcons'
 import { ThumbnailSession } from './ThumbnailSession'
 import { Personal } from './Personal'
@@ -343,11 +343,6 @@ export struct DirectoryFinder {
           .enabled(this.eligible(hit) || this.restorable(hit)).hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
       } else if (hit.file.folder) {
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(16).fontColor([$r('app.color.files_chevron')])
-      } else if (this.eligible(hit)) {
-        Button({ type: ButtonType.Circle }) {
-          SymbolGlyph($r('sys.symbol.arrow_down_circle')).fontSize(22).fontColor([$r('app.color.link')])
-        }.attributeModifier(pressLight).width(40).height(40).backgroundColor(Color.Transparent)
-          .accessibilityText('下载 ' + hit.file.name).onClick(() => this.open('下载', hit))
       }
     }.padding({ top: 9, bottom: 9, left: 16, right: 16 }).width('100%').constraintSize({ minHeight: 60 })
       .attributeModifier(pressLight).accessibilityChecked(this.picking ? this.chosen.includes(index) : undefined)
@@ -495,7 +490,7 @@ export struct DirectoryFinder {
             else {
               Column() { this.result(hit, index) }.width('100%')
                 .bindContextMenu(this.menu(hit, index), ResponseType.LongPress,
-                  fileMenuOptions(() => { fileMenuPreview(hit.file, this.previews) }))
+                  fileMenuOptions())
             }
           }
         }, (_hit: DirectoryHit, index: number) => this.data.key(index))
