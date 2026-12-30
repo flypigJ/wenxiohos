@@ -1,5 +1,8 @@
+import { SymbolGlyphModifier } from '@kit.ArkUI'
 import { pressLight } from '../core/TouchLight'
 import { DriveFile, fileDate } from './Files'
+import { FileGlyph } from './FileIcons'
+import { ThumbnailSession } from './ThumbnailSession'
 import { displaySize } from '../transfers/TransferModel'
 
 // A tint and a fine rim keep the control distinct even when the system
@@ -15,6 +18,30 @@ export function fileSummary(item: DriveFile): string {
   const size = !item.folder && item.bytes > 0 ? displaySize(item.bytes) : ''
   if (date && size) return date + '  ' + size
   return date || size || (item.folder ? '文件夹' : '文件')
+}
+
+// Keep a non-interactive summary distinct from the actionable row. A snapshot
+// of a grid cell also includes the download button and can obscure the name.
+@Builder
+export function fileMenuPreview(item: DriveFile, previews?: ThumbnailSession) {
+  Row({ space: 14 }) {
+    FileGlyph({ name: item.name, folder: item.folder, extent: 34, thumbnail: item.thumbnail ?? '', previews })
+    Column({ space: 3 }) {
+      Text(item.name).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).ellipsisMode(EllipsisMode.CENTER)
+      Text(fileSummary(item)).fontSize(12).fontColor($r('app.color.muted'))
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+    }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+  }.width('100%').constraintSize({ minHeight: 57, maxWidth: 388 })
+    .padding({ left: 8, right: 14, top: 7, bottom: 7 }).borderRadius(16)
+    .backgroundColor($r('app.color.files_glass')).backgroundEffect(fileMaterial())
+    .border({ width: 0.5, radius: 16, color: $r('app.color.files_edge') }).hitTestBehavior(HitTestMode.None)
+}
+
+export function fileMenuOptions(preview: CustomBuilder): ContextMenuOptions {
+  return { preview, placement: Placement.BottomLeft, layoutRegionMargin: { top: 12, bottom: 12, left: 26, right: 26 },
+    backgroundColor: $r('app.color.files_glass'), backgroundEffect: fileMaterial(),
+    previewAnimationOptions: { scale: [0.94, 1] }, hapticFeedbackMode: HapticFeedbackMode.AUTO }
 }
 
 export function selectionSize(items: DriveFile[]): string {
@@ -52,18 +79,25 @@ export struct ActionTile {
   @Prop icon: Resource
   @Prop title: string
   @Prop active: boolean = true
+  @Prop menu: boolean = false
   action: () => void = () => {}
 
   build() {
     Button({ type: ButtonType.Normal }) {
       Column({ space: 2 }) {
-        SymbolGlyph(this.icon).fontSize(24).fontColor([$r('app.color.ink')])
-        Text(this.title).fontSize(10).maxFontScale(1.2).fontWeight(FontWeight.Medium).maxLines(1)
+        SymbolGlyph(this.icon).fontSize(this.menu ? 20 : 24).fontColor([$r('app.color.ink')])
+        Text(this.title).fontSize(this.menu ? 12 : 10).maxFontScale(1.2).fontWeight(FontWeight.Medium).maxLines(1)
           .fontColor($r('app.color.ink'))
       }.justifyContent(FlexAlign.Center)
     }.attributeModifier(pressLight).padding(0).borderRadius(18).height(52).backgroundColor(Color.Transparent).width('100%')
       .accessibilityText(this.title).enabled(this.active).onClick(() => this.action())
   }
+}
+
+export function fileCommandIcon(name: string, icon: Resource): SymbolGlyphModifier {
+  const symbol = new SymbolGlyphModifier(icon)
+  symbol.fontSize(20).fontColor([name === '删除' ? $r('app.color.danger') : $r('app.color.ink')])
+  return symbol
 }
 
 @CustomDialog

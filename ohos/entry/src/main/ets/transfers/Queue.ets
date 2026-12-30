@@ -11,7 +11,7 @@ import { request } from '@kit.BasicServicesKit'
 import { util } from '@kit.ArkTS'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { fileIo as fs, picker } from '@kit.CoreFileKit'
-import { connectionChoices, lanesFor, limitsFor, driveLimits, active, isMedia, canPause, canResume, checkedUrl, Download, Options, Phase, safeName, sample, terminal } from './TransferModel'
+import { connectionChoices, lanesFor, limitsFor, driveLimits, active, isMedia, canPause, canResume, checkedUrl, Download, Options, Phase, safeName, resetRate, sample, terminal } from './TransferModel'
 
 class Index {
   options: Options = new Options()
@@ -64,8 +64,7 @@ export class Queue {
           if (typeof item.file !== 'string' || typeof item.tid !== 'string' ||
             !/^[A-Za-z0-9-]+_[^/\\]+$/.test(item.file)) continue
           item.busy = false
-          item.rate = 0
-          item.sampleTime = 0
+          resetRate(item)
           item.retries = item.retries || 0
           item.peakLanes = item.peakLanes || 0
           item.activeLanes = 0
@@ -244,7 +243,10 @@ export class Queue {
     try {
       const file = fs.openSync(temp, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC)
       try {
-        const bytes = new util.TextEncoder().encodeInto(JSON.stringify(Queue.index))
+        // Exclude live values and the legacy sampleBytes field on upgrades.
+        const json = JSON.stringify(Queue.index, (key: string, value: Object): Object | undefined =>
+          key === 'rate' || key === 'sampleTime' || key === 'sampleBytes' ? undefined : value)
+        const bytes = new util.TextEncoder().encodeInto(json)
         if (fs.writeSync(file.fd, bytes.buffer as ArrayBuffer) !== bytes.byteLength) throw new Error('index')
         fs.fsyncSync(file.fd)
       } finally {
@@ -403,7 +405,7 @@ export class Queue {
       item.received = size
       item.total = size
       item.phase = Phase.Done
-      item.rate = 0
+      resetRate(item)
     } catch (_) {
       item.phase = Phase.Invalid
     }
@@ -412,9 +414,10 @@ export class Queue {
   private static async refresh(item: Download): Promise<void> {
     // Local writers report progress only when bytes arrive. Expire the display
     // on a stall without moving the baseline for the next real sample.
-    if (item.rate > 0) {
+    if (item.sampleTime > 0) {
       const age = Date.now() - item.sampleTime
-      if (item.phase !== Phase.Running || age >= 2000 || age < 0) item.rate = 0
+      if (item.phase !== Phase.Running || age < 0) resetRate(item)
+      else if (age >= 2000) item.rate = 0
     }
     if (item.busy || item.publishing || terminal(item.phase) || item.rangeLanes || Queue.hls.has(item.tid) || Queue.fast.has(item.tid)) return
     // Polling must never lock out a pause/delete gesture. If the user changed
@@ -504,7 +507,7 @@ export class Queue {
     const expected = item.expectedSize || item.total
     item.busy = true
     item.publishing = true
-    item.rate = 0
+    resetRate(item)
     try {
       if (!Queue.save() || !(expected > 0)) throw new Error('index')
       if (fs.accessSync(temp)) {
@@ -546,7 +549,7 @@ export class Queue {
         item.detail = ''
         Queue.clearSource(item.tid)
       } else item.phase = job.disconnected() ? Phase.Paused : Phase.Failed
-      item.rate = 0
+      resetRate(item)
       item.busy = false
       Queue.save()
       Queue.schedule(0)
@@ -560,7 +563,7 @@ export class Queue {
       item.received = 0
       item.detail = ''
       item.total = 0
-      item.rate = 0
+      resetRate(item)
       item.transport = 'system'
       item.phase = Phase.Ready
     } catch (_) {
@@ -593,7 +596,7 @@ export class Queue {
     const file = item.file
     item.busy = true
     item.phase = Phase.Waiting
-    item.rate = 0
+    resetRate(item)
     let reservation = ''
     Queue.renewing.set(tid, true)
     const current = (): boolean => item.tid === tid && Queue.sources.get(tid) === source &&
@@ -707,7 +710,7 @@ export class Queue {
       else if (state === request.agent.State.INITIALIZED || state === request.agent.State.FAILED) await task.start()
       item.phase = Phase.Waiting
       item.detail = ''
-      item.sampleTime = 0
+      resetRate(item)
     } catch (err) {
       const code = (err as BusinessError).code
       item.phase = code === 21900006 ? Phase.Lost : Phase.Failed
@@ -806,7 +809,7 @@ export class Queue {
       }
       item.phase = Phase.Paused
       item.detail = ''
-      item.rate = 0
+      resetRate(item)
       Queue.save()
     } finally {
       item.busy = false

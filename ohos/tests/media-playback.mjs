@@ -264,3 +264,41 @@ test('a revoked account shuts the stream and player, then closes exactly once', 
   assert.equal(actions.includes('stream'), true)
   assert.equal(actions.includes('release'), true)
 })
+
+test('controls wait for playback inactivity, stay for audio and open menus, and reappear on pause', async t => {
+  t.mock.timers.enable({apis:['setTimeout']})
+  const {p,dispose} = setup()
+  const events = []
+  p.appearance = {controls: (_,visible) => events.push(visible)}
+  p.setControls(true)
+  t.mock.timers.tick(2700)
+  p.flip('速度')
+  t.mock.timers.tick(5000)
+  assert.equal(p.showControls,true)
+  assert.equal(p.closePanel(),true)
+  assert.equal(p.closePanel(),false)
+  t.mock.timers.tick(3001)
+  assert.equal(p.showControls,false)
+  await p.onState(p.player,'paused',0)
+  assert.equal(p.showControls,true)
+  p.isAudio=true
+  p.playing=true
+  p.autoHideControls()
+  t.mock.timers.tick(9000)
+  assert.deepEqual(events,[true,false,true])
+  await dispose()
+})
+
+test('player keeps its surface in portrait, wide and narrow split layouts while resizing an open panel', async () => {
+  const {p,dispose} = setup()
+  p.flip('字幕')
+  const surface=p.surface
+  for (const [width,height,short,side] of [[365,814,false,0],[814,365,true,334],[0,0,true,334],[380,454,true,0],[1280,800,false,384]]) {
+    p.resizePlayer({width,height})
+    assert.equal(p.sideWidth,side)
+    assert.equal(p.shortPlayer,short)
+    assert.equal(p.panel,'字幕')
+    assert.equal(p.surface,surface)
+  }
+  await dispose()
+})

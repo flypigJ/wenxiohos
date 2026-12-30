@@ -343,7 +343,7 @@ test('CTFile changes of default workspace cannot reuse IDs from a different read
   assert.equal(shelf.locate(savedFiles[0], [before]), before)
   assert.equal(shelf.locate(savedFiles[0], [after]), undefined)
   assert.equal(shelf.locate(savedFiles[1], [after]), undefined)
-  Object.assign(model, { mode: '收藏', shelf, savedFiles, favoritesReady: true, readOnly: () => false, parent: () => '0' })
+  Object.assign(model, { mode: '收藏', sheetVisible: true, shelf, savedFiles, favoritesReady: true, readOnly: () => false, parent: () => '0' })
   assert.deepEqual(model.savedKeys(), ['f:' + before.id])
   model.account = other
   assert.deepEqual(model.savedKeys(), [])

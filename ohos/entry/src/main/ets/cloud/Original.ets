@@ -5,7 +5,7 @@ import { MediaRefresh, MediaSourceTicket } from '../media/MediaFormat'
 import { checkFor } from './AccountCookies'
 import { accountCookie, AccountStore } from './AccountStore'
 import { nativeManagement, shareDownload } from './Capabilities'
-import { providerContent } from './ContentLinks'
+import { providerContent, publicContent } from './ContentLinks'
 import { DriveLogin } from './DriveLogin'
 import { contentMd5, DriveFile, DriveSource } from './Files'
 import { Personal } from './Personal'
@@ -129,9 +129,14 @@ function stableEntry(row: DriveFile, folder: boolean, baidu: boolean, personal: 
 // This resolver is valid only in memory. Do not retain a closed Personal,
 // a live share grant, the original request headers or any page references.
 export function downloadRefresh(link: Link, file: DriveFile, stack: DriveFile[], personal: boolean,
-  authenticated: boolean, owner: string): MediaRefresh | undefined {
+  authenticated: boolean, owner: string, publicViewer: string = ''): MediaRefresh | undefined {
   const platform = link.platform
   const baidu = platform === 'baidu'
+  // Only a 123 public playlist can have an unrelated signed-in viewer.
+  // Preserve guest verification and revoke the resolver on any profile change.
+  if (publicViewer && (platform !== 'pan123' || personal || authenticated || owner ||
+    !publicContent(platform, file.download))) return undefined
+  const profile = publicViewer || owner
   if (!nativeManagement(platform) || !stableEntry(file, false, baidu, personal) || stack.length > 64 ||
     (personal ? !owner : authenticated !== !!owner || classify(hostOf(link.url)) !== platform) ||
     (personal && platform === 'wopan' && !file.contentRevision)) return undefined
@@ -146,7 +151,7 @@ export function downloadRefresh(link: Link, file: DriveFile, stack: DriveFile[],
   // A browser-profile download ID does not prove that its underlying
   // browser cookies still identify the same user. Only use a stored owner.
   const active = (): boolean => watching() && !AccountStore.expired(platform) &&
-    AccountStore.downloadId(platform) === owner && AccountStore.ownerId(platform) === owner
+    AccountStore.downloadId(platform) === profile && AccountStore.ownerId(platform) === profile
   if (!active()) return undefined
   const route: Link = { platform, url: personal ? '' : link.url, code: personal ? '' : link.code, name: '', label: '' }
   const path = stack.map((row: DriveFile): DriveFile => fileIdentity(row, baidu))

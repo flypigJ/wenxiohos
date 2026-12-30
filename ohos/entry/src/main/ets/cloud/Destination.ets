@@ -38,6 +38,7 @@ export struct Destination {
   private levels: DriveFile[][] = []
   private current: DriveFile[] = []
   private disposed: boolean = false
+  private readStamp: number = 0
   private scroller: ListScroller = new ListScroller()
   private nameDialog: CustomDialogController = new CustomDialogController({
     builder: NameDialog({ existing: this.current.map((f: DriveFile) => f.name),
@@ -48,8 +49,12 @@ export struct Destination {
   aboutToAppear(): void {
     this.onBackReady((): boolean => {
       if (this.saving) return true
-      if (!this.path.length) return false
-      if (!this.busy) this.open(this.path.slice(0, -1))
+      if (this.disposed) return false
+      if (!this.path.length) {
+        this.disposed = true
+        return false
+      }
+      this.open(this.path.slice(0, -1))
       return true
     })
     this.open([])
@@ -58,6 +63,12 @@ export struct Destination {
   aboutToDisappear(): void {
     this.disposed = true
     this.nameDialog.close()
+  }
+
+  private cancel(): void {
+    if (this.saving || this.disposed) return
+    this.disposed = true
+    this.close()
   }
 
   private parent(): string {
@@ -74,38 +85,47 @@ export struct Destination {
     }
   }
 
+  private showTree(): void {
+    const result: Line[] = []
+    this.flatten(0, result)
+    this.rows = result
+  }
+
   private async open(path: DriveFile[]): Promise<void> {
-    if (this.busy || this.saving || this.disposed || !this.owner || !this.commit) return
+    const returning = path.length < this.path.length
+    if ((this.busy && !returning) || this.saving || this.disposed || !this.owner || !this.commit) return
+    // Collapse cached levels immediately, but never commit against an unverified parent.
+    const stamp = ++this.readStamp
+    const active = (): boolean => !this.disposed && this.readStamp === stamp
     this.busy = true
     this.error = ''
     this.issue = ''
     this.path = path
     this.current = []
+    if (returning) this.showTree()
     try {
       if (!this.levels.length && !this.source) await this.owner.connect()
-      if (this.disposed) return
+      if (!active()) return
       const entries = await this.owner.list(this.parent())
-      if (this.disposed) return
+      if (!active()) return
       if (!this.levels.length && this.verifyTarget) await this.verifyTarget(this.owner)
-      if (this.disposed) return
+      if (!active()) return
       this.current = entries
       this.spaces = path.some((f: DriveFile) => f.readOnly) || entries.some((f: DriveFile) => f.space)
       this.issue = destinationIssue(this.selection, this.source, path, entries, this.wholePackage, this.copying)
       const children = entries.filter((f: DriveFile) => f.folder)
       this.levels = this.levels.slice(0, path.length).concat([filterFiles(children, '', '名称', false, namePinyin)])
-      const result: Line[] = []
-      this.flatten(0, result)
-      this.rows = result
+      this.showTree()
       if (path.length) {
-        const index = result.findIndex((line: Line) => line.item.id === this.parent())
+        const index = this.rows.findIndex((line: Line) => line.item.id === this.parent())
         if (index >= 0) this.scroller.scrollToIndex(index, true, ScrollAlign.AUTO)
       } else this.scroller.scrollEdge(Edge.Top)
     } catch (err) {
-      if (!this.disposed) {
+      if (active()) {
         this.error = '无法读取目标目录，请检查网络和网盘登录状态'
         this.onError(err as Error)
       }
-    } finally { this.busy = false }
+    } finally { if (active()) this.busy = false }
   }
 
   private async createFolder(name: string): Promise<void> {
@@ -168,7 +188,7 @@ export struct Destination {
       Row({ space: 8 }) {
         FileAction({ title: this.copying ? '选择其他网盘' : '取消',
           icon: this.copying ? $r('sys.symbol.chevron_left') : $r('sys.symbol.xmark'),
-          active: !this.saving, action: () => this.close() })
+        active: !this.saving, action: () => this.cancel() })
         Text(this.copying ? '复制到' : this.source ? '移动到' : this.wholePackage ? '整包转存到' : '转存到').fontSize(20).fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.ink')).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         FileAction({ title: '新建文件夹', icon: $r('sys.symbol.folder_badge_plus'),

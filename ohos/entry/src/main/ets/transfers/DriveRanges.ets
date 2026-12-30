@@ -214,6 +214,9 @@ export class DriveRanges {
   }
 
   private transfer(task: request.agent.Task, piece: ByteSlice): Promise<void> {
+    // Admission can change while the system creates the range reservation.
+    const url = this.source?.url() ?? this.config.url
+    if (RangePool.cooling(url)) return Promise.reject(new Error('limited'))
     return new Promise<void>((resolve, reject) => {
       let accepted = false
       let settled = false
@@ -237,7 +240,11 @@ export class DriveRanges {
         try { accepted = this.accepts(response, piece) } catch { accepted = false }
         if (!accepted) {
           const code = response.statusCode
-          finish(false, expiredStatus(code) ? 'denied' : code === 429 ? 'limited' :
+          let limited = code === 429
+          if (limited || code === 503) {
+            try { limited = RangePool.defer(url, headerValue(response, 'retry-after')) || limited } catch {}
+          }
+          finish(false, expiredStatus(code) ? 'denied' : limited ? 'limited' :
             code === 408 || code >= 500 ? 'transient' : 'invalid')
         }
       })
@@ -518,7 +525,18 @@ export class DriveRanges {
       this.retained = false
       this.item.rangeReason = ''
       this.item.detail = ''
-      const complete = await this.run(path)
+      // A restored job has a saved progress value before run() opens the
+      // checkpoint. Do not replace that value with zero during a cooldown.
+      const url = source?.url() ?? this.config.url
+      const blocked = RangePool.cooling(url)
+      const complete = !blocked && await this.run(path)
+      if (blocked || (!complete && !this.retained && RangePool.cooling(url))) {
+        // Another job may have received the refusal during the probe.
+        // Never retry it as a whole-file download on the same busy host.
+        this.retained = true
+        this.item.rangeReason = 'limited'
+        this.item.detail = '网盘限制了并发请求，请稍后重试'
+      }
       if (this.changed) {
         this.retained = true
         this.item.rangeReason = 'version-changed'

@@ -34,8 +34,9 @@ test('multi-select download follows the selected rows, independent of unselected
   }
 })
 function panel() {
-  const names = ['showWeb','mutate','expired','loadDrive','loginContext','parent','closeSheet','clearSelection','clearFavorites','continueExpiry','restorePath',
-    'load','previous','setDirection','folderFrame','refreshFolder','folderAction','liveFile','openHit']
+  const names = ['showWeb','mutate','expired','loadDrive','loginContext','parent','presentSheet','closeSheet','finishSheet','clearSelection','clearFavorites','continueExpiry','restorePath',
+    'load','previous','setDirection','folderFrame','refreshFolder','folderAction','liveFile','openHit',
+    'destination','beginSelection','submitDestination','chooseSpace']
   const owner = { close() {}, async list() { throw new Error('expired') } }
   const events = []
   const store = {
@@ -61,6 +62,48 @@ function panel() {
   })
   return { model, events, store, owner }
 }
+
+test('cancelling a move returns to exactly the selection mode where it started', async () => {
+  for (const picking of [false, true]) {
+    for (const close of ['button', 'back']) {
+      const { model, owner } = panel()
+      const targets = picking ? [{id:'a'}, {id:'b'}] : [{id:'a'}]
+      model.picking = picking
+      model.chosen = picking ? ['f:b', 'f:a'] : []
+      const original = model.chosen.slice()
+      await model.destination(targets)
+      assert.equal(model.destinationOwner, owner)
+      assert.deepEqual(model.targets, targets)
+      if (close === 'button') model.closeSheet()
+      else assert.equal(model.previous(false), true)
+      assert.equal(model.sheetVisible,false)
+      assert.equal(model.mode,'目标')
+      assert.equal(model.destinationValid,undefined)
+      model.finishSheet()
+      assert.equal(model.mode, '')
+      assert.deepEqual(model.targets,[])
+      assert.equal(model.picking, picking)
+      assert.deepEqual(model.chosen, original)
+    }
+  }
+})
+
+test('a pending move consumes back and cannot replay after an uncertain reply', async () => {
+  const {model, owner, events} = panel()
+  const result = Promise.withResolvers()
+  model.failure = error => events.push(error.message)
+  owner.move = (_items, parent) => { events.push(parent); return result.promise }
+  await model.destination([{id:'a'}])
+  const moving = model.submitDestination('there')
+  assert.equal(model.previous(false), true)
+  assert.equal(model.destinationOwner, owner)
+  await model.submitDestination('duplicate')
+  result.reject(Error('lost reply'))
+  await moving
+  assert.equal(model.sheetVisible,false)
+  await model.submitDestination('stale tap')
+  assert.deepEqual(events, ['there', 'lost reply'])
+})
 
 test('back during a slow pull never exposes files from the child in an uncached parent',async()=>{
   const {model,owner,events}=panel()
@@ -303,5 +346,27 @@ test('resuming a share after login rejects a different Baidu folder or original 
     if (change === 'same-id-folder') state.rows = [{...file,folder:true},{...file,grant:'fresh'}]
     await model.resumeShare([file],undefined,[])
     assert.deepEqual(events,['refresh',change === 'same-id-folder' ? 'download:fresh':'notice'])
+  }
+})
+
+test('space selection loads the requested root during dismissal, never a second stale selection', async () => {
+  for (const id of ['0','another']) {
+    const {model}=panel()
+    const calls=[]
+    const root={id,space:true,folder:true,name:'target'}
+    model.terms = new Map([['previous','query']])
+    model.loadDrive = async path => { calls.push(path) }
+    model.presentSheet('空间')
+    await model.load([])
+    assert.equal(calls.length,0)
+    model.chooseSpace(root)
+    assert.deepEqual(calls,id==='0'?[[]]:[[root]])
+    assert.equal(model.terms.size,0)
+    assert.equal(model.sheetVisible,false)
+    assert.equal(model.mode,'空间')
+    model.chooseSpace({...root,id:'late'})
+    model.finishSheet()
+    model.chooseSpace({...root,id:'later'})
+    assert.equal(calls.length,1)
   }
 })

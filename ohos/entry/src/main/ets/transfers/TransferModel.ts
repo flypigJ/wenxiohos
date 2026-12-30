@@ -41,7 +41,6 @@ export class Download {
   wifi: boolean = false
   detail: string = ''
   sampleTime: number = 0
-  sampleBytes: number = 0
   busy: boolean = false
 }
 
@@ -144,19 +143,51 @@ export function safeName(input: string, url: string): string {
   return name.slice(0, 64 - ext.length).replace(/[\uD800-\uDBFF]$/, '') + ext
 }
 
+interface RatePoint { time: number, bytes: number }
+// The queue stores progress, never a speed history. Each running job keeps at
+// most eleven cumulative samples, independent of the UI's refresh cadence.
+const rateWindows: WeakMap<Download, RatePoint[]> = new WeakMap()
+
+export function resetRate(item: Download): void {
+  rateWindows.delete(item)
+  item.rate = 0
+  item.sampleTime = 0
+}
+
 export function sample(item: Download, bytes: number, now: number): void {
+  const previous = item.received
   const elapsed = now - item.sampleTime
-  if (item.phase !== Phase.Running || item.sampleTime === 0 || elapsed < 0 || elapsed > 8000 || bytes < item.sampleBytes) {
-    item.rate = 0
-  } else if (elapsed >= 500) {
-    item.rate = Math.round((bytes - item.sampleBytes) * 1000 / elapsed)
-  } else {
-    item.received = bytes
+  item.received = bytes
+  // Polling unchanged system progress must never start a new sampling period.
+  const resumed = elapsed > 8000 && bytes > previous
+  if (item.phase !== Phase.Running || !item.sampleTime || elapsed < 0 || resumed || bytes < previous) {
+    resetRate(item)
+    if (item.phase === Phase.Running) item.sampleTime = now
     return
   }
+  if (elapsed >= 2000) {
+    // Discard the old burst but count the idle time before the next byte.
+    rateWindows.delete(item)
+    item.rate = 0
+  }
+  if (bytes === previous) return
+  let points = rateWindows.get(item)
+  if (!points) {
+    points = [{ time: item.sampleTime, bytes: previous }]
+    rateWindows.set(item, points)
+  }
   item.sampleTime = now
-  item.sampleBytes = bytes
-  item.received = bytes
+  if (now - points[points.length - 1].time < 500) return
+  points.push({ time: now, bytes })
+  // As in Gopeed, retain exactly five seconds of real elapsed time. Only
+  // the oldest interval can cross the cutoff; trim its bytes proportionally.
+  const cutoff = now - 5000
+  while (points.length > 2 && points[1].time <= cutoff) points.shift()
+  const first = points[0]
+  const next = points[1]
+  const start = Math.max(first.time, cutoff)
+  const skipped = (next.bytes - first.bytes) * (start - first.time) / (next.time - first.time)
+  item.rate = Math.floor((bytes - first.bytes - skipped) * 1000 / (now - start))
 }
 
 export function isMedia(name: string): boolean {

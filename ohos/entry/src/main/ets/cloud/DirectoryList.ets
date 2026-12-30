@@ -1,11 +1,10 @@
 import { pressLight } from '../core/TouchLight'
-import { SymbolGlyphModifier } from '@kit.ArkUI'
 import { DriveFile, fileKey } from './Files'
 import { copySelection } from './copy/CopyPolicy'
 import { DirectoryRows } from './DirectoryRows'
 import { FileGlyph } from './FileIcons'
 import { ThumbnailSession } from './ThumbnailSession'
-import { ActionTile, fileMaterial, fileSummary } from './FileControls'
+import { ActionTile, fileCommandIcon, fileMaterial, fileMenuOptions, fileMenuPreview, fileSummary } from './FileControls'
 import { kind } from '../core/Links'
 import { EmptyList } from '../core/Controls'
 
@@ -66,33 +65,32 @@ export struct DirectoryList {
     return this.drive && !file.readOnly && !file.space && (!file.folder || this.platform !== 'lanzou')
   }
 
+  private copyShortcut(item: DriveFile): boolean {
+    return this.drive && this.canCopy && copySelection(item)
+  }
+
   @Builder
   private quick(name: string, icon: Resource, item: DriveFile) {
-    ActionTile({ title: name, icon, action: () => this.action(name, item) }).layoutWeight(1)
+    ActionTile({ title: name, icon, menu: true, action: () => this.action(name, item) }).layoutWeight(1)
   }
 
   @Builder
   private shortcuts(item: DriveFile) {
     Row() {
-      if (this.share && this.drive && !item.readOnly) { this.quick('分享', $r('sys.symbol.share'), item) }
-      if (this.direct(item)) { this.quick('下载', $r('sys.symbol.arrow_down_circle'), item) }
+      if (this.share && this.drive && !item.readOnly && !item.space) { this.quick('分享', $r('sys.symbol.share'), item) }
+      if (this.copyShortcut(item)) { this.quick('复制到', $r('sys.symbol.plus_square_on_square'), item) }
+      else if (this.direct(item)) { this.quick('下载', $r('sys.symbol.arrow_down_circle'), item) }
       if (!this.drive && this.share && !item.restoreBlocked) { this.quick('转存', $r('sys.symbol.folder_badge_plus'), item) }
       if (this.movable(item)) { this.quick('移动', $r('sys.symbol.arrow_right_folder_circle'), item) }
-      if (!this.share || !this.drive || item.readOnly) {
+      if (!this.share || !this.drive || item.readOnly || item.space) {
         this.quick('复制名称', $r('sys.symbol.doc_text_on_doc_text'), item)
       }
     }.width('100%').height(54)
   }
 
-  private menuIcon(name: string, icon: Resource): SymbolGlyphModifier {
-    const symbol = new SymbolGlyphModifier(icon)
-    symbol.fontSize(20).fontColor([name === '删除' ? $r('app.color.danger') : $r('app.color.ink')])
-    return symbol
-  }
-
   @Builder
   private command(name: string, icon: Resource, item: DriveFile) {
-    MenuItem({ content: name, symbolEndIcon: this.menuIcon(name, icon) })
+    MenuItem({ content: name, symbolEndIcon: fileCommandIcon(name, icon) })
       .contentFontColor(name === '删除' ? $r('app.color.danger') : $r('app.color.ink'))
       .onClick(() => this.action(name, item))
   }
@@ -102,11 +100,11 @@ export struct DirectoryList {
     Menu() {
       MenuItem(this.shortcuts(item))
       MenuItemGroup() {
+        if (this.copyShortcut(item) && this.direct(item)) {
+          this.command('下载', $r('sys.symbol.arrow_down_circle'), item)
+        }
         if (!item.folder && this.direct(item) && kind(item.name) !== 'file') {
           this.command(kind(item.name) === 'media' ? '播放' : '预览', $r('sys.symbol.eye'), item)
-        }
-        if (this.canCopy && copySelection(item)) {
-          this.command('复制到', $r('sys.symbol.rectangle_on_rectangle'), item)
         }
         if (this.canSave && !item.space && !item.readOnly) {
           if (this.saved.includes(fileKey(item))) { this.command('取消收藏', $r('sys.symbol.star_fill'), item) }
@@ -115,11 +113,11 @@ export struct DirectoryList {
         if (this.selectable) {
           this.command('多选', $r('sys.symbol.checkmark_circle'), item)
         }
-        if (this.share && this.drive && !item.readOnly) {
+        if (this.share && this.drive && !item.readOnly && !item.space) {
           this.command('复制名称', $r('sys.symbol.doc_text_on_doc_text'), item)
         }
         if (this.drive && !item.space && !item.readOnly) {
-          this.command('重命名', $r('sys.symbol.square_and_pencil'), item)
+          this.command('重命名', $r('sys.symbol.rename'), item)
         } else {
           this.command('原网页', $r('sys.symbol.rectangle_on_rectangle'), item)
         }
@@ -222,8 +220,8 @@ export struct DirectoryList {
           if (this.picking) { this.entry(item) }
           else {
             Column() { this.entry(item) }.width('100%').borderRadius(16)
-              .bindContextMenu(this.fileMenu(item), ResponseType.LongPress, { preview: MenuPreviewMode.IMAGE,
-                hapticFeedbackMode: HapticFeedbackMode.AUTO })
+              .bindContextMenu(this.fileMenu(item), ResponseType.LongPress,
+                fileMenuOptions(() => { fileMenuPreview(item, this.previews) }))
           }
         }
       }, (_item: DriveFile, index: number) => this.data.key(index))

@@ -4,7 +4,7 @@ import { DirectoryHistory, DirectoryProgress, directoryTypes, matchesDirectory }
 import { DirectorySearch } from './DirectorySearch'
 import { DirectoryRows } from './DirectoryRows'
 import { DriveFile } from './Files'
-import { FileAction, fileSummary } from './FileControls'
+import { FileAction, fileMenuOptions, fileMenuPreview, fileSummary } from './FileControls'
 import { FileGlyph } from './FileIcons'
 import { ThumbnailSession } from './ThumbnailSession'
 import { Personal } from './Personal'
@@ -170,7 +170,7 @@ export struct DirectoryFinder {
     }.padding({ top: 9, bottom: 9, left: 16, right: 16 }).width('100%').constraintSize({ minHeight: 60 })
       .attributeModifier(pressLight).onClick(() => this.open('打开', hit))
       .bindContextMenu(this.menu(hit), ResponseType.LongPress,
-        { preview: MenuPreviewMode.IMAGE, hapticFeedbackMode: HapticFeedbackMode.AUTO })
+        fileMenuOptions(() => { fileMenuPreview(hit.file, this.previews) }))
   }
 
   build() {

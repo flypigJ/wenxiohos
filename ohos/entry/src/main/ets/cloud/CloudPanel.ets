@@ -10,7 +10,7 @@ import { AccountStore } from './AccountStore'
 import { DriveLogin } from './DriveLogin'
 import { ShareRestore } from './Restore'
 import { personalDownload, shareDownload, shareRestore, nativeManagement } from './Capabilities'
-import { ActionTile, FileAction, NameDialog, fileMaterial, fileSummary, selectionSize } from './FileControls'
+import { ActionTile, FileAction, NameDialog, fileCommandIcon, fileMaterial, fileSummary, selectionSize } from './FileControls'
 import { EmptyList, Sections } from '../core/Controls'
 import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { canCreateShare, serverShareCode, shareLimit, sharePeriods } from './ShareCapabilities'
@@ -43,7 +43,8 @@ import { DriveFile, fileKey, filterFiles, FileOrder, fileType, fileDate, changeD
 import { namePinyin } from './NameTransliterator'
 import { ShareSession } from './ShareSession'
 
-import { MediaRefresh } from '../media/MediaFormat'
+import { FolderPlaylist, MediaRefresh } from '../media/MediaFormat'
+import { folderPlaylist } from './FolderPlaylist'
 import { downloadRefresh, mediaRefresh, originalFile } from './Original'
 
 interface FolderFrame { stamp: number, depth: number }
@@ -70,7 +71,7 @@ export struct CloudPanel {
   onPresence: (id: string, state: Presence) => void = () => {}
   onDownload: (url: string, name: string) => void = () => {}
   onMedia: (url: string, name: string, preview: boolean, headers: Record<string, string>, bytes: number,
-    valid: () => boolean, refresh: MediaRefresh) => void = () => {}
+    valid: () => boolean, refresh: MediaRefresh, folder?: FolderPlaylist) => void = () => {}
   onCopy: (value: string) => Promise<boolean> = () => Promise.resolve(false)
   @State private picking: boolean = false
   @State private chosen: string[] = []
@@ -123,6 +124,10 @@ export struct CloudPanel {
   @State private info: string = ''
   @State @Watch('continueExpiry') private pending: boolean = false
   private deferredExpiry?: Personal
+  // The native sheet must keep the same content and height until it is
+  // actually dismissed. Replacing a large tree with an empty fit-content
+  // builder during its exit can leave an invisible sheet intercepting touches.
+  @State private sheetVisible: boolean = false
   @State private mode: string = ''
   @State private text: string = ''
   @State private target?: DriveFile = undefined
@@ -261,7 +266,8 @@ export struct CloudPanel {
   }
 
   private async load(path: DriveFile[], afterLogin: boolean = false): Promise<void> {
-    if (this.pending || this.mode || this.scanning || this.disposed ||
+    // A completed space choice starts its read during the native exit transition.
+    if (this.pending || this.sheetVisible || this.scanning || this.disposed ||
       (this.busy && path.length >= this.stack.length)) return
     const direction = changeDirection(this.stack.length, path.length)
     this.highlight = ''
@@ -379,7 +385,7 @@ export struct CloudPanel {
     this.info = ''
     this.busy = false
     this.drive = false
-    this.mode = ''
+    this.closeSheet()
     this.stopSearch()
     this.web = true
   }
@@ -415,7 +421,7 @@ export struct CloudPanel {
   }
 
   private chooseSpace(space: DriveFile): void {
-    if (!this.drive || !this.account || this.disposed || this.mode !== '空间' || !space.space || !space.id) return
+    if (!this.drive || !this.account || this.disposed || !this.sheetVisible || this.mode !== '空间' || !space.space || !space.id) return
     this.closeSheet()
     this.history.clear()
     this.terms.clear()
@@ -492,7 +498,7 @@ export struct CloudPanel {
 
   private async locateFavorite(id: string): Promise<void> {
     const shelf = this.shelf
-    if (!shelf?.valid() || !this.drive || this.disposed || this.mode !== '收藏' || this.busy || this.pending) return
+    if (!shelf?.valid() || !this.drive || this.disposed || !this.sheetVisible || this.mode !== '收藏' || this.busy || this.pending) return
     const saved = this.savedFiles.find((row: FileFavorite) => row.id === id)
     if (!saved || !shelf.find(this.savedFiles, saved.path, saved.file)) return
     if (this.link.platform === 'ctfile' && (!saved.file.spaceId || saved.file.spaceId !== this.account?.readWorkspace())) {
@@ -1059,6 +1065,17 @@ export struct CloudPanel {
       !!AccountStore.ownerId(this.link.platform) && !this.parent().startsWith('@')
   }
 
+  private selectedCopyable(): boolean {
+    if (!this.chosen.length || this.chosen.length > 500 || !this.canCopy()) return false
+    const entries = this.selected()
+    return entries.length === this.chosen.length && entries.every(copySelection)
+  }
+
+  private presentSheet(page: string): void {
+    this.mode = page
+    this.sheetVisible = true
+  }
+
   private closeSheet(): void {
     this.restoring?.cancel()
     this.restoring = undefined
@@ -1066,10 +1083,17 @@ export struct CloudPanel {
     if (this.destinationOwner !== this.account) this.destinationOwner?.close()
     this.destinationOwner = undefined
     this.destinationBack = undefined
+    this.sheetVisible = false
+  }
+
+  private finishSheet(): void {
+    this.closeSheet()
+    this.mode = ''
     this.changeShareCode = false
     this.issuedShare = ''
     this.text = ''
-    this.mode = ''
+    this.target = undefined
+    this.targets = []
   }
 
   private async mutate(operation: () => Promise<void>, success: string): Promise<void> {
@@ -1084,6 +1108,8 @@ export struct CloudPanel {
       this.clearSelection()
       this.toast(success)
     } catch (err) {
+      // A failed response may follow a completed move. Retire this confirmation.
+      if (this.mode === '目标') this.closeSheet()
       this.failure(err as Error)
       return
     } finally { this.pending = false }
@@ -1182,11 +1208,11 @@ export struct CloudPanel {
     }
     if (!owner) return
     this.targets = items.slice()
-    if (this.fastShare()) touchFeedback()
-    else this.beginSelection(items)
+    // The sheet owns its targets. Cancelling must not change the list's selection mode.
+    if (!this.picking) touchFeedback()
     this.destinationOwner = owner
     this.destinationValid = current
-    this.mode = '目标'
+    this.presentSheet('目标')
   }
 
   private openSavedPackage(owner: Personal, path: DriveFile[], rows: DriveFile[]): void {
@@ -1215,7 +1241,7 @@ export struct CloudPanel {
     const session = this.session
     const items = this.targets
     const valid = this.destinationValid
-    if (!owner || !valid || this.pending || this.mode !== '目标') return
+    if (!owner || !valid || this.pending || !this.sheetVisible || this.mode !== '目标') return
     if (!valid()) { this.closeSheet(); this.toast('账号已变更，请重新选择'); return }
     if (this.drive && owner === this.account) {
       await this.mutate(() => owner.move(items, parent, directory?.grant), '已移动')
@@ -1257,7 +1283,7 @@ export struct CloudPanel {
 
   private async sendShare(): Promise<void> {
     const account = this.account
-    if (!account || this.mode !== '分享' || !this.drive || !this.canShare() || this.pending || this.disposed) return
+    if (!account || !this.sheetVisible || this.mode !== '分享' || !this.drive || !this.canShare() || this.pending || this.disposed) return
     const platform = this.link.platform
     const singleLink = platform === 'lanzou' || platform === 'ctfile'
     if (singleLink && this.targets.length !== 1) return
@@ -1267,7 +1293,7 @@ export struct CloudPanel {
       return
     }
     const signed = AccountStore.watching(platform)
-    const active = (): boolean => !this.disposed && this.account === account && this.mode === '分享'
+    const active = (): boolean => !this.disposed && this.account === account && this.sheetVisible && this.mode === '分享'
     this.pending = true
     touchFeedback()
     try {
@@ -1300,8 +1326,33 @@ export struct CloudPanel {
     } finally { this.pending = false }
   }
 
+  private mediaFolder(file: DriveFile, authenticated: boolean): FolderPlaylist | undefined {
+    const platform = this.link.platform
+    if (kind(file.name) !== 'media' || !nativeManagement(platform)) return undefined
+    // Use the full sorted folder even when the selected file came from search.
+    // A neighboring item needs its own renewable identity, not the playing URL.
+    const public123 = !this.drive && platform === 'pan123'
+    const listing = this.session
+    if (public123 && (authenticated || this.account || !listing || listing.usesAccount())) return undefined
+    const owner = this.drive || authenticated ? AccountStore.ownerId(platform) : ''
+    const viewer = public123 ? AccountStore.ownerId(platform) : ''
+    const authorize = (entry: DriveFile): MediaRefresh | undefined => {
+      // A personal login does not authorize a public 123 item. Require the
+      // original listing's receipt before binding a separate guest resolver.
+      if (public123 && listing) {
+        try { listing.publicDownload(entry) } catch { return undefined }
+      }
+      return downloadRefresh(this.link, entry, this.stack, this.drive, authenticated, owner, viewer)
+    }
+    return folderPlaylist(this.visible, file, this.downloadable(), authorize)
+  }
+
   private async preview(file: DriveFile, afterLogin: boolean = false): Promise<void> {
     if (this.pending || this.disposed || file.folder || file.downloadBlocked || this.web) return
+    if (this.listingCurrent && !this.listingCurrent()) {
+      this.toast('账号已变更，请重新打开网盘')
+      return
+    }
     const session = this.session?.fork() ?? new ShareSession(this.link)
     const drive = this.account
     const active = this.link.platform === 'github' ? (): boolean => true : AccountStore.watching(this.link.platform)
@@ -1315,9 +1366,11 @@ export struct CloudPanel {
       if (this.reader !== session || !current || this.disposed || !active()) return
       const source = await originalFile(this.link.platform, current, session, drive)
       if (this.reader !== session || this.disposed || this.account !== drive || !active()) return
-      const renew = mediaRefresh(this.link, current, this.stack, drive, session.usesAccount(), active)
+      const folder = this.mediaFolder(file, session.usesAccount())
+      const renew = folder?.episode(folder.initial)?.refresh ??
+        mediaRefresh(this.link, current, this.stack, drive, session.usesAccount(), active)
       this.onMedia(source.url, file.name, kind(file.name) === 'preview', source.headers,
-        source.bytes ?? (current.exactBytes === false ? 0 : current.bytes), active, renew)
+        source.bytes ?? (current.exactBytes === false ? 0 : current.bytes), active, renew, folder)
     } catch (err) {
       if (this.reader === session && !this.disposed) {
         login = !drive && session.loginRequired && !afterLogin
@@ -1332,6 +1385,10 @@ export struct CloudPanel {
         if (login && active() && !this.disposed) this.requestLogin([], file, expired)
       }
     }
+  }
+
+  private copyNames(items: DriveFile[]): void {
+    this.onCopy(items.map((f: DriveFile) => f.name).join('\n'))
   }
 
   private action(name: string, items: DriveFile[]): void {
@@ -1358,12 +1415,12 @@ export struct CloudPanel {
       if (!this.canCopy() || !items.every(copySelection)) return
       if (items.length > 500) { this.toast('一次最多复制 500 个文件'); return }
       this.targets = items
-      this.mode = name
+      this.presentSheet(name)
     } else if (name === '移动' || name === '转存') this.destination(items)
     else if (name === '下载') this.downloadBatch(items)
     else if (name === '重命名') this.nameItem(item)
     else if (name === '删除') this.remove(items)
-    else if (name === '复制名称') this.onCopy(items.map((f: DriveFile) => f.name).join('\n'))
+    else if (name === '复制名称') this.copyNames(items)
     else if (name === '播放' || name === '预览') this.preview(item)
     else if (name === '原网页') this.showWeb()
     else if (name === '详情' || name === '分享') {
@@ -1378,7 +1435,7 @@ export struct CloudPanel {
       this.days = 7
       this.changeShareCode = false
       this.issuedShare = ''
-      this.mode = name
+      this.presentSheet(name)
     }
   }
 
@@ -1501,7 +1558,7 @@ export struct CloudPanel {
             if (this.target.modified) { this.property('修改时间', fileDate(this.target.modified)) }
           }
           Button('复制名称').attributeModifier(pressLight).width('100%').height(44)
-            .onClick(() => { this.closeSheet(); this.action('复制名称', this.targets) })
+            .onClick(() => { this.copyNames(this.targets); this.closeSheet() })
         }
       }.width('100%').padding({ left: 24, right: 24, bottom: 20, top: 8 }).enabled(!this.pending)
     }
@@ -1631,10 +1688,10 @@ export struct CloudPanel {
     Menu() {
       MenuItem({ content: this.info }).enabled(false)
       if (this.favoritesReady) {
-        MenuItem({ content: '文件收藏' }).enabled(!this.busy).onClick(() => { this.mode = '收藏' })
+        MenuItem({ content: '文件收藏' }).enabled(!this.busy).onClick(() => { this.presentSheet('收藏') })
       }
       if (['aliyun', 'c139', 'tianyi', 'wopan'].includes(this.link.platform)) {
-        MenuItem({ content: '切换空间' }).enabled(!this.busy).onClick(() => { this.mode = '空间' })
+        MenuItem({ content: '切换空间' }).enabled(!this.busy).onClick(() => { this.presentSheet('空间') })
       }
       MenuItem({ content: '刷新' }).onClick(() => { this.load(this.stack) })
       MenuItem({ content: '打开官网' }).onClick(() => this.showWeb())
@@ -1696,19 +1753,25 @@ export struct CloudPanel {
   }
 
   @Builder
+  private moreCommand(name: string, icon: Resource) {
+    MenuItem({ content: name, symbolEndIcon: fileCommandIcon(name, icon) })
+      .onClick(() => this.action(name, this.selected()))
+  }
+
+  @Builder
   private moreMenu() {
     Menu() {
-      if (this.canCopy() && this.selected().every(copySelection)) {
-        MenuItem({ content: '复制到' }).onClick(() => this.action('复制到', this.selected()))
-      }
       if (this.movable(this.selected())) {
-        MenuItem({ content: '移动' }).onClick(() => this.destination(this.selected()))
+        this.moreCommand('移动', $r('sys.symbol.arrow_right_folder_circle'))
       }
+      if (this.selectedCopyable() && this.selectedDownloadable()) {
+        this.moreCommand('下载', $r('sys.symbol.arrow_down_circle'))
+      }
+      this.moreCommand('复制名称', $r('sys.symbol.doc_text_on_doc_text'))
       if (this.drive && !this.readOnly() && this.chosen.length === 1) {
-        MenuItem({ content: '重命名' }).onClick(() => this.nameItem(this.selected()[0]))
+        this.moreCommand('重命名', $r('sys.symbol.rename'))
       }
-      MenuItem({ content: '复制名称' }).onClick(() => this.action('复制名称', this.selected()))
-      MenuItem({ content: '详情' }).onClick(() => this.action('详情', this.selected()))
+      this.moreCommand('详情', $r('sys.symbol.doc_text'))
     }.width(224)
   }
 
@@ -1725,14 +1788,16 @@ export struct CloudPanel {
         !this.selected().some((file: DriveFile) => file.restoreBlocked))) {
         this.multiButton(this.drive ? '分享' : '转存', this.drive ? $r('sys.symbol.share') : $r('sys.symbol.folder_badge_plus'))
       }
-      if (this.selectedDownloadable()) {
+      if (this.selectedCopyable()) {
+        this.multiButton('复制到', $r('sys.symbol.plus_square_on_square'))
+      } else if (this.selectedDownloadable()) {
         this.multiButton('下载', $r('sys.symbol.arrow_down_circle'))
       }
       if (this.drive && !this.readOnly() && (this.link.platform !== 'lanzou' || this.chosen.length === 1)) {
         this.multiButton('删除', $r('sys.symbol.trash'))
       }
       Column({ space: 2 }) {
-        SymbolGlyph($r('sys.symbol.square_grid_2x2')).fontSize(22).fontColor([$r('app.color.ink')])
+        SymbolGlyph($r('sys.symbol.dot_grid_2x2')).fontSize(22).fontColor([$r('app.color.ink')])
         Text('更多').fontSize(10).fontColor($r('app.color.ink'))
       }.width(60).height(52).borderRadius(20).attributeModifier(pressLight).justifyContent(FlexAlign.Center).accessibilityText('更多')
         .enabled(this.chosen.length > 0).bindMenu(this.moreMenu(), { placement: Placement.Top })
@@ -1924,14 +1989,16 @@ export struct CloudPanel {
       }
     }.width('100%').height('100%').backgroundColor($r('app.color.files_background'))
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
-      .bindSheet(!!this.mode, this.operations(), {
-        height: this.mode === '目标' || this.mode === '复制到' || this.mode === '收藏' ? SheetSize.LARGE : SheetSize.FIT_CONTENT,
+      .bindSheet($$this.sheetVisible, this.operations(), {
+        height: this.mode === '目标' || this.mode === '复制到' || this.mode === '收藏' ?
+          SheetSize.LARGE : SheetSize.FIT_CONTENT,
         showClose: false, dragBar: this.mode !== '目标' && this.mode !== '复制到',
         onWillDismiss: (event: DismissSheetAction) => {
-          if (this.pending || (event.reason === DismissReason.PRESS_BACK && this.destinationBack?.())) return
+          // Drag and mask dismissal must respect the same write lock as Back.
+          if (this.pending || this.destinationBack?.()) return
           event.dismiss()
         },
-        onDisappear: () => this.closeSheet()
+        onDisappear: () => this.finishSheet()
       })
   }
 }

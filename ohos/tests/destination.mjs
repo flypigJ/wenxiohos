@@ -1,0 +1,146 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { stripTypeScriptTypes } from 'node:module'
+import { test } from 'node:test'
+import { destinationIssue, filterFiles, sameFile } from '../entry/src/main/ets/cloud/Files.ts'
+
+const source = readFileSync(new URL('../entry/src/main/ets/cloud/Destination.ets', import.meta.url), 'utf8')
+  .split('  @Builder')[0].replace(/^import .+$/gm, '')
+  .replace(/@Component\s+export struct Destination/, 'class Destination').replaceAll('@State ', '') + '\n}'
+class Scroller { scrollToIndex() {} scrollEdge() {} }
+const Destination = new Function('destinationIssue', 'filterFiles', 'sameFile', 'namePinyin', 'ListScroller',
+  'CustomDialogController', 'NameDialog', 'DialogAlignment', 'ScrollAlign', 'Edge', 'touchFeedback',
+  stripTypeScriptTypes(source, {mode:'transform'}) + '\nreturn Destination')(
+  destinationIssue, filterFiles, sameFile, undefined, Scroller, class { close() {} }, () => {}, {}, {}, {}, () => {})
+const panel = readFileSync(new URL('../entry/src/main/ets/cloud/CloudPanel.ets', import.meta.url), 'utf8')
+const dismiss = panel.match(/onWillDismiss: (\(event: DismissSheetAction\)[^]*?\n        })/)[1]
+const requestDismiss = new Function('event', stripTypeScriptTypes('(' + dismiss + ')(event)', {mode:'transform'}))
+const folder = id => ({id, name:id, folder:true})
+const tick = () => new Promise(resolve => setImmediate(resolve))
+
+function sheet() {
+  const reads = [], writes = [], errors = []
+  const write = (kind, parent) => new Promise(resolve => writes.push({kind, parent, resolve}))
+  const view = Object.assign(new Destination(), {
+    source:'origin', selection:[folder('moving')],
+    owner:{
+      list:id => new Promise((resolve,reject) => reads.push({id, resolve, reject})),
+      writeName:id => write('new', id)
+    },
+    commit:id => write('move', id),
+    onBackReady:fn => { view.back = fn },
+    onError:error => errors.push(error)
+  })
+  view.aboutToAppear()
+  reads[0].resolve([folder('a'), folder('sibling')])
+  return {view, reads, writes, errors}
+}
+
+test('back during a destination read discards a late child and keeps the parent locked until verified', async () => {
+  for (const childFirst of [true,false]) {
+    const {view, reads, writes, errors} = sheet()
+    await tick()
+    view.choose(view.rows[0])
+    assert.equal(view.back(), true)
+    assert.equal(view.parent(), '0')
+    assert.deepEqual(reads.map(r=>r.id), ['0','a','0'])
+    if (childFirst) {
+      reads[1].reject(Error('expired'))
+      await tick()
+      assert.equal(view.busy, true)
+    }
+    await view.accept()
+    await view.createFolder('new')
+    assert.deepEqual(writes, [])
+    reads[2].resolve([folder('parent-only')])
+    await tick()
+    if (!childFirst) {
+      reads[1].resolve([folder('child-only')])
+      await tick()
+    }
+    assert.deepEqual(view.rows.map(row=>row.item.id), ['parent-only'])
+    assert.deepEqual(errors, [])
+    assert.equal(view.busy, false)
+    assert.equal(view.back(), false)
+  }
+})
+
+test('rapid back through two levels ignores the superseded parent and preserves the latest conflict check', async () => {
+  const {view, reads, writes, errors} = sheet()
+  await tick()
+  view.choose(view.rows[0])
+  reads[1].resolve([folder('b')])
+  await tick()
+  view.choose(view.rows.find(row=>row.item.id === 'b'))
+  assert.equal(view.back(), true)
+  assert.equal(view.parent(), 'a')
+  assert.equal(view.back(), true)
+  assert.equal(view.parent(), '0')
+  assert.deepEqual(reads.map(r=>r.id), ['0','a','b','a','0'])
+  reads[4].resolve([folder('moving')])
+  reads[3].reject(Error('expired'))
+  reads[2].resolve([])
+  await tick()
+  assert.deepEqual(errors, [])
+  assert.equal(view.rows[0].disabled, true)
+  assert.match(view.issue, /同名/)
+  assert.deepEqual(writes, [])
+})
+
+test('back and repeated taps cannot interrupt or repeat a destination write', async () => {
+  for (const kind of ['new','move']) {
+    const {view, reads, writes} = sheet()
+    await tick()
+    view.choose(view.rows[0])
+    reads[1].resolve([])
+    await tick()
+    const saving = kind === 'new' ? view.createFolder('new') : view.accept()
+    assert.equal(view.back(), true)
+    view.close = () => assert.fail('closed while writing')
+    view.cancel()
+    for (const reason of ['SLIDE_DOWN', 'TOUCH_OUTSIDE']) {
+      requestDismiss.call({destinationBack:view.back}, {reason, dismiss:view.close})
+    }
+    await view.open([])
+    await view.accept()
+    await view.createFolder('new')
+    assert.equal(view.parent(), 'a')
+    assert.deepEqual(writes.map(w=>[w.kind,w.parent]), [[kind,'a']])
+    assert.deepEqual(reads.map(r=>r.id), ['0','a'])
+    writes[0].resolve()
+    await saving
+    if (kind === 'new') {
+      assert.deepEqual(reads.map(r=>r.id), ['0','a','a'])
+      reads[2].resolve([folder('new')])
+      await tick()
+    }
+    assert.equal(view.saving, false)
+    assert.equal(writes.length, 1)
+  }
+})
+
+test('a dismissed sheet ignores late errors and queued write taps even before disappearance finishes', async () => {
+  for (const close of ['button', 'gesture']) {
+    const {view, reads, writes, errors} = sheet()
+    await tick()
+    view.choose(view.rows[0])
+    if (close === 'button') view.cancel()
+    else {
+      assert.equal(view.back(), true)
+      let dismissed = false
+      requestDismiss.call({destinationBack:view.back}, {dismiss:()=>{ dismissed = true }})
+      assert.equal(dismissed, true)
+      reads[2].reject(Error('stale parent'))
+    }
+    reads[1].reject(Error('stale child'))
+    await tick()
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+  }
+  const {view, writes} = sheet()
+  await tick()
+  view.cancel()
+  view.accept()
+  view.createFolder('late')
+  assert.deepEqual(writes, [])
+})

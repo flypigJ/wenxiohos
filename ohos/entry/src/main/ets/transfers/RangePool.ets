@@ -99,12 +99,73 @@ function readField(headers: rcp.ResponseHeaders, key: string): string {
   return result
 }
 
+// Only retain the origin's host and port, never a signed path or query.
+function rangeHost(source: string): string {
+  const authority = /^https:\/\/([a-z0-9.-]{1,254}|\[[0-9a-f:]{2,39}\])(?::(\d{1,5}))?(?:[/?#]|$)/i.exec(source)
+  if (!authority) return ''
+  const host = authority[1].toLowerCase().replace(/\.$/, '')
+  const port = authority[2] ? Number(authority[2]) : 443
+  if (!port || port > 65535 || host.length > 253) return ''
+  if (host.startsWith('[')) {
+    const sides = host.slice(1, -1).split('::')
+    const groups = sides.filter((part: string) => part.length > 0).join(':').split(':')
+    if (host !== '[::]' && (sides.length > 2 || (sides.length === 2 ? groups.length >= 8 : groups.length !== 8) ||
+      !groups.every((group: string) => /^[0-9a-f]{1,4}$/.test(group)))) return ''
+  } else if (!host.split('.').every((label: string) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return ''
+  return port === 443 ? host : host + ':' + port
+}
+
 export class RangePool {
+  private static deadlines: Map<string, number> = new Map()
+
+  static cooling(source: string): boolean {
+    return RangePool.blocked(rangeHost(source))
+  }
+
+  private static blocked(host: string): boolean {
+    const until = RangePool.deadlines.get(host)
+    if (!until) return false
+    if (until > Date.now()) return true
+    RangePool.deadlines.delete(host)
+    return false
+  }
+
+  // As in the desktop range transport, all jobs for a busy host must
+  // observe Retry-After. Leave the checkpoint available for manual resume.
+  static defer(source: string, value: string): boolean {
+    if (!value) return false
+    const host = rangeHost(source)
+    if (!host) return false
+    const now = Date.now()
+    let until = 0
+    if (/^\d+$/.test(value)) {
+      until = Math.min(Number.MAX_SAFE_INTEGER, now + Number(value) * 1000)
+    } else if (/^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value)) {
+      until = Date.parse(value)
+      if (new Date(until).toUTCString() !== value) return false
+    }
+    if (!Number.isFinite(until) || until <= now) return false
+    let first = ''
+    let earliest = Infinity
+    RangePool.deadlines.forEach((end: number, key: string) => {
+      if (end <= now) RangePool.deadlines.delete(key)
+      else if (end < earliest) {
+        first = key
+        earliest = end
+      }
+    })
+    if (RangePool.deadlines.size >= 256 && !RangePool.deadlines.has(host)) RangePool.deadlines.delete(first)
+    RangePool.deadlines.set(host, Math.max(until, RangePool.deadlines.get(host) ?? 0))
+    return true
+  }
+
   private session?: rcp.Session
   private networkTimer: number = -1
   private pinned: boolean = false
+  private bindingChecked: boolean = false
   private stopped: boolean = false
   private source: string
+  private readonly host: string
   private original: Record<string, string>
   private wifi: boolean
   private cap: number
@@ -121,6 +182,7 @@ export class RangePool {
   constructor(source: string, headers: Record<string, string>, wifi: boolean, cap: number,
     meteredCap: number = 0, activity: (delta: number) => void = () => {}, maximum: number = 0) {
     this.source = source
+    this.host = rangeHost(source)
     this.original = headers
     this.wifi = wifi
     this.cap = cap
@@ -163,8 +225,29 @@ export class RangePool {
     } catch { return false }
   }
 
+  private checkBinding(): void {
+    if (!this.wifi || this.bindingChecked) return
+    if (!WifiAccess.bound()) {
+      this.disconnected = true
+      this.cancel()
+      throw new Error('offline')
+    }
+    // Concurrent admissions in the same microtask wave share two IPCs.
+    // Do not carry a successful check across an async network completion.
+    this.bindingChecked = true
+    Promise.resolve().then(() => { this.bindingChecked = false })
+  }
+
+  private recordBusy(code: number, headers: rcp.ResponseHeaders): boolean {
+    if (code !== 429 && code !== 503) return false
+    let delayed = false
+    try { delayed = RangePool.defer(this.source, readField(headers, 'retry-after')) } catch {}
+    if (delayed || code === 429) this.rateLimited = true
+    return delayed
+  }
+
   private checkStatus(code: number): void {
-    if (code === 429) {
+    if (code === 429 || (code === 503 && this.rateLimited)) {
       this.rateLimited = true
       throw new Error('limited')
     }
@@ -177,18 +260,32 @@ export class RangePool {
   async get(piece: ByteSlice, validator: string, progress: (count: number) => void,
     consume: (reply: RangeReply) => Promise<void>, expectedSize: number = 0): Promise<void> {
     const size = piece.last - piece.first + 1
-    if (this.stopped || this.rateLimited) throw new Error('cancelled')
+    if (this.stopped) throw new Error('cancelled')
+    if (this.rateLimited || RangePool.blocked(this.host)) throw new Error('limited')
     await Slots.take(this, size, piece.first)
     try {
       const session = this.session
-      if (!session || this.stopped || this.rateLimited) throw new Error('cancelled')
+      if (!session || this.stopped) throw new Error('cancelled')
+      if (this.rateLimited || RangePool.blocked(this.host)) throw new Error('limited')
+      this.checkBinding()
       const headers = rangeHeaders(this.original, validator)
       headers['Range'] = 'bytes=' + piece.first + '-' + piece.last
       const request = new rcp.Request(this.source, 'GET', headers)
       let status = 0
+      let delayed = false
+      let refusal: rcp.ResponseHeaders | undefined = undefined
       if (deviceInfo.sdkApiVersion >= 20) {
+        // Stop admitting other jobs on receipt of the headers, even while
+        // a slow error body is still being read. Count a delta only once.
         const events: rcp.HttpEventsHandler = {
-          onStatusCodeReceive: (value: number) => { status = value }
+          onStatusCodeReceive: (value: number) => {
+            status = value
+            if (refusal && !delayed) delayed = this.recordBusy(status, refusal)
+          },
+          onHeaderReceive: (fields: rcp.ResponseHeaders) => {
+            if (!status) refusal = fields
+            else if (!delayed) delayed = this.recordBusy(status, fields)
+          }
         }
         request.configuration = { transfer: this.transfer, tracing: { httpEventsHandler: events } }
       }
@@ -221,6 +318,7 @@ export class RangePool {
       } finally { this.activity(-1) }
       if (this.stopped) throw new Error('cancelled')
       const code = response.statusCode
+      if (!delayed) this.recordBusy(code, response.headers)
       this.checkStatus(code)
       const range = readField(response.headers, 'content-range')
       const total = /\/(\d+)$/.exec(range)

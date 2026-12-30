@@ -1,6 +1,7 @@
 import { UIAbility, Want, Configuration, ConfigurationConstant } from '@kit.AbilityKit'
 import { window, display } from '@kit.ArkUI'
 import { systemShare } from '@kit.ShareKit'
+import { windowAppearance } from '../core/WindowAppearance'
 
 export default class EntryAbility extends UIAbility {
   private sequence: number = 0
@@ -26,20 +27,14 @@ export default class EntryAbility extends UIAbility {
     const dark = config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK
     AppStorage.setOrCreate('nightMode', dark)
     this.insets()
-    try { this.main?.setWindowBackgroundColor(dark ? '#000000' : '#F1F3F5') } catch {}
-    const foreground = dark ? '#FFFFFF' : '#000000'
-    try {
-      this.main?.setWindowSystemBarProperties({
-        statusBarColor: '#00000000', navigationBarColor: '#00000000',
-        statusBarContentColor: foreground, navigationBarContentColor: foreground
-      }).catch(() => {})
-    } catch {}
+    windowAppearance.theme(dark)
   }
 
   onConfigurationUpdate(config: Configuration): void { this.updateBars(config) }
 
   onWindowStageDestroy(): void {
     try { this.main?.off('avoidAreaChange', this.insets) } catch {}
+    windowAppearance.detach(this.main)
     this.full = false
     this.main = undefined
   }
@@ -71,6 +66,7 @@ export default class EntryAbility extends UIAbility {
   onNewWant(want: Want): void { this.receive(want) }
   async onWindowStageCreate(stage: window.WindowStage): Promise<void> {
     this.main = stage.getMainWindowSync()
+    windowAppearance.attach(this.main)
     try {
       await this.main.setWindowLayoutFullScreen(true)
       this.full = true

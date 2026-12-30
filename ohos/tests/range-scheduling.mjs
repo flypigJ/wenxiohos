@@ -8,13 +8,13 @@ const source = ['TransferModel.ts', 'Parallel.ets', 'WifiAccess.ets', 'DownloadS
   .map(name => readFileSync(new URL('../entry/src/main/ets/transfers/' + name, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
 const factory = new Function('AccountStore', 'request', 'fs', 'util', 'rcp', 'connection',
-  'deviceInfo', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout',
+  'deviceInfo', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'Date',
   stripTypeScriptTypes(source, {mode:'transform'}) +
-    '\nreturn { Queue, Phase, Download, WifiAccess, RangePool, DriveRanges, lanesFor }')
+    '\nreturn { Queue, Phase, Download, WifiAccess, RangePool, DriveRanges, lanesFor, sample, displaySize }')
 
 const bytes = 315 * 1024 * 1024, ctx = {filesDir:'/app', cacheDir:'/cache'}
 const cdn = 'https://file.test/file?auth=private'
-function fixture(network = {}, persisted, rcp = {}) {
+function fixture(network = {}, persisted, rcp = {}, clock = Date) {
   const files = new Map([['/app/transfers', '']])
   if (persisted) files.set('/app/transfers/queue.json', JSON.stringify(persisted))
   const fs = {
@@ -47,7 +47,7 @@ function fixture(network = {}, persisted, rcp = {}) {
   }
   const timers = new Set()
   const read = factory({onRevoked(){},ownerAvailable:()=>true}, {agent}, fs, util, rcp, connection, {sdkApiVersion:26},
-    f=>{timers.add(f);return f}, f=>timers.delete(f), f=>{setImmediate(f);return 1}, ()=>{})
+    f=>{timers.add(f);return f}, f=>timers.delete(f), f=>{setImmediate(f);return 1}, ()=>{}, clock)
   const {Queue,Phase} = read
   Queue.schedule=()=>{}
   Queue.start=async item=>{item.phase=Phase.Paused}
@@ -56,7 +56,7 @@ function fixture(network = {}, persisted, rcp = {}) {
     await Queue.add(url,'x.bin',{},undefined,size,platform)
     return Queue.all()[0]
   }
-  return {...read,net,files,fs,agent,add,timers}
+  return {...read,net,files,fs,agent,add,timers,connection}
 }
 
 test('automatic presets use the actual unmetered network, independent of the Wi-Fi-only toggle', async () => {
@@ -453,4 +453,293 @@ test('when lanes are occupied a seek promotes only a queued request from the sam
   await Promise.all(tasks)
   assert.deepEqual(order.slice().sort(),Array.from({length:5}, (_, i) => 'bytes='+i+'-'+i))
   await pool.close()
+})
+
+const fetchOne = (pool, first=0) => pool.get({first,last:first}, '', () => {}, async () => {})
+
+test('strict Wi-Fi checks binding on admission, coalesces a burst and refuses queued work before the timer', async()=>{
+  for (const loss of ['binding','route']) {
+    let calls=0, checks=0, unlock
+    const api={Request:class {}, createSession:()=>({cancel(){},close(){},async fetch(req){
+      calls++
+      if(calls===513) await new Promise(resolve=>{unlock=resolve})
+      req.destination(Uint8Array.of(1).buffer)
+      return {statusCode:206,headers:{}}
+    }})}
+    const {RangePool,net,timers,connection}=fixture({bound:9},undefined,api)
+    const pool=new RangePool(cdn,{},true,512)
+    assert.ok(await pool.open())
+    connection.getAppNetSync=()=>{checks++;return {netId:net.bound}}
+    await Promise.all(Array.from({length:512},(_,i)=>fetchOne(pool,i)))
+    assert.ok(checks > 0 && checks < 5)
+    const single=new RangePool(cdn,{},true,1)
+    assert.ok(await single.open())
+    const running=fetchOne(single)
+    const held=assert.rejects(fetchOne(single,1),/offline|cancelled/)
+    await new Promise(resolve=>setImmediate(resolve))
+    if(loss==='binding') net.bound=0
+    else net.id=8
+    unlock()
+    await Promise.all([running,held])
+    await assert.rejects(fetchOne(pool),/offline|cancelled/)
+    assert.equal(calls,513)
+    assert.equal(single.disconnected,true)
+    assert.equal(pool.disconnected,true)
+    await Promise.all([single.close(),pool.close()])
+    assert.equal(timers.size,0)
+  }
+})
+
+test('Retry-After throttles only the issuing host, including queued slots, until its exact deadline', async()=>{
+  for (const code of [429,503]) {
+    class Clock extends Date { static now() { return now } }
+    let now=Date.UTC(2026,1,1), calls=0
+    const api={Request:class {}, createSession:()=>({cancel(){},close(){},async fetch(req){
+      if (++calls===1) {
+        const headers={'rEtRy-AfTeR':[code===503?'60':new Date(now+60000).toUTCString()]}
+        if(code===429){
+          const events=req.configuration.tracing.httpEventsHandler
+          events.onStatusCodeReceive(code)
+          events.onHeaderReceive?.(headers)
+          req.destination(new ArrayBuffer(4096))
+          throw Error('cancelled oversized error page')
+        }
+        return {statusCode:code,headers}
+      }
+      req.destination(Uint8Array.of(1).buffer)
+      return {statusCode:206,headers:{}}
+    }})}
+    const {RangePool}=fixture({},undefined,api,Clock)
+    const first=new RangePool(cdn,{},false,1)
+    const same=new RangePool('https://FILE.TEST:443/b?other',{},false,1)
+    const other=new RangePool('https://another.test/a',{},false,1)
+    for(const pool of [first,same,other])assert.ok(await pool.open())
+    await Promise.all([assert.rejects(fetchOne(first),/limited/),assert.rejects(fetchOne(first,1),/limited|cancelled/)])
+    await first.close()
+    await fetchOne(other)
+    now+=59999
+    await assert.rejects(fetchOne(same),/limited/)
+    assert.equal(calls,2)
+    now++
+    await fetchOne(same)
+    assert.equal(calls,3)
+    await Promise.all([same.close(),other.close()])
+  }
+})
+
+test('Retry-After is effective before the error body finishes, in either event order', async()=>{
+  for (const headerFirst of [false,true]) {
+    let now=Date.UTC(2026,1,1), calls=0, unlock
+    class Clock extends Date { static now() { return now } }
+    const api={Request:class {},createSession:()=>({cancel(){},close(){},async fetch(req){
+      if(++calls>1) {
+        req.destination(Uint8Array.of(1).buffer)
+        return {statusCode:206,headers:{}}
+      }
+      const {onStatusCodeReceive,onHeaderReceive}=req.configuration.tracing.httpEventsHandler
+      const headers={'Retry-After':'60'}
+      if(headerFirst) onHeaderReceive(headers)
+      onStatusCodeReceive(503)
+      if(!headerFirst) onHeaderReceive(headers)
+      await new Promise(resolve=>{unlock=resolve})
+      return {statusCode:503,headers}
+    }})}
+    const {RangePool}=fixture({},undefined,api,Clock)
+    const first=new RangePool(cdn,{},false,1), next=new RangePool(cdn,{},false,1)
+    assert.ok(await first.open())
+    assert.ok(await next.open())
+    const running=assert.rejects(fetchOne(first),/limited/)
+    await new Promise(resolve=>setImmediate(resolve))
+    await assert.rejects(fetchOne(next),/limited/)
+    now+=20000
+    unlock()
+    await running
+    now+=40000
+    await fetchOne(next)
+    assert.equal(calls,2)
+    await Promise.all([first.close(),next.close()])
+  }
+})
+
+test('Retry-After rejects malformed authorities and dates, bounds hosts and discards expired entries',()=>{
+  let now=Date.UTC(2026,1,1)
+  class Clock extends Date { static now() { return now } }
+  const {RangePool}=fixture({},undefined,{},Clock)
+  for(const name of ['user@file.test','user:pass@file.test','file.test:65536','file.test\\other','bad..test']){
+    assert.equal(RangePool.defer('https://'+name+'/a','60'),false)
+  }
+  for(const value of ['0','-1','3.5','60 seconds','Sun, 31 Feb 2030 00:00:00 GMT',new Date(now-1000).toUTCString()]){
+    assert.equal(RangePool.defer(cdn,value),false)
+  }
+  assert.equal(RangePool.deadlines.size,0)
+  assert.ok(RangePool.defer(cdn,'60'))
+  assert.ok(RangePool.defer(cdn,'2'))
+  for(let i=0;i<300;i++) assert.ok(RangePool.defer('https://f'+i+'.test/data','5'))
+  assert.ok(RangePool.deadlines.size<=256)
+  now+=5000
+  assert.ok(RangePool.defer('https://another.test/data','1'))
+  assert.deepEqual([...RangePool.deadlines.keys()],['file.test','another.test'])
+})
+
+test('a 503 with Retry-After preserves verified slots, stops retries and cannot fall back on resume', async()=>{
+  let calls=0
+  const api={Request:class {},createSession:()=>({close(){},cancel(){},async fetch(){
+    calls++
+    return {statusCode:503,headers:{'Retry-After':'45'}}
+  }})}
+  const {Queue,Phase,files,fs,add,DriveRanges}=fixture({},undefined,api)
+  await Queue.init(ctx)
+  const row=await add('guangya',16,false,16*1024*1024)
+  const job=Queue.fast.get(row.tid)
+  const part=Queue.path(row)+'.part'
+  files.set(part,'x'.repeat(8192))
+  fs.open=async p=>({fd:p})
+  fs.stat=async fd=>fs.statSync(fd)
+  fs.close=async()=>{}
+  fs.fsync=async()=>{}
+  fs.rename=async(a,b)=>fs.renameSync(a,b)
+  Object.assign(job,{done:8192,validator:'"original"'})
+  job.complete.add(-1)
+  await Queue.runParallel(row,job)
+  assert.equal(row.rangeReason,'limited')
+  assert.equal(row.phase,Phase.Failed)
+  assert.equal(row.retries,0)
+  const checkpoint=files.get(part+'.ranges')
+  assert.deepEqual(JSON.parse(checkpoint).pieces,[-1])
+  const starts=calls
+  await Queue.runParallel(row,job)
+  assert.equal(calls,starts)
+  assert.equal(row.phase,Phase.Failed)
+  assert.equal(row.rangeReason,'limited')
+  assert.equal(files.get(part+'.ranges'),checkpoint)
+  assert.equal(Queue.fast.get(row.tid),job)
+  const restored=new DriveRanges(ctx,{url:cdn},row,16)
+  assert.equal(row.received,8192)
+  await Queue.runParallel(row,restored)
+  assert.equal(row.received,8192)
+  assert.equal(row.rangeReason,'limited')
+  assert.equal(files.get(part+'.ranges'),checkpoint)
+  assert.equal(calls,starts)
+})
+
+test('system range refusals with Retry-After also stop a new pool for the same host', async()=>{
+  let requests=0
+  const {DriveRanges,Download,RangePool}=fixture({},undefined,{
+    Request:class {},createSession:()=>({close(){},cancel(){},async fetch(){requests++;throw Error('unexpected')}})
+  })
+  const job=new DriveRanges(ctx,{url:cdn},new Download(),8)
+  const task={tid:'piece',on(name,handler){this[name]=handler},async start(){
+    this.response({statusCode:503,headers:new Map([['Retry-After',['60']]])})
+  }}
+  await assert.rejects(job.transfer(task,{first:0,last:8191}),/limited/)
+  const pool=new RangePool(cdn,{},false,16)
+  assert.ok(await pool.open())
+  await assert.rejects(fetchOne(pool),/limited/)
+  assert.equal(requests,0)
+  await pool.close()
+})
+
+test('five-second rate follows actual range progress even when 1100ms UI ticks miss every burst',async()=>{
+  let now=1000000, received=8192
+  class Clock extends Date { static now(){return now} }
+  const {Queue,Phase,files,add,displaySize}=fixture({},undefined,{},Clock)
+  await Queue.init(ctx)
+  const row=await add('quark')
+  const job=Queue.fast.get(row.tid)
+  row.phase=Phase.Running
+  row.total=row.expectedSize
+  const flush=(bytes,delay)=>{
+    now+=delay
+    received+=bytes
+    job.done=8192+Math.floor((received-8192)/131072)*131072
+    job.progress.set('live',received-job.done)
+    job.update()
+    assert.equal(row.received,received)
+  }
+  flush(0,0)
+  const ui=[]
+  for(let i=0;i<10;i++){
+    flush(39*131072,550)
+    if(!i)assert.ok(row.rate>0)
+    flush(169*1024,550)
+    ui.push(displaySize(row.rate))
+  }
+  assert.equal(row.received-8192,52848640)
+  assert.deepEqual(ui.slice(0,4),Array(4).fill('4.6 MB'))
+  // At the end of each cycle the last 5 s cover four full cycles,
+  // one slow half-cycle and the final 50 ms of the preceding burst.
+  const expected=(4*(39*131072+169*1024)+169*1024+39*131072*50/550)/5
+  assert.ok(Math.abs(row.rate-expected)<1)
+  assert.deepEqual(ui.slice(4),Array(6).fill('4.2 MB'))
+  Queue.save()
+  const saved=JSON.parse(files.get('/app/transfers/queue.json')).items[0]
+  assert.equal(saved.received,row.received)
+  for (const key of ['rate','sampleTime','sampleBytes','samples']) assert.ok(!(key in saved))
+})
+
+test('speed resets on idle, pause, progress rollback and long suspension without mixing active jobs',async()=>{
+  let now=10000
+  class Clock extends Date { static now(){return now} }
+  const {Queue,Download,Phase,sample}=fixture({},undefined,{},Clock)
+  const make=()=>Object.assign(new Download(),{phase:Phase.Running,rangeLanes:512})
+  const a=make(), b=make()
+  for(let n=0;n<=5;n++,now+=500){
+    sample(a,100+n*300,now)
+    sample(b,110+n*400,now)
+  }
+  assert.equal(a.rate+b.rate,1400)
+  sample(a,1700,now-300)
+  sample(a,1650,now-200)
+  assert.equal(a.rate,0)
+  assert.equal(b.rate,800)
+  sample(a,2050,now+300)
+  assert.equal(a.rate,800)
+  a.phase=Phase.Paused
+  await Queue.refresh(a)
+  assert.equal(a.rate,0)
+  a.phase=Phase.Running
+  sample(a,2050,now+600)
+  sample(a,3050,now+1100)
+  assert.equal(a.rate,2000)
+  for(const offset of [500,1000,1500,2000])sample(a,3050,now+1100+offset)
+  assert.equal(a.rate,0)
+  sample(a,3550,now+3600)
+  assert.equal(a.rate,200)
+  sample(a,5000,now+13600)
+  assert.equal(a.rate,0)
+  sample(a,5200,now+14100)
+  assert.equal(a.rate,400)
+  // System downloads keep reporting the same counter while stalled.
+  // These polls cannot become a new baseline for the first byte after sleep.
+  for(let poll=1;poll<=9;poll++)sample(a,5200,now+14100+1000*poll)
+  sample(a,9500,now+24100)
+  assert.equal(a.rate,0)
+  sample(a,9900,now+25100)
+  assert.equal(a.rate,400)
+})
+
+test('pause and queue restore discard live samples, including pre-upgrade counters',async()=>{
+  const first=fixture()
+  await first.Queue.init(ctx)
+  const row=await first.add('quark')
+  row.phase=first.Phase.Running
+  first.sample(row,100,10000)
+  first.sample(row,5100,11000)
+  assert.equal(row.rate,5000)
+  await first.Queue.pause(row)
+  assert.equal(row.phase,first.Phase.Paused)
+  assert.equal(row.rate,0)
+  const persisted=JSON.parse(first.files.get('/app/transfers/queue.json'))
+  assert.equal(persisted.items[0].received,5100)
+  Object.assign(persisted.items[0],{sampleTime:11000,sampleBytes:5100,rate:5000})
+  const restored=fixture({},persisted)
+  await restored.Queue.init(ctx)
+  const resumed=restored.Queue.all()[0]
+  assert.equal(resumed.rate,0)
+  resumed.phase=restored.Phase.Running
+  restored.sample(resumed,5100,11200)
+  restored.sample(resumed,5600,11700)
+  assert.equal(resumed.rate,1000)
+  restored.Queue.save()
+  assert.doesNotMatch(restored.files.get('/app/transfers/queue.json'),/"(rate|sampleTime|sampleBytes)":/)
 })

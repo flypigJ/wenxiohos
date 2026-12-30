@@ -36,6 +36,15 @@ export class WifiAccess {
     } catch { return false }
   }
 
+  // Cheap admission check for an already pinned pool. The periodic check
+  // additionally validates capabilities, metering and VPN state.
+  static bound(): boolean {
+    try {
+      return WifiAccess.refs > 0 && connection.getAppNetSync().netId === WifiAccess.netId &&
+        connection.getDefaultNetSync().netId === WifiAccess.netId
+    } catch { return false }
+  }
+
   static valid(): boolean {
     try {
       const net = connection.getAppNetSync()

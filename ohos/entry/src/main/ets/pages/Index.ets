@@ -29,8 +29,9 @@ import { Link, parseLinks, kind, libraryLink, displayUrl } from '../core/Links'
 import { Provider, providers } from '../core/Providers'
 import { Library, colors } from '../core/Library'
 import { CloudPanel } from '../cloud/CloudPanel'
-import { DownloadPlayback, MediaRefresh } from '../media/MediaFormat'
+import { DownloadPlayback, FolderPlaylist, MediaRefresh } from '../media/MediaFormat'
 import { MediaPanel, MediaItem } from '../media/MediaPanel'
+import { windowAppearance } from '../core/WindowAppearance'
 import { TransferPanel } from '../transfers/TransferPanel'
 import { Queue } from '../transfers/Queue'
 import { DriveCopy } from '../cloud/copy/DriveCopy'
@@ -73,6 +74,7 @@ struct Index {
   private mediaValid: () => boolean = () => true
   private renewMedia?: MediaRefresh
   private downloading?: DownloadPlayback
+  private mediaFolder?: FolderPlaylist
   @State private mediaTitle: string = ''
   @State private preview: boolean = false
   @State private playlist: MediaItem[] = []
@@ -105,6 +107,7 @@ struct Index {
   @StorageLink('sharedText') @Watch('receive') received: string = ''
   private cloudBack?: () => boolean
   private searchBack?: () => boolean
+  private mediaBack?: () => boolean
   private library?: Library
   private command?: ThunderCommand
   @State private resolving: boolean = false
@@ -312,6 +315,7 @@ struct Index {
       this.mediaValid = () => true
       this.renewMedia = undefined
       this.downloading = undefined
+      this.mediaFolder = undefined
       this.playlist = []
     }
     const page = names.includes('cloud') ? 'cloud' : names.includes('search') ? 'search' :
@@ -415,7 +419,8 @@ struct Index {
   }
 
   private play(url: string, title: string, preview: boolean, headers?: Record<string, string>, bytes: number = 0,
-    valid: () => boolean = () => true, refresh?: MediaRefresh, download?: DownloadPlayback): void {
+    valid: () => boolean = () => true, refresh?: MediaRefresh, download?: DownloadPlayback,
+    folder?: FolderPlaylist): void {
     if (this.mediaUrl || !valid()) return
     this.mediaValid = valid
     this.renewMedia = refresh
@@ -437,7 +442,8 @@ struct Index {
         }
       }
     }
-    this.playlist = items.some((v: MediaItem) => v.url === url) ? items : []
+    this.mediaFolder = this.mediaCloud && !preview && !download ? folder : undefined
+    this.playlist = this.mediaFolder ? this.mediaFolder.items : items.some((v: MediaItem) => v.url === url) ? items : []
     this.mediaTitle = title
     this.preview = preview
     this.mediaUrl = url
@@ -1116,6 +1122,11 @@ struct Index {
     else this.fill(value)
   }
 
+  private destinationColor(name: string): ResourceColor {
+    if (name === 'media' && !this.preview) return '#101011'
+    return name === 'cloud' ? $r('app.color.files_background') : paper
+  }
+
   @Builder
   private destination(name: string) {
     NavDestination() {
@@ -1130,7 +1141,8 @@ struct Index {
             onCopy: (value: string) => this.copy(value),
             onDownload: (url: string, title: string) => { this.add(url, title) },
             onMedia: (url: string, title: string, preview: boolean, headers: Record<string, string>, bytes: number,
-              valid: () => boolean, refresh: MediaRefresh) => this.play(url, title, preview, headers, bytes, valid, refresh) })
+              valid: () => boolean, refresh: MediaRefresh, folder?: FolderPlaylist) =>
+              this.play(url, title, preview, headers, bytes, valid, refresh, undefined, folder) })
         } else if (name === 'background') {
           BackdropEditor({ initial: this.backdrop, initialDark: this.night(), screenWidth: this.screenWidth,
             screenHeight: this.screenHeight, close: () => this.routeBack('background'),
@@ -1140,16 +1152,18 @@ struct Index {
             onBackReady: (handler: (() => boolean) | undefined) => { this.searchBack = handler } })
         } else if (name === 'media') {
           MediaPanel({ url: this.mediaUrl, title: this.mediaTitle, preview: this.preview, playlist: this.playlist,
+            appearance: windowAppearance,
             headers: this.mediaHeaders, bytes: this.mediaSize, cloud: this.mediaCloud, valid: this.mediaValid,
-            refresh: this.renewMedia, download: this.downloading,
+            refresh: this.renewMedia, download: this.downloading, folder: this.mediaFolder,
+            onBackReady: (handler: (() => boolean) | undefined) => { this.mediaBack = handler },
             onClose: () => this.routeBack('media') })
         }
       }.width('100%').height('100%')
         .padding({ top: this.edgeTop, bottom: this.edgeBottom, left: this.edgeLeft, right: this.edgeRight })
-        .backgroundColor(name === 'cloud' ? $r('app.color.files_background') : paper)
-    }.hideTitleBar(true).backgroundColor(name === 'cloud' ? $r('app.color.files_background') : paper)
+        .backgroundColor(this.destinationColor(name))
+    }.hideTitleBar(true).backgroundColor(this.destinationColor(name))
       .onBackPressed(() => name === 'cloud' ? this.cloudBack?.() ?? false :
-        name === 'search' ? this.searchBack?.() ?? false : false)
+        name === 'search' ? this.searchBack?.() ?? false : name === 'media' ? this.mediaBack?.() ?? false : false)
       .onShown(() => this.syncRoute())
       .onWillDisappear(() => this.syncRoute())
   }

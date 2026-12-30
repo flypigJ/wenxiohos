@@ -219,7 +219,7 @@ test('receipts never expose off-site redirects, personal pages, embedded credent
 
 function shareSheet(platform, change = false) {
   const src=readFileSync(new URL('../entry/src/main/ets/cloud/CloudPanel.ets',import.meta.url),'utf8')
-  const methods=['sendShare','closeSheet','clearSelection','parent','canShare','readOnly'].map(name=>{
+  const methods=['sendShare','closeSheet','finishSheet','clearSelection','parent','canShare','readOnly'].map(name=>{
     const pos=src.search(new RegExp('^  private (?:async )?'+name+'\\(','m'))
     assert.ok(pos>=0,name)
     return src.slice(pos,src.indexOf('\n  }',pos)+4)
@@ -237,7 +237,7 @@ function shareSheet(platform, change = false) {
   }
   const account={uploadSpace:()=>state.space,shareLink:(...args)=>issue('link',args),shareBatch:(...args)=>issue('timed',args)}
   const text=platform==='ctfile'||platform==='lanzou'&&!change?'':pass
-  Object.assign(panel,{account,mode:'分享',link:{platform},stack:[item('p',true)],drive:true,targets:[item('5')],
+  Object.assign(panel,{account,mode:'分享',sheetVisible:true,link:{platform},stack:[item('p',true)],drive:true,targets:[item('5')],
     pending:false,days:7,changeShareCode:change,text,issuedShare:'',listingCurrent:()=>state.valid,
     onCopy:async result=>{state.copies.push(result);if(state.copyThrows)throw Error('clipboard');return state.copyOK},
     toast:message=>state.messages.push(message),failure:error=>state.messages.push(error.message)})
@@ -265,6 +265,10 @@ test('the share sheet retries only clipboard access after a successful provider 
     assert.equal(state.writes.length,1)
     assert.equal(state.copies.length,2)
     assert.equal(state.copies[0],state.copies[1])
+    assert.equal(panel.sheetVisible,false)
+    await panel.sendShare()
+    assert.equal(state.copies.length,2)
+    panel.finishSheet()
     assert.equal(panel.issuedShare,'')
     assert.equal(panel.mode,'')
     assert.equal(panel.text,'')

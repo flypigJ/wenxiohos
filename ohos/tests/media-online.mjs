@@ -600,9 +600,11 @@ const playerSource = readFileSync(new URL('../entry/src/main/ets/media/MediaPane
   .replace(/@Component\s+export struct /, 'class ').replace(/@(Prop|State) /g, '') + '\n}'
 const playback = readFileSync(new URL('../entry/src/main/ets/media/PlaybackModel.ts', import.meta.url), 'utf8')
   .replace(/^export /gm, '')
+const sidecarCode = readFileSync(new URL('../entry/src/main/ets/media/FolderCaptions.ets', import.meta.url), 'utf8')
+  .replace(/^import .+$/gm, '').replace(/^export /gm, '')
 const playerClass = new Function('media', 'deviceInfo', 'Scroller', 'XComponentController', 'CloudPlayback',
-  'OnlineReader', 'privateSource', 'previewError', 'online', 'window',
-  stripTypeScriptTypes([formats, playback, playerSource].join('\n'), { mode: 'transform' }) + '\nreturn MediaPanel')
+  'OnlineReader', 'privateSource', 'previewError', 'online', 'window', 'decodeBytes',
+  stripTypeScriptTypes([formats, playback, sidecarCode, playerSource].join('\n'), { mode: 'transform' }) + '\nreturn MediaPanel')
 
 function playerFixture(f) {
   const actions = []
@@ -614,7 +616,8 @@ function playerFixture(f) {
       }
     }
   }, { sdkApiVersion: 26 }, class {}, class {}, f.CloudPlayback, f.OnlineReader, f.privateSource,
-    f.previewError, url => /^https?:/.test(url), { getLastWindow: async () => ({setWindowKeepScreenOn: async () => {}}) })
+    f.previewError, url => /^https?:/.test(url), { getLastWindow: async () => ({setWindowKeepScreenOn: async () => {}}) },
+  data => new TextDecoder().decode(data))
   const p = new Panel()
   Object.assign(p, { title: 'clip.mp4', url: title, cloud: true, bytes: 4, headers: auth,
     readTracks() {}, bindSession() {}, showHint() {} })
@@ -797,4 +800,210 @@ test('a different ETag, bad offsets and denial never reach the media decoder', a
     assert.doesNotMatch(p.errors[0], /fixture|https:|cookie/i)
     p.stream.close()
   }
+})
+
+async function openFolderPlayer(f, resolvers, subtitles = () => []) {
+  const {p} = playerFixture(f)
+  p.context = () => ({ getApplicationContext: () => ({on(){},off(){}}) })
+  const items = resolvers.map((_,index) => ({title:'第'+(index+1)+'集.mp4', url:''}))
+  p.title = items[0].title
+  p.playlist = items
+  p.folder = {
+    items, initial:0, subtitles,
+    episode: i => items[i] && ({title:items[i].title, bytes:i+4, refresh:resolvers[i]})
+  }
+  p.refresh = resolvers[0]
+  p.aboutToAppear()
+  await p.load(p.url,p.title)
+  p.ready = true
+  return p
+}
+
+test('private folder episode changes resolve one fresh ticket at a time, not the initial headers or seek', async () => {
+  const f = fixture(req => range(req,Uint8Array.of(1,2,3,4,5)))
+  const calls = []
+  const p = await openFolderPlayer(f, [
+    async () => { calls.push(0); return fresh },
+    async () => { calls.push(1); return {...fresh,bytes:5} }
+  ])
+  try {
+    assert.ok(p.hasEpisodes())
+    assert.deepEqual(calls,[])
+    p.playhead = 40000
+    p.chooseEpisode(1)
+    await flush()
+    assert.equal(p.protectedMedia(),true)
+    assert.equal(p.progressKey(),'private-media')
+    assert.equal(p.currentTitle,'第2集.mp4')
+    assert.equal(p.currentUrl,'')
+    assert.equal(p.retryAt,0)
+    assert.equal(p.player.url,undefined)
+    const {url,loader} = p.player.source
+    const id = loader.open({url,respondHeader(){},respondData:()=>5,finishLoading(){}})
+    loader.read(id,0,5)
+    await flush()
+    assert.deepEqual(calls,[1])
+    assert.deepEqual(f.requests.map(row => row.url), [fresh.url])
+    assert.equal(f.requests[0].headers.Cookie,undefined)
+    p.error = 'retry'
+    p.playhead = 20000
+    await p.load(p.currentUrl,p.currentTitle,true)
+    assert.equal(p.retryAt,20000)
+    p.chooseEpisode(0)
+    await flush()
+    assert.deepEqual(calls,[1,1,0])
+    assert.equal(p.retryAt,0)
+  } finally { p.aboutToDisappear() }
+})
+
+test('auto-next is opt-in and cannot revive a superseded or revoked cloud source',async()=>{
+  for (const mode of ['skip','account','hide','leave']) {
+    let current, finish, cancelled=0
+    const f = fixture()
+    const p = await openFolderPlayer(f,[async()=>fresh,
+      (valid,register) => new Promise(resolve => {
+        current=valid; finish=resolve; register(()=>cancelled++)
+      }),async()=>({...fresh,bytes:6})])
+    try {
+      p.finish()
+      assert.equal(p.currentIndex,0)
+      p.autoNext=true
+      p.finish()
+      await flush()
+      assert.equal(p.currentIndex,1)
+      assert.ok(current())
+      if (mode==='skip') p.chooseEpisode(2)
+      if (mode==='leave') p.aboutToDisappear()
+      if (mode==='account') {p.checkAccount=()=>false; p.authorized()}
+      if (mode==='hide') p.lifecycle.onApplicationBackground()
+      assert.equal(cancelled,1)
+      assert.equal(current(),false)
+      finish({...fresh,bytes:5})
+      await flush()
+      assert.equal(p.currentIndex,mode==='skip'?2:1)
+      assert.equal(!!p.player,mode==='skip')
+      assert.equal(f.requests.length,0)
+    } finally { if (!p.gone) p.aboutToDisappear() }
+  }
+})
+
+test('episode subtitles are lazy, per episode and superseded on switching or dismissing',async()=>{
+  const content = new TextEncoder().encode('1\n00:00:01,000 --> 00:00:05,000\n文字\n')
+  const f = fixture(req=>{
+    req.destination(content.buffer)
+    return {statusCode:200,headers:{'Content-Type':'application/x-subrip','Content-Length':String(content.length)}}
+  })
+  let finish, stopped=0
+  const zh = {title:'第1集.zh.srt',bytes:content.length,refresh:async()=>({...fresh,bytes:content.length})}
+  const late = {title:'第1集.en.srt',bytes:content.length,refresh:(_,cancel)=>new Promise(resolve=>{
+    finish=resolve; cancel(()=>stopped++)
+  })}
+  const p = await openFolderPlayer(f,[async()=>fresh,async()=>({...fresh,bytes:5})],i=>i===0?[zh,late]:[])
+  try {
+    assert.deepEqual(p.sidecarNames,[zh.title,late.title])
+    assert.equal(f.requests.length,0)
+    p.playhead=1500
+    await p.chooseSidecar(0)
+    assert.equal(p.caption,'文字')
+    assert.equal(p.sidecar,0)
+    assert.equal(f.requests.length,1)
+    assert.equal(f.requests[0].headers.Cookie,undefined)
+    const pending=p.chooseSidecar(1)
+    assert.equal(p.loadingCaption,1)
+    p.chooseEpisode(1)
+    assert.equal(p.loadingCaption,-1)
+    finish({...fresh,bytes:content.length})
+    await pending
+    assert.equal(stopped,1)
+    assert.equal(p.caption,'')
+    assert.equal(p.sidecar,-1)
+    assert.deepEqual(p.sidecarNames,[])
+    assert.equal(f.requests.length,1)
+  } finally { p.aboutToDisappear() }
+})
+
+test('rapid episode switches wait for both the previous player and its session, then load only the last choice', async () => {
+  for (const stalled of ['session','player']) {
+    const actions = []
+    const p = await openFolderPlayer(fixture(), [
+      async () => fresh,
+      async () => { actions.push('second'); return {...fresh,bytes:5} },
+      async () => { actions.push('third'); return {...fresh,bytes:6} }
+    ])
+    let finish
+    const done = new Promise(resolve => { finish = resolve })
+    try {
+      p.session = {async destroy() { actions.push('session'); if (stalled === 'session') await done }}
+      p.player.release = async () => { actions.push('player'); if (stalled === 'player') await done }
+      p.chooseEpisode(1)
+      await flush()
+      p.chooseEpisode(2)
+      await flush()
+      assert.deepEqual([...actions].sort(),['player','session'],stalled)
+      assert.equal(p.player,undefined)
+      finish()
+      await flush()
+      assert.equal(actions.at(-1),'third')
+      assert.equal(p.currentIndex,2)
+      assert.ok(p.player.source)
+    } finally { finish(); p.aboutToDisappear() }
+  }
+})
+
+test('background during episode resolution restarts once with a new grant and ignores late callbacks', async () => {
+  for (const mode of ['reject','late','resolve','revoke']) {
+    let stop, oldValid, attempts=0, cancels=0
+    const p = await openFolderPlayer(fixture(), [async()=>fresh, async (valid,register) => {
+      attempts++
+      if (attempts > 1) return {...fresh,bytes:5}
+      oldValid=valid
+      return new Promise((resolve,reject)=>{
+        stop=()=>mode==='resolve' ? resolve({...fresh,bytes:5}) : reject(new Error('cancelled'))
+        register(()=>{cancels++; if(mode==='reject') stop()})
+      })
+    }])
+    try {
+      p.chooseEpisode(1)
+      await flush()
+      p.lifecycle.onApplicationBackground()
+      p.lifecycle.onApplicationBackground()
+      await flush()
+      assert.equal(cancels,1)
+      assert.equal(p.error,'')
+      assert.equal(p.player,undefined)
+      if (mode==='revoke') p.checkAccount=()=>false
+      p.lifecycle.onApplicationForeground()
+      p.lifecycle.onApplicationForeground()
+      await flush()
+      assert.equal(oldValid(),false,mode)
+      const next=p.player
+      stop()
+      await flush()
+      assert.equal(p.player,next)
+      assert.equal(p.error,'')
+      assert.equal(attempts,mode==='revoke'?1:2)
+      assert.equal(!!next,mode!=='revoke')
+      assert.equal(p.currentIndex,1)
+    } finally {p.aboutToDisappear()}
+  }
+})
+
+test('manual retry interrupted before ticket lookup resumes the same private seek when foregrounded', async () => {
+  const {p,actions} = playerFixture(fixture())
+  await p.load(p.url,p.title)
+  let count = 0
+  p.refresh = async () => { count++; return fresh }
+  p.error = 'retry'
+  p.playhead = 23000
+  const pending = p.load(p.url,p.title,true)
+  p.lifecycle.onApplicationBackground()
+  await pending
+  assert.equal(count,0)
+  assert.equal(p.error,'')
+  p.lifecycle.onApplicationForeground()
+  await flush()
+  assert.equal(count,1)
+  await p.onState(p.player,'prepared',p.generation)
+  assert.deepEqual(actions,['release',23000,'play'])
+  p.aboutToDisappear()
 })

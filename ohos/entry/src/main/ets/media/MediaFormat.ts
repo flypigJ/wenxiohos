@@ -20,6 +20,21 @@ export interface MediaSourceTicket {
 
 export type MediaRefresh = (current: () => boolean, register?: (cancel: () => void) => void) => Promise<MediaSourceTicket>
 
+// Folder entries expose names and one-file resolvers. A playlist never
+// contains an authorized URL, provider credentials or a reusable stream.
+export interface FolderSource {
+  title: string
+  bytes: number
+  refresh: MediaRefresh
+}
+
+export interface FolderPlaylist {
+  items: MediaItem[]
+  initial: number
+  episode: (index: number) => FolderSource | undefined
+  subtitles: (index: number) => FolderSource[]
+}
+
 export interface Caption {
   start: number
   end: number
@@ -35,6 +50,10 @@ export function clock(ms: number): string {
 }
 
 export function extension(title: string, url: string): string {
+  // A literal '#01' or '?' in a drive filename is part of the title.
+  // Only a source URL or URI path has a fragment or query to remove.
+  const suffix = /^[^/\\]+\.(\w{1,16})$/.exec(title)
+  if (suffix) return suffix[1].toLowerCase()
   const paths: string[] = [title, url]
   for (let p of paths) {
     const name = p.split('?')[0].split('#')[0].split('/').pop() ?? ''

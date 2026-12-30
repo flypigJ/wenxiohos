@@ -5,6 +5,9 @@ import { parseCaptions, captionAt, extension, mimeOf, clock } from '../entry/src
 import { receiverURL, parseDevice, xmlEscape, localHost } from '../entry/src/main/ets/media/CastProtocol.ts'
 
 test('Identify by display name first and ignore URL signatures and fragments', () => {
+  assert.equal(mimeOf(extension('音乐 #01.M4A', 'https://example.test/v1/file')), 'audio/mp4')
+  assert.equal(extension('第 2 集？#2.mkv', ''), 'mkv')
+  assert.equal(extension('https://example.test/v1/movie.MP4?item=1.srt', ''), 'mp4')
   assert.equal(mimeOf(extension('文档.PDF', 'https://example.test/path/file.zip')), 'application/pdf')
   assert.equal(mimeOf(extension('文件', 'https://example.test/a.JPG?a=b.pdf#c.mp4')), 'image/jpeg')
   assert.equal(extension('无后缀', 'https://example.test/folder.md/data?a=x.txt'), '')

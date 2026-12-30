@@ -57,11 +57,12 @@ export class OnlineReader {
     return copy
   }
 
-  static async renew(refresh: MediaRefresh, current: () => boolean, expected: number): Promise<MediaSourceTicket> {
+  static async renew(refresh: MediaRefresh, current: () => boolean, expected: number,
+    register?: (cancel: () => void) => void): Promise<MediaSourceTicket> {
     if (!current()) throw new Error('cancelled')
     let next: MediaSourceTicket
     try {
-      next = await refresh(current)
+      next = await refresh(current, register)
     } catch {
       // Provider errors can contain signed addresses or account information.
       throw new Error(current() ? 'refresh' : 'cancelled')
