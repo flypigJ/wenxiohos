@@ -18,6 +18,93 @@ const load = new Function('providers', 'DriveLogin', 'nativeManagement', 'displa
   stripTypeScriptTypes(source, {mode:'transform'}) + '\nreturn {Index,DriveStatus,Presence}')
 const flush = () => new Promise(resolve => setImmediate(resolve))
 
+// Keep the sheet's own event handlers and the page's real bindings. In
+// particular, an account write can finish after the dismiss animation.
+function pickerFixture() {
+  const picker = read('cloud/AccountPicker.ets')
+  const extract = (text, names) => names.map(name => {
+    const head = text.search(new RegExp('^  (?:private )?(?:async )?' + name + '\\(', 'm'))
+    assert.ok(head >= 0, name)
+    return text.slice(head, text.indexOf('\n  }', head) + 4)
+  }).join('\n')
+  const pageCode = extract(page, ['accounts', 'chooseAccount', 'accountChooser', 'onBackPress', 'noteLogin'])
+  const sheetCode = extract(picker, ['select', 'forget', 'refresh', 'current', 'close'])
+  const disappear = page.slice(page.indexOf('dragBar: true, onDisappear:', page.indexOf('.bindSheet($$this.accountSheet')))
+  const dismiss = disappear.slice(disappear.indexOf('=> {') + 3, disappear.indexOf('} })') + 1)
+  const finish = picker.match(/aboutToDisappear\(\): void \{[^\n]+/)[0]
+  const code = 'class Page {\n' + pageCode + '\ndismiss() ' + dismiss + '\n}\nclass Sheet {\n' +
+    finish + '\n' + sheetCode + '\n}'
+  let callbacks, release
+  const waiting = new Promise(resolve => { release = resolve })
+  const state = { nav: [], haptics: 0, statuses: { quark: 'active', baidu: 'active' } }
+  const { Page, Sheet } = new Function('AccountStore', 'AccountPicker', 'Presence', 'touchFeedback', 'nativeManagement',
+    stripTypeScriptTypes(code, {mode:'transform'}) + ';return {Page, Sheet}')(
+    {select: () => waiting, forget: () => waiting, list: async () => []}, args => { callbacks = args },
+    { Check: 'check', Off: 'off', Active: 'active' }, () => state.haptics++, () => true)
+  const view = Object.assign(new Page(), {
+    accountRound: 0, page: '', tab: 1, routes: { size: () => 0 }, makeGroups() {},
+    loginState: { update: (id, status) => { state.statuses[id] = status } },
+    quotas: new Map([['quark', 10], ['baidu', 50]]), drive: (p, manage, add) => state.nav.push([p.id, manage, add])
+  })
+  const open = id => {
+    view.accounts({id, label: id})
+    view.accountChooser()
+    return Object.assign(new Sheet(), callbacks, { working: false, closed: false })
+  }
+  return { view, open, state, release }
+}
+
+test('logout completing after a sheet change updates only the original provider and keeps the new quota', async () => {
+  const {view, open, state, release} = pickerFixture()
+  const first = open('quark')
+  const pending = first.forget({ id: 'A', selected: true })
+  first.close()
+  first.aboutToDisappear()
+  view.dismiss()
+  open('baidu')
+  release()
+  await pending
+  assert.deepEqual(state.statuses, { quark: 'off', baidu: 'active' })
+  assert.deepEqual([...view.quotas], [['baidu', 50]])
+  assert.equal(state.haptics, 0)
+  assert.equal(view.accountSheet, true)
+})
+
+test('dismissing while selecting cannot reopen an account or consume a newer sheet', async () => {
+  for (const mode of ['close', 'back', 'reopen']) {
+    const {view, open, state, release} = pickerFixture()
+    const first = open('quark')
+    const pending = first.select({ id: 'A', selected: false })
+    if (mode === 'back') assert.equal(view.onBackPress(), true)
+    else if (mode === 'reopen') view.accountSheet = false // swipe dismiss, before aboutToDisappear
+    else first.close()
+    assert.equal(view.accountSheet, false)
+    assert.equal(view.tab, 1)
+    if (mode === 'reopen') open('quark')
+    release()
+    await pending
+    view.dismiss()
+    assert.deepEqual(state.nav, [])
+    assert.equal(state.haptics, 0)
+    assert.equal(view.accountSheet, mode === 'reopen')
+  }
+})
+
+test('normal selection and adding still navigate only once after the account sheet closes', async () => {
+  for (const add of [false, true]) {
+    const {view, open, state, release} = pickerFixture()
+    const sheet = open('quark')
+    release()
+    if (add) sheet.onAdd(sheet.round)
+    else await sheet.select({ id: 'A', selected: false })
+    assert.equal(view.accountSheet, false)
+    assert.deepEqual(state.nav, [])
+    view.dismiss()
+    view.dismiss()
+    assert.deepEqual(state.nav, [['quark', true, add]])
+  }
+})
+
 function fixture() {
   const providers = ['quark','uc','baidu'].map(id => ({id,label:id}))
   const calls = []

@@ -1,4 +1,4 @@
-import { DriveFile } from '../Files'
+import { DriveFile, exactLength } from '../Files'
 import { publicAllowed, restoreAllowed } from '../ContentLinks'
 import { RestoreDetail, RestoreRequest } from '../drives/Protocol'
 
@@ -15,6 +15,8 @@ export interface BaiduPage {
   blocked: boolean
   restoreBlocked: boolean
   originals: Map<string, RestoreDetail>
+  personal: Map<string, DriveFile>
+  paths: Set<string>
 }
 
 interface BaiduEntry {
@@ -52,22 +54,30 @@ export class BaiduShare {
     return { folder, owner: parent?.page.owner ?? '', shareId: parent?.page.shareId ?? '',
       sign: '', timestamp: '', key: '', blocked: !!parent?.blocked,
       restoreBlocked: !!parent && (parent.page.restoreBlocked || !parent.page.originals.has(folder)),
-      originals: new Map<string, RestoreDetail>() }
+      originals: new Map<string, RestoreDetail>(), personal: new Map<string, DriveFile>(), paths: new Set<string>() }
   }
 
   static restrictRestore(page: BaiduPage, row: BaiduRow): void {
     if (!restoreAllowed(row)) page.restoreBlocked = true
   }
 
-  // The numeric fs_id is used to save both files and folders. The owner's
-  // original path stays private and is only needed for copying one's own share.
+  // Keep personal paths private. Download eligibility is independent of the
+  // permission to copy this share to another folder.
   capture(page: BaiduPage, file: DriveFile, raw: BaiduRow): void {
-    if (!restoreAllowed(raw)) return
     const fsId = String(raw['fs_id'] ?? '')
     const path = typeof raw['path'] === 'string' ? raw['path'] as string : ''
-    if (path) BaiduShare.checkPath(page.folder, path, file.name)
+    if (path) {
+      BaiduShare.checkPath(page.folder, path, file.name)
+      if (page.paths.has(path)) throw new Error(baiduChanged)
+      page.paths.add(path)
+    }
     if (file.folder ? path !== file.id : fsId !== file.id) throw new Error(baiduChanged)
-    page.originals.set(file.id, { id: file.id, fsId, path })
+    if (!file.folder && path && /^[1-9]\d{0,31}$/.test(fsId) && (raw['isdir'] === 0 || raw['isdir'] === '0') &&
+      (raw['dlink'] === undefined || raw['dlink'] === '') && exactLength(raw['size']) === file.bytes && publicAllowed(raw)) {
+      page.personal.set(fsId, { id: path, grant: fsId, name: file.name, folder: false, bytes: file.bytes,
+        modified: file.modified, download: '' })
+    }
+    if (restoreAllowed(raw)) page.originals.set(file.id, { id: file.id, fsId, path })
   }
 
   restore(request: RestoreRequest): void {

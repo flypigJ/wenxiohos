@@ -12,8 +12,8 @@ import { LanzouContent } from './LanzouContent'
 import { BaiduContent } from './BaiduContent'
 import { RestoreRequest } from './drives/Protocol'
 import { shareRestore } from './Capabilities'
-import { baiduMedia, publicContent, restoreAllowed, thumbnailUrl } from './ContentLinks'
-import { DriveFile, DriveSource, QuarkMetadata, githubRoute, fileTime, quarkFolder, quarkLength, ticketLength } from './Files'
+import { baiduMedia, publicAllowed, publicContent, restoreAllowed, thumbnailUrl } from './ContentLinks'
+import { DriveFile, DriveSource, QuarkMetadata, contentMd5, githubRoute, fileTime, quarkFolder, quarkLength, ticketLength } from './Files'
 
 interface HubItem {
   updated_at?: string
@@ -27,7 +27,9 @@ interface HubItem {
 interface Release {
   assets: HubItem[]
 }
+interface QuarkOrigin { folder: string, name: string, bytes: number, blocked: boolean, revision?: string, modified?: number }
 interface QuarkFile extends QuarkMetadata {
+  md5?: string
   thumbnail?: string
   thumb_url?: string
   thumbnail_url?: string
@@ -182,7 +184,7 @@ interface GuestRequest {
   speedup_session?: string
   token?: string
 }
-interface GuestFile extends QuarkMetadata { fid: string, download_url: string }
+interface GuestFile extends QuarkMetadata { fid: string, download_url: string, md5?: string }
 interface GuestResponse extends QuarkEnvelope { data: GuestFile[] }
 
 interface QuarkRequest {
@@ -226,7 +228,9 @@ export class ShareSession {
     return this.list(folder, path)
   }
   private home: string = ''
-  private parents: Map<string, string> = new Map()
+  private parents: Map<string, QuarkOrigin> = new Map()
+  private deniedFolders: Set<string> = new Set()
+  private downloadDenied: boolean = false
   private receipts: Map<string, PublicReceipt> = new Map<string, PublicReceipt>()
   private request?: http.HttpRequest
   private disposed: boolean = false
@@ -254,7 +258,9 @@ export class ShareSession {
     copy.restoreDenied = this.restoreDenied
     copy.identity = this.identity
     copy.parent = this.parent
-    this.parents.forEach((value: string, key: string) => copy.parents.set(key, value))
+    copy.downloadDenied = this.downloadDenied
+    this.deniedFolders.forEach((id: string) => { copy.deniedFolders.add(id) })
+    this.parents.forEach((value: QuarkOrigin, key: string) => copy.parents.set(key, value))
     this.sessionCookies.forEach((v: string, k: string) => copy.sessionCookies.set(k, v))
     this.receipts.forEach((value: PublicReceipt, key: string) => copy.receipts.set(key, value))
     copy.shareId = this.shareId
@@ -272,6 +278,7 @@ export class ShareSession {
     this.fastVersion = ''
     this.receipts.clear()
     this.parents.clear()
+    this.deniedFolders.clear()
     this.sessionCookies.clear()
     this.identity = ''
     try { this.shareClient?.cancel() } catch {}
@@ -425,6 +432,7 @@ export class ShareSession {
     if (this.identity && current !== this.identity) throw new Error('登录状态已变更，请重新打开分享')
     if (!current) return selected
     // A guest token and its per-file grants cannot be reused as account grants.
+    this.parents.clear()
     this.token = ''
     this.sessionCookies.clear()
     return this.reloadForAccount(parent, selected, current)
@@ -443,7 +451,8 @@ export class ShareSession {
     return selected.map((original: DriveFile) => {
       const found = refreshed.filter((f: DriveFile) => f.id === original.id && f.folder === original.folder)
       if (found.length !== 1 || found[0].bytes !== original.bytes || found[0].name !== original.name ||
-        (this.link.platform === 'feijipan' && original.modified !== undefined && original.modified !== found[0].modified)) {
+        (['feijipan', 'quark', 'uc'].includes(this.link.platform) && original.modified !== undefined &&
+          original.modified !== found[0].modified) || (original.contentRevision && original.contentRevision !== found[0].contentRevision)) {
         throw new Error('分享内容已变化，请刷新目录后重新选择')
       }
       return found[0]
@@ -717,6 +726,12 @@ export class ShareSession {
     try {
       await this.checkLogin()
       if (this.disposed) throw new Error('已停止')
+      const original = await extra.baiduOwned(file)
+      if (original) {
+        await this.checkLogin()
+        if (this.disposed || this.extra !== extra) throw new Error('已停止')
+        return original
+      }
       const address = await extra.baiduDownload(file)
       await this.checkLogin()
       if (this.disposed || this.extra !== extra) throw new Error('已停止')
@@ -788,10 +803,28 @@ export class ShareSession {
     if (code !== 0 || status !== 200) throw new Error('网盘未批准请求，请核对分享和文件权限')
   }
 
+  private async renewGrant(file: DriveFile, origin: QuarkOrigin): Promise<DriveSource> {
+    // A recursive scan may have moved on to another directory. Re-read the
+    // issuing parent once, under the same account, without saving a copy.
+    await this.checkLogin()
+    if (this.disposed || this.parents.get(file.id) !== origin) throw new Error('请重新打开分享')
+    this.token = ''
+    const fresh = this.reselect([file], await this.quark(this.shareId, origin.folder))[0]
+    return this.cookieDownload(fresh, true)
+  }
+
   private async cookieDownload(file: DriveFile, renewed: boolean): Promise<DriveSource> {
     const q = this.link.platform === 'quark'
-    if ((!q && this.link.platform !== 'uc') || file.folder || !file.id || !file.grant || !this.shareId || !this.token) {
-      throw new Error('缺少分享凭据，请刷新目录')
+    const issued = this.parents.get(file.id)
+    if ((!q && this.link.platform !== 'uc') || file.folder || !file.id || !this.shareId || !issued ||
+      issued.bytes !== file.bytes || issued.name !== file.name || issued.revision !== file.contentRevision ||
+      issued.modified !== file.modified) throw new Error('缺少分享凭据，请刷新目录')
+    if (file.downloadBlocked || issued.blocked || this.downloadDenied || this.deniedFolders.has(issued.folder)) {
+      throw new Error('该分享不允许下载')
+    }
+    if (!file.grant || !this.token) {
+      if (renewed) throw new Error('缺少分享凭据，请刷新目录')
+      return this.renewGrant(file, issued)
     }
     const host = q ? 'drive-pc.quark.cn' : 'pc-api.uc.cn'
     const origin = q ? 'https://pan.quark.cn' : 'https://drive.uc.cn'
@@ -811,23 +844,20 @@ export class ShareSession {
     const raw = await this.read('https://' + host + '/1/clouddrive/file/download?' + query, requestHeaders, JSON.stringify(body))
     const reply = JSON.parse(raw) as GuestResponse
     const code = providerNumber(reply.code, 0)
-    const parent = this.parents.get(file.id)
-    if (!renewed && parent !== undefined && providerNumber(reply.status, 200) === 200 &&
-      (code === 14001 || code === 41020)) {
-      // Recover a stale file grant only once, and only from the parent that
-      // issued it. A recursive scan may since have visited a different folder.
-      await this.checkLogin()
-      this.token = ''
-      const fresh = this.reselect([file], await this.quark(this.shareId, parent))[0]
-      return this.cookieDownload(fresh, true)
+    if (!publicAllowed(reply)) throw new Error('该分享不允许下载')
+    const empty = code === 0 && Array.isArray(reply.data) && reply.data.length === 0
+    if (!renewed && providerNumber(reply.status, 200) === 200 && (code === 14001 || code === 41020 || empty)) {
+      return this.renewGrant(file, issued)
     }
     this.checkReply(reply)
     if (!Array.isArray(reply.data) || reply.data.length !== 1) {
       throw new Error(this.identity ? '当前账号未获得下载地址' : '网盘未提供游客直链')
     }
     const row = reply.data[0]
+    if (row && !publicAllowed(row)) throw new Error('该分享不允许下载')
     const url = row?.download_url || ''
     if (row?.fid !== file.id || typeof url !== 'string' ||
+      (file.contentRevision && row.md5 !== undefined && contentMd5(row.md5) !== file.contentRevision) ||
       !/^https:\/\/[a-z0-9.-]+(?::443)?\//i.test(url) || !hostOf(url).endsWith(q ? '.quark.cn' : '.uc.cn')) {
       throw new Error('下载地址或文件信息不匹配，请刷新后重试')
     }
@@ -854,6 +884,7 @@ export class ShareSession {
       const auth = token.data
       if (!auth?.stoken) throw new Error('分享不可用或需要登录，请核对提取码')
       if (!restoreAllowed(auth) || !restoreAllowed(token)) this.restoreDenied = true
+      if (!publicAllowed(auth) || !publicAllowed(token)) this.downloadDenied = true
       this.token = auth.stoken
       this.home = auth.first_fid || (q ? '' : '0')
     }
@@ -870,12 +901,15 @@ export class ShareSession {
       '&_fetch_total=1&_size=' + limit + '&_page='
     const out: DriveFile[] = []
     const seen = new Set<string>()
+    let denied = this.downloadDenied || this.deniedFolders.has(folder)
     for (let page = 1; page <= 100; page++) {
       const reply = JSON.parse(await this.read(url + page, headers)) as QuarkResponse
       this.checkReply(reply)
       const data = reply.data
       if (!restoreAllowed(reply) || (data && !restoreAllowed(data)) ||
         (data?.detail_info && !restoreAllowed(data.detail_info))) this.restoreDenied = true
+      if (!publicAllowed(reply) || (data && !publicAllowed(data)) ||
+        (data?.detail_info && !publicAllowed(data.detail_info))) denied = true
       const entries = data?.list ?? data?.detail_info?.list
       if (!Array.isArray(entries)) throw new Error('网盘未返回目录，请通过网页核对分享状态')
       for (const f of entries) {
@@ -891,14 +925,27 @@ export class ShareSession {
         const file: DriveFile = { id: f.fid, name: f.file_name || f.fname, bytes: size ?? 0,
           modified: fileTime(f.updated_at ?? f.mtime), grant: f.share_fid_token, folder, download: '' }
         if (this.restoreDenied || !restoreAllowed(f)) file.restoreBlocked = true
+        if (!publicAllowed(f)) file.downloadBlocked = true
         if (!folder) {
           if (size === undefined || size === 0) file.exactBytes = size === 0
-          this.parents.set(file.id, this.parent)
+          // Only UC publishes the original digest. Quark may use file IDs here.
+          if (!q && f.md5 && contentMd5(f.md5)) file.contentRevision = contentMd5(f.md5)
           file.thumbnail = thumbnailUrl(this.link.platform, [f.thumbnail ?? '', f.thumb_url ?? '', f.thumbnail_url ?? ''])
         }
         out.push(file)
       }
-      if (entries.length < limit) return out
+      if (entries.length < limit) {
+        for (const row of out) {
+          if (denied) row.downloadBlocked = true
+          if (row.folder) {
+            if (row.downloadBlocked) this.deniedFolders.add(row.id)
+          } else {
+            this.parents.set(row.id, { folder, name: row.name, bytes: row.bytes, blocked: !!row.downloadBlocked,
+              revision: row.contentRevision, modified: row.modified })
+          }
+        }
+        return out
+      }
     }
     throw new Error('目录过大，请在网页中继续')
   }

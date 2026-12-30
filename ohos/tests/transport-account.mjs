@@ -105,6 +105,140 @@ async function setup(storage=new Map()) {
   return {state,store,storage,add,...api}
 }
 
+const panelSource = readFileSync(new URL('../entry/src/main/ets/cloud/CloudPanel.ets', import.meta.url), 'utf8')
+function loginPanel(fixture) {
+  const methods = ['watchLogin', 'stopLogin', 'previous', 'closeWeb', 'endLogin'].map(name => {
+    const head = panelSource.search(new RegExp('^  private (?:async )?' + name + '\\(', 'm'))
+    assert.ok(head >= 0, name)
+    return panelSource.slice(head, panelSource.indexOf('\n  }', head) + 4)
+  })
+  const code = 'class Panel {\n' + methods.join('\n') + '\n}'
+  const panel = new Function('AccountStore', 'DriveLogin', 'Presence', 'providers', 'hostOf', 'needsPage', 'loginUrl',
+    stripTypeScriptTypes(code, { mode: 'transform' }) + '; return new Panel()')(
+    fixture.store, fixture.DriveLogin, fixture.Presence, [{id:'quark', home:quark, hosts:['quark.cn']}],
+    url=>new URL(url).hostname, ()=>false, (_,home)=>home)
+  const events = []
+  return Object.assign(panel, {
+    link:{ platform:'quark' }, web:true, accountPage:true, isolated:true, loginPage:false, stack:[],
+    loginRetry:false, domain:'pan.quark.cn', nativeDrive:()=>true, terms:{bind(){}}, events,
+    onPresence:(_,status)=>events.push(status), onCapacity(){}, accountInfo:()=>'', bindFavorites(){},
+    capacity:()=>events.push('native'), restorePath:(_,path)=>events.push(path[0].name), resumeStack:[],
+    controller:{ accessBackward:()=>false, backward:()=>events.push('back') },
+    onClose:()=>events.push('close')
+  })
+}
+
+test('account-page close or system back cancels a pending account switch before the exit animation', async () => {
+  for (const mode of ['close','back']) {
+    const f = await setup()
+    const {store,state,add} = f
+    await add(login('quark','__pus=a; __puus=one','one'))
+    const before = store.ownerId('quark')
+    await store.prepareLogin()
+    state.isolated.set(quark,'__pus=b; __puus=two')
+    state.verifiedSubject = 'two'
+    let release
+    state.beforeSave = async () => {
+      state.beforeSave = undefined
+      await new Promise(resolve=>{ release=resolve })
+    }
+    const panel = loginPanel(f)
+    panel.watchLogin()
+    await flush()
+    assert.equal(typeof release, 'function')
+    if (mode==='back') assert.equal(panel.previous(false), false)
+    else panel.closeWeb()
+    panel.watchLogin() // a late page-end after X cannot open a second watcher
+    release()
+    await flush()
+    assert.equal(store.ownerId('quark'), before)
+    assert.equal((await store.list('quark')).length, 1)
+    assert.deepEqual(panel.events, mode==='close' ? ['close'] : [])
+    assert.equal(panel.login, undefined)
+  }
+})
+
+test('web history still wins over pop, then a confirmed login returns to the native directory', async () => {
+  for (const reauth of [false,true]) {
+    const f = await setup()
+    const {store,state,add} = f
+    const panel = loginPanel(f)
+    if (reauth) {
+      await add(login('quark','__pus=a; __puus=one','one'))
+      panel.resumeOwner = store.ownerId('quark')
+      panel.resumeStack = [{id:'folder',name:'prior'}]
+      await store.expire('quark')
+    }
+    await store.prepareLogin()
+    panel.controller.accessBackward=()=>true
+    panel.watchLogin()
+    await flush()
+    assert.equal(panel.previous(false), true)
+    assert.deepEqual(panel.events, ['back'])
+    state.isolated.set(quark,'__pus=b; __puus=two')
+    state.verifiedSubject='one'
+    await state.advance()
+    assert.equal(panel.drive, true)
+    assert.equal(panel.web, false)
+    assert.deepEqual(panel.events, ['back', f.Presence.Active, reauth ? 'prior' : 'native'])
+    assert.equal((await store.list('quark')).length, 1)
+  }
+})
+
+test('back inside share login keeps its history, then cancelling resumes the share without a late sign-in', async () => {
+  const f = await setup()
+  const panel = loginPanel(f)
+  panel.loginPage = true
+  panel.accountPage = false
+  panel.link.url = 'https://pan.quark.cn/s/example'
+  panel.pendingDownload = [{ id: 'pending' }]
+  panel.controller.accessBackward = () => true
+  await f.store.prepareLogin()
+  f.state.isolated.set(quark, '__pus=mock; __puus=one')
+  let release
+  f.state.root = () => new Promise(resolve => { release = resolve })
+  panel.watchLogin()
+  await flush()
+  assert.equal(panel.previous(false), true)
+  assert.equal(panel.loginPage, true)
+  panel.controller.accessBackward = () => false
+  assert.equal(panel.previous(false), true)
+  assert.equal(panel.loginPage, false)
+  assert.equal(panel.web, false)
+  assert.deepEqual(panel.pendingDownload, [])
+  release([])
+  await flush()
+  assert.deepEqual(panel.events, ['back'])
+  assert.equal(f.store.ownerId('quark'), '')
+})
+
+test('a login timeout offers immediate retry without disabling automatic recovery or expiring the old account', async () => {
+  for (const manual of [true,false]) {
+    const f = await setup()
+    const {store,state,add} = f
+    await add(login('quark','__pus=a; __puus=one','one'))
+    const original = store.ownerId('quark')
+    await store.prepareLogin()
+    state.isolated.set(quark,'__pus=b; __puus=two')
+    state.verifiedSubject='two'
+    state.error = manual ? '连接网盘失败，请检查操作结果后再试' : '请求超时'
+    const panel = loginPanel(f)
+    panel.watchLogin()
+    await flush()
+    assert.equal(panel.loginRetry, true)
+    assert.equal(store.ownerId('quark'), original)
+    assert.equal(store.expired('quark'), false)
+    assert.deepEqual(panel.events, [])
+    state.error = ''
+    if (manual) { panel.login.retry(); await flush() }
+    else await state.advance()
+    assert.equal(state.connects, 2)
+    assert.equal(panel.loginRetry, false)
+    assert.equal(panel.web, false)
+    assert.deepEqual(panel.events, [f.Presence.Active, 'native'])
+  }
+})
+
 test('two accounts on one drive, another drive, restart, custom labels, scoped logout and no automatic identity fallback',async()=>{
   const {store,add,accountCookie,state,storage}=await setup()
   const first=login('quark','__pus=first; __puus=a')
@@ -560,11 +694,15 @@ test('incomplete cookies, transport failures and temporary identity outages can 
   for(const error of ['登录已过期，请重新登录','登录已过期，请重新登录','请求超时','登录已过期，请重新登录','请求过于频繁','服务不可用']){
     state.error=error
     await state.advance()
+    if (error==='请求超时') assert.deepEqual(changes, [true])
   }
   state.error=''
   state.profileError='请求超时'
   for(let i=0;i<4;i++)await state.advance()
-  assert.deepEqual(changes,[])
+  // The timeout exposes retry. The next automatic check still runs and
+  // no combination of unrelated failures consumes the denial budget.
+  assert.deepEqual(changes,[true,false])
+  assert.equal(state.connects, 10)
   assert.equal(accepted,0)
   state.profileError=''
   state.verifiedSubject='known'

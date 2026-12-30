@@ -1,3 +1,5 @@
+import { driveIcon } from '../core/DriveIcons'
+import { classify, hostOf } from '../core/Links'
 import { touchFeedback } from '../core/Feedback'
 import { SearchFlow, SearchJob, SearchRow, searchTerm, sourcesFor } from './SearchFlow'
 import { pressLight } from '../core/TouchLight'
@@ -236,8 +238,17 @@ export struct SearchPanel {
     return Array.from(unique)
   }
 
-  private async save(rule: Source, remove: boolean): Promise<void> {
-    if (this.saving || !this.catalog) return
+  private quickSearch(rule: Source): boolean {
+    return !!searchTerm(this.term) && !this.selected().length && !this.rules.some((s: Source) => s.key === rule.key)
+  }
+
+  private async save(rule: Source, remove: boolean, andSearch: boolean = false): Promise<void> {
+    if (this.saving || this.disposed || !this.catalog || this.channel === 2) return
+    const fingerprint = JSON.stringify(rule)
+    const rows = remove ? sourcesFor(this.rules, this.channel) : this.available()
+    if (!rows.some((s: Source) => JSON.stringify(s) === fingerprint)) return
+    if (andSearch && (remove || !this.quickSearch(rule))) return
+    const term = searchTerm(this.term)
     const first = !remove && !this.selected().length
     const next = this.rules.filter((s: Source) => s.key !== rule.key)
     if (!remove) next.push(rule)
@@ -247,6 +258,7 @@ export struct SearchPanel {
       return
     }
     this.reset()
+    const id = this.serial
     this.saving = true
     this.rules = next
     this.disabled = this.disabled.filter((key: string) => key !== rule.key)
@@ -255,10 +267,15 @@ export struct SearchPanel {
       this.store.putSync('rules', text)
       this.store.putSync('disabled', this.disabled)
       await this.store.flush()
+      if (this.disposed || id !== this.serial || !this.catalog) return
       this.note = remove ? '已移除 ' + rule.name : '已启用 ' + rule.name
-      if (first && this.catalog && !this.disposed && this.selected().length) this.back()
+      const selected = this.selected()
+      if (first && selected.length === 1 && JSON.stringify(selected[0]) === fingerprint) {
+        this.back()
+        if (andSearch && term === searchTerm(this.term)) this.submit(term)
+      }
     } catch (_) {
-      this.note = '更改仅本次生效，未能保存到本机'
+      if (id === this.serial && !this.disposed) this.note = '更改仅本次生效，未能保存到本机'
     } finally { this.saving = false }
   }
 
@@ -272,6 +289,23 @@ export struct SearchPanel {
     } catch (_) {
       this.note = '未能读取规则，请检查 JSON 格式'
       this.pending = []
+    }
+  }
+
+  private async pasteRules(): Promise<void> {
+    if (this.disposed || this.saving || this.channel === 2) return
+    this.catalogFor()
+    const id = this.serial
+    this.pending = []
+    this.custom = ''
+    try {
+      const data = await pasteboard.getSystemPasteboard().getData()
+      if (this.disposed || id !== this.serial || !this.catalog) return
+      this.preview(data.getPrimaryText() || '')
+    } catch (_) {
+      if (this.disposed || id !== this.serial || !this.catalog) return
+      this.note = '请在输入框中长按粘贴规则'
+      this.pasting = true
     }
   }
 
@@ -404,21 +438,53 @@ export struct SearchPanel {
   }
 
   @Builder
-  sourceRow(rule: Source, selected: boolean) {
-    Row({ space: 10 }) {
-      Column({ space: 3 }) {
-        Text(rule.name).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-          .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(rule.baseUrl.slice(8)).fontSize(13).fontColor($r('app.color.muted')).wordBreak(WordBreak.BREAK_ALL)
-      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-      if (selected) {
-        Toggle({ type: ToggleType.Switch, isOn: !this.disabled.includes(rule.key) })
-          .accessibilityText('启用' + rule.name)
-          .onChange((on: boolean) => this.toggle(rule.key, on))
-        IconAction({ glyph: $r('sys.symbol.trash'), label: '移除' + rule.name, action: () => this.confirmRemoval(rule) })
+  ruleActions() {
+    Row({ space: 8 }) {
+      if (!this.catalog && (sourcesFor(this.rules, this.channel).length || this.available().length)) {
+        SearchChip({ label: '选择来源', selected: true, tap: () => this.catalogFor() })
       } else {
-        SearchChip({ label: this.rules.some((s: Source) => s.key === rule.key) ? '更新并启用' : '启用',
-          selected: true, tap: () => { this.save(rule, false) } })
+        SearchChip({ label: this.loading ? '停止读取' : this.catalog ? '读取 GitHub 规则' : '从 GitHub 选择',
+          selected: true, tap: () => {
+            if (this.loading) { this.stop(); this.note = '已停止读取' }
+            else if (this.catalog) this.fetchGroup()
+            else this.catalogFor(false, true)
+          } })
+      }
+      PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
+        .height(38).fontSize(14).backgroundColor('#0A59F7')
+        .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+          if (result === PasteButtonOnClickResult.SUCCESS) this.pasteRules()
+          else this.catalogFor(true)
+        })
+      IconAction({ glyph: $r('sys.symbol.square_and_pencil'), label: this.pasting ? '收起输入框' : '手动输入规则',
+        action: () => this.catalogFor(!this.pasting) })
+    }.enabled(!this.saving)
+  }
+
+  @Builder
+  sourceRow(rule: Source, selected: boolean) {
+    Column({ space: 8 }) {
+      Row({ space: 10 }) {
+        Column({ space: 3 }) {
+          Text(rule.name).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+            .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(rule.baseUrl.slice(8)).fontSize(13).fontColor($r('app.color.muted')).wordBreak(WordBreak.BREAK_ALL)
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        if (selected) {
+          Toggle({ type: ToggleType.Switch, isOn: !this.disabled.includes(rule.key) })
+            .accessibilityText('启用' + rule.name)
+            .onChange((on: boolean) => this.toggle(rule.key, on))
+          IconAction({ glyph: $r('sys.symbol.trash'), label: '移除' + rule.name, action: () => this.confirmRemoval(rule) })
+        } else if (!this.quickSearch(rule)) {
+          SearchChip({ label: this.rules.some((s: Source) => s.key === rule.key) ? '更新并启用' : '启用',
+            selected: true, tap: () => { this.save(rule, false) } })
+        }
+      }.width('100%')
+      if (!selected && this.quickSearch(rule)) {
+        Row({ space: 8 }) {
+          SearchChip({ label: '仅启用', tap: () => { this.save(rule, false) } })
+          SearchChip({ label: '启用并搜索', selected: true, tap: () => { this.save(rule, false, true) } })
+        }.width('100%').justifyContent(FlexAlign.End)
       }
     }.enabled(!this.saving).padding({ left: 16, right: 12, top: 10, bottom: 10 }).constraintSize({ minHeight: 68 })
       .borderRadius(18).backgroundColor($r('app.color.surface')).width('100%')
@@ -429,16 +495,13 @@ export struct SearchPanel {
     List({ space: 10 }) {
       ListItem() {
         Column({ space: 10 }) {
-          Text('选择你信任的来源。仅在点按搜索时，关键词才会发送给已启用的网站。')
-            .fontSize(14).lineHeight(21).fontColor($r('app.color.muted'))
-          Row({ space: 8 }) {
-            SearchChip({ label: this.loading ? '停止读取' : '读取 GitHub 规则', selected: true,
-              tap: () => {
-                if (this.loading) { this.stop(); this.note = '已停止读取' }
-                else this.fetchGroup()
-              } })
-            SearchChip({ label: this.pasting ? '收起' : '粘贴规则', tap: () => { this.pasting = !this.pasting } })
+          if (!this.selected().length && searchTerm(this.term)) {
+            Text('搜索“' + searchTerm(this.term) + '”').fontSize(16).fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.ink')).wordBreak(WordBreak.BREAK_ALL)
           }
+          Text('选择你信任的来源。点按搜索时才会发送关键词。')
+            .fontSize(14).lineHeight(21).fontColor($r('app.color.muted'))
+          this.ruleActions()
           if (this.pasting) {
             TextArea({ text: this.custom, placeholder: '粘贴不含账号或密钥的公开 JSON 规则' })
               .height(108).maxLength(120000).fontSize(14).fontColor($r('app.color.ink'))
@@ -470,23 +533,31 @@ export struct SearchPanel {
   @Builder
   resultRow(hit: SearchRow) {
     Row({ space: 8 }) {
-      Column({ space: 4 }) {
-        Text(hit.title).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).fontSize(16)
-          .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-        Row({ space: 8 }) {
-          if (hit.health !== SearchHealth.Unchecked) {
-            Text(this.healthLabels[hit.health]).fontSize(12).fontWeight(FontWeight.Medium)
-              .fontColor(hit.health === SearchHealth.Invalid ? $r('app.color.warning') :
-                hit.health === SearchHealth.Valid ? $r('app.color.link') : $r('app.color.muted'))
-          }
-          Text(hit.origin + '  ' + (hit.link.startsWith('magnet:') ? '磁力链接' : hit.link.split('/')[2]) +
-            (hit.pass ? '  提取码 ' + hit.pass : '')).fontSize(12).fontColor($r('app.color.muted'))
-            .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-        }.width('100%')
-        if (hit.info) {
-          Text(hit.info).fontSize(13).fontColor($r('app.color.muted')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      Row({ space: 10 }) {
+        if (hit.native || hostOf(hit.link) === 'github.com') {
+          Image(driveIcon(classify(hostOf(hit.link)))).width(34).height(34).borderRadius(9)
+            .objectFit(ImageFit.Contain).draggable(false).accessibilityLevel('no')
+        } else {
+          SymbolGlyph($r('sys.symbol.link')).fontSize(24).fontColor([$r('app.color.link')]).width(34)
         }
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1).attributeModifier(pressLight)
+        Column({ space: 4 }) {
+          Text(hit.title).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).fontSize(16)
+            .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Row({ space: 8 }) {
+            if (hit.health !== SearchHealth.Unchecked) {
+              Text(this.healthLabels[hit.health]).fontSize(12).fontWeight(FontWeight.Medium)
+                .fontColor(hit.health === SearchHealth.Invalid ? $r('app.color.warning') :
+                  hit.health === SearchHealth.Valid ? $r('app.color.link') : $r('app.color.muted'))
+            }
+            Text(hit.origin + '  ' + (hit.link.startsWith('magnet:') ? '磁力链接' : hit.link.split('/')[2]) +
+              (hit.pass ? '  提取码 ' + hit.pass : '')).fontSize(12).fontColor($r('app.color.muted'))
+              .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          }.width('100%')
+          if (hit.info) {
+            Text(hit.info).fontSize(13).fontColor($r('app.color.muted')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+      }.layoutWeight(1).attributeModifier(pressLight)
         .onClick(() => this.choose(hit)).bindContextMenu(this.resultActions(hit), ResponseType.LongPress)
       IconAction({ glyph: $r('sys.symbol.doc_text_on_doc_text'), label: '复制链接', action: () => { this.copy(hit) } })
     }.padding({ left: 16, right: 8, top: 12, bottom: 12 }).borderRadius(18)
@@ -569,16 +640,9 @@ export struct SearchPanel {
     Column({ space: 12 }) {
       Text(this.channel === 0 ? '选择网盘搜索来源' : '选择磁力搜索来源')
         .fontSize(18).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-      Text('先启用你信任的来源。输入的关键词会保留，等你点按搜索再发送。')
+      Text('从列表选择或粘贴公开规则，关键词会保留。')
         .fontSize(14).fontColor($r('app.color.muted')).textAlign(TextAlign.Center).lineHeight(21)
-      Row({ space: 8 }) {
-        if (sourcesFor(this.rules, this.channel).length || this.available().length) {
-          SearchChip({ label: '选择来源', selected: true, tap: () => this.catalogFor() })
-        } else {
-          SearchChip({ label: '从 GitHub 选择', selected: true, tap: () => this.catalogFor(false, true) })
-        }
-        SearchChip({ label: '粘贴规则', tap: () => this.catalogFor(true) })
-      }
+      this.ruleActions()
     }.padding(20).backgroundColor($r('app.color.surface')).width('100%').borderRadius(18)
   }
 
@@ -682,7 +746,7 @@ export struct SearchPanel {
               this.toTop()
             } })
           }
-          if (this.channel !== 2) {
+          if (this.channel !== 2 && this.selected().length) {
             SearchChip({ label: '来源 ' + this.selected().length, tap: () => this.catalogFor() })
           }
         }

@@ -515,3 +515,64 @@ test('single-link clipboard text round-trips extraction codes without stealing a
     }
   }
 })
+
+test('Quark and UC refresh missing grants and empty tickets once on the same guest or signed-in file',async()=>{
+  for (const [host,cdn] of [['pan.quark.cn','cdn.quark.cn'],['drive.uc.cn','cdn.uc.cn']]) {
+    for(const member of [false,true]) for(const missing of [false,true]) {
+      const file={fid:'7',file_name:'archive.zip',size:30,updated_at:1700000000,share_fid_token:missing?undefined:'first'}
+      const first=[{data:{stoken:'first-share'}},{data:{list:[file]}}]
+      const credential='__pus=account; __puus=session'
+      const {ShareSession,calls}=mock([...first,...(member?first:[]),...(missing?[]:[{status:200,code:0,data:[]}]),
+        {data:{stoken:'renewed'}},{data:{list:[{...file,share_fid_token:'second'}]}},
+        {data:[{fid:'7',size:30,download_url:'https://'+cdn+'/file'}]}],
+        {WebCookieManager:{fetchCookie:async()=>member?credential:''}})
+      const browser=new ShareSession(parseLinks('https://'+host+'/s/token')[0])
+      const listed=await browser.list('parent')
+      const job=browser.fork()
+      const [selected]=await job.prepareDownload('parent',listed,member)
+      const ticket=await job.direct(selected)
+      assert.equal(ticket.url,'https://'+cdn+'/file')
+      assert.equal(ticket.headers.Cookie,member?credential:undefined)
+      assert.equal(job.loginRequired,false)
+      assert.equal(calls.length,(member?4:2)+(missing?0:1)+3)
+      assert.equal(new URL(calls.at(-2).url).searchParams.get('pdir_fid'),'parent')
+      const data=JSON.parse(calls.at(-1).options.extraData)
+      assert.equal(data.stoken,'renewed')
+      assert.deepEqual(data.fids_token,['second'])
+      assert.equal(calls.some(c=>c.url.includes('/save')),false)
+      assert.equal(browser.grant(),'first-share')
+    }
+  }
+})
+
+test('shared ticket recovery rejects denied, unregistered, ambiguous, version-changed and still empty files',async()=>{
+  const row={fid:'7',file_name:'archive.zip',size:30,mtime:1700000000,md5:'1'.repeat(32),share_fid_token:'first'}
+  const ticket={fid:'7',size:30,download_url:'https://cdn.uc.cn/file'}
+  const start=[{data:{stoken:'first-share'}},{data:{list:[row]}}]
+  const open=async replies=>{
+    const {ShareSession,calls}=mock(replies)
+    const job=new ShareSession(parseLinks('https://drive.uc.cn/s/t')[0])
+    const [picked]=await job.list('dir')
+    return {job,calls,picked}
+  }
+  for (const reply of [{code:429,data:[]},{status:403,data:[]},{can_download:false,data:[]},
+    {data:[{...ticket,disable_download:true}]},{data:[{...ticket,md5:'2'.repeat(32)}]},
+    {data:[ticket,ticket]},{data:[{...ticket,fid:'5'}]}]) {
+    const {job,calls,picked}=await open([...start,reply])
+    await assert.rejects(job.direct(picked))
+    assert.equal(calls.length,3)
+  }
+  for (const change of [{mtime:1700000001},{md5:'2'.repeat(32)},{can_download:0},{share_fid_token:undefined},{}]){
+    const {job,calls,picked}=await open([...start,{data:[]},start[0],{data:{list:[{...row,...change}]}},{data:[]}])
+    await assert.rejects(job.direct(picked))
+    assert.equal(calls.length,Object.keys(change).length?5:6)
+  }
+  for (const replies of [[{...start[0],can_download:false},start[1]],
+    [start[0],{data:{list:[row],disableDownload:1}}],[start[0],{data:{list:[{...row,downloadable:false}]}}]]) {
+    const {job,calls,picked}=await open(replies)
+    assert.equal(picked.downloadBlocked,true)
+    await assert.rejects(job.direct({...picked,downloadBlocked:false}),/不允许/)
+    await assert.rejects(job.direct({...picked,id:'unknown',grant:''}),/凭据/)
+    assert.equal(calls.length,2)
+  }
+})

@@ -8,7 +8,7 @@ import { util } from '@kit.ArkTS'
 import { Pan115Content } from './Pan115Content'
 import { BaiduContent, baiduHeaders, baiduOriginal, netdiskAgent } from './BaiduContent'
 import { rcp } from '@kit.RemoteCommunicationKit'
-import { baiduThumbnail, thumbnailUrl } from './ContentLinks'
+import { baiduThumbnail, publicAllowed, thumbnailUrl } from './ContentLinks'
 import { DriveFile, DriveSource, contentMd5, exactLength, fileTime } from './Files'
 import { RestoreRequest } from './drives/Protocol'
 
@@ -143,7 +143,7 @@ export class CookieDrive {
       this.baidu && endpoint === 'list' && params['start'] !== undefined ||
         this.baidu && (endpoint === 'filemetas' || endpoint === 'filemanager' && params['opera'] === 'copy')
       if (media) headers['User-Agent'] = netdiskAgent
-    else if (this.baidu && endpoint === 'list') headers['User-Agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/132.0.0.0 Safari/537.36'
+      else if (this.baidu && endpoint === 'list') headers['User-Agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/132.0.0.0 Safari/537.36'
       if (transfer) {
         headers['Origin'] = 'https://pan.baidu.com'
         headers['Referer'] = 'https://pan.baidu.com/s/'
@@ -182,7 +182,7 @@ export class CookieDrive {
     let user = ''
     if (this.baidu) {
       const info = await this.send('uinfo', { 'method': 'uinfo' })
-      user = value(info, 'uk')
+      if (!failedReceipt(info)) user = value(info, 'uk')
     } else {
       const info = await this.send('nav', { 'ct': 'ajax', 'ac': 'nav' })
       if (info['data']) user = value(info['data'] as Result, 'user_id')
@@ -283,7 +283,7 @@ export class CookieDrive {
     return baiduOriginal(url) ? baiduHeaders(this.cookie) : {}
   }
 
-  async direct(item: DriveFile): Promise<DriveSource> {
+  async direct(item: DriveFile, shareOwner: string = ''): Promise<DriveSource> {
     if (this.closed || item.folder || item.downloadBlocked) throw new Error('请重新选择文件')
     const valid = this.bound ?? AccountStore.watching(this.baidu ? 'baidu' : 'pan115')
     const check = async (): Promise<void> => {
@@ -312,6 +312,12 @@ export class CookieDrive {
     if (!/^[1-9]\d{0,31}$/.test(id) || !selected.startsWith('/') || selected.length > 8192 ||
       !selected.endsWith('/' + name) || /[\x00-\x1f\\]/.test(selected) ||
       (item.exactBytes !== false && listed === undefined)) throw new Error('请刷新百度目录后重试')
+    if (shareOwner) {
+      if (!this.pinned || !/^[1-9]\d{0,31}$/.test(shareOwner) || await this.identify() !== shareOwner) {
+        throw new Error('该分享未提供直链，请在百度网盘查看下载权限')
+      }
+      await check()
+    }
     const meta = await this.send('filemetas', { 'dlink': '1', 'fsids': JSON.stringify([id]) })
     const rows = (meta['info'] ?? meta['list']) as Result[]
     if (failedReceipt(meta) || !Array.isArray(rows) || rows.length !== 1 || !rows[0] || failedReceipt(rows[0])) {
@@ -319,6 +325,9 @@ export class CookieDrive {
     }
     const row = rows[0]
     const path = value(row, 'path')
+    if (!publicAllowed(meta) || !publicAllowed(row)) throw new Error('该文件不允许下载')
+    if (shareOwner && (path !== selected || value(row, 'isdir') !== '0' || exactLength(row['size']) !== listed ||
+      (row['uk'] !== undefined && value(row, 'uk') !== shareOwner))) throw new Error('文件信息已变化，请刷新目录')
     // A missing list length can be filled only by a confirmed regular file
     // at this exact path and fs_id. An explicit zero is already authoritative.
     const bytes = row['size'] === undefined ? listed : exactLength(row['size'])
@@ -334,10 +343,11 @@ export class CookieDrive {
       if (!valid()) throw new Error('登录状态已改变，请重新进入网盘')
       const located = await this.send('locatedownload', { 'method': 'locatedownload', 'ver': '2.0', 'check_blue': '1',
         'esl': '1', 'dtype': '0', 'ehps': '1', 'path': path })
+      if (!publicAllowed(located)) throw new Error('该文件不允许下载')
       const list = located['urls'] as Result[]
       if (Array.isArray(list)) {
         for (const endpoint of list) {
-          if (Number(endpoint['encrypt'] ?? 0) !== 0 || !baiduOriginal(value(endpoint, 'url'))) continue
+          if (!publicAllowed(endpoint) || Number(endpoint['encrypt'] ?? 0) !== 0 || !baiduOriginal(value(endpoint, 'url'))) continue
           url = value(endpoint, 'url')
           break
         }

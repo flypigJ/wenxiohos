@@ -8,10 +8,12 @@ import { AccountRow, AccountStore } from './AccountStore'
 export struct AccountPicker {
   @Prop platform: string
   @Prop label: string
-  onAdd: () => void = () => {}
-  onSelect: () => void = () => {}
-  onChanged: (status: Presence) => void = () => {}
-  onClose: () => void = () => {}
+  @Prop round: number
+  isOpen: (round: number) => boolean = () => false
+  onAdd: (round: number) => void = () => {}
+  onSelect: (round: number) => void = () => {}
+  onChanged: (platform: string, status: Presence) => void = () => {}
+  onClose: (round: number) => void = () => {}
   @State private rows: AccountRow[] = []
   @State private loading: boolean = true
   @State private working: boolean = false
@@ -20,63 +22,94 @@ export struct AccountPicker {
   @State private error: string = ''
   private closed: boolean = false
 
-  aboutToAppear(): void { this.closed = false; this.refresh() }
+  aboutToAppear(): void {
+    this.closed = false
+    this.working = false
+    this.loading = true
+    this.editing = ''
+    this.draft = ''
+    this.error = ''
+    this.refresh()
+  }
   aboutToDisappear(): void { this.closed = true }
 
+  private current(round: number): boolean {
+    return !this.closed && this.round === round && this.isOpen(round)
+  }
+
+  private close(): void {
+    this.closed = true
+    this.onClose(this.round)
+  }
+
   private async refresh(): Promise<void> {
+    const round = this.round
     try {
       const rows = await AccountStore.list(this.platform)
-      if (!this.closed) this.rows = rows
-    } catch { this.error = '暂时无法读取本机账号' }
-    finally { this.loading = false }
+      if (this.current(round)) this.rows = rows
+    } catch { if (this.current(round)) this.error = '暂时无法读取本机账号' }
+    finally { if (this.current(round)) this.loading = false }
   }
 
   private async select(row: AccountRow): Promise<void> {
-    if (this.closed || this.working) return
+    if (!this.current(this.round) || this.working) return
+    const platform = this.platform
+    const round = this.round
+    const changed = this.onChanged
     this.working = true
     this.error = ''
     try {
       if (!row.selected) {
-        await AccountStore.select(this.platform, row.id)
-        this.onChanged(Presence.Check)
-        touchFeedback()
+        await AccountStore.select(platform, row.id)
+        // The account change survives dismissal, navigation does not.
+        changed(platform, Presence.Check)
+        if (this.current(round)) touchFeedback()
       }
-      if (!this.closed) this.onSelect()
-    } catch { this.error = '切换失败，请重试' }
-    finally { this.working = false }
+      if (this.current(round)) this.onSelect(round)
+    } catch { if (this.current(round)) this.error = '切换失败，请重试' }
+    finally { if (this.current(round)) this.working = false }
   }
 
   private async rename(row: AccountRow): Promise<void> {
-    if (this.closed || this.working || !this.draft.trim()) return
+    if (!this.current(this.round) || this.working || !this.draft.trim()) return
+    const round = this.round
     this.working = true
     this.error = ''
     try {
       await AccountStore.rename(this.platform, row.id, this.draft.trim())
+      if (!this.current(round)) return
       this.editing = ''
       await this.refresh()
-    } catch { this.error = '请输入不同的账号备注' }
-    finally { this.working = false }
+    } catch { if (this.current(round)) this.error = '请输入不同的账号备注' }
+    finally { if (this.current(round)) this.working = false }
   }
 
   private async forget(row: AccountRow): Promise<void> {
-    if (this.closed || this.working) return
+    if (!this.current(this.round) || this.working) return
+    const platform = this.platform
+    const round = this.round
+    const changed = this.onChanged
     this.working = true
     this.error = ''
     try {
-      await AccountStore.forget(this.platform, row.id)
-      if (row.selected) this.onChanged(Presence.Off)
+      await AccountStore.forget(platform, row.id)
+      if (row.selected) changed(platform, Presence.Off)
+      if (!this.current(round)) return
       touchFeedback()
-      if (!this.closed) await this.refresh()
-    } catch { this.error = '未能退出账号，请重试' }
-    finally { this.working = false }
+      await this.refresh()
+    } catch { if (this.current(round)) this.error = '未能退出账号，请重试' }
+    finally { if (this.current(round)) this.working = false }
   }
 
   private confirm(row: AccountRow): void {
+    const round = this.round
     this.getUIContext().showAlertDialog({
       title: '退出“' + row.title + '”？',
       message: '将从本机移除此账号的登录信息和文件收藏。其他账号、收藏的分享链接和已下载文件会保留。',
       primaryButton: { value: '取消', action: () => {} },
-      secondaryButton: { value: '退出', fontColor: $r('app.color.warning'), action: () => { this.forget(row) } }
+      secondaryButton: { value: '退出', fontColor: $r('app.color.warning'), action: () => {
+        if (this.current(round)) this.forget(row)
+      } }
     })
   }
 
@@ -123,7 +156,7 @@ export struct AccountPicker {
       Row() {
         Text(this.label + '账号').fontSize(20).fontColor($r('app.color.ink')).fontWeight(FontWeight.Bold)
           .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-        IconAction({ glyph: $r('sys.symbol.xmark'), label: '关闭', action: () => this.onClose() })
+        IconAction({ glyph: $r('sys.symbol.xmark'), label: '关闭', action: () => this.close() })
       }.width('100%')
       if (this.loading) {
         LoadingProgress().width(32).height(32)
@@ -146,7 +179,7 @@ export struct AccountPicker {
           Text('添加账号').fontColor(Color.White).fontWeight(FontWeight.Medium).fontSize(16)
         }
       }.attributeModifier(pressLight).width('100%').height(44).backgroundColor('#0A59F7')
-        .enabled(!this.working && !this.loading).onClick(() => this.onAdd())
+        .enabled(!this.working && !this.loading).onClick(() => this.onAdd(this.round))
     }.width('100%').padding({ top: 8, bottom: 24, left: 16, right: 16 })
   }
 }

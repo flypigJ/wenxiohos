@@ -9,14 +9,14 @@ const view=read('SearchPanel.ets').split('export struct SearchPanel')[1].split('
 const code=[read('../core/Providers.ts'),read('../core/Links.ts'),read('Lookup.ts'),read('SearchProbe.ts'),read('SearchFlow.ts'),
   read('SearchClient.ets'),'class SearchPanel'+view+'}'].join('\n')
   .replace(/^import .+$/gm,'').replace(/^export /gm,'').replace(/@(State|Prop) /g,'')
-const load=new Function('rcp','util','preferences','Scroller','Edge',stripTypeScriptTypes(code,{mode:'transform'})+
+const load=new Function('rcp','util','preferences','Scroller','Edge','pasteboard',stripTypeScriptTypes(code,{mode:'transform'})+
   '\nreturn {SearchFlow,SearchPanel,searchTerm,SearchHealth}')
 const flush=()=>new Promise(resolve=>setImmediate(resolve))
 const source=(key,kind='disk')=>({key,name:key,kind,baseUrl:'https://'+key+'.example.org',search:{
   request:{path:'/s?q=$'+'{keyword}&p=$'+'{page}'},response:{type:'json'},list:{path:'items'},
   map:{title:{path:'title'},detailUrl:{path:'link'},pass:{path:'pass'}}}})
 const hit=name=>({title:name,link:'https://pan.quark.cn/s/'+name,pass:'Ab12',info:'',origin:'example'})
-function mock(reply,db=new Map()) {
+function mock(reply,db=new Map(),clipboard=()=>{throw Error('Read denied')}) {
   const calls=[]
   const rcp={Request:class{constructor(url){this.url=new URL(url)}},createSession(){
     return {close(){},cancel(){},async fetch(req){
@@ -31,7 +31,7 @@ function mock(reply,db=new Map()) {
     putSync:(key,value)=>db.set(key,value),flush:async()=>{}})}
   const {SearchPanel,SearchFlow,searchTerm,SearchHealth}=load(rcp,
     {TextDecoder:{create:()=>({decodeToString:data=>new TextDecoder().decode(data)})}},
-    preferences,class{scrollEdge(){}},{Top:0})
+    preferences,class{scrollEdge(){}},{Top:0},{getSystemPasteboard:()=>({getData:clipboard})})
   const panel=new SearchPanel()
   panel.getUIContext=()=>({getHostContext:()=>({})})
   panel.aboutToAppear()
@@ -405,4 +405,71 @@ test('same-page, later-page and in-flight results preserve the first valid pass 
   assert.equal(row.title,empty.title)
   assert.equal(flow.rows.length,1)
   assert.equal(flow.canLoad(),false)
+})
+
+test('pasted sources stay local until an explicit one-tap search of the chosen endpoint',async()=>{
+  let reads=0
+  const {panel,calls,db}=mock(()=>({items:[hit('result')]}),new Map(),async()=>{
+    reads++
+    return {getPrimaryText:()=>JSON.stringify([source('first'),source('other','magnet'),source('chosen')])}
+  })
+  panel.editTerm(' 网盘资料 ')
+  assert.equal(reads,0)
+  await panel.pasteRules()
+  assert.equal(reads,1)
+  assert.equal(panel.custom,'')
+  assert.deepEqual(panel.available().map(row=>row.key),['first','chosen'])
+  assert.equal(db.size,0)
+  await panel.save(panel.pending[1],false,true)
+  await panel.save({...panel.pending[0],baseUrl:'https://switched.example.org'},false,true)
+  assert.equal(calls.length,0)
+  assert.deepEqual(panel.rules,[])
+  const picked=panel.available()[1]
+  await Promise.all([panel.save(picked,false,true),panel.save(picked,false,true)])
+  await flush()
+  assert.equal(panel.catalog,false)
+  assert.deepEqual(calls.map(url=>url.host),['chosen.example.org'])
+  assert.equal(calls[0].searchParams.get('q'),'网盘资料')
+  assert.equal(db.has('recent'),false)
+  assert.deepEqual(panel.found.map(row=>row.title),['result'])
+  panel.catalogFor()
+  await panel.save(panel.available()[0],false,true)
+  assert.equal(calls.length,1)
+  assert.equal(panel.rules.length,1)
+})
+
+test('a denied, cancelled or unrelated clipboard read does not reveal text or re-open sources',async()=>{
+  let resolveRead
+  const {panel,calls,db}=mock(()=>assert.fail(),new Map(),()=>new Promise(r=>{resolveRead=r}))
+  const pending=panel.pasteRules()
+  panel.back()
+  resolveRead({getPrimaryText:()=>assert.fail('late clipboard read')})
+  await pending
+  assert.equal(panel.catalog,false)
+  const invalid=panel.pasteRules()
+  resolveRead({getPrimaryText:()=>'private document'})
+  await invalid
+  assert.equal(panel.custom,'')
+  assert.equal(panel.note.includes('private document'),false)
+  assert.deepEqual(panel.pending,[])
+  assert.deepEqual([calls.length,db.size],[0,0])
+  const denied=mock(()=>assert.fail()).panel
+  await denied.pasteRules()
+  assert.equal(denied.pasting,true)
+})
+
+test('closing the catalog, changing the term or leaving mid-save never starts a background search',async()=>{
+  for (const cancel of [p=>p.back(),p=>{p.back();p.catalogFor()},p=>p.editTerm('changed'),p=>p.aboutToDisappear()]) {
+    const {panel,calls}=mock(()=>assert.fail())
+    panel.submit('old')
+    panel.preview(JSON.stringify(source('pick')))
+    let settle
+    panel.store.flush=()=>new Promise(r=>{settle=r})
+    const saving=panel.save(panel.available()[0],false,true)
+    cancel(panel)
+    settle()
+    await saving
+    await flush()
+    assert.equal(calls.length,0)
+  }
 })

@@ -37,7 +37,8 @@ export class DriveLogin {
   private watching?: () => boolean
   private rejected?: (candidate: Login) => boolean
   private denials: number = 0
-  private onBlocked?: (blocked: boolean) => void
+  private retryAvailable: boolean = false
+  private onRetry?: (available: boolean) => void
   private checkNow?: () => void
 
   static expired(err: Error): boolean {
@@ -112,29 +113,32 @@ export class DriveLogin {
 
   start(platform: string, success: (account: Personal, files: DriveFile[]) => void,
     readLogin?: () => Promise<Login | undefined>, isolated: boolean = false,
-    onBlocked?: (blocked: boolean) => void): void {
+    onRetry?: (available: boolean) => void): void {
     if (this.stopped || this.timer !== -1 || (!checkFor(platform) && !readLogin)) return
     this.readLogin = readLogin
     this.isolated = isolated
-    this.onBlocked = onBlocked
+    this.onRetry = onRetry
     if (isolated) this.watching = AccountStore.watchingLogin(platform)
     this.checkNow = (): void => { this.check(platform, success) }
     this.timer = setInterval(this.checkNow, 1600)
     this.checkNow()
   }
 
+  private showRetry(available: boolean): void {
+    if (this.retryAvailable === available) return
+    this.retryAvailable = available
+    try { this.onRetry?.(available) } catch {}
+  }
+
   private clearDenials(): void {
-    const blocked = this.denials >= REJECTION_LIMIT
     this.rejected = undefined
     this.denials = 0
     this.nextCheck = 0
-    if (blocked) {
-      try { this.onBlocked?.(false) } catch {}
-    }
+    this.showRetry(false)
   }
 
   retry(): void {
-    if (this.stopped || this.denials < REJECTION_LIMIT) return
+    if (this.stopped || this.running || !this.retryAvailable) return
     this.clearDenials()
     this.checkNow?.()
   }
@@ -209,11 +213,15 @@ export class DriveLogin {
       if (attempted && rejected) {
         this.rejected = sameCandidate(attempted)
         this.denials++
-      } else if (attempted) this.clearDenials()
-      this.nextCheck = Date.now() + 8000
-      if (rejected && this.denials === REJECTION_LIMIT) {
-        try { this.onBlocked?.(true) } catch {}
+        this.showRetry(this.denials >= REJECTION_LIMIT)
+      } else if (attempted) {
+        // A timeout permits a manual retry without counting as a login
+        // rejection or suspending automatic checks.
+        this.rejected = undefined
+        this.denials = 0
+        this.showRetry(/超时|连接网盘失败|网络异常|timed?\s*out/i.test((error as Error)?.message ?? ''))
       }
+      this.nextCheck = Date.now() + 8000
     } finally {
       if (this.candidate >= 0) AccountStore.end(this.candidate)
       this.candidate = -1
@@ -224,7 +232,7 @@ export class DriveLogin {
   stop(): void {
     this.stopped = true
     this.clearDenials()
-    this.onBlocked = undefined
+    this.onRetry = undefined
     this.checkNow = undefined
     if (this.candidate >= 0) AccountStore.end(this.candidate)
     this.candidate = -1

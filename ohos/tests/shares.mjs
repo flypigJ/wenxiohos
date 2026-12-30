@@ -1,14 +1,15 @@
 // Protocol fixtures only. No network, credentials or user data.
+import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
-const source = ['core/Providers.ts','core/Links.ts','cloud/Files.ts','cloud/Capabilities.ts','cloud/ShareCapabilities.ts','cloud/ContentLinks.ts','cloud/BaiduContent.ets','cloud/LanzouContent.ets',
+const source = ['core/Providers.ts','core/Links.ts','cloud/Files.ts','cloud/Capabilities.ts','cloud/ShareCapabilities.ts','cloud/ContentLinks.ts','cloud/BaiduContent.ets','cloud/CookieDrive.ets','cloud/LanzouContent.ets',
   'cloud/shares/WeiyunShare.ets','cloud/shares/BaiduShare.ets','cloud/shares/ShareContent.ets','cloud/ExtraShares.ets','cloud/ShareSession.ets'].map(file =>
   readFileSync(new URL('../entry/src/main/ets/' + file, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
-const build = new Function('rcp', 'util', 'planeTime', 'packShare', 'unpackShare', 'woHeader', 'accountCookie', 'recordField', stripTypeScriptTypes(source, { mode: 'transform' }) +
+const build = new Function('rcp', 'util', 'planeTime', 'packShare', 'unpackShare', 'woHeader', 'accountCookie', 'recordField', 'AccountStore', 'hash', stripTypeScriptTypes(source, { mode: 'transform' }) +
   '\nreturn { ExtraShares, ShareSession, parseLinks, canList, shareReceipt }')
 
 function browse(address, fixtures, code = '', read = async()=>'') {
@@ -31,16 +32,20 @@ function browse(address, fixtures, code = '', read = async()=>'') {
           const payload = typeof fixture === 'function' ? fixture(req) : fixture
           assert.ok(payload, 'unexpected request')
           if (req.method === 'HEAD') return {statusCode:payload.http??200,headers:payload.headers??{}}
-          req.destination(new TextEncoder().encode(typeof payload === 'string' ? payload : JSON.stringify(payload)).buffer)
+          const body=typeof payload === 'string' ? payload : JSON.stringify(payload)
+          if (!req.destination) return {statusCode:payload.http??200,toString:()=>body}
+          req.destination(new TextEncoder().encode(body).buffer)
           return { statusCode: payload.http ?? 200, cookies: payload.cookies ?? [] }
         },
         cancel() {}, close() {}
       }
     }
   }
-  const api = build(rcp, { generateRandomUUID: () => 'fixture', TextDecoder: { create: () => ({ decodeToString: value => new TextDecoder().decode(value) }) } },
+  const api = build(rcp, { generateRandomUUID: () => 'fixture', TextEncoder:class {encodeInto(s){return new TextEncoder().encode(s)}}, TextDecoder: { create: () => ({ decodeToString: value => new TextDecoder().decode(value) }) } },
     async () => 'fixture', async s => s, async s => s, async () => ({ key: 'ShareFileDetail' }), read,
-    async (ts,plane) => { assert.match(ts, /^\d+$/); assert.equal(plane,false); return 'premium-time' })
+    async (ts,plane) => { assert.match(ts, /^\d+$/); assert.equal(plane,false); return 'premium-time' },
+    {watching:id=>{assert.equal(id,'baidu');return ()=>true}},
+    {createHash:name=>{const h=createHash(name);return {update:b=>h.update(Buffer.from(b)),digest:()=>h.digest('hex')}}})
   const [link] = api.parseLinks(address)
   assert.ok(api.canList(link.platform))
   if (code) link.code = code
@@ -689,4 +694,67 @@ test('PikPak reconstructs the entire path and removes UI-only path prefixes for 
   assert.equal(r.parent,'b')
   assert.equal(r.items[0].id,'c')
   assert.equal(r.token,'at-c')
+})
+
+const personalRow={...baiduBin,path:'/private/sample.bin',fs_id:'9007199254741003'}
+const unsigned=(...list)=>({errno:0,uk:'9007199254741005',share_id:'88',list})
+const ownerProfile={errno:0,uk:unsigned().uk}
+const personalMeta={...personalRow,dlink:'https://dl.baidupcs.com/original'}
+async function selectOriginal(replies,listing=unsigned(personalRow),cookie=baiduAccount) {
+  const q=browse(baiduUrl,[listing,listing,...replies],'',cookie)
+  const initial=await q.share.list('')
+  q.share=q.share.fork()
+  const [selected]=await q.share.prepareDownload('',initial,false)
+  return {...q,selected}
+}
+
+test('Baidu own unsigned share verifies uinfo and the exact original without sending a write or a share secret',async()=>{
+  const q=await selectOriginal([ownerProfile,{errno:0,info:[personalMeta]},{headers:{'content-length':'5'}}])
+  const result=await q.share.direct(q.selected)
+  assert.equal(result.url,personalMeta.dlink)
+  assert.equal(result.bytes,5)
+  assert.deepEqual(q.calls.map(c=>c.url.pathname),['/rest/2.0/xpan/share','/rest/2.0/xpan/share',
+    '/rest/2.0/xpan/nas','/api/filemetas','/original'])
+  assert.equal(q.calls[2].url.searchParams.get('method'),'uinfo')
+  assert.deepEqual(JSON.parse(q.calls[3].url.searchParams.get('fsids')),[personalRow.fs_id])
+  assert.ok(q.calls.every(c=>['GET','HEAD'].includes(c.method)))
+  assert.equal(q.calls[0].headers.Cookie,undefined)
+  assert.equal(q.calls[4].method,'HEAD')
+  assert.equal(q.calls[4].headers.Cookie,await baiduAccount())
+  assert.equal(JSON.stringify(q.selected).includes('/private'),false)
+})
+
+test('unsigned Baidu shares never pass another owner, a stale path, ambiguous files or a denial as a personal download',async()=>{
+  for(const profile of [{errno:0,uk:'777'},{errno:0},{...ownerProfile,success:false}]) {
+    const q=await selectOriginal([profile])
+    await assert.rejects(q.share.direct(q.selected),/未提供直链/)
+    assert.equal(q.calls.length,3)
+  }
+  for(const change of [{path:'/other/sample.bin'},{path:undefined},{isdir:1},{isdir:undefined},{uk:'1'},
+    {size:undefined},{size:7},{fs_id:'3'},{server_filename:'other'},{can_download:false}]) {
+    const q=await selectOriginal([ownerProfile,{errno:0,info:[{...personalMeta,...change}]}])
+    await assert.rejects(q.share.direct(q.selected),/已变化|不允许/)
+    assert.equal(q.calls.length,4)
+  }
+  for(const change of [{path:undefined},{isdir:undefined},{size:undefined},{dlink:'https://preview.baidu.com/sample'}]){
+    const q=await selectOriginal([],unsigned({...personalRow,...change}))
+    await assert.rejects(q.share.direct(q.selected),/未提供直链/)
+    assert.equal(q.calls.length,2)
+  }
+  await assert.rejects(selectOriginal([],unsigned(personalRow,{...personalRow,fs_id:'555'})),/变化/)
+  await assert.rejects(selectOriginal([],unsigned({...personalRow,disable_download:1})),/不允许下载/)
+  const refused=await selectOriginal([{errno:404}],baiduList(personalRow))
+  await assert.rejects(refused.share.direct(refused.selected))
+  assert.equal(refused.calls.at(-1).url.pathname,'/api/sharedownload')
+  assert.equal(refused.calls.length,3)
+})
+
+test('leaving or changing accounts during Baidu ownership lookup stops before personal metadata',async()=>{
+  for(const close of [false,true]){
+    let active='BDUSS=example',q
+    q=await selectOriginal([()=>{if(close) q.share.cancel(); else active='BDUSS=changed'; return ownerProfile}],
+      unsigned(personalRow),async()=>active)
+    await assert.rejects(q.share.direct(q.selected),/已改变|已变更|已停止/)
+    assert.equal(q.calls.length,3)
+  }
 })

@@ -4,6 +4,7 @@
 // account authorization to the provider's own download endpoints.
 import { RestoreDetail, RestoreRequest } from './drives/Protocol'
 import { baiduThumbnail, lanzouHost, pan123Thumbnail, publicAllowed, publicContent, restoreAllowed, thumbnailUrl } from './ContentLinks'
+import { CookieDrive } from './CookieDrive'
 import { BaiduShare } from './shares/BaiduShare'
 import { WeiyunShare } from './shares/WeiyunShare'
 import { ShareContent, ShareTicket } from './shares/ShareContent'
@@ -14,7 +15,7 @@ import { recordField, planeTime, packShare, unpackShare, woHeader } from './Shar
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { util } from '@kit.ArkTS'
 import { Link, hostOf, classify, publicShareRoute } from '../core/Links'
-import { DriveFile, fileTime } from './Files'
+import { DriveFile, DriveSource, fileTime } from './Files'
 
 type Json = Record<string, Object>
 type Fields = Record<string, string>
@@ -231,6 +232,7 @@ export class ExtraShares {
 
   private account: string = ''
   private baiduState?: BaiduShare
+  private baiduOwner?: CookieDrive
   private referer: string = ''
   private restoreId: string = ''
   private restoreToken: string = ''
@@ -260,6 +262,7 @@ export class ExtraShares {
     this.stopped = true
     this.account = ''
     this.baiduState = undefined
+    this.baiduOwner?.close()
     this.members.clear()
     this.restoreDetails.clear()
     this.restoreToken = ''
@@ -685,14 +688,33 @@ export class ExtraShares {
     return baiduHeaders(this.baiduCookie(this.baiduState.require(file).key))
   }
 
+  // Like upstream _ownsShare, this is only the user's *own* original.
+  // A failed sharedownload or a refused grant must never take this path.
+  async baiduOwned(file: DriveFile): Promise<DriveSource | undefined> {
+    if (this.stopped || !this.baiduState) throw new Error('已停止')
+    const grant = this.baiduState.require(file)
+    const original = grant.personal.get(file.id)
+    if (!this.account || file.download || !original || grant.sign || grant.timestamp ||
+      !/^[1-9]\d{0,31}$/.test(grant.owner) || !/^[1-9]\d{0,31}$/.test(grant.shareId)) return undefined
+    const drive = new CookieDrive('baidu', this.account)
+    this.baiduOwner = drive
+    try {
+      const source = await drive.direct(original, grant.owner)
+      if (this.stopped || this.baiduState.require(file) !== grant) throw new Error('分享内容已变化，请刷新目录')
+      return source
+    } finally {
+      drive.close()
+      if (this.baiduOwner === drive) this.baiduOwner = undefined
+    }
+  }
+
   async baiduDownload(file: DriveFile): Promise<string> {
     if (this.stopped || !this.baiduState || this.link.platform !== 'baidu' || file.folder || !/^\d{1,32}$/.test(file.id)) {
       throw new Error('请选择百度分享中的文件')
     }
     const grant = this.baiduState.require(file)
     if (baiduOriginal(file.download)) return file.download
-    // Only use a grant issued with the share listing. Do not synthesize
-    // signatures, save a temporary copy or turn a share ID into a personal ID.
+    // Only submit a sharedownload grant explicitly issued with this listing.
     if (!this.account || !/^[a-zA-Z0-9_-]{1,256}$/.test(grant.sign) || !/^\d{1,16}$/.test(grant.timestamp) ||
       !/^\d{1,32}$/.test(grant.owner) || !/^\d{1,32}$/.test(grant.shareId)) {
       throw new Error('该分享未提供直链，请在百度网盘查看下载权限')

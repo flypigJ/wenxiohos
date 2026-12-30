@@ -9,6 +9,30 @@ const method = name => {
   assert.ok(head >= 0, name)
   return code.slice(head, code.indexOf('\n  }', head) + 4)
 }
+
+test('multi-select download follows the selected rows, independent of unselected links', () => {
+  const list = readFileSync(new URL('../entry/src/main/ets/cloud/DirectoryList.ets', import.meta.url), 'utf8')
+  const direct = list.match(/^  private direct\(file: DriveFile\)[\s\S]*?\n  }/m)[0]
+  const src = 'class P {\n' + method('selected') + '\n' + method('selectedDownloadable') +
+    '\n}\nclass List {\n' + direct + '\n}'
+  const {P,List} = new Function('fileKey', stripTypeScriptTypes(src,{mode:'transform'}) +
+    '\nreturn {P,List}')(f=>f.id)
+  const rows = [
+    { id:'none', folder:false, download:'' }, { id:'linked', download:'https://example.invalid/item' },
+    { id:'denied', downloadBlocked:true, download:'https://example.invalid/no' },
+    { id:'space', folder:true, space:true }, { id:'folder', folder:true }
+  ]
+  for (const platform of ['github','quark']) {
+    for (const supported of [false,true]) {
+      const view = Object.assign(new P(), { items:rows, visible:rows, link:{platform}, downloadable:()=>supported })
+      const rowMenu = Object.assign(new List(), { downloadable:supported, platform })
+      for (const chosen of [[], ...rows.map(f=>[f.id]), ['none','denied'], ['none','linked']]) {
+        view.chosen = chosen
+        assert.equal(view.selectedDownloadable(), rows.some(f=>chosen.includes(f.id) && rowMenu.direct(f)))
+      }
+    }
+  }
+})
 function panel() {
   const names = ['showWeb','mutate','expired','loadDrive','loginContext','parent','closeSheet','clearSelection','clearFavorites','continueExpiry','restorePath']
   const owner = { close() {}, async list() { throw new Error('expired') } }

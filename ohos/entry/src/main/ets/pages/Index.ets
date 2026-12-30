@@ -84,6 +84,7 @@ struct Index {
   @State private layoutSheet: boolean = false
   private layout: DriveLayout = readLayout(providers, '')
   @State private accountSheet: boolean = false
+  private accountRound: number = 0
   @State private accountProvider: Provider = providers[0]
   @State private quotas: Map<string, Capacity> = new Map()
   @State private adding: boolean = false
@@ -261,6 +262,7 @@ struct Index {
 
   onBackPress(): boolean {
     if (this.routes.size()) return false
+    if (this.accountSheet) { this.accountSheet = false; return true }
     if (this.layoutSheet) { this.layoutSheet = false; return true }
     if (this.managing) { this.managing = false; return true }
     if (this.tab !== 0) { this.tab = 0; return true }
@@ -489,26 +491,31 @@ struct Index {
   }
 
   private accounts(provider: Provider): void {
-    if (this.page || this.mediaUrl || !nativeManagement(provider.id)) return
+    if (this.page || this.mediaUrl || this.accountSheet || !nativeManagement(provider.id)) return
+    this.accountRound++
+    this.afterSheet = undefined
     this.accountProvider = provider
     this.accountSheet = true
   }
 
-  private chooseAccount(add: boolean): void {
+  private chooseAccount(round: number, add: boolean): void {
+    if (!this.accountSheet || this.accountRound !== round) return
     const provider = this.accountProvider
     this.managing = false
-    this.afterSheet = () => this.drive(provider, true, add)
+    this.afterSheet = () => {
+      if (this.accountRound === round && !this.accountSheet) this.drive(provider, true, add)
+    }
     this.accountSheet = false
   }
 
   @Builder
   private accountChooser() {
-    AccountPicker({ platform: this.accountProvider.id, label: this.accountProvider.label,
-      onAdd: () => this.chooseAccount(true), onSelect: () => this.chooseAccount(false),
-      onChanged: (state: Presence) => {
-        this.quotas.delete(this.accountProvider.id)
-        this.noteLogin(this.accountProvider.id, state)
-      }, onClose: () => { this.accountSheet = false } })
+    AccountPicker({ platform: this.accountProvider.id, label: this.accountProvider.label, round: this.accountRound,
+      isOpen: (round: number) => this.accountSheet && this.accountRound === round,
+      onAdd: (round: number) => this.chooseAccount(round, true),
+      onSelect: (round: number) => this.chooseAccount(round, false),
+      onChanged: (id: string, state: Presence) => this.noteLogin(id, state),
+      onClose: (round: number) => { if (this.accountRound === round) this.accountSheet = false } })
   }
 
   private drive(provider: Provider, manage: boolean = false, adding: boolean = false): void {
@@ -829,7 +836,7 @@ struct Index {
         dragBar: true, onDisappear: () => {
           const next = this.afterSheet
           this.afterSheet = undefined
-          if (next && this.tab === 1 && !this.page) next()
+          if (next && this.tab === 1 && !this.page && !this.mediaUrl) next()
         } })
   }
 

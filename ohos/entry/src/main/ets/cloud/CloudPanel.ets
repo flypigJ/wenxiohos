@@ -80,7 +80,8 @@ export struct CloudPanel {
   private stopUploads?: () => void
   private uploadRefresh: number = -1
   @State private loginPage: boolean = false
-  @State private loginBlocked: boolean = false
+  @State private loginRetry: boolean = false
+  private leavingLogin: boolean = false
   private listingCurrent?: () => boolean
   @State private accountPage: boolean = false
   @State private batchMessage: string = ''
@@ -162,7 +163,7 @@ export struct CloudPanel {
     this.naming?.close()
     this.closeSheet()
     this.stopLogin()
-    if (this.isolated) AccountStore.finishLogin()
+    if (this.isolated && !this.leavingLogin) AccountStore.finishLogin()
     this.stopBatch()
     this.reader?.cancel()
     this.stopUploads?.()
@@ -185,9 +186,6 @@ export struct CloudPanel {
       if (!this.destinationBack?.()) this.closeSheet()
       return true
     }
-    if (this.loginPage) { this.endLogin(); return true }
-    if (this.picking) { this.clearSelection(); return true }
-    if (this.searching) { this.stopSearch(); return true }
     if (this.web) {
       try {
         if (this.controller.accessBackward()) {
@@ -195,13 +193,30 @@ export struct CloudPanel {
           return true
         }
       } catch {}
-    } else if (this.stack.length > 0) {
+      return this.closeWeb(close)
+    }
+    if (this.picking) { this.clearSelection(); return true }
+    if (this.searching) { this.stopSearch(); return true }
+    if (this.stack.length > 0) {
       this.load(this.stack.slice(0, -1))
       return true
     }
     if (!close) return false
     this.onClose()
     return true
+  }
+
+  private closeWeb(close: boolean = true): boolean {
+    if (this.loginPage) { this.endLogin(); return true }
+    // The exit animation can outlive a pending account write or page-end.
+    // Cancel now, before returning control to the navigation stack.
+    if (this.accountPage && !this.leavingLogin) {
+      this.leavingLogin = true
+      this.stopLogin()
+      if (this.isolated) AccountStore.finishLogin()
+    }
+    if (close) this.onClose()
+    return close
   }
 
   private canSaveShare(): boolean {
@@ -518,6 +533,12 @@ export struct CloudPanel {
     return this.drive ? personalDownload(this.link.platform) : shareDownload(this.link.platform)
   }
 
+  private selectedDownloadable(): boolean {
+    const supported = this.downloadable()
+    return this.selected().some((row: DriveFile) => !row.space && !row.downloadBlocked &&
+      (supported || !!row.download || (row.folder && this.link.platform === 'github')))
+  }
+
   private selectable(): boolean {
     if (this.items.some((f: DriveFile) => f.space)) return false
     return this.drive || this.downloadable() || this.canShare() || this.link.platform === 'github' || this.items.some((file: DriveFile) => !!file.download)
@@ -601,7 +622,7 @@ export struct CloudPanel {
   private stopLogin(): void {
     this.login?.stop()
     this.login = undefined
-    this.loginBlocked = false
+    this.loginRetry = false
   }
 
   private accountInfo(account: Personal): string {
@@ -619,7 +640,7 @@ export struct CloudPanel {
   }
 
   private watchLogin(): void {
-    if (this.disposed || !this.web || this.login || !this.nativeDrive()) return
+    if (this.disposed || this.leavingLogin || !this.web || this.login || !this.nativeDrive()) return
     const provider = providers.find((p: Provider) => p.id === this.link.platform)
     if (!provider || (!this.loginPage && !this.accountPage)) return
     const own = hostOf(loginUrl(this.link.platform, provider.home))
@@ -662,8 +683,8 @@ export struct CloudPanel {
       if (same && previous.length) this.restorePath(account, previous)
       else if (this.link.platform === 'baidu' && files.length >= 100) this.loadDrive([])
       else this.capacity(account)
-    }, needsPage(this.link.platform) ? () => this.pageLogin() : undefined, this.isolated, (blocked: boolean) => {
-      if (!this.disposed && this.login === watch && this.web) this.loginBlocked = blocked
+    }, needsPage(this.link.platform) ? () => this.pageLogin() : undefined, this.isolated, (available: boolean) => {
+      if (!this.disposed && this.login === watch && this.web) this.loginRetry = available
     })
   }
 
@@ -1481,10 +1502,7 @@ export struct CloudPanel {
         }
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       if (this.web) {
-        FileAction({ icon: $r('sys.symbol.xmark'), title: '关闭', action: () => {
-          if (this.loginPage) this.endLogin()
-          else this.onClose()
-        } })
+        FileAction({ icon: $r('sys.symbol.xmark'), title: '关闭', action: () => { this.closeWeb() } })
       } else if (this.picking) {
         FileAction({ title: this.chosen.length && this.chosen.length === this.visible.length ? '取消全选' : '全选',
           pill: true, action: () => this.selectAll() })
@@ -1666,9 +1684,7 @@ export struct CloudPanel {
         !this.selected().some((file: DriveFile) => file.restoreBlocked))) {
         this.multiButton(this.drive ? '分享' : '转存', this.drive ? $r('sys.symbol.share') : $r('sys.symbol.folder_badge_plus'))
       }
-      if ((this.downloadable() || (!this.drive && (this.link.platform === 'github' ||
-        this.items.some((file: DriveFile) => !!file.download)))) &&
-        this.selected().some((file: DriveFile) => !file.downloadBlocked)) {
+      if (this.selectedDownloadable()) {
         this.multiButton('下载', $r('sys.symbol.arrow_down_circle'))
       }
       if (this.drive && !this.readOnly() && (this.link.platform !== 'lanzou' || this.chosen.length === 1)) {
@@ -1805,7 +1821,7 @@ export struct CloudPanel {
             if ((this.loginPage || this.accountPage) && canIUse('SystemCapability.Multimedia.Scan.ScanBarcode')) {
               WebCode({ revision: this.webRevision, controller: this.controller, platform: this.link.platform })
             }
-            if (this.loginBlocked && (this.loginPage || this.accountPage)) {
+            if (this.loginRetry && (this.loginPage || this.accountPage)) {
               Button('重新验证').attributeModifier(pressLight).fontSize(14)
                 .onClick(() => { this.login?.retry() })
             }

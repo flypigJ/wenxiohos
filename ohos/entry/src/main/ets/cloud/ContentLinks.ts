@@ -74,7 +74,8 @@ export function restoreAllowed(source: Object): boolean {
   return true
 }
 
-export function publicAllowed(row: Record<string, Object>): boolean {
+export function publicAllowed(source: Object): boolean {
+  const row = source as Record<string, Object>
   for (const key of ['downloadable', 'allowDownload', 'allow_download', 'can_download', 'canDownload', 'AllowDownload', 'CanDownload']) {
     if (row[key] !== undefined && !['true', '1'].includes(String(row[key]).toLowerCase())) return false
   }
