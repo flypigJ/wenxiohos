@@ -190,7 +190,7 @@ export class Queue {
           else if (Queue.planned(item)) {
             // Never contact a provider at startup on behalf of an unissued
             // task, even if we were preparing it when the app stopped.
-            if (item.phase !== Phase.Failed) item.phase = Phase.Paused
+            if (item.phase !== Phase.Failed && item.phase !== Phase.Lost) item.phase = Phase.Paused
           } else if (item.requireOwner && item.phase === Phase.Ready) item.phase = Phase.Paused
           else if (item.phase === Phase.Done) Queue.checkFile(item)
           recoverDelivery(item, clean.folders)
@@ -217,7 +217,7 @@ export class Queue {
         if (item.sourceExpired && !terminal(item.phase)) {
           // Reopen only after an explicit resume, after the temporary
           // journal has observed this queue. No provider request at boot.
-          const recoverable = Queue.candidate(item) && Queue.emptyLocal(item)
+          const recoverable = Queue.candidate(item) && Queue.renewableLocal(item)
           item.phase = recoverable ? Phase.Paused : Phase.Lost
           item.detail = recoverable ? '' : '下载地址已失效，请重新解析'
           continue
@@ -257,6 +257,27 @@ export class Queue {
       !AccountStore.expired(platform) && AccountStore.ownerAvailable(platform, owner)
   }
 
+  private static loginWatcher(item: Download): (() => () => boolean) | undefined {
+    if (!item.original || !item.owner) return undefined
+    return () => AccountStore.watching(item.platform)
+  }
+
+  private static pauseForLogin(item: Download, watching?: () => boolean): boolean {
+    if (!watching || !watching() || !item.original || !Queue.selectedOwner(item.platform, item.owner) ||
+      !Queue.bound(item) || Queue.controls.has(item)) return false
+    // A provider without a verified account identifier allocates a new
+    // local owner at sign-in. It must never inherit this old reservation.
+    const recoverable = AccountStore.canRelogin(item.platform, item.owner)
+    item.phase = recoverable ? Phase.Paused : Phase.Lost
+    item.detail = recoverable ? '登录已过期，请重新登录' : '请重新登录后从网盘再次添加'
+    resetRate(item)
+    Queue.save()
+    let visible = false
+    try { visible = Queue.foreground && Queue.originalLogin?.(item.platform, item.owner) === true } catch {}
+    if (!visible && watching()) AccountStore.expire(item.platform).catch(() => {})
+    return true
+  }
+
   // Treat even a damaged plan as local. Its id must never reach request.agent.
   private static planned(item: Download): boolean {
     return item.tid.startsWith('plan-') || item.plannedLanes !== undefined ||
@@ -272,7 +293,7 @@ export class Queue {
     const legacy = limits.length > 0 && lanes > limits[limits.length - 1] &&
       item.integrity?.lanes === lanes && connectionChoices.includes(lanes)
     return (limits.includes(lanes) || legacy) &&
-      (canPause(item.phase) || canResume(item.phase)) && Queue.originals?.valid(item) === true
+      (canPause(item.phase) || canResume(item.phase) || item.phase === Phase.Lost) && Queue.originals?.valid(item) === true
   }
 
   // Do not rebind an existing ticket to a newly selected account. A switch
@@ -373,6 +394,20 @@ export class Queue {
     } catch { return false }
   }
 
+  private static renewableLocal(item: Download): boolean {
+    if (Queue.emptyLocal(item)) return true
+    if (!item.original || !item.sourceExpired || item.rangeLanes < 2 || item.limit ||
+      !connectionChoices.includes(item.rangeLanes)) return false
+    try {
+      const path = Queue.path(item)
+      const temp = path + '.part'
+      const size = fs.accessSync(temp) ? fs.statSync(temp).size : 0
+      return (!fs.accessSync(path) || fs.statSync(path).size === 0) &&
+        size > 0 && size <= item.expectedSize &&
+        fs.accessSync(temp + '.ranges') && !fs.accessSync(temp + '.ranges.tmp')
+    } catch { return false }
+  }
+
   // The OS retains the original request. Reauthorize the exact file
   // independently on a refusal, without copying the URL into the index.
   private static recoverSource(item: Download, task: request.agent.Task): DownloadSource | undefined {
@@ -381,7 +416,7 @@ export class Queue {
     const renew = Queue.originals?.refresh(item, (): boolean => Queue.unique(item))
     if (!renew) return undefined
     const source = new DownloadSource(config.url, (config.headers ?? {}) as Record<string, string>, item.expectedSize,
-      renew, () => Queue.save(), item.retryLimit, Queue.configuredLanes(item.platform), () => Queue.options().quarkFast)
+      renew, () => Queue.save(), item.retryLimit, Queue.configuredLanes(item.platform), () => Queue.options().quarkFast, Queue.loginWatcher(item))
     if (item.sourceExpired) source.restoreRefusal()
     Queue.sources.set(item.tid, source)
     return source
@@ -409,6 +444,11 @@ export class Queue {
       const progress = info.progress
       const single = item.rangeLanes === 1
       if (single && !Queue.idleSingle(item, info)) { Queue.hold(item); return true }
+      const renew = item.sourceExpired && !single
+      if (renew && (progress.state !== request.agent.State.INITIALIZED || progress.processed !== 0)) {
+        Queue.hold(item)
+        return true
+      }
       // Completed reservations can retire their configuration before the
       // next launch. Let normal reconciliation check the local file.
       if (progress.state === request.agent.State.COMPLETED || progress.state === request.agent.State.REMOVED ||
@@ -417,6 +457,14 @@ export class Queue {
       // The OS can start a task during the handle lookup. Recheck before
       // creating a single reader for a previously refused placeholder.
       if (single && !Queue.idleSingle(item, await request.agent.show(item.tid))) { Queue.hold(item); return true }
+      if (renew) {
+        const latest = await request.agent.show(item.tid)
+        if (!Queue.matchesStatus(item, latest) || latest.progress.state !== request.agent.State.INITIALIZED ||
+          latest.progress.processed !== 0 || !Queue.renewableLocal(item)) {
+          Queue.hold(item)
+          return true
+        }
+      }
       if (!Queue.matchesTask(item, task)) { Queue.hold(item); return true }
       const config = task.config
       if (!config || config.action !== request.agent.Action.DOWNLOAD || !config.url.startsWith('https://') ||
@@ -441,6 +489,12 @@ export class Queue {
         return true
       }
       const job = new DriveRanges(Queue.ctx, config, item, item.rangeLanes, source, () => Queue.markSingle(item))
+      if (renew && !Queue.emptyLocal(item) && !job.reopenExpired(Queue.path(item) + '.part')) {
+        Queue.clearSource(item.tid)
+        item.phase = Phase.Lost
+        item.detail = '无法核实分片来源，请重新添加'
+        return true
+      }
       if (item.phase === Phase.Paused) job.routeLimit(Queue.path(item) + '.part')
       Queue.fast.set(item.tid, job)
       if (active(item.phase)) item.phase = Phase.Paused
@@ -956,7 +1010,7 @@ export class Queue {
     if (selection) Queue.unassigned.delete(selection.folder)
     const resolver = refresh && platform && item.expectedSize > 0 && source.startsWith('https://') ?
       new DownloadSource(source, headers, item.expectedSize, refresh, () => Queue.save(), item.retryLimit,
-        ordinary, () => Queue.options().quarkFast) : undefined
+        ordinary, () => Queue.options().quarkFast, Queue.loginWatcher(item)) : undefined
     if (resolver) Queue.sources.set(item.tid, resolver)
     if (item.rangeLanes) {
       Queue.fast.set(item.tid, new DriveRanges(Queue.ctx, config, item, item.rangeLanes, resolver, () => Queue.markSingle(item)))
@@ -1340,6 +1394,11 @@ export class Queue {
     if (complete) { await Queue.publish(item); return }
     item.busy = true
     if (job.preserve()) {
+      if (item.original && Queue.pauseForLogin(item, Queue.sources.get(item.tid)?.takeExpiredLogin())) {
+        item.busy = false
+        Queue.schedule(0)
+        return
+      }
       if (item.rangeReason === 'version-changed') {
         item.phase = Phase.Lost
         item.detail = ''
@@ -1452,6 +1511,7 @@ export class Queue {
       }
       try { await request.agent.remove(tid) } catch {}
     } catch (error) {
+      if (item.original && current() && Queue.pauseForLogin(item, source.takeExpiredLogin())) return
       const paused = !Queue.renewing.get(tid) || !Queue.allowed(item) || (error as Error).message === 'offline'
       item.phase = paused ? Phase.Paused : Phase.Failed
       item.detail = paused ? '' : '无法更新下载地址，请重新解析'
@@ -1507,7 +1567,7 @@ export class Queue {
       const renamed = recovery.renamed(item, reservation, next)
       if (!renamed) throw new Error('reservation')
       const resolver = new DownloadSource(source.url, source.headers, item.expectedSize, refresh,
-        () => Queue.save(), item.retryLimit, configured, () => Queue.options().quarkFast)
+        () => Queue.save(), item.retryLimit, configured, () => Queue.options().quarkFast, Queue.loginWatcher(item))
       item.tid = reservation
       item.file = next
       item.original = renamed
@@ -1544,17 +1604,11 @@ export class Queue {
       item.transport = ''
       const reason = (error as Error).message
       const changed = !watching() || !Queue.allowed(item)
-      const expired = !changed && reason === '登录已过期'
-      item.phase = changed || expired || reason === 'offline' ? Phase.Paused : Phase.Failed
-      item.detail = changed ? '请切换到下载时使用的账号' : expired ? '登录已过期，请重新登录' :
-        reason === 'offline' ? '请连接非计费 Wi-Fi 后继续' :
+      if (!changed && reason === '登录已过期' && Queue.pauseForLogin(item, watching)) return
+      item.phase = changed || reason === 'offline' ? Phase.Paused : Phase.Failed
+      item.detail = changed ? '请切换到下载时使用的账号' : reason === 'offline' ? '请连接非计费 Wi-Fi 后继续' :
         reason === 'storage' ? '任务未保存，请检查剩余空间' : '未能获取原文件，请重试'
       Queue.save()
-      if (expired && watching() && Queue.selectedOwner(item.platform, item.owner)) {
-        let visible = false
-        try { visible = Queue.foreground && Queue.originalLogin?.(item.platform, item.owner) === true } catch {}
-        if (!visible && watching()) AccountStore.expire(item.platform).catch(() => {})
-      }
     } finally {
       if (reservation) {
         try { await request.agent.remove(reservation) } catch {}
@@ -1998,7 +2052,7 @@ export class Queue {
     }
     if (!Queue.allowed(item)) throw new Error('请先登录下载时使用的账号')
     if (item.sourceExpired && !Queue.sources.has(item.tid)) {
-      if (!Queue.candidate(item) || !Queue.emptyLocal(item)) {
+      if (!Queue.candidate(item) || !Queue.renewableLocal(item)) {
         item.phase = Phase.Lost
         item.detail = '下载地址已失效，请重新解析'
         Queue.save()

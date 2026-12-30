@@ -1,7 +1,7 @@
 import { RangePool, RangeReply, RangeRetries } from './RangePool'
 import { Pan115Ticket } from './Pan115Ticket'
 import { AccountStore } from '../cloud/AccountStore'
-import { VerifiedRanges, PROBE_SIZE, BLOCK_SIZE, CHECKPOINT_LIMIT, encodeRanges, decodeRanges } from './RangeCheckpoint'
+import { RestoredRanges, VerifiedRanges, PROBE_SIZE, BLOCK_SIZE, CHECKPOINT_LIMIT, encodeRanges, decodeRanges } from './RangeCheckpoint'
 import { PlaybackWindow } from './PlaybackWindow'
 import { util } from '@kit.ArkTS'
 import { common } from '@kit.AbilityKit'
@@ -111,6 +111,8 @@ export class DriveRanges {
   private playbackRevision: number = 0
   private reserved: Set<number> = new Set()
   private checkpoint: string = ''
+  private savedLocation: string = ''
+  private reopened?: fs.Stat
   private saved: number = 0
   private flushing: boolean = false
   private lastSave: number = 0
@@ -557,8 +559,9 @@ export class DriveRanges {
     this.flushing = true
     try {
       // Snapshot before yielding: another worker can finish during either fsync.
+      const location = this.item.original && this.source ? this.source.locationKey(this.item.tid) : ''
       const text = encodeRanges(this.complete, this.item.tid, this.validator, this.item.total,
-        this.probe, this.block, bytes)
+        this.probe, this.block, bytes, location)
       if (!text) return
       const data = new util.TextEncoder().encodeInto(text)
       if (data.byteLength > CHECKPOINT_LIMIT) return
@@ -576,21 +579,56 @@ export class DriveRanges {
     } finally { this.flushing = false }
   }
 
+  private readCheckpoint(size: number): RestoredRanges | undefined {
+    if (!size || size > this.item.expectedSize || !fs.accessSync(this.checkpoint) ||
+      fs.statSync(this.checkpoint).size > CHECKPOINT_LIMIT) return undefined
+    return decodeRanges(fs.readTextSync(this.checkpoint), this.item.tid,
+      this.item.expectedSize, size, this.streamingBlock())
+  }
+
+  private applyCheckpoint(state: RestoredRanges): void {
+    this.probe = state.probe
+    this.block = state.block
+    this.complete = state.complete
+    this.validator = state.version
+    this.saved = state.done
+    this.done = state.done
+    this.update(true)
+  }
+
+  private samePartial(current: fs.Stat): boolean {
+    const saved = this.reopened
+    return !!saved && current.isFile() && current.ino === saved.ino && current.size === saved.size &&
+      current.mtimeNs === saved.mtimeNs && current.ctimeNs === saved.ctimeNs
+  }
+
+  // A cold renewal has no trustworthy in-memory URL. Old checkpoints
+  // without a resource identity remain eligible only for normal resumes.
+  reopenExpired(path: string): boolean {
+    if (!this.needsSource || !this.source || !this.item.original || this.lanes < 2) return false
+    try {
+      this.checkpoint = path + '.ranges'
+      const partial = fs.statSync(path)
+      if (!partial.isFile() || !partial.ino || partial.ctimeNs === undefined || partial.mtimeNs === undefined) return false
+      const state = this.readCheckpoint(partial.size)
+      if (!state || !state.location || !state.version.startsWith('"') ||
+        state.done >= this.item.expectedSize) return false
+      this.restored = true
+      this.savedLocation = state.location
+      this.reopened = partial
+      this.item.total = this.item.expectedSize
+      this.applyCheckpoint(state)
+      return true
+    } catch { return false }
+  }
+
   private restore(size: number): void {
     if (this.restored || this.done || !size || size > this.item.total) return
     this.restored = true
     try {
-      if (!fs.accessSync(this.checkpoint) || fs.statSync(this.checkpoint).size > CHECKPOINT_LIMIT) return
-      const state = decodeRanges(fs.readTextSync(this.checkpoint), this.item.tid,
-        this.item.total, size, this.streamingBlock())
-      if (!state) return
-      this.probe = state.probe
-      this.block = state.block
-      this.complete = state.complete
-      this.validator = state.version
-      this.saved = state.done
-      this.done = state.done
-      this.update(true)
+      const state = this.readCheckpoint(size)
+      if (!state || state.location && this.source?.locationKey(this.item.tid) !== state.location) return
+      this.applyCheckpoint(state)
     } catch {}
   }
 
@@ -639,9 +677,12 @@ export class DriveRanges {
       if (this.stopped) return false
       this.systemLanes = this.pool ? 0 : this.agentLimit(cap)
       this.item.transport = this.pool ? 'stream' : 'agent-ranges'
-      const file = await fs.open(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE)
+      const file = await fs.open(path, this.reopened ? fs.OpenMode.READ_WRITE : fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE)
       try {
-        const length = (await fs.stat(file.fd)).size
+        const partial = await fs.stat(file.fd)
+        if (this.reopened && !this.samePartial(partial)) throw new Error('version-changed')
+        this.reopened = undefined
+        const length = partial.size
         if (length > this.item.total) throw new Error('storage')
         this.restore(length)
         this.chooseBlock()
@@ -713,8 +754,16 @@ export class DriveRanges {
         try {
           const ticket = await source.next(this.item, () => !this.stopped)
           if (this.stopped) return false
+          // The queue may have waited for a slot or for sign-in. Recheck the
+          // sandbox entry before discarding any checkpoint and again on open.
+          if (this.reopened && !this.samePartial(fs.statSync(path))) {
+            this.failure('version-changed')
+            return false
+          }
           const refused = this.item.rangeReason === 'denied' && this.lanes > 1 && !this.done && !this.saved
-          if (this.done && source.url() !== ticket.url) {
+          const sameLocation = this.savedLocation ?
+            source.locationKey(this.item.tid, ticket.url) === this.savedLocation : source.url() === ticket.url
+          if (this.done && !sameLocation) {
             // ETags are scoped to the resource. Two CDNs may reuse a tag for
             // different bytes. A different URL must supply every byte anew.
             for (const path of [this.checkpoint, this.checkpoint + '.tmp']) {
@@ -738,6 +787,7 @@ export class DriveRanges {
             this.receiving = 0
           }
           source.accept(ticket, switched ? this.item : undefined)
+          this.savedLocation = ''
           this.needsSource = false
           this.item.retries++
         } catch (error) {

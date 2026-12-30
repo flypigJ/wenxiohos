@@ -47,6 +47,7 @@ function fixture(){
   Queue.save=()=>true
   Queue.schedule=()=>{}
   const view=Object.assign(new Panel(),{messages:[],selected:[],tab:0,statusFilter:types.DownloadFilter.All,
+    activeTab:true,loginRevision:0,uploads:false,settings:false,refreshReviews(){},
     refresh(){this.rows=Queue.all();this.groupDownloads()},toast(s){this.messages.push(s)}})
   function add(id,phase=Phase.Running,kind='system'){
     const item=Object.assign(new Download(),{tid:id,phase})
@@ -189,6 +190,44 @@ test('resume keeps the logged-out task selected and sends the remaining ready ro
   assert.deepEqual(log,['resume b'])
   assert.deepEqual(view.selected,['a'])
   assert.match(view.messages[0],/登录/)
+})
+
+test('a delayed resume can request login only for the same visible download and uninterrupted view',async()=>{
+  for(const mode of ['same','completed','back','filter','uploads','settings','inspect','select','leave','removed','replaced','done']){
+    const {Queue,Phase,add,configure,view,blocked,hooks}=fixture()
+    configure(1)
+    const row=add('paused',Phase.Paused)
+    Object.assign(row,{owner:'expired',platform:'quark',file:'old'})
+    blocked.add(row.owner)
+    add('next',Phase.Ready)
+    view.refresh()
+    const opened=[]
+    view.onRetryLogin=item=>{opened.push(item);return true}
+    // The login verdict is already available. A different task can still
+    // delay Queue.batch inside the final scheduler reconciliation.
+    let release
+    hooks.open=()=>new Promise(resolve=>{release=resolve})
+    const resume=view.operate([row],'resume')
+    await turn()
+    assert.equal(typeof release,'function')
+    if(mode==='completed')view.chooseTab(2)
+    if(mode==='back'){view.chooseTab(2);view.chooseTab(0)}
+    if(mode==='filter'){view.chooseStatus(1);view.chooseStatus(0)}
+    if(mode==='uploads'){view.toggleUploads();view.toggleUploads()}
+    if(mode==='settings'){view.toggleSettings();view.toggleSettings()}
+    if(mode==='inspect')view.inspecting=true
+    if(mode==='select'){view.toggle(row.tid);view.toggle(row.tid)}
+    if(mode==='leave')view.activeTab=false
+    if(mode==='removed')Queue.index.items=Queue.index.items.filter(item=>item!==row)
+    if(mode==='replaced')row.file='different'
+    if(mode==='done')row.phase=Phase.Done
+    view.refresh()
+    release()
+    await resume
+    assert.deepEqual(opened,mode==='same'?[row]:[],mode)
+    assert.equal(view.operating,false,mode)
+    assert.deepEqual(view.messages,[],mode)
+  }
 })
 
 test('the oldest running transfer survives even if a formerly older task is resumed first in the list',async()=>{

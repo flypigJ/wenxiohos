@@ -109,9 +109,12 @@ export class DownloadSource {
   private readonly fastEnabled: () => boolean
   private staleReservation: boolean = false
   private refused: boolean = false
+  private readonly watchLogin?: () => () => boolean
+  private loginExpired?: () => boolean
 
   constructor(url: string, headers: Record<string, string>, size: number, refresh: MediaRefresh,
-    save: () => boolean, retries: number = 2, ordinary: number = 0, fastEnabled: () => boolean = () => false) {
+    save: () => boolean, retries: number = 2, ordinary: number = 0, fastEnabled: () => boolean = () => false,
+    watchLogin?: () => () => boolean) {
     // Re-authorizing a rejected ticket is different from retrying transport
     // errors. Do not hammer a provider with dozens of credentialed requests.
     this.renewals = Math.min(2, retries)
@@ -120,6 +123,7 @@ export class DownloadSource {
     this.refresh = refresh
     this.ordinary = ordinary
     this.fastEnabled = fastEnabled
+    this.watchLogin = watchLogin
   }
 
   url(): string { return this.issued.url }
@@ -128,7 +132,15 @@ export class DownloadSource {
   restoreRefusal(): void { this.refused = true }
   denied(): boolean { return this.refused || expiredStatus(this.status) }
   canRenew(): boolean { return !this.closed && this.attempts < this.renewals }
-  resetBudget(): void { this.attempts = 0 }
+  resetBudget(): void { this.attempts = 0; this.loginExpired = undefined }
+
+  // Only the provider's signed-in resolver can mark a login as expired.
+  // A CDN refusal by itself only requests a replacement URL.
+  takeExpiredLogin(): (() => boolean) | undefined {
+    const active = this.loginExpired
+    this.loginExpired = undefined
+    return active
+  }
 
   watch(task: request.agent.Task): void {
     this.unwatch()
@@ -157,6 +169,14 @@ export class DownloadSource {
     this.unwatch()
   }
 
+  // ETags are resource-scoped. Remember which URL supplied verified bytes,
+  // without retaining the URL or pinning them to expiring request headers.
+  locationKey(tid: string, url: string = this.issued.url): string {
+    const key = hash.createHash('sha256')
+    key.update(new util.TextEncoder().encodeInto(JSON.stringify([tid, url])).buffer as ArrayBuffer)
+    return key.digest().toLowerCase()
+  }
+
   private fingerprint(source: MediaSourceTicket): string {
     const fields = Object.keys(source.headers).map((key: string) =>
       key.toLowerCase() + '\n' + source.headers[key].trim()).sort()
@@ -178,6 +198,8 @@ export class DownloadSource {
     this.rejected.add(this.fingerprint(this.issued))
     const pending = new SourceRequest()
     this.pending = pending
+    this.loginExpired = undefined
+    const watching = this.watchLogin?.()
     try {
       const fast = (): boolean => item.platform === 'quark' && !!item.owner && item.fast && this.fastEnabled()
       const ticket = await pending.resolve(item, () => !this.closed && current(), this.refresh, fast)
@@ -185,6 +207,11 @@ export class DownloadSource {
       if (ticket.bytes !== this.issued.bytes) throw new Error('version')
       if (this.rejected.has(this.fingerprint(ticket))) throw new Error('denied')
       return ticket
+    } catch (error) {
+      if (watching && (error as Error)?.message === '登录已过期' && !this.closed && current() && watching()) {
+        this.loginExpired = watching
+      }
+      throw error as Error
     } finally { this.pending = undefined }
   }
 

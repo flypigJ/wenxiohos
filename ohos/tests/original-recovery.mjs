@@ -28,9 +28,12 @@ async function scenario({copy=false,original=true,range=false,expired=true,fast=
   const data=new Map([[root,'']])
   const fs={OpenMode:{},accessSync:key=>data.has(key),openSync:fd=>({fd}),fsyncSync(){},closeSync(){},
     writeSync(fd,b){if(s.fail)throw Error('storage');s.writes++;data.set(fd,Buffer.from(b).toString());return b.byteLength},
-    readTextSync:key=>data.get(key),statSync:key=>({size:data.get(key).length}),
-    renameSync(a,b){data.set(b,data.get(a));data.delete(a)},unlinkSync:p=>{throw Error('must not erase a partial')}}
+    readTextSync:key=>data.get(key),statSync:key=>({size:data.get(key).length,ino:12n,mtimeNs:1n,ctimeNs:2n,isFile:()=>true}),
+    renameSync(a,b){data.set(b,data.get(a));data.delete(a)},
+    async open(fd){return {fd}},async fsync(){},async close(){},async rename(a,b){this.renameSync(a,b)},
+    unlinkSync:p=>{if(s.acceptNewSource&&p.endsWith('.part.ranges')){data.delete(p);return}throw Error('must not erase a partial')}}
   const store={onRevoked(){},ownerId:()=>s.legacy?'':s.active,downloadId:()=>s.active,expired:()=>false,
+    canRelogin:()=>!s.unverified,
     async expire(platform){ (s.expired ??= []).push(platform) },
     watching(){const before=s.active,revision=s.revision;return ()=>before===s.active&&revision===s.revision},ownerAvailable:()=>true}
   const State={INITIALIZED:1,PAUSED:2,FAILED:3,COMPLETED:4,STOPPED:5,REMOVED:6,WAITING:7,RUNNING:8,RETRYING:9}
@@ -93,6 +96,7 @@ async function scenario({copy=false,original=true,range=false,expired=true,fast=
     // Run the real range state machine; intercept only the actual transfer.
     next.DriveRanges.prototype.run=async function(){
       s.observed.push([this.lanes,this.source.url()])
+      s.applied={done:this.done,tag:this.validator,probe:this.complete.has(-1),first:this.complete.has(0)}
       this.retained=true
       this.item.rangeReason=s.refuse?'denied':'limited'
       s.refuse=false
@@ -104,6 +108,24 @@ async function scenario({copy=false,original=true,range=false,expired=true,fast=
   }
   s.read=()=>data.get(filename)
   s.addCheckpoint=()=>data.set(root+'/'+s.initial.items[0].file+'.part.ranges','verified')
+  s.partialRecord=async(tag='"original"')=>{
+    await s.restart()
+    const job=s.Queue.fast.get('job0')
+    const part=root+'/'+s.item.file+'.part'
+    s.item.total=s.item.expectedSize
+    job.checkpoint=part+'.ranges'
+    job.validator=tag
+    job.complete.add(-1)
+    job.complete.add(0)
+    job.done=job.probe+job.block
+    data.set(part,{length:job.done})
+    await job.save(part,true)
+    const row=s.initial.items[0]
+    row.sourceExpired=true
+    row.received=job.done
+    const key=job.checkpoint
+    return {done:job.done,record:()=>data.get(key),set:v=>data.set(key,v),part,cut:()=>data.set(part,{length:job.probe})}
+  }
   return s
 }
 
@@ -763,5 +785,102 @@ test('a confirmed expiry pauses the pending original and targets only its live s
     assert.equal(q.all()[0].phase,mode==='generic'?s.Phase.Failed:s.Phase.Paused,mode)
     assert.deepEqual(events,['matching','other'].includes(mode)?[['quark',owner]]:[],mode)
     assert.deepEqual(s.expired??[],['other','removed','background'].includes(mode)?['quark']:[],mode)
+  }
+})
+
+test('an expired original renewal pauses the same reservation, without treating CDN denials or an old session as a login',async()=>{
+  for(const range of [false,true])for(const mode of ['active','background','switched','generic','denied','unverified']){
+    const s=await scenario({copy:true,range})
+    await s.restart()
+    const q=s.Queue, row=s.item
+    const saved=[row.tid,row.file,row.temporary,row.original]
+    const events=[]
+    q.foreground=mode!=='background'
+    q.onExpiredOriginal((platform,id)=>{events.push([platform,id]);return true})
+    s.unverified=mode==='unverified'
+    s.during=()=>{
+      if(mode==='switched')s.revision++
+      if(mode==='denied'){s.url='https://cdn.quark.cn/old';s.size=bytes+1;return}
+      throw Error(mode==='generic'?'网络超时':'登录已过期')
+    }
+    await q.batch([row],'resume')
+    await tick()
+    const label=mode+' '+(range?'range':'system')
+    assert.equal(s.requests,1,label)
+    assert.deepEqual([row.tid,row.file,row.temporary,row.original],saved,label)
+    assert.equal(s.pin,0,label)
+    assert.deepEqual(s.removed,[],label)
+    assert.deepEqual(events,['active','unverified'].includes(mode)?[['quark',owner]]:[],label)
+    assert.deepEqual(s.expired??[],mode==='background'?['quark']:[],label)
+    if(['active','background'].includes(mode)){
+      assert.equal(row.phase,s.Phase.Paused,label)
+      assert.match(row.detail,/登录已过期/,label)
+      assert.equal(JSON.parse(s.read()).items[0].phase,row.phase,label)
+    }else if(mode==='unverified'){
+      assert.equal(row.phase,s.Phase.Lost,label)
+      assert.match(row.detail,/重新登录.+添加/,label)
+    }
+  }
+})
+
+test('a plan issued with no verifiable account cannot be resumed under another identity after expiry',async()=>{
+  const s=await personalBatch()
+  s.unverified=true
+  s.during=()=>{throw Error('登录已过期')}
+  assert.equal(await selectOriginal(s),true)
+  await s.Queue.tick()
+  await tick()
+  const item=s.Queue.all()[0]
+  assert.equal(item.phase,s.Phase.Lost)
+  assert.match(item.detail,/重新登录.+添加/)
+  s.snapshot()
+  await s.restart()
+  assert.equal(s.item.phase,s.Phase.Lost)
+  assert.match(s.item.detail,/重新登录.+添加/)
+  assert.equal((await s.Queue.batch([s.item],'resume')).applied,0)
+  assert.equal(s.requests,1)
+  assert.equal(s.configs.size,0)
+  assert.deepEqual(s.removed,[])
+  assert.equal((await s.Queue.batch([s.item],'remove')).applied,1)
+  assert.equal(s.Queue.all().length,0)
+})
+
+test('an expired range reservation resumes only the same resource after a verified sign-in',async()=>{
+  for(const mode of ['same','changed','tampered','legacy','date','short','busy','changed-after-open','wrong-owner','expired']){
+    const s=await scenario({copy:true,range:true,expired:false})
+    const c=await s.partialRecord(mode==='date'?'Mon, 01 Jan 2024 00:00:00 GMT':'"original"')
+    const initial=c.record()
+    assert.ok(initial,mode)
+    assert.doesNotMatch(initial,/https|old-header|fresh-header|private-id|private-grant/i,mode)
+    const value=JSON.parse(initial)
+    if(mode==='tampered'){value.location='d'.repeat(64);c.set(JSON.stringify(value))}
+    if(mode==='legacy'){delete value.location;delete value.check;c.set(JSON.stringify(value))}
+    if(mode==='short')c.cut()
+    if(mode==='busy')s.partial=1
+    if(mode==='changed-after-open')s.lookup=()=>s.state=s.states.RUNNING
+    if(mode==='wrong-owner')s.active='other'
+    if(mode==='expired')s.during=()=>{throw Error('登录已过期')}
+    const changed=mode==='changed'
+    s.acceptNewSource=changed
+    if(!changed)s.url='https://cdn.quark.cn/old'
+    await s.restart()
+    assert.equal(s.requests,0,mode)
+    await s.Queue.batch([s.item],'resume')
+    await tick()
+    assert.equal(s.requests,['same','changed','expired'].includes(mode)?1:0,mode)
+    assert.deepEqual(s.started,[],mode)
+    assert.deepEqual(s.removed,[],mode)
+    if(mode==='same'){
+      assert.deepEqual(s.applied,{done:c.done,tag:'"original"',probe:true,first:true})
+      assert.equal(c.record(),initial)
+    }else if(changed){
+      assert.equal(s.applied.done,0)
+      assert.equal(s.applied.probe,false)
+      assert.equal(s.applied.first,false)
+      assert.equal(c.record(),undefined)
+    }else{
+      assert.equal(s.applied,undefined,mode)
+      assert.ok(c.record(),mode)
+    }
   }
 })

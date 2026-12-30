@@ -96,6 +96,7 @@ class RangeRecord {
   block: number = 0
   pieces?: number[]
   runs?: number[]
+  location?: string
   check?: number
 }
 
@@ -103,6 +104,7 @@ export class RestoredRanges {
   probe: number = PROBE_SIZE
   block: number = 0
   version: string = ''
+  location: string = ''
   complete: VerifiedRanges = new VerifiedRanges()
   done: number = 0
 }
@@ -122,7 +124,7 @@ function validVersion(value: string): boolean {
 function recordCheck(record: RangeRecord): number {
   const data = record.pieces ? 'p' + JSON.stringify(record.pieces) : 'r' + JSON.stringify(record.runs)
   const text = record.task + '\n' + record.version + '\n' + record.expected + '\n' +
-    record.probe + '\n' + record.block + '\n' + data
+    record.probe + '\n' + record.block + '\n' + data + (record.location ? '\n' + record.location : '')
   let a = 1
   let b = 0
   for (let i = 0; i < text.length; i++) {
@@ -133,10 +135,14 @@ function recordCheck(record: RangeRecord): number {
 }
 
 export function encodeRanges(complete: VerifiedRanges, task: string, version: string, total: number,
-  probe: number, block: number, bytes: number): string {
+  probe: number, block: number, bytes: number, location: string = ''): string {
   if (!validField(task) || !validVersion(version) || !complete.has(-1) ||
     complete.bytes(probe, block, total) !== bytes) return ''
   const record = new RangeRecord()
+  if (location) {
+    if (!/^[a-f0-9]{64}$/.test(location)) return ''
+    record.location = location
+  }
   record.task = task
   record.version = version
   record.expected = total
@@ -161,6 +167,11 @@ export function decodeRanges(text: string, task: string, total: number, size: nu
     record.task !== task || record.expected !== total || !validVersion(record.version) ||
     (record.block !== streamingBlock && record.block !== BLOCK_SIZE)) return undefined
   const result = new RestoredRanges()
+  if (record.location !== undefined) {
+    if (typeof record.location !== 'string' || !/^[a-f0-9]{64}$/.test(record.location) ||
+      !Number.isSafeInteger(record.check)) return undefined
+    result.location = record.location
+  }
   const complete = result.complete
   const limit = size === total ? Math.ceil((total - probe) / record.block) : Math.floor((size - probe) / record.block)
   if (record.pieces !== undefined) {

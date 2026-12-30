@@ -268,10 +268,12 @@ export struct TransferPanel {
   @State private exportCount: number = 0
   private timer: number = -1
   private exportRevision: number = 0
+  private loginRevision: number = 0
 
   aboutToAppear(): void { this.syncTimer() }
 
   private syncTimer(): void {
+    this.loginRevision++
     if (this.timer >= 0) clearInterval(this.timer)
     this.timer = -1
     if (!this.activeTab) return
@@ -289,6 +291,7 @@ export struct TransferPanel {
   }
 
   aboutToDisappear(): void {
+    this.loginRevision++
     this.folderRevision++
     this.choosingFolder = false
     this.exportRevision++
@@ -353,8 +356,20 @@ export struct TransferPanel {
     return this.rows.filter((item: Download) => matchesDownload(item, this.tab, this.statusFilter))
   }
 
+  private toggleUploads(): void {
+    this.loginRevision++
+    this.uploads = !this.uploads
+  }
+
+  private toggleSettings(): void {
+    this.loginRevision++
+    this.refreshReviews()
+    this.settings = !this.settings
+  }
+
   private chooseTab(index: number): void {
     if (this.tab === index) return
+    this.loginRevision++
     this.statusFilter = DownloadFilter.All
     this.tab = index
   }
@@ -362,6 +377,7 @@ export struct TransferPanel {
   private chooseStatus(index: number): void {
     const options = downloadFilters(this.tab)
     if (index < 0 || index >= options.length || options[index] === this.statusFilter) return
+    this.loginRevision++
     this.statusFilter = options[index]
   }
 
@@ -372,6 +388,7 @@ export struct TransferPanel {
   }
 
   private toggle(id: string): void {
+    this.loginRevision++
     if (this.selected.includes(id)) {
       this.selected = this.selected.filter((value: string) => value !== id)
     } else {
@@ -388,6 +405,7 @@ export struct TransferPanel {
   }
 
   private async open(item: Download, outside: boolean): Promise<void> {
+    this.loginRevision++
     if (!Queue.verify(item)) {
       this.refresh()
       this.toast('文件缺失或大小不正确，请重新下载')
@@ -409,6 +427,7 @@ export struct TransferPanel {
   }
 
   private async save(item: Download): Promise<void> {
+    this.loginRevision++
     if (item.delivery === Delivery.Pending || item.delivery === Delivery.Saving) {
       this.toast('正在保存到下载目录')
       return
@@ -431,11 +450,24 @@ export struct TransferPanel {
     this.operating = true
     touchFeedback()
     const selecting = this.selected.length > 0
+    // A different task can hold the scheduler open after a login failure.
+    // Neither a changed reservation nor a later visit owns this navigation.
+    const revision = this.loginRevision
+    const tid = items[0].tid
+    const file = items[0].file
+    const owner = items[0].owner
+    const platform = items[0].platform
     try {
       const result = await Queue.batch(items, action)
       if (selecting) this.selected = result.retained
-      if (result.login && !selecting && action === 'resume' && items.length === 1 && this.activeTab &&
-        this.onRetryLogin?.(items[0])) return
+      if (result.login && !selecting && action === 'resume' && items.length === 1) {
+        if (revision !== this.loginRevision || !this.activeTab || this.uploads || this.settings ||
+          this.inspecting || this.exporting || this.selected.length) return
+        const row = Queue.all().find((entry: Download) => entry.tid === tid && entry.file === file &&
+          entry.owner === owner && entry.platform === platform)
+        if (!row || !canResume(row.phase) || !matchesDownload(row, this.tab, this.statusFilter)) return
+        if (this.onRetryLogin?.(row)) return
+      }
       if (selecting || result.failed) {
         const label = action === 'pause' ? '已暂停' : action === 'remove' ? '已删除' : '已加入队列'
         const summary = label + ' ' + result.applied + ' 项'
@@ -501,6 +533,7 @@ export struct TransferPanel {
   }
 
   private inspect(item: Download): void {
+    this.loginRevision++
     this.inspectedId = item.tid
     this.inspectedRoute = item.wifi ? WifiAccess.status() || 'wifi-ready' : ''
     this.facts = transferFacts(item, this.inspectedRoute)
@@ -517,6 +550,7 @@ export struct TransferPanel {
   }
 
   private selectGroup(group: TransferSection): void {
+    this.loginRevision++
     const ids = new Set(this.selected)
     const visible = group.items.filter((item: Download) => matchesDownload(item, this.tab, this.statusFilter))
     const all = visible.every((item: Download) => ids.has(item.tid))
@@ -528,6 +562,7 @@ export struct TransferPanel {
   }
 
   private expand(id: string): void {
+    this.loginRevision++
     this.expanded = this.expanded.includes(id) ?
       this.expanded.filter((key: string) => key !== id) : this.expanded.concat([id])
   }
@@ -550,6 +585,7 @@ export struct TransferPanel {
 
   private async saveGroup(group: TransferSection): Promise<void> {
     if (!this.exportable(group)) return
+    this.loginRevision++
     this.exporting = group.id
     this.exportCount = 0
     const revision = ++this.exportRevision
@@ -914,7 +950,8 @@ export struct TransferPanel {
             }
           }.width('100%')
           if (view.item.phase === Phase.Failed || view.item.phase === Phase.Invalid || view.item.phase === Phase.Lost) {
-            Text(view.item.phase + (view.item.detail ? '  ' + view.item.detail : '')).fontSize(12)
+            Text(view.item.phase === Phase.Lost && view.item.detail ? view.item.detail :
+              view.item.phase + (view.item.detail ? '  ' + view.item.detail : '')).fontSize(12)
               .fontColor($r('app.color.danger')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
           }
         }.alignItems(HorizontalAlign.Start).width('100%').padding({ right: 6 })
@@ -1026,13 +1063,13 @@ export struct TransferPanel {
             .padding({ left: 14, right: 14 }).margin({ right: this.uploads ? 0 : 8 })
             .onClick(() => {
               this.getUIContext().animateTo({ duration: 190, curve: Curve.EaseOut }, () => {
-                this.uploads = !this.uploads
+                this.toggleUploads()
               })
             })
         }
         if (!this.selected.length) {
           IconAction({ glyph: this.settings ? $r('sys.symbol.xmark') : $r('sys.symbol.gearshape'),
-            label: this.settings ? '收起' : '传输设置', action: () => { this.refreshReviews(); this.settings = !this.settings } })
+            label: this.settings ? '收起' : '传输设置', action: () => { this.toggleSettings() } })
         }
       }.width('100%').height(48)
         .bindSheet($$this.settings, this.preferences(), { height: SheetSize.LARGE,

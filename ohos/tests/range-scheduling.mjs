@@ -3,14 +3,15 @@ import assert from 'node:assert/strict'
 import { stripTypeScriptTypes } from 'node:module'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
+import { createHash } from 'node:crypto'
 
 const source = ['TransferModel.ts', 'Parallel.ets', 'WifiAccess.ets', 'DownloadSource.ets', 'RangePool.ets', 'RangeCheckpoint.ts', 'DriveRanges.ets', 'Queue.ets']
   .map(name => readFileSync(new URL('../entry/src/main/ets/transfers/' + name, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
 const factory = new Function('AccountStore', 'request', 'fs', 'util', 'rcp', 'connection',
-  'deviceInfo', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'Date',
+  'deviceInfo', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'Date', 'hash',
   stripTypeScriptTypes(source, {mode:'transform'}) +
-    '\nreturn { Queue, Phase, Download, WifiAccess, RangePool, DriveRanges, lanesFor, sample, displaySize }')
+    '\nreturn { Queue, Phase, Download, WifiAccess, RangePool, DriveRanges, DownloadSource, lanesFor, sample, displaySize }')
 
 const bytes = 315 * 1024 * 1024, ctx = {filesDir:'/app', cacheDir:'/cache'}
 const cdn = 'https://file.test/file?auth=private'
@@ -47,7 +48,9 @@ function fixture(network = {}, persisted, rcp = {}, clock = Date) {
   }
   const timers = new Set()
   const read = factory({onRevoked(){},ownerAvailable:()=>true}, {agent}, fs, util, rcp, connection, {sdkApiVersion:26},
-    f=>{timers.add(f);return f}, f=>timers.delete(f), f=>{setImmediate(f);return 1}, ()=>{}, clock)
+    f=>{timers.add(f);return f}, f=>timers.delete(f), f=>{setImmediate(f);return 1}, ()=>{}, clock, {
+      createHash(name){const h=createHash(name);return {update:b=>h.update(Buffer.from(b)),digest:()=>h.digest('hex')}}
+    })
   const {Queue,Phase} = read
   Queue.schedule=()=>{}
   Queue.start=async item=>{item.phase=Phase.Paused}
@@ -169,7 +172,7 @@ function simulate(mode='ok') {
   const {fs,files,Queue,Phase}=model
   fs.open=async p=>({fd:p})
   let size=0
-  fs.stat=async()=>({size})
+  fs.stat=async()=>({size:Math.max(size,trace.partial??0),ino:mode==='replaced-on-open'?14n:12n,mtimeNs:1n,ctimeNs:2n,isFile:()=>true})
   fs.write=async(fd,data,{offset})=>{
     size=Math.max(size,offset+data.byteLength)
     return data.byteLength
@@ -742,4 +745,60 @@ test('pause and queue restore discard live samples, including pre-upgrade counte
   assert.equal(resumed.rate,1000)
   restored.Queue.save()
   assert.doesNotMatch(restored.files.get('/app/transfers/queue.json'),/"(rate|sampleTime|sampleBytes)":/)
+})
+
+test('after a cold renewal the range reader requests exactly the missing bytes, or starts over on a new URL',async()=>{
+  for(const mode of ['same','different','changed','truncated','replaced-on-open','rewritten']){
+    const {prepare,Phase,trace,DownloadSource,DriveRanges,Queue,files,fs}=simulate(mode)
+    const stat=fs.statSync
+    let mtimeNs=1n
+    fs.statSync=p=>({...stat(p),ino:12n,mtimeNs,ctimeNs:2n,isFile:()=>true})
+    const {item,job}=await prepare()
+    item.original='verified'
+    item.sourceExpired=true
+    item.total=trace.total
+    const temp=Queue.path(item)+'.part'
+    const source=new DownloadSource(cdn,{},trace.total,async()=>{
+      if(mode==='rewritten')mtimeNs++
+      if(mode==='truncated'){
+        files.set(temp,{length:8192})
+        trace.partial=8192
+      }
+      return {url:mode==='different'?cdn+'&renewed=1':cdn,headers:{Referer:'https://disk.test'},bytes:trace.total}
+    },()=>true)
+    job.source=source
+    job.checkpoint=temp+'.ranges'
+    job.validator='"version"'
+    job.complete.add(-1)
+    job.complete.add(0)
+    job.complete.add(2)
+    job.done=job.probe+job.block*2
+    files.set(temp,{length:job.probe+job.block*3})
+    trace.partial=files.get(temp).length
+    await job.save(temp,true)
+    const saved=files.get(job.checkpoint)
+    assert.ok(saved,mode)
+    assert.doesNotMatch(saved,/test|auth|private|https|Referer/)
+    const reader=new DriveRanges(ctx,job.config,item,item.rangeLanes,source)
+    assert.equal(reader.reopenExpired(temp),true,mode)
+    Queue.sources.set(item.tid,source)
+    await Queue.runParallel(item,reader)
+    if(['truncated','replaced-on-open','rewritten'].includes(mode)){
+      assert.equal(item.phase,Phase.Lost,mode)
+      assert.equal(files.get(job.checkpoint),saved,mode)
+      assert.equal(trace.starts.length,0)
+    }else if(mode==='changed'){
+      assert.equal(item.phase,Phase.Lost,mode)
+      assert.equal(item.rangeReason,'version-changed')
+    }else{
+      assert.equal(item.phase,Phase.Done,mode)
+      assert.equal(trace.bytes,trace.total-(mode==='same'?job.done:0),mode)
+      assert.equal(item.received,trace.total,mode)
+      assert.equal(trace.starts.includes(0),mode==='different')
+      assert.equal(trace.starts.includes(job.probe),mode==='different')
+      assert.equal(trace.starts.includes(job.probe+2*job.block),mode==='different')
+      assert.equal(trace.starts.includes(job.probe+job.block),true)
+      assert.equal(new Set(trace.starts).size,trace.starts.length)
+    }
+  }
 })
