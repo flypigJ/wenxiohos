@@ -186,6 +186,117 @@ test('123 a personal writer can share verified cloned selections but rejects a r
   owner.close()
 })
 
+const target={FileId:9,FileName:'target',Type:1}
+const conflicting={FileId:42,FileName:'different',ParentFileId:9,Type:1}
+function personalReaders(...views){
+  const {rcp}=fixture([file])
+  const {Personal,Pan123}=loadDrive(['Pan123Content.ets','drives/Pan123.ets','Personal.ets'],['Personal','Pan123'],{
+    rcp,deviceInfo:{sdkApiVersion:26},AccountStore:{valid:()=>true},
+    createAdapter:login=>new Pan123(login,views.shift().drive.http)
+  })
+  return login=>new Personal('pan123',login)
+}
+
+test('123 a fresh writer remembers ID collisions observed outside the source folder without inheriting grants',async()=>{
+  const listing=personal(page(row,target),page(conflicting))
+  const writing=personal(page(row,target),{code:0})
+  const open=personalReaders(listing,writing)
+  const owner=open(listing.login)
+  const [old]=await owner.list('0')
+  await owner.list('9')
+  await assert.rejects(owner.move([old],'9'),/刷新/)
+  const writer=owner.forkReader()
+  await assert.rejects(writer.remove([old]),/刷新/)
+  const [selected]=await writer.list('0')
+  await assert.rejects(writer.move([selected],'9'),/刷新/)
+  await assert.rejects(writer.writeName('0','next.txt',selected),/刷新/)
+  await assert.rejects(writer.shareBatch([selected],'Ab12',7),/刷新/)
+  assert.deepEqual(writing.calls.map(call=>call.method),['GET'])
+  writer.close()
+  owner.close()
+})
+
+test('123 sibling and nested readers retain only their browsing tree’s ID veto after detaching',async()=>{
+  const root=personal(page(row,target))
+  const branch=personal(page(row,target))
+  const viewer=personal(page(row,target),{code:0,data:{DownloadUrl:last}},{code:0})
+  const search=personal(page(conflicting),page(),{code:0})
+  const separate=personal(page(row,target),{code:0})
+  const switched=personal(page(row,target),{code:0})
+  const open=personalReaders(root,branch,viewer,search,separate,switched)
+  const owner=open(root.login)
+  const [current]=await owner.list('0')
+  const child=owner.forkReader()
+  const [sibling]=await child.list('0')
+  const writer=child.forkReader()
+  const [selected]=await writer.list('0')
+  const finding=owner.forkReader()
+  const [folder]=await finding.list('9')
+  await assert.rejects(finding.writeName('9','renamed',folder),/刷新/)
+  await finding.list('9')
+  finding.close()
+  await assert.rejects(owner.move([current],'9'),/刷新/)
+  await assert.rejects(child.shareBatch([sibling],'Ab12',7),/刷新/)
+  owner.close()
+  child.close()
+  await assert.rejects(writer.move([selected],'9'),/刷新/)
+  assert.equal((await writer.direct(selected)).url,last)
+  await writer.remove([selected])
+  assert.equal(viewer.calls[1].payload.type,0)
+  assert.equal(viewer.calls[2].payload.fileTrashInfoList[0].Type,0)
+  for (const login of [root.login,{...root.login,subject:'different'}]){
+    const panel=open(login)
+    const [item]=await panel.list('0')
+    await panel.move([item],'9')
+    panel.close()
+  }
+  for (const view of [separate,switched]) assert.equal(view.calls[1].path,'/b/api/file/mod_pid')
+  writer.close()
+})
+
+test('123 a newly observed collision cancels ID-only submission during the account check',async()=>{
+  const root=personal(page(row,target))
+  const writing=personal(page(row,target),{code:0})
+  const search=personal(page(conflicting))
+  const open=personalReaders(root,writing,search)
+  const owner=open(root.login)
+  await owner.list('0')
+  const writer=owner.forkReader()
+  const [selected]=await writer.list('0')
+  const reader=owner.forkReader()
+  const send=writing.drive.http.send
+  writing.drive.http.send=async call=>{
+    await reader.list('9')
+    reader.close()
+    call.beforeSend?.()
+    return send(call)
+  }
+  await assert.rejects(writer.move([selected],'9'),/刷新/)
+  assert.deepEqual(writing.calls.map(call=>call.method),['GET'])
+  writer.close()
+  owner.close()
+})
+
+test('123 a sibling conflict discovered after submission discards the late link and never replays it',async()=>{
+  let settle
+  const pending=new Promise(resolve=>{settle=resolve})
+  const root=personal(page(row,target),page(conflicting))
+  const writing=personal(page(row,target),pending)
+  const open=personalReaders(root,writing)
+  const owner=open(root.login)
+  await owner.list('0')
+  const writer=owner.forkReader()
+  const [selected]=await writer.list('0')
+  const issued=writer.shareBatch([selected],'Ab12',7)
+  assert.equal(writing.calls[1].path,'/b/api/share/create')
+  await owner.list('9')
+  owner.close()
+  settle({code:0,data:{ShareKey:'created'}})
+  await assert.rejects(issued,/刷新/)
+  assert.equal(writing.calls.length,2)
+  writer.close()
+})
+
 test('123 refuses late receipts when selection metadata changed during the request',async()=>{
   for(const act of actions){
     let finish

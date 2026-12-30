@@ -2166,13 +2166,11 @@ export struct CloudPanel {
     return { source: this.stack.slice(), destination: destination.slice(), submitted: 0, confirmed: 0, current }
   }
 
-  // These adapters submit parent IDs or object revisions from their own
-  // directory reads. Validate the visible selection on an isolated reader
-  // and submit through that very reader, never through a destination listing.
+  // A background refresh can replace rows while a confirmation dialog
+  // is open. Only a complete, still-writable selection can be submitted.
   private async checkedWrite<T>(owner: Personal, items: DriveFile[],
     send: (writer: Personal, rows: DriveFile[]) => Promise<T>): Promise<T> {
     const platform = this.link.platform
-    if (platform !== 'weiyun' && platform !== 'pan123') return send(owner, items)
     const changed = '文件或目录已变化，请刷新后重新选择'
     const parent = this.parent()
     const path = this.stack.slice()
@@ -2183,14 +2181,21 @@ export struct CloudPanel {
     const valid = (): boolean => !this.disposed && !this.web && this.drive && this.account === owner &&
       this.mode === mode && this.folderStamp === stamp && this.parent() === parent && this.items === listing &&
       this.listingCurrent === signed && signed?.() === true
-    if (!valid() || this.writeReader || !items.length || this.readOnly() || items.some((file: DriveFile) =>
-      file.listedParent !== parent || file.space || file.readOnly || !this.liveFile(file))) {
-      throw new Error(changed)
-    }
+    if (!valid() || this.writeReader || !items.length || this.readOnly()) throw new Error(changed)
+    const placed = platform === 'weiyun' || platform === 'pan123'
+    const selected = items.map((file: DriveFile): DriveFile => {
+      const row = this.liveFile(file)
+      if (!row || row.space || row.readOnly || (placed && row.listedParent !== parent)) throw new Error(changed)
+      return row
+    })
+    if (!placed && platform !== 'wopan') return send(owner, selected)
+
+    // Re-issue listing-bound metadata on the same isolated reader that
+    // submits the action. Destination and search reads never supply it.
     const writer = owner.forkReader()
     this.writeReader = writer
     try {
-      const group: DirectoryGroup = { parent, path, files: items, relative: '' }
+      const group: DirectoryGroup = { parent, path, files: selected, relative: '' }
       const checked = await refreshSearchGroup(platform, group, true, (id: string) => writer.list(id), valid, true, changed)
       if (!valid() || checked.parent !== parent || checked.files.length !== items.length) {
         throw new Error(changed)
@@ -2508,12 +2513,12 @@ export struct CloudPanel {
       if (!link) {
         const title = shareName(this.targets, platform === 'ctfile' ? '' : this.shareTitle)
         const access = shareChoice(platform, this.shareAlternative)
-        const pass = access === 'private' ? this.text : ''
+        const pass = this.text
         const days = this.days
-        const receipt = singleLink ?
-          await account.shareLink(this.parent(), this.targets[0], this.text, this.changeShareCode) :
-          await this.checkedWrite<string>(account, this.targets, (writer: Personal, rows: DriveFile[]) =>
-            writer.shareBatch(rows, pass, days, { access, title }))
+        const change = this.changeShareCode
+        const receipt = await this.checkedWrite<string>(account, this.targets, (writer: Personal, rows: DriveFile[]) =>
+          singleLink ? writer.shareLink(this.parent(), rows[0], pass, change) :
+            writer.shareBatch(rows, access === 'private' ? pass : '', days, { access, title }))
         link = shareText(title, receipt)
       }
       if (!active()) return

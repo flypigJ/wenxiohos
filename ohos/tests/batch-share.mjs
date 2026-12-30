@@ -12,12 +12,13 @@ const method = name => {
   assert.ok(pos >= 0, name)
   return page.slice(pos, page.indexOf('\n  }', pos) + 4)
 }
-const methods = ['action','checkedWrite<T>','sendShare','shareReady','chooseSharePeriod','shareChoiceLabels','shareButtonLabel',
+const methods = ['action','liveFile','checkedWrite<T>','sendShare','shareReady','chooseSharePeriod','shareChoiceLabels','shareButtonLabel',
   'startIndividual','stopIndividual','copyIndividual','canShare','readOnly',
   'parent','presentSheet','closeSheet','finishSheet','clearSelection'].map(method).join('\n')
 const expiry = source('DriveLogin.ets').match(/  static expired\(err: Error\)[^]*?\n  }/)[0]
 const caps = ['../core/Providers.ts','../core/Links.ts','ShareCapabilities.ts'].map(source).join('\n')
-const body = caps + '\n' + source('BatchShare.ets') + '\nclass DriveLogin {\n' + expiry +
+const fileKey = source('Files.ts').match(/function fileKey\([^]*?\n\}/)[0]
+const body = caps + '\n' + fileKey + '\n' + source('BatchShare.ets') + '\nclass DriveLogin {\n' + expiry +
   '\n}\nclass Panel {\n' + methods + '\n}'
 const load = new Function('AccountStore','touchFeedback',stripTypeScriptTypes(body,{mode:'transform'}) + '\nreturn new Panel()')
 const receipt = i => '文件 '+i+'\nhttps://example.invalid/'+i+'\n提取码：Ab12'

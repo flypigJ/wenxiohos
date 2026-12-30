@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 import { driveFixture, loadDrive } from './support/drive.mjs'
+import { woHash } from './support/wopan-hash.mjs'
 
 const code = readFileSync(new URL('../entry/src/main/ets/cloud/CloudPanel.ets', import.meta.url), 'utf8')
 const method = name => {
@@ -133,6 +134,7 @@ test('CTFile move carries both paths and retires one uncertain batch before refr
   const {model,owner,events}=panel()
   model.link.platform='ctfile'
   model.listingCurrent=()=>true
+  owner.uploadSpace=()=> '45'
   model.stack=[{id:'d1',folder:true,spaceId:'45'}]
   model.items=[{id:'f7',folder:false,spaceId:'45'}]
   const target={id:'@ctfile:46',folder:true,spaceId:'46',space:true}
@@ -187,7 +189,9 @@ test('a pending move consumes back and cannot replay after an uncertain reply', 
   const result = Promise.withResolvers()
   model.failure = error => events.push(error.message)
   owner.move = (_items, parent) => { events.push(parent); return result.promise }
-  await model.destination([{id:'a'}])
+  model.listingCurrent = () => true
+  model.items = [{id:'a'}]
+  await model.destination(model.items)
   const moving = model.submitDestination('there')
   assert.equal(model.previous(false), true)
   assert.equal(model.destinationOwner, owner)
@@ -1523,5 +1527,87 @@ test('Weiyun cancelled search and deletion use different readers and never submi
       const args=JSON.parse(writer.calls.at(-1).payload.req_body).ReqMsg_body['.weiyun.DiskDirFileBatchDeleteExMsgReq_body']
       assert.equal(args.file_list[0].pdir_key,'start')
     }
+  }
+})
+
+test('a background refresh or remote file replacement cannot authorize an old Wopan deletion',async()=>{
+  const {Wopan}=loadDrive(['drives/Wopan.ets'],['Wopan'],{
+    woHash,AccountStore:{valid:()=>true,confirm:async()=>true},
+    woEnvelope:async raw=>raw,woHeader:async(key,channel)=>({key,channel})
+  })
+  const success=DATA=>({STATUS:'200',RSP:{RSP_CODE:'0000',DATA}})
+  const listing=fid=>success({files:[{id:'42',fid,fileName:'work.bin',type:'1',size:37,createTime:1735689600}]})
+  for(const stage of ['dialog','remote','unchanged']){
+    const {model,owner,events}=panel()
+    const active=driveFixture(Wopan,'wopan',[listing('initial'),listing(stage==='dialog'?'other':'initial'),success({}),success({files:[]})])
+    const fresh=driveFixture(Wopan,'wopan',[listing(stage==='remote'?'other':'initial'),success({})])
+    let dialog
+    Object.assign(owner,{list:p=>active.drive.list(p),remove:items=>active.drive.change(items),
+      forkReader:()=>({close:()=>fresh.drive.close(),list:p=>fresh.drive.list(p),remove:items=>fresh.drive.change(items)})})
+    const rows=await owner.list('0')
+    Object.assign(model,{stack:[],items:rows,link:{platform:'wopan'},listingCurrent:()=>true,
+      getUIContext:()=>({showAlertDialog:o=>{dialog=o}}),failure:err=>events.push(err.message)})
+    model.remove([rows[0]])
+    await model.loadDrive([],true)
+    assert.equal(!model.liveFile(rows[0]),stage==='dialog')
+    dialog.secondaryButton.action()
+    await new Promise(resolve=>setImmediate(resolve))
+    const ops=r=>r.calls.map(c=>c.payload.header.key)
+    assert.ok(!ops(active).includes('DeleteFile'),stage)
+    assert.deepEqual(ops(fresh),stage==='dialog'?[]:stage==='remote'?['QueryAllFiles']:['QueryAllFiles','DeleteFile'])
+    if (stage!=='unchanged') assert.match(events.join(' '),/刷新/)
+  }
+})
+
+test('a stale long-press confirmation checks the entire visible selection on each drive',async()=>{
+  const providers=readFileSync(new URL('../entry/src/main/ets/core/Providers.ts',import.meta.url),'utf8')
+  const names=[...providers.matchAll(/\{ id: '([^']+)', label:/g)].map(m=>m[1])
+  assert.equal(names.length,17)
+  for(const platform of names){
+    const {model,owner,events}=panel()
+    const items=['1','2'].map(id=>({id,name:'name'+id,folder:false,bytes:3,grant:'g'+id,spaceId:'1'}))
+    let dialog,writes=0
+    Object.assign(owner,{remove:async()=>{writes++},uploadSpace:()=> '1',forkReader:()=>{throw Error('stale selection reached reader')}})
+    Object.assign(model,{link:{platform},items,stack:[],listingCurrent:()=>true,loadDrive:async()=>{},
+      getUIContext:()=>({showAlertDialog:o=>{dialog=o}}),failure:err=>events.push(err.message)})
+    model.remove(items.map(row=>({...row})))
+    model.items=[items[0],{...items[1],...(platform==='baidu'?{grant:'new'}:{readOnly:true})}]
+    dialog.secondaryButton.action()
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(writes,0,platform)
+    assert.ok(!events.some(e=>String(e).includes('reached reader')),platform)
+  }
+})
+
+test('the 123 move sheet cannot forget an ambiguous ID seen while choosing the destination',async()=>{
+  for(const conflict of [true,false]){
+    const {model,events}=panel()
+    const page=(...InfoList)=>({code:0,data:{InfoList}})
+    const root=page({FileId:42,FileName:'work.pdf',Type:0,Size:1234,Etag:'0'.repeat(32),S3KeyFlag:'s'},
+      {FileId:9,FileName:'target',Type:1})
+    const child=page({FileId:conflict?42:43,FileName:'elsewhere',Type:1})
+    const ports=[]
+    const {Personal,Pan123,destinationIssue}=loadDrive(['drives/Pan123.ets','Personal.ets'],
+      ['Personal','Pan123','destinationIssue'],{
+        AccountStore:{valid:()=>true},createAdapter:login=>new Pan123(login,ports.shift())
+      })
+    const source=driveFixture(Pan123,'pan123',[root,child])
+    const isolated=driveFixture(Pan123,'pan123',[root,{code:0}])
+    ports.push(source.drive.http,isolated.drive.http)
+    const account=new Personal('pan123',source.login)
+    const rows=await account.list('0')
+    const [item,dest]=rows
+    Object.assign(model,{account,stack:[],items:rows,link:{platform:'pan123'},listingCurrent:()=>true,
+      loadDrive:async()=>{},failure:err=>events.push(err.message)})
+    await model.destination([item])
+    const entries=await model.destinationOwner.list(dest.id)
+    assert.equal(destinationIssue([item],'0',[dest],entries),'')
+    await model.submitDestination(dest.id,dest,[dest])
+    assert.equal(source.calls.length,2)
+    const moves=isolated.calls.filter(c=>c.url.pathname==='/b/api/file/mod_pid')
+    assert.equal(moves.length,conflict?0:1)
+    if (conflict) assert.match(events.join(' '),/刷新|核对/)
+    else assert.deepEqual(moves[0].payload.fileIdList,[{FileId:42}])
+    account.close()
   }
 })

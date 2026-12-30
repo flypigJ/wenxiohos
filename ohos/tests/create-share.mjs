@@ -324,7 +324,7 @@ test('receipts never expose off-site redirects, personal pages, embedded credent
 
 function shareSheet(platform, change = false) {
   const src=readFileSync(new URL('../entry/src/main/ets/cloud/CloudPanel.ets',import.meta.url),'utf8')
-  const methods=['checkedWrite<T>','sendShare','shareReady','closeSheet','finishSheet','clearSelection','parent','canShare','readOnly'].map(name=>{
+  const methods=['liveFile','checkedWrite<T>','sendShare','shareReady','closeSheet','finishSheet','clearSelection','parent','canShare','readOnly'].map(name=>{
     const pos=src.search(new RegExp('^  private (?:async )?'+name+'\\(','m'))
     assert.ok(pos>=0,name)
     return src.slice(pos,src.indexOf('\n  }',pos)+4)
@@ -332,8 +332,9 @@ function shareSheet(platform, change = false) {
   const caps=['core/Providers.ts','core/Links.ts','cloud/ShareCapabilities.ts'].map(file=>
     readFileSync(new URL('../entry/src/main/ets/'+file,import.meta.url),'utf8')
       .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
+  const key=readFileSync(new URL('../entry/src/main/ets/cloud/Files.ts',import.meta.url),'utf8').match(/function fileKey\([^]*?\n\}/)[0]
   const make=new Function('AccountStore','touchFeedback',
-    stripTypeScriptTypes(caps+'\nconst BATCH_SHARE_LIMIT=100\nclass Sheet {\n'+methods+'\n}',{mode:'transform'})+'\nreturn new Sheet()')
+    stripTypeScriptTypes(caps+'\n'+key+'\nconst BATCH_SHARE_LIMIT=100\nclass Sheet {\n'+methods+'\n}',{mode:'transform'})+'\nreturn new Sheet()')
   const state={valid:true,writes:[],copies:[],messages:[],copyOK:false,space:'89'}
   const panel=make({watching:()=>()=>state.valid},()=>{})
   const issue=async (type,args)=>{
@@ -345,7 +346,7 @@ function shareSheet(platform, change = false) {
   }
   const account={uploadSpace:()=>state.space,shareLink:(...args)=>issue('link',args),shareBatch:(...args)=>issue('timed',args)}
   const text=platform==='ctfile'||platform==='lanzou'&&!change?'':pass
-  Object.assign(panel,{account,mode:'分享',sheetVisible:true,link:{platform},stack:[item('p',true)],drive:true,targets:[item('5')],
+  Object.assign(panel,{account,mode:'分享',sheetVisible:true,link:{platform},stack:[item('p',true)],drive:true,items:[item('5')],targets:[item('5')],
     pending:false,days:7,changeShareCode:change,text,issuedShare:'',listingCurrent:()=>state.valid,
     onCopy:async result=>{state.copies.push(result);if(state.copyThrows)throw Error('clipboard');return state.copyOK},
     toast:message=>state.messages.push(message),failure:error=>state.messages.push(error.message)})

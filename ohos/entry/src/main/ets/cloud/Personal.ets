@@ -3,6 +3,7 @@
 import { Login, Adapter, RestoreRequest } from './drives/Protocol'
 import { ReadBudget, recoverRead } from './drives/ReadRetry'
 import { createAdapter } from './drives/Factory'
+import { Pan123 } from './drives/Pan123'
 import { WebEdit, WebDisk } from './WebDisk'
 import { CookieDrive } from './CookieDrive'
 import { QuarkFast } from './QuarkFast'
@@ -167,6 +168,13 @@ export class Personal {
       throw new Error('登录状态已变更，请重新打开网盘')
     }
     const reader = new Personal(this.platform, this.login, this.pinned)
+    if (this.platform === 'pan123') {
+      if (!(this.extra instanceof Pan123) || !(reader.extra instanceof Pan123)) {
+        reader.close()
+        throw new Error('请重新打开 123 网盘')
+      }
+      reader.extra.inheritKinds(this.extra)
+    }
     if (this.platform === 'ctfile') reader.workspace = this.readWorkspace() || this.workspace
     return reader
   }

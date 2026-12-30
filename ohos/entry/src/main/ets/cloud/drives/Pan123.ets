@@ -189,10 +189,21 @@ export class Pan123 extends Adapter {
   private content?: Pan123Content
   private pages?: Pan123Listing
   private retired: boolean = false
+  // A fork must remember conflicting kinds seen by the browser or another
+  // fork. These typed IDs can only veto an operation, never authorize one.
+  private seenKinds: Set<string> = new Set()
+
+  inheritKinds(owner: Pan123): void {
+    if (this.retired || owner.retired || this.generation !== 0 || this.login !== owner.login) {
+      throw new Error('登录状态已变更，请重新打开网盘')
+    }
+    this.seenKinds = owner.seenKinds
+  }
 
   close(): void {
     this.retired = true
     this.restoreSubject = ''
+    this.seenKinds = new Set()
     this.metadata.clear()
     this.children.clear()
     this.pages?.close()
@@ -408,6 +419,7 @@ export class Pan123 extends Adapter {
           if (restricted) meta.blocked = true
           if (meta.blocked) file.downloadBlocked = true
           this.metadata.set(keys[index], meta)
+          this.seenKinds.add(keys[index])
         })
         directory.keys = keys
         return result.files
@@ -473,7 +485,7 @@ export class Pan123 extends Adapter {
     const selected = items.map((item: DriveFile) => this.location(item))
     const check = (): void => {
       if (!selected.length || selected.length !== items.length || selected.some((meta: Location, i: number) =>
-        this.location(items[i]) !== meta || (!typed && this.metadata.has((meta.folder ? 'f:' : 'd:') + items[i].id)))) {
+        this.location(items[i]) !== meta || (!typed && this.seenKinds.has((meta.folder ? 'f:' : 'd:') + items[i].id)))) {
         throw new Error('文件信息不明确，请刷新目录核对')
       }
     }
