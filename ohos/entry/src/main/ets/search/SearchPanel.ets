@@ -13,17 +13,27 @@ import { SearchClient } from './SearchClient'
 import { SEARCH_BATCH, SearchHealth } from './SearchProbe'
 import { filterHits, readSources, searchSharePass, SearchHit, Source } from './Lookup'
 
+type SourceMode = 'saved' | 'first' | 'available' | 'switches'
+
+interface SourceGroup {
+  title: string
+  rows: Source[]
+  mode: SourceMode
+}
+
 @Component
 struct SearchChip {
   @Prop label: string = ''
+  @Prop target: string = ''
   @Prop selected: boolean = false
   tap: () => void = () => {}
 
   build() {
-    Button(this.label).attributeModifier(pressLight).height(36).fontSize(14).fontWeight(FontWeight.Medium)
+    Button(this.label, { type: ButtonType.Capsule }).attributeModifier(pressLight).height(40).fontSize(14).fontWeight(FontWeight.Medium)
       .backgroundColor(this.selected ? '#0A59F7' : $r('app.color.soft'))
       .fontColor(this.selected ? Color.White : $r('app.color.link'))
-      .padding({ left: 13, right: 13 }).onClick(() => this.tap())
+      .padding({ left: 14, right: 14 }).accessibilityText(this.target ? this.label + '，' + this.target : this.label)
+      .onClick(() => this.tap())
   }
 }
 
@@ -34,10 +44,12 @@ export struct SearchPanel {
   onBackReady: (handler: (() => boolean) | undefined) => void = () => {}
   onLink: (url: string) => void = () => {}
   @State private term: string = ''
+  @State private wide: boolean = false
   @State private channel: number = 0
   @State private found: SearchRow[] = []
   @State private canLoad: boolean = false
   @State private saving: boolean = false
+  private readonly builtInRules: Source[] = offlineCatalog()
   private flow: SearchFlow = new SearchFlow()
   private scroller: Scroller = new Scroller()
   private disposed: boolean = false
@@ -50,6 +62,7 @@ export struct SearchPanel {
   @State private loading: boolean = false
   @State private advanced: boolean = false
   @State private pasting: boolean = false
+  private editorFromCatalog: boolean = false
   @State private positive: string = ''
   @State private negative: string = ''
   @State private domain: string = ''
@@ -68,9 +81,21 @@ export struct SearchPanel {
   private serial: number = 0
 
   private back(): boolean {
-    if (this.catalog) { this.stop(); this.catalog = false; this.pasting = false; return true }
+    if (!this.catalog && this.saving) this.stop()
+    if (this.catalog) {
+      if (this.pasting && this.editorFromCatalog) this.catalogFor()
+      else this.leaveCatalog()
+      return true
+    }
     if (this.advanced) { this.advanced = false; return true }
     return false
+  }
+
+  private leaveCatalog(): void {
+    this.stop()
+    this.catalog = false
+    this.pasting = false
+    this.editorFromCatalog = false
   }
 
   aboutToAppear(): void {
@@ -125,6 +150,7 @@ export struct SearchPanel {
   }
 
   private editTerm(next: string): void {
+    if (this.saving && next !== this.term) this.stop()
     if (this.current && next.trim() !== this.current) {
       this.checks = false
       this.reset()
@@ -161,11 +187,13 @@ export struct SearchPanel {
   }
 
   private toggle(key: string, on: boolean): void {
-    if (this.saving || !this.catalog || this.disabled.includes(key) === !on) return
+    if (this.saving || this.disposed || this.disabled.includes(key) === !on) return
+    if (!this.catalog && (this.loading || this.current || !this.selected().length)) return
+    if (!sourcesFor(this.rules, this.channel).some((s: Source) => s.key === key)) return
     const first = on && !this.selected().length
     this.reset()
     this.disabled = on ? this.disabled.filter((s: string) => s !== key) : this.disabled.concat([key])
-    if (first) this.back()
+    if (first) this.leaveCatalog()
     try {
       this.store?.putSync('disabled', this.disabled)
       this.store?.flush().catch(() => { this.note = '未能保存来源状态' })
@@ -183,10 +211,11 @@ export struct SearchPanel {
 
   private catalogFor(paste: boolean = false): void {
     this.stop()
+    this.editorFromCatalog = paste && this.catalog
     this.catalog = true
     this.pasting = paste
     this.note = ''
-    if (!paste && !this.pending.length) this.pending = offlineCatalog()
+    if (!paste && !this.pending.length) this.pending = this.builtInRules.slice()
   }
 
   private filtered(): SearchRow[] {
@@ -243,19 +272,46 @@ export struct SearchPanel {
     return !!searchTerm(this.term) && !this.selected().length && !this.rules.some((s: Source) => s.key === rule.key)
   }
 
+  private firstChoices(): Source[] {
+    return sourcesFor(this.builtInRules, this.channel).filter((rule: Source) =>
+      !this.rules.some((saved: Source) => saved.key === rule.key))
+  }
+
+  private async pickFirst(rule: Source, andSearch: boolean): Promise<void> {
+    if (this.catalog || this.disposed || this.saving || this.selected().length || (andSearch && !searchTerm(this.term))) return
+    // A locally configured endpoint can share a key with a built-in rule.
+    // Activate only the exact rule the user saw, never replace it by key.
+    const rows = sourcesFor(this.rules, this.channel).concat(this.firstChoices())
+    const fingerprint = JSON.stringify(rule)
+    if (!rows.some((item: Source) => JSON.stringify(item) === fingerprint)) return
+    await this.persistSource(rule, false, andSearch)
+  }
+
   private async save(rule: Source, remove: boolean, andSearch: boolean = false): Promise<void> {
     if (this.saving || this.disposed || !this.catalog) return
     const fingerprint = JSON.stringify(rule)
     const rows = remove ? sourcesFor(this.rules, this.channel) : this.available()
     if (!rows.some((s: Source) => JSON.stringify(s) === fingerprint)) return
     if (andSearch && (remove || !this.quickSearch(rule))) return
+    await this.persistSource(rule, remove, andSearch)
+  }
+
+  private async persistSource(rule: Source, remove: boolean, andSearch: boolean): Promise<void> {
+    const catalog = this.catalog
+    const fingerprint = JSON.stringify(rule)
     const term = searchTerm(this.term)
     const first = !remove && !this.selected().length
-    const next = this.rules.filter((s: Source) => s.key !== rule.key)
-    if (!remove) next.push(rule)
+    const next = this.rules.slice()
+    const index = next.findIndex((saved: Source) => saved.key === rule.key)
+    if (remove) {
+      if (index < 0) return
+      next.splice(index, 1)
+    } else if (index >= 0) next[index] = rule
+    else next.push(rule)
     const text = JSON.stringify({ rules: next })
     if (text.length > 24000 || next.length > 32) {
-      this.note = '本机规则已达上限，请先移除部分来源'
+      if (catalog) this.note = '本机规则已达上限，请先移除部分来源'
+      else this.status = '本机规则已达上限，请先在来源管理中移除部分来源'
       return
     }
     this.reset()
@@ -268,15 +324,17 @@ export struct SearchPanel {
       this.store.putSync('rules', text)
       this.store.putSync('disabled', this.disabled)
       await this.store.flush()
-      if (this.disposed || id !== this.serial || !this.catalog) return
+      if (this.disposed || id !== this.serial || this.catalog !== catalog) return
       this.note = remove ? '已移除 ' + rule.name : '已启用 ' + rule.name
       const selected = this.selected()
       if (first && selected.length === 1 && JSON.stringify(selected[0]) === fingerprint) {
-        this.back()
+        if (catalog) this.leaveCatalog()
         if (andSearch && term === searchTerm(this.term)) this.submit(term)
       }
     } catch (_) {
-      if (id === this.serial && !this.disposed) this.note = '更改仅本次生效，未能保存到本机'
+      if (id !== this.serial || this.disposed) return
+      if (catalog) this.note = '更改仅本次生效，未能保存到本机'
+      else this.status = '仅本次启用，未能保存到本机'
     } finally { this.saving = false }
   }
 
@@ -295,6 +353,7 @@ export struct SearchPanel {
 
   private async pasteRules(): Promise<void> {
     if (this.disposed || this.saving) return
+    const fromCatalog = this.catalog
     this.catalogFor()
     const id = this.serial
     this.pending = []
@@ -306,6 +365,7 @@ export struct SearchPanel {
     } catch (_) {
       if (this.disposed || id !== this.serial || !this.catalog) return
       this.note = '请在输入框中长按粘贴规则'
+      this.editorFromCatalog = fromCatalog
       this.pasting = true
     }
   }
@@ -314,7 +374,7 @@ export struct SearchPanel {
     this.stop()
     this.catalog = true
     this.pasting = false
-    this.pending = offlineCatalog()
+    this.pending = this.builtInRules.slice()
     this.note = this.available().length ? '' : '此分类的内置来源均已添加'
   }
 
@@ -327,7 +387,8 @@ export struct SearchPanel {
       return
     }
     const sources = this.selected()
-    if (!sources.length) { this.catalogFor(); return }
+    // First-use choices are already visible below the search field.
+    if (!sources.length) return
     this.reset()
     this.toTop()
     if (this.remember) this.setHistory(true, [term].concat(this.recent.filter((word: string) => word !== term)))
@@ -433,12 +494,13 @@ export struct SearchPanel {
   @Builder
   ruleActions() {
     Row({ space: 8 }) {
-      SearchChip({ label: this.catalog ? '内置来源' : '选择来源', selected: true, tap: () => {
-        if (this.catalog) this.builtIns()
-        else this.catalogFor()
-      } })
+      if (this.catalog) {
+        SearchChip({ label: '内置来源', tap: () => this.builtIns() })
+      } else {
+        Text('导入来源').fontSize(15).fontColor($r('app.color.ink')).layoutWeight(1)
+      }
       PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
-        .height(38).fontSize(14).backgroundColor('#0A59F7')
+        .height(40).fontSize(14).backgroundColor('#0A59F7')
         .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
           if (result === PasteButtonOnClickResult.SUCCESS) this.pasteRules()
           else this.catalogFor(true)
@@ -449,7 +511,21 @@ export struct SearchPanel {
   }
 
   @Builder
-  sourceRow(rule: Source, selected: boolean) {
+  private sourceHeading(title: string) {
+    Text(title).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.muted'))
+      .padding({ left: 12, right: 12, top: 6, bottom: 8 }).width('100%')
+  }
+
+  @Builder
+  private activation(rule: Source) {
+    Row({ space: 8 }) {
+      SearchChip({ label: '仅启用', target: rule.name, tap: () => { this.save(rule, false) } })
+      SearchChip({ label: '启用并搜索', target: rule.name, selected: true, tap: () => { this.save(rule, false, true) } })
+    }
+  }
+
+  @Builder
+  private sourceRow(rule: Source, mode: SourceMode) {
     Column({ space: 8 }) {
       Row({ space: 10 }) {
         Column({ space: 3 }) {
@@ -457,24 +533,55 @@ export struct SearchPanel {
             .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
           Text(rule.baseUrl.slice(8)).fontSize(13).fontColor($r('app.color.muted')).wordBreak(WordBreak.BREAK_ALL)
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        if (selected) {
+        if (mode === 'saved' || mode === 'switches') {
           Toggle({ type: ToggleType.Switch, isOn: !this.disabled.includes(rule.key) })
             .accessibilityText('启用' + rule.name)
             .onChange((on: boolean) => this.toggle(rule.key, on))
-          IconAction({ glyph: $r('sys.symbol.trash'), label: '移除' + rule.name, action: () => this.confirmRemoval(rule) })
+          if (mode === 'saved') {
+            IconAction({ glyph: $r('sys.symbol.trash'), label: '移除' + rule.name, action: () => this.confirmRemoval(rule) })
+          }
+        } else if (mode === 'first') {
+          if (searchTerm(this.term)) {
+            SearchChip({ label: '启用并搜索', target: rule.name, tap: () => { this.pickFirst(rule, true) } })
+          } else {
+            SearchChip({ label: '启用', target: rule.name, tap: () => { this.pickFirst(rule, false) } })
+          }
         } else if (!this.quickSearch(rule)) {
           SearchChip({ label: this.rules.some((s: Source) => s.key === rule.key) ? '更新并启用' : '启用',
-            selected: true, tap: () => { this.save(rule, false) } })
+            target: rule.name, tap: () => { this.save(rule, false) } })
+        } else if (this.wide) {
+          this.activation(rule)
         }
       }.width('100%')
-      if (!selected && this.quickSearch(rule)) {
-        Row({ space: 8 }) {
-          SearchChip({ label: '仅启用', tap: () => { this.save(rule, false) } })
-          SearchChip({ label: '启用并搜索', selected: true, tap: () => { this.save(rule, false, true) } })
-        }.width('100%').justifyContent(FlexAlign.End)
+      if (!this.wide && mode === 'available' && this.quickSearch(rule)) {
+        Row() { this.activation(rule) }.width('100%').justifyContent(FlexAlign.End)
       }
     }.enabled(!this.saving).padding({ left: 16, right: 12, top: 10, bottom: 10 }).constraintSize({ minHeight: 68 })
-      .borderRadius(18).backgroundColor($r('app.color.surface')).width('100%')
+      .backgroundColor($r('app.color.surface')).width('100%')
+  }
+
+  @Builder
+  private sourceGroup($$: SourceGroup) {
+    if ($$.rows.length) {
+      ListItemGroup({ header: this.sourceHeading($$.title) }) {
+        ForEach($$.rows, (rule: Source, index: number) => {
+          ListItem() { this.sourceRow(rule, $$.mode) }
+            .borderRadius({ topLeft: index ? 0 : 18, topRight: index ? 0 : 18,
+              bottomLeft: index + 1 === $$.rows.length ? 18 : 0, bottomRight: index + 1 === $$.rows.length ? 18 : 0 }).clip(true)
+        }, (rule: Source, index: number) => $$.mode + ':' + index + ':' + $$.rows.length + ':' + JSON.stringify(rule))
+      }.divider({ strokeWidth: 0.5, color: $r('app.color.files_divider'), startMargin: 16, endMargin: 16 })
+    }
+  }
+
+  @Builder
+  private sourceSummary() {
+    Column({ space: 4 }) {
+      if (!this.selected().length && searchTerm(this.term)) {
+        Text('搜索“' + searchTerm(this.term) + '”').fontSize(16).fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.ink')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      Text('搜索词只会发送给已启用的来源。').fontSize(14).fontColor($r('app.color.muted'))
+    }.alignItems(HorizontalAlign.Start)
   }
 
   @Builder
@@ -482,13 +589,15 @@ export struct SearchPanel {
     List({ space: 10 }) {
       ListItem() {
         Column({ space: 10 }) {
-          if (!this.selected().length && searchTerm(this.term)) {
-            Text('搜索“' + searchTerm(this.term) + '”').fontSize(16).fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.ink')).wordBreak(WordBreak.BREAK_ALL)
+          if (this.wide) {
+            Row({ space: 16 }) {
+              Column() { this.sourceSummary() }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              this.ruleActions()
+            }.width('100%')
+          } else {
+            this.sourceSummary()
+            this.ruleActions()
           }
-          Text('选择你信任的来源。点按搜索时才会发送关键词。')
-            .fontSize(14).lineHeight(21).fontColor($r('app.color.muted'))
-          this.ruleActions()
           if (this.pasting) {
             TextArea({ text: this.custom, placeholder: '粘贴不含账号或密钥的公开 JSON 规则' })
               .height(108).maxLength(120000).fontSize(14).fontColor($r('app.color.ink'))
@@ -500,18 +609,8 @@ export struct SearchPanel {
           }
         }.alignItems(HorizontalAlign.Start).width('100%').padding(16).borderRadius(18).backgroundColor($r('app.color.surface'))
       }
-      if (this.available().length) {
-        ListItem() { Text('可添加的来源').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.muted')) }
-        ForEach(this.available(), (rule: Source) => {
-          ListItem() { this.sourceRow(rule, false) }
-        }, (rule: Source) => 'off-' + JSON.stringify(rule))
-      }
-      if (sourcesFor(this.rules, this.channel).length) {
-        ListItem() { Text('本机来源').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.muted')) }
-        ForEach(sourcesFor(this.rules, this.channel), (rule: Source) => {
-          ListItem() { this.sourceRow(rule, true) }
-        }, (rule: Source) => 'on-' + JSON.stringify(rule))
-      }
+      this.sourceGroup({ title: '本机来源', rows: sourcesFor(this.rules, this.channel), mode: 'saved' })
+      this.sourceGroup({ title: '可添加的来源', rows: this.available(), mode: 'available' })
     }.layoutWeight(1).width('100%').scrollBar(BarState.Off)
   }
 
@@ -621,18 +720,24 @@ export struct SearchPanel {
   }
 
   @Builder
-  firstUse() {
-    Column({ space: 12 }) {
-      Text(this.channel === 0 ? '选择网盘搜索来源' : '选择磁力搜索来源')
-        .fontSize(18).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-      Text('从列表选择或粘贴公开规则，关键词会保留。')
-        .fontSize(14).fontColor($r('app.color.muted')).textAlign(TextAlign.Center).lineHeight(21)
-      this.ruleActions()
-    }.padding(20).backgroundColor($r('app.color.surface')).width('100%').borderRadius(18)
+  private firstUse() {
+    List({ space: 6 }) {
+      ListItem() {
+        Text(this.status || '搜索词只会发送给已启用的来源。')
+          .fontSize(13).fontColor(this.status ? $r('app.color.warning') : $r('app.color.muted'))
+          .padding({ left: 12, right: 12, top: 2, bottom: 2 }).width('100%')
+      }
+      if (!this.wide) {
+        ListItem() { this.ruleActions() }.padding({ left: 16, right: 8, top: 6, bottom: 6 })
+          .backgroundColor($r('app.color.surface')).borderRadius(18)
+      }
+      this.sourceGroup({ title: '已停用的来源', rows: sourcesFor(this.rules, this.channel), mode: 'first' })
+      this.sourceGroup({ title: '内置来源', rows: this.firstChoices(), mode: 'first' })
+    }.layoutWeight(1).width('100%').contentEndOffset(16).scrollBar(BarState.Auto)
   }
 
   @Builder
-  searchBody() {
+  private channelSelector() {
     Sections({ labels: ['网盘', '磁力'], selected: this.channel, choose: (i: number) => {
       if (this.channel !== i) {
         this.reset()
@@ -642,6 +747,13 @@ export struct SearchPanel {
         this.channel = i
       }
     } })
+  }
+
+  @Builder
+  searchBody() {
+    if (!this.wide) {
+      this.channelSelector()
+    }
     Row({ space: 8 }) {
       Search({ value: this.term, placeholder: '输入关键词' })
         .layoutWeight(1).height(44).fontColor($r('app.color.ink')).backgroundColor($r('app.color.surface')).maxLength(120)
@@ -652,13 +764,18 @@ export struct SearchPanel {
           if (this.loading) this.stop()
           else this.submit(this.term)
         } })
+      } else if (this.wide) {
+        Column() { this.ruleActions() }.width(248).backgroundColor($r('app.color.surface'))
+          .padding({ left: 14, right: 4, top: 2, bottom: 2 }).borderRadius(22)
       }
     }.width('100%')
     if (!this.selected().length) {
-      Scroll() { this.firstUse() }.layoutWeight(1).width('100%').align(Alignment.Top)
+      this.firstUse()
     } else {
-      Text('搜索来源  ' + this.selected().map((s: Source) => s.baseUrl.slice(8)).join('、'))
-        .fontColor($r('app.color.muted')).fontSize(12).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+      if (this.current || this.advanced) {
+        Text('搜索来源  ' + this.selected().map((s: Source) => s.baseUrl.slice(8)).join('、'))
+          .fontColor($r('app.color.muted')).fontSize(12).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
       List({ space: 10, scroller: this.scroller }) {
         if (this.advanced) {
           ListItem() { this.filterControls() }
@@ -673,6 +790,9 @@ export struct SearchPanel {
               }
             }.scrollable(ScrollDirection.Horizontal).width('100%').scrollBar(BarState.Off)
           }
+        }
+        if (!this.current && !this.advanced && !this.loading) {
+          this.sourceGroup({ title: '搜索来源', rows: sourcesFor(this.rules, this.channel), mode: 'switches' })
         }
         if (this.status || this.hasFilter()) {
           ListItem() {
@@ -716,7 +836,7 @@ export struct SearchPanel {
   }
 
   build() {
-    Column({ space: 12 }) {
+    Column({ space: this.wide ? 8 : 12 }) {
       Row({ space: 10 }) {
         IconAction({ action: () => {
           if (!this.back()) this.onClose()
@@ -724,6 +844,9 @@ export struct SearchPanel {
         Text(this.catalog ? (this.channel === 0 ? '网盘来源' : '磁力来源') : '资源搜索')
           .fontSize(22).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink')).layoutWeight(1)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (this.wide && !this.catalog) {
+          Column() { this.channelSelector() }.width(196)
+        }
         if (!this.catalog) {
           if (this.selected().length) {
             IconAction({ glyph: $r('sys.symbol.slider_horizontal_2'), label: '筛选和搜索历史', action: () => {
@@ -731,9 +854,8 @@ export struct SearchPanel {
               this.toTop()
             } })
           }
-          if (this.selected().length) {
-            SearchChip({ label: '来源 ' + this.selected().length, tap: () => this.catalogFor() })
-          }
+          SearchChip({ label: this.selected().length ? '来源 ' + this.selected().length : '管理来源',
+            tap: () => this.catalogFor() })
         }
       }.width('100%')
       if (this.catalog) {
@@ -744,6 +866,7 @@ export struct SearchPanel {
     }
     .alignItems(HorizontalAlign.Start)
     .backgroundColor($r('app.color.start_window_background'))
-    .width('100%').height('100%').padding({ top: 12, left: 16, right: 16, bottom: 6 })
+    .width('100%').height('100%').padding({ top: this.wide ? 8 : 12, left: 16, right: 16, bottom: 6 })
+    .onAreaChange((_old: Area, area: Area) => { this.wide = Number(area.width) >= 600 })
   }
 }

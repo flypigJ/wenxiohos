@@ -41,6 +41,11 @@ function mock(reply,db=new Map(),clipboard=()=>{throw Error('Read denied')}) {
 test('first use keeps the keyword, filters rules by channel, enables one explicitly and sends no automatic search',async()=>{
   const {panel,calls,db}=mock(()=>({items:[hit('result')]}))
   panel.submit('资料')
+  assert.equal(panel.catalog,false)
+  assert.equal(panel.term,'资料')
+  assert.equal(calls.length,0)
+  assert.equal(panel.firstChoices().length,16)
+  panel.catalogFor()
   assert.equal(panel.catalog,true)
   assert.equal(calls.length,0)
   assert.equal(panel.available().length,16)
@@ -506,7 +511,8 @@ test('a denied, cancelled or unrelated clipboard read does not reveal text or re
 test('closing the catalog, changing the term or leaving mid-save never starts a background search',async()=>{
   for (const cancel of [p=>p.back(),p=>{p.back();p.catalogFor()},p=>p.editTerm('changed'),p=>p.aboutToDisappear()]) {
     const {panel,calls}=mock(()=>assert.fail())
-    panel.submit('old')
+    panel.editTerm('old')
+    panel.catalogFor()
     panel.preview(JSON.stringify(source('pick')))
     let settle
     panel.store.flush=()=>new Promise(r=>{settle=r})
@@ -515,6 +521,126 @@ test('closing the catalog, changing the term or leaving mid-save never starts a 
     settle()
     await saving
     await flush()
+    assert.equal(calls.length,0)
+  }
+})
+
+test('first-use rows expose the actual channel and never submit until the chosen action asks',async()=>{
+  const {panel,calls,db}=mock(()=>({items:[]}))
+  const defaults=panel.firstChoices()
+  assert.equal(defaults.length,16)
+  assert.ok(defaults.every(row=>row.kind==='disk'))
+  const term='项目资料'
+  panel.editTerm(term)
+  assert.equal(calls.length,0)
+  await panel.pickFirst(defaults[0],false)
+  await flush()
+  assert.equal(panel.catalog,false)
+  assert.equal(panel.term,term)
+  assert.equal(calls.length,0)
+  assert.deepEqual(panel.selected().map(row=>row.key),[defaults[0].key])
+  panel.catalogFor()
+  panel.toggle(defaults[0].key,false)
+  panel.back()
+  const {panel:again,calls:requests}=mock(()=>({items:[]}),db)
+  assert.equal(again.firstChoices().length,15)
+  assert.ok(!again.firstChoices().some(row=>row.key===defaults[0].key))
+  again.editTerm(term)
+  await again.pickFirst(again.rules[0],true)
+  await flush()
+  assert.deepEqual(requests.map(u=>u.origin),[defaults[0].baseUrl])
+  assert.equal(again.current,term)
+  assert.equal(again.rules.length,1)
+  assert.equal(again.catalog,false)
+})
+
+test('first-use choices reject stale channels, substituted rules and old taps',async()=>{
+  const {panel,calls}=mock(()=>({items:[]}))
+  const [sample,choice]=panel.firstChoices()
+  panel.editTerm('资源')
+  panel.channel=1
+  assert.equal(panel.firstChoices().length,2)
+  await panel.pickFirst(sample,true)
+  panel.channel=0
+  await panel.pickFirst({...sample,baseUrl:'https://different.example.org'},true)
+  await panel.pickFirst(source('pasted'),true)
+  assert.deepEqual([panel.rules,calls],[[],[]])
+  await panel.pickFirst(choice,true)
+  await panel.pickFirst(sample,true)
+  await flush()
+  assert.deepEqual(calls.map(u=>u.origin),[choice.baseUrl])
+  assert.deepEqual(panel.rules.map(r=>r.key),[choice.key])
+})
+
+test('editing, leaving or entering source management during a one-tap save cancels dispatch',async()=>{
+  for(const cancel of [p=>p.back(),p=>p.catalogFor(),p=>{p.editTerm('其他');p.editTerm('开始')},p=>p.aboutToDisappear()]){
+    const {panel,calls}=mock(()=>assert.fail())
+    panel.editTerm('开始')
+    let finish
+    panel.store.flush=()=>new Promise(r=>{finish=r})
+    const choose=panel.pickFirst(panel.firstChoices()[0],true)
+    cancel(panel)
+    finish()
+    await choose
+    await flush()
+    assert.equal(calls.length,0)
+    assert.equal(panel.saving,false)
+  }
+})
+
+test('quick source switches affect the next explicit search and never another channel or an active query',async()=>{
+  const {panel,calls}=mock(()=>({items:[]}))
+  panel.rules=[source('one'),source('two'),source('other','magnet')]
+  panel.editTerm('test')
+  panel.toggle('other',false)
+  panel.toggle('one',false)
+  assert.deepEqual(panel.disabled,['one'])
+  assert.deepEqual(calls,[])
+  panel.submit(panel.term)
+  panel.toggle('two',false)
+  await flush()
+  assert.deepEqual(calls.map(url=>url.host),['two.example.org'])
+  assert.deepEqual(panel.disabled,['one'])
+  panel.editTerm('')
+  panel.toggle('two',false)
+  assert.deepEqual(panel.selected(),[])
+  assert.equal(panel.catalog,false)
+  panel.toggle('one',true)
+  assert.deepEqual(panel.selected(),[])
+})
+
+test('a disabled custom entry keeps its domain if it uses the key of a built-in source',async()=>{
+  const {panel,calls}=mock(()=>({items:[]}))
+  const builtin=panel.firstChoices()[0]
+  const custom=source(builtin.key)
+  panel.rules=[custom]
+  panel.disabled=[custom.key]
+  panel.editTerm('文档')
+  await panel.pickFirst(builtin,true)
+  assert.deepEqual(calls,[])
+  await panel.pickFirst(custom,true)
+  await flush()
+  assert.deepEqual(calls.map(url=>url.origin),[custom.baseUrl])
+  assert.deepEqual(panel.rules,[custom])
+})
+
+test('back from manual source input restores the page that opened it and keeps the keyword',()=>{
+  for (const enteredFromList of [true,false]) {
+    const {panel,calls}=mock(()=>assert.fail())
+    panel.editTerm('计划')
+    if(enteredFromList)panel.catalogFor()
+    panel.catalogFor(true)
+    panel.custom='draft'
+    assert.equal(panel.back(),true)
+    assert.equal(panel.pasting,false)
+    assert.equal(panel.catalog,enteredFromList)
+    if(enteredFromList) {
+      assert.ok(panel.available().length)
+      assert.equal(panel.back(),true)
+    }
+    assert.equal(panel.catalog,false)
+    assert.equal(panel.term,'计划')
+    assert.equal(panel.custom,'draft')
     assert.equal(calls.length,0)
   }
 })
