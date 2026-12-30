@@ -1,5 +1,6 @@
 // Categories and filename handling follow lib/domain/cloud_search_options.dart
 // and lib/domain/file_types.dart.
+import { textDocumentName } from '../media/MediaFormat'
 import { DriveFile, fileKey } from './Files'
 
 export const directoryTypes: string[] = ['全部', '视频', '文档', '图片', '音频', '压缩包', '文件夹', '其他']
@@ -15,6 +16,13 @@ export interface DirectoryHit {
   file: DriveFile
   path: DriveFile[]
   location: string
+}
+
+// Save and download are separate grants. A no-download share may still be
+// saved to the signed-in user's own drive.
+export function restorableHit(path: DriveFile[], files: DriveFile[]): boolean {
+  return files.length > 0 && path.concat(files).every((file: DriveFile) =>
+    !!file.id && !file.restoreBlocked && !file.readOnly && !file.space)
 }
 
 // Scope keys to the whole breadcrumb, never a translated label. Some
@@ -63,7 +71,8 @@ export function directorySelection(hits: DirectoryHit[]): DirectoryGroup[] {
     if (other) {
       if (other.name !== row.name || other.bytes !== row.bytes || other.modified !== row.modified ||
         other.contentRevision !== row.contentRevision || other.md5 !== row.md5 || other.grant !== row.grant ||
-        other.downloadBlocked !== row.downloadBlocked) throw new Error('文件已变化，请重新搜索')
+        other.downloadBlocked !== row.downloadBlocked || other.restoreBlocked !== row.restoreBlocked ||
+        other.readOnly !== row.readOnly) throw new Error('文件已变化，请重新搜索')
       continue
     }
     files.set(key, row)
@@ -128,21 +137,15 @@ export interface DirectoryProgress {
   matches: number
 }
 
-const textSuffixes: Set<string> = new Set<string>(('txt text log csv tsv srt lrc conf config properties env vtt ass ssa ' +
-  'gitignore gitattributes lock js mjs cjs jsx ts tsx py pyw sh bash zsh ps1 psm1 dart java kt kts c h cpp ' +
-  'cc hpp cs go rs php rb lua swift sql json jsonc yaml yml xml html htm svg vue css scss ini toml bat cmd md markdown').split(' '))
-
 function category(file: DriveFile): string {
   if (file.folder) return '文件夹'
   const name = file.name.toLowerCase()
   const ext = name.slice(name.lastIndexOf('.') + 1)
-  if (['mp4', 'mkv', 'avi', 'mov', 'flv', 'ts', 'm3u8', 'm4v', 'webm', 'wmv'].includes(ext)) return '视频'
-  if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'avif'].includes(ext)) return '图片'
-  if (['mp3', 'm4a', 'aac', 'flac', 'wav', 'ogg', 'opus'].includes(ext)) return '音频'
-  const text = name.endsWith('.zip') ? name.slice(0, -4) : name
-  if (['readme', 'license', 'licence', 'makefile', 'dockerfile', '.bashrc', '.zshrc'].includes(text) ||
-    textSuffixes.has(text.slice(text.lastIndexOf('.') + 1)) ||
-    ['pdf', 'epub', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'odt', 'ods', 'odp', 'rtf'].includes(ext)) return '文档'
+  if (['mp4', 'mkv', 'avi', 'mov', 'flv', 'ts', 'm3u8', 'm4v', 'webm', 'wmv', '3gp'].includes(ext)) return '视频'
+  if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'avif', 'heic', 'heif'].includes(ext)) return '图片'
+  if (['mp3', 'm4a', 'aac', 'flac', 'wav', 'ogg', 'opus', 'amr', 'ape'].includes(ext)) return '音频'
+  if (textDocumentName(name) ||
+    ['pdf', 'epub', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'odt', 'ods', 'odp', 'rtf', 'ofd'].includes(ext)) return '文档'
   if (['zip', 'rar', '7z', 'gz', 'tar', 'iso'].includes(ext)) return '压缩包'
   return '其他'
 }

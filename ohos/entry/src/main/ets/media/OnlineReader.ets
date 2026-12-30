@@ -1,11 +1,15 @@
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { MediaRefresh, MediaSourceTicket } from './MediaFormat'
+import { Pan115Ticket } from '../transfers/Pan115Ticket'
 
 export function privateSource(url: string, headers: Record<string, string>, cloud: boolean): boolean {
   return cloud || Object.keys(headers).length > 0 || /^https?:\/\/(?:[^\/?#]*@|.*[?#])/i.test(url)
 }
 
 export function previewError(reason: string): string {
+  if (reason === 'archive') return '文件实际是压缩包，请下载后解压查看'
+  if (reason === 'binary') return '文件包含二进制内容，无法作为文本预览'
+  if (reason === 'encoding') return '无法识别文本编码，支持 UTF-8、UTF-16 和 GBK'
   if (reason === 'denied') return '无权读取文件或登录已过期，请返回网盘重新打开'
   if (reason === 'refresh') return '无法更新文件链接，请重试或返回网盘重新打开'
   if (reason === 'changed') return '文件已变化，请刷新目录后重新打开'
@@ -42,6 +46,8 @@ export class OnlineReader {
   private source: string
   private authorization: Record<string, string> = {}
   private request?: rcp.Request
+  private readonly ticket?: Pan115Ticket
+  private readonly authorized?: () => boolean
   private stopped: boolean = false
   private generation: number = 0
 
@@ -81,10 +87,17 @@ export class OnlineReader {
     }
   }
 
-  constructor(url: string, headers: Record<string, string>, cloud: boolean) {
+  constructor(url: string, headers: Record<string, string>, cloud: boolean, authorized?: () => boolean) {
     const fixed = privateSource(url, headers, cloud)
     this.authorization = OnlineReader.snapshot(url, headers, cloud)
     this.source = url.split('#')[0]
+    // Both personal and shared 115 originals carry this fixed Referer.
+    // Only count provider file reads, never arbitrary URLs containing c.
+    if (cloud && Object.keys(this.authorization).some((key: string) =>
+      key.toLowerCase() === 'referer' && this.authorization[key] === 'https://115.com/')) {
+      this.ticket = Pan115Ticket.from(this.source)
+      this.authorized = authorized
+    }
     this.session = rcp.createSession({ requestConfiguration: {
       transfer: { autoRedirect: !fixed, timeout: { connectMs: 9000, transferMs: 45000 } }
     } })
@@ -92,6 +105,7 @@ export class OnlineReader {
 
   cancel(): void {
     this.generation++
+    this.ticket?.cancel(this)
     if (this.request) {
       try { this.session.cancel(this.request) } catch {}
       this.request = undefined
@@ -123,7 +137,6 @@ export class OnlineReader {
     if (range) headers['Range'] = 'bytes=' + offset + '-' + end
     if (range && version) headers['If-Range'] = version
     const request = new rcp.Request(this.source, 'GET', headers)
-    this.request = request
     const parts: ArrayBuffer[] = []
     let count = 0
     let excess = false
@@ -138,13 +151,23 @@ export class OnlineReader {
       count += part.byteLength
     }
     let response: rcp.Response
+    let admitted = false
     try {
+      if (this.ticket) {
+        await this.ticket.take(this)
+        admitted = true
+        if (this.generation !== serial || this.stopped || (this.authorized && !this.authorized())) {
+          throw new Error('cancelled')
+        }
+      }
+      this.request = request
       response = await this.session.fetch(request)
     } catch {
-      if (this.generation !== serial) throw new Error('cancelled')
+      if (this.generation !== serial || this.request !== request) throw new Error('cancelled')
       if (excess) throw new Error(range ? 'range' : 'limit')
       throw new Error('network')
     } finally {
+      if (admitted) this.ticket?.release()
       if (this.request === request) this.request = undefined
     }
     if (this.generation !== serial) throw new Error('cancelled')

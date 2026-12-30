@@ -29,7 +29,24 @@ const MAX_PAGES: number = 100
 const MAX_FILES: number = 10000
 const NOT_AVAILABLE: string = '分享需要验证、已失效或提取码有误，请在官网查看'
 const BAD_LIST: string = '网盘未返回完整目录，请刷新或在官网查看'
+const LAN_EXPIRED: string = '蓝奏分页已失效，请刷新目录'
+const LAN_LIFETIME: number = 15 * 60 * 1000
 const skyShareEndpoint = /^https:\/\/cloud\.189\.cn\/api\/open\/share\/(?:getShareInfoByCodeV2|checkAccessCode|listShareDir)\.action\?/
+
+// Keep the form in one browsing session. A child directory gets its own
+// form from its landing page. Only file rows are returned to the UI.
+interface LanzouPages {
+  origin: string
+  referer: string
+  form: string
+  knownPageSize: boolean
+  files: DriveFile[]
+  seen: Map<string, DriveFile>
+  current: () => boolean
+  page: number
+  expires: number
+  busy: boolean
+}
 
 // Only an explicit, unambiguous request for a signed-in viewer allows
 // the guest request to be repeated with personal credentials.
@@ -282,6 +299,7 @@ export class ExtraShares {
   private readonly restoreBinding?: CopyBinding
   private command?: MobileCommand
   private panPages?: Pan123Listing
+  private lanPages?: LanzouPages
   private woLink?: WopanShare
 
   constructor(link: Link, account: string = '', content?: ShareContent, restoreBinding?: CopyBinding, woLink?: WopanShare) {
@@ -312,6 +330,7 @@ export class ExtraShares {
     this.stopped = true
     this.command = undefined
     this.panPages?.close()
+    this.lanPages = undefined
     this.account = ''
     this.skyLogin = undefined
     this.woLink?.cancel()
@@ -391,6 +410,9 @@ export class ExtraShares {
         if (err === Pan123Listing.limited) throw Pan123Listing.limited
         throw new Error(this.stopped ? '已停止' : NOT_AVAILABLE)
       }
+      if (this.link.platform === 'lanzou' && ![NOT_AVAILABLE, '已停止', '服务限流，请稍后重试'].includes(message)) {
+        throw new Error(this.stopped ? '已停止' : '蓝奏目录读取失败，请稍后重试')
+      }
       if (['feijipan', 'tianyi'].includes(this.link.platform) &&
         !['请先登录网盘', '登录已过期，请重新登录', '已停止', '服务限流，请稍后重试'].includes(message)) {
         throw new Error(NOT_AVAILABLE)
@@ -445,6 +467,7 @@ export class ExtraShares {
   }
 
   async list(folder: string): Promise<DriveFile[]> {
+    this.lanPages = undefined
     this.members.clear()
     this.restoreDetails.clear()
     this.restoreId = ''
@@ -460,7 +483,7 @@ export class ExtraShares {
     return rows
   }
 
-  private async readDirectory(folder: string): Promise<DriveFile[]> {
+  private async readDirectory(folder: string, lanCurrent?: () => boolean): Promise<DriveFile[]> {
     if (this.stopped) throw new Error('已停止')
     if (this.link.platform !== classify(hostOf(this.link.url)) || !canList(this.link.platform)) {
       throw new Error('网盘地址与来源不一致')
@@ -507,7 +530,7 @@ export class ExtraShares {
       return this.recordList(id, folder)
     }
     if (this.link.platform === 'ctfile') return this.ctfile(route, folder)
-    if (this.link.platform === 'lanzou') return this.lanzou(folder || route)
+    if (this.link.platform === 'lanzou') return this.lanzou(folder || route, lanCurrent)
     if (this.link.platform === 'baidu') {
       const shortId = parameter(this.link.url, 'surl') || /^\/s\/1([a-zA-Z0-9_-]+)\/?$/.exec(route)?.[1]
       if (!shortId || (folder && !folder.startsWith('/'))) throw new Error('请核对百度分享地址')
@@ -972,13 +995,43 @@ export class ExtraShares {
     throw new Error(BAD_LIST)
   }
 
-  private async lanzou(path: string): Promise<DriveFile[]> {
+  async firstLanzouPage(folder: string, current: () => boolean): Promise<DriveFile[]> {
+    if (this.link.platform !== 'lanzou' || !current()) throw new Error(LAN_EXPIRED)
+    this.lanPages = undefined
+    return this.readDirectory(folder, current)
+  }
+
+  hasMoreLanzou(): boolean {
+    const pages = this.lanPages
+    if (!pages) return false
+    if (!this.stopped && pages.current() && Date.now() < pages.expires) return true
+    this.lanPages = undefined
+    return false
+  }
+
+  async nextLanzouPage(): Promise<DriveFile[]> {
+    const pages = this.lanPages
+    if (!pages || !this.hasMoreLanzou()) throw new Error(LAN_EXPIRED)
+    if (pages.busy) throw new Error('正在读取蓝奏目录，请稍候')
+    pages.busy = true
+    try {
+      const done = await this.readLanzouPage(pages)
+      if (this.lanPages !== pages || !this.hasMoreLanzou()) throw new Error(LAN_EXPIRED)
+      if (done) this.lanPages = undefined
+      return pages.files.slice()
+    } finally {
+      pages.busy = false
+    }
+  }
+
+  private async lanzou(path: string, current?: () => boolean): Promise<DriveFile[]> {
     const host = hostOf(this.link.url)
     if (!lanzouHost(host) ||
       !/^\/[a-zA-Z0-9_-]{2,128}\/?$/.test(path)) throw new Error('该蓝奏地址请使用网页打开')
     const origin = 'https://' + host
     const pageUrl = origin + path
     const source = await this.read(pageUrl, { 'Referer': origin + '/' }, '')
+    if (this.stopped || (current && !current())) throw new Error(LAN_EXPIRED)
     if (/取消分享|文件夹不存在|文件已失效/.test(source)) throw new Error(NOT_AVAILABLE)
     if (!this.pass && /(?:id\s*=\s*["'](?:pwdload|passwddiv)|type\s*=\s*["']password)/i.test(source)) {
       throw new Error('请填写蓝奏分享提取码')
@@ -995,31 +1048,67 @@ export class ExtraShares {
       if (entry && entry[1] !== path) result.add(entry[1], ctName(child[2]), true, '')
       child = children.exec(source)
     }
-    const knownPageSize = /\.length\s*<\s*50\b/.test(source)
-    const seen = new Set<string>()
-    for (let page = 1; page <= MAX_PAGES; page++) {
-      args['pg'] = page.toString()
-      if (page > 1) await new Promise<void>((resolve) => setTimeout(resolve, 350))
-      const reply = await this.fetch(origin + '/filemoreajax.php', { 'Referer': pageUrl, 'Origin': origin,
-        'Content-Type': 'application/x-www-form-urlencoded' }, encodeForm(args))
-      const status = Number(reply['zt'])
-      if (status === 2) return result.files
-      if (status !== 1) throw new Error(NOT_AVAILABLE)
-      const rows = array(reply['text'])
-      if (!rows.length) return result.files
-      const previous = seen.size
-      for (const row of rows) {
-        const ref = field(row, ['id']).split('?')[0]
-        if (!/^[\w-]{1,128}$/.test(ref)) throw new Error(BAD_LIST)
-        if (!seen.has(ref)) {
-          seen.add(ref)
-          result.add(ref, field(row, ['name_all', 'name']), false, sizeLabel(field(row, ['size'])), undefined, 'lanzou', row)
-        }
+    const pages: LanzouPages = { origin, referer: pageUrl, form: encodeForm(args),
+      knownPageSize: /\.length\s*<\s*50\b/.test(source), files: result.files, seen: new Map<string, DriveFile>(),
+      current: current ?? (() => true), page: 1, expires: Date.now() + LAN_LIFETIME, busy: false }
+    // Scans, downloads and explicit full reads never consume a partial listing.
+    while (!await this.readLanzouPage(pages)) {
+      if (current) {
+        if (this.stopped || !current()) throw new Error(LAN_EXPIRED)
+        this.lanPages = pages
+        break
       }
-      if (seen.size === previous) throw new Error(BAD_LIST)
-      if (knownPageSize && rows.length < 50) return result.files
     }
-    throw new Error(BAD_LIST)
+    return pages.files.slice()
+  }
+
+  private async readLanzouPage(pages: LanzouPages): Promise<boolean> {
+    const check = (): void => {
+      if (this.stopped || !pages.current() || Date.now() >= pages.expires ||
+        (pages.busy && this.lanPages !== pages)) throw new Error(LAN_EXPIRED)
+    }
+    if (pages.page > 1) await new Promise<void>((resolve) => setTimeout(resolve, 350))
+    check()
+    const reply = await this.fetch(pages.origin + '/filemoreajax.php', { 'Referer': pages.referer, 'Origin': pages.origin,
+      'Content-Type': 'application/x-www-form-urlencoded' }, pages.form + '&pg=' + pages.page)
+    check()
+    const status = field(reply, ['zt'])
+    if (status === '2') return true
+    if (status === '4') throw new Error('服务限流，请稍后重试')
+    if (status !== '1') throw new Error(NOT_AVAILABLE)
+    const rows = array(reply['text'])
+    if (!rows.length) return true
+    if (rows.length > MAX_FILES) throw new Error(BAD_LIST)
+    // A later row can invalidate the whole page. Stage additions so a retry
+    // uses the same page number, order and original file objects.
+    const staged = new Directory()
+    const fresh = new Map<string, DriveFile>()
+    for (const row of rows) {
+      // A temporary query is not part of the stable file ID.
+      const address = row['id']
+      if (typeof address !== 'string' || address.length > 8192 || /%(?![a-f0-9]{2})/i.test(address)) throw new Error(BAD_LIST)
+      const ref = /^([\w-]{1,128})(?:\?[^\s\x00-\x1f\x7f#]*)?$/.exec(address)?.[1]
+      if (!ref) throw new Error(BAD_LIST)
+      const name = field(row, ['name_all', 'name'])
+      const size = sizeLabel(field(row, ['size']))
+      const old = pages.seen.get(ref) ?? fresh.get(ref)
+      if (old) {
+        if (old.name !== name || old.bytes !== Number(size)) throw new Error('蓝奏目录内容已变化，请刷新后重试')
+        continue
+      }
+      if (pages.files.length + staged.files.length >= MAX_FILES) throw new Error('目录过大，请在官网浏览')
+      staged.add(ref, name, false, size, undefined, 'lanzou', row)
+      fresh.set(ref, staged.files[staged.files.length - 1])
+    }
+    const done = pages.knownPageSize && rows.length < 50
+    if (!staged.files.length || (!done && pages.page >= MAX_PAGES)) throw new Error(BAD_LIST)
+    for (const file of staged.files) {
+      pages.seen.set(file.id, file)
+      pages.files.push(file)
+    }
+    pages.page++
+    pages.expires = Date.now() + LAN_LIFETIME
+    return done
   }
 
   private async pan123(key: string, folder: string): Promise<DriveFile[]> {

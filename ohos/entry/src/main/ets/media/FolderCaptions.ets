@@ -128,7 +128,7 @@ class CaptionJob {
     try {
       if (!this.active()) throw new Error('cancelled')
       if (ticket.bytes > MAX_CAPTION_BYTES) throw new Error('limit')
-      this.reader = new OnlineReader(ticket.url, ticket.headers, true)
+      this.reader = new OnlineReader(ticket.url, ticket.headers, true, (): boolean => this.active())
       const block = await this.reader.read(MAX_CAPTION_BYTES, ticket.bytes)
       if (!this.active()) throw new Error('cancelled')
       return cues(block.data, block.type)

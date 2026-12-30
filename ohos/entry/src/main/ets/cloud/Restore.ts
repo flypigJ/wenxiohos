@@ -1,5 +1,6 @@
 import { shareRestore } from './Capabilities'
 import { DriveFile } from './Files'
+import { DirectoryGroup } from './DirectorySearchModel'
 import { RestoreRequest } from './drives/Protocol'
 
 interface RestoreSource {
@@ -36,6 +37,27 @@ function selectedNames(items: DriveFile[]): Set<string> {
     ids.add(key)
   }
   return names
+}
+
+// A search can return equal provider IDs under different parents. Validate
+// IDs inside each source directory and names across the single destination.
+export function restoreFiles(groups: DirectoryGroup[]): DriveFile[] {
+  const files: DriveFile[] = []
+  const names = new Set<string>()
+  if (!groups.length) throw new Error('请选择要转存的项目')
+  for (const group of groups) {
+    if (group.path.length > 64 || group.path.some((folder: DriveFile) =>
+      !folder.folder || !folder.id || folder.restoreBlocked || folder.readOnly || folder.space)) {
+      throw new Error('所选目录不允许转存')
+    }
+    if (files.length + group.files.length > 100) throw new Error('每次最多选择 100 项')
+    for (const name of selectedNames(group.files)) {
+      if (names.has(name)) throw new Error('所选项目有重名，请分开转存')
+      names.add(name)
+    }
+    files.push(...group.files)
+  }
+  return files
 }
 
 // A submitted task can still be pending or partially successful. Poll only
@@ -113,6 +135,47 @@ export class ShareRestore {
   private started: boolean = false
   submitted: boolean = false
   confirmedRows?: DriveFile[]
+  private saved: number = 0
+  private uncertain: number = 0
+
+  report(total: number): string {
+    const waiting = total - this.saved - this.uncertain
+    const parts: string[] = []
+    if (this.saved) parts.push('已转存 ' + this.saved + ' 项')
+    if (this.uncertain) parts.push(this.uncertain + ' 项待核对')
+    if (waiting > 0) parts.push(waiting + ' 项未提交')
+    return parts.join('，')
+  }
+
+  async runGroups(platform: string, source: () => RestoreSource, drive: RestoreDestination,
+    groups: DirectoryGroup[], parent: string, folder: DriveFile | undefined, current: () => boolean): Promise<void> {
+    if (this.started || !shareRestore(platform) || groups.length < 2 || !current()) throw new Error('请重新打开分享')
+    this.started = true
+    if (!parent || (folder ? !folder.folder || folder.id !== parent || folder.readOnly : parent !== '0')) {
+      throw new Error('请重新选择目标文件夹')
+    }
+    const files = restoreFiles(groups)
+    // Check even the last group's names before we issue the first write.
+    // Each run also rechecks the live destination immediately before saving.
+    const names = new Set<string>(files.map(normalizedName))
+    const entries = await drive.list(parent)
+    if (!current()) throw new Error('账号已变更，请重新选择')
+    if (entries.some((item: DriveFile) => names.has(normalizedName(item)))) throw new Error('目标目录已有同名项目')
+    for (const group of groups) {
+      if (!current()) throw new Error('账号已变更，请重新选择')
+      const task = new ShareRestore()
+      try {
+        await task.run(platform, source(), drive, group.files, group.path, parent, folder, current)
+      } finally {
+        if (task.submitted) {
+          this.submitted = true
+          this.uncertain = group.files.length
+        }
+      }
+      this.saved += group.files.length
+      this.uncertain = 0
+    }
+  }
 
   async run(platform: string, source: RestoreSource, drive: RestoreDestination, selected: DriveFile[],
     path: DriveFile[], parent: string, folder: DriveFile | undefined, current: () => boolean): Promise<void> {

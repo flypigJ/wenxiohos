@@ -1,3 +1,4 @@
+import { TextPreview } from './TextPreview'
 import { pressLight } from '../core/TouchLight'
 import { fileIo as fs, fileUri } from '@kit.CoreFileKit'
 import { IconAction } from '../core/Controls'
@@ -6,7 +7,7 @@ import { filePreview } from '@kit.PreviewKit'
 import { OnlineReader, privateSource, previewError } from './OnlineReader'
 import { util } from '@kit.ArkTS'
 import { pdfViewManager, PdfView, pdfService } from '@kit.PDFKit'
-import { MediaRefresh, MediaSourceTicket, mimeOf, extension, officeFormat } from './MediaFormat'
+import { MediaRefresh, MediaSourceTicket, mimeOf, extension, officeFormat, textDocumentName } from './MediaFormat'
 
 export function online(path: string): boolean {
   return path.startsWith('https://') || path.startsWith('http://')
@@ -26,13 +27,75 @@ export async function openOutside(context: common.UIAbilityContext, path: string
 }
 
 export function decodeBytes(bytes: Uint8Array): string {
-  let encoding = 'utf-8'
-  if (bytes.length >= 2 && bytes[0] === 255 && bytes[1] === 254) {
-    encoding = 'utf-16le'
-  } else if (bytes.length >= 2 && bytes[0] === 254 && bytes[1] === 255) {
-    encoding = 'utf-16be'
+  // Sidecar subtitles have their own byte budget and must not be clipped
+  // at the limits used for the interactive document view.
+  return decodeText(bytes, false).text
+}
+
+interface ReadableText {
+  text: string
+  encoding: string
+  partial: boolean
+}
+
+function archiveBytes(bytes: Uint8Array): boolean {
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b) return true
+  if (bytes.length < 4) return false
+  const signature = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0)
+  return [0x504b0304, 0x504b0506, 0x504b0708, 0x52617221, 0x377abcaf].includes(signature)
+}
+
+function decodeText(bytes: Uint8Array, partial: boolean): ReadableText {
+  if (archiveBytes(bytes)) throw new Error('archive')
+  const decode = (label: string): string => {
+    if (!bytes.length) return ''
+    return util.TextDecoder.create(label, { fatal: true, ignoreBOM: false })
+      .decodeToString(bytes, { stream: partial })
   }
-  return util.TextDecoder.create(encoding).decodeToString(bytes)
+  let encoding = 'UTF-8'
+  let content = ''
+  const little = bytes[0] === 0xff && bytes[1] === 0xfe
+  if (little || (bytes[0] === 0xfe && bytes[1] === 0xff)) {
+    if (!partial && bytes.length % 2 !== 0) throw new Error('encoding')
+    encoding = little ? 'UTF-16 LE' : 'UTF-16 BE'
+    try { content = decode(little ? 'utf-16le' : 'utf-16be') }
+    catch { throw new Error('encoding') }
+  } else {
+    if (bytes.includes(0)) throw new Error('binary')
+    try { content = decode('utf-8') }
+    catch {
+      encoding = 'GBK'
+      try { content = decode('gbk') }
+      catch { throw new Error('encoding') }
+    }
+  }
+  if (/[\x00-\x08\x0b\x0e-\x1f\x7f]/.test(content)) throw new Error('binary')
+  return { text: content.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n'), encoding, partial }
+}
+
+function previewDocument(bytes: Uint8Array, partial: boolean): ReadableText {
+  const result = decodeText(bytes, partial)
+  const value = result.text
+  let end = Math.min(250000, value.length)
+  let start = 0
+  let lines = 1
+  for (let i = 0; i < end; i++) {
+    if (value.charCodeAt(i) === 10) {
+      if (lines === 10000) { end = i; break }
+      lines++
+      start = i + 1
+    } else if (i - start === 12000) {
+      end = i
+      break
+    }
+  }
+  if (end < value.length) {
+    const last = value.charCodeAt(end - 1)
+    if (last >= 0xd800 && last <= 0xdbff) end--
+    result.text = value.slice(0, end)
+    result.partial = true
+  }
+  return result
 }
 
 export async function readBytes(path: string, cap: number): Promise<Uint8Array> {
@@ -66,6 +129,8 @@ export struct DocumentPreview {
   onOriginal: () => void = () => {}
   @State private mime: string = ''
   @State private text: string = ''
+  @State private encoding: string = ''
+  @State private truncated: boolean = false
   @State private status: string = ''
   @State private imagePath: string = ''
   @State private passwordRequired: boolean = false
@@ -78,7 +143,7 @@ export struct DocumentPreview {
   private startX: number = 0
   private startY: number = 0
   @State private loading: boolean = false
-  @State private font: number = 16
+  onCopyText: (content: string) => void = () => {}
   private startScale: number = 1
   private pdf: pdfViewManager.PdfController = new pdfViewManager.PdfController()
   private pdfStarted: boolean = false
@@ -99,8 +164,8 @@ export struct DocumentPreview {
 
   aboutToAppear(): void {
     const ext = extension(this.title, this.url)
-    this.mime = mimeOf(ext)
-    this.office = officeFormat(ext)
+    this.mime = textDocumentName(this.title) ? 'text/plain' : mimeOf(ext)
+    this.office = this.mime !== 'text/plain' && officeFormat(ext)
     if (online(this.url)) {
       try { this.context().getApplicationContext().on('applicationStateChange', this.lifecycle) } catch {}
     }
@@ -212,6 +277,13 @@ export struct DocumentPreview {
     } else if (result !== pdfService.ParseResult.PARSE_SUCCESS) this.status = '无法打开此 PDF'
   }
 
+  private showDocument(bytes: Uint8Array, partial: boolean): void {
+    const document = previewDocument(bytes, partial)
+    this.text = document.text
+    this.encoding = document.encoding
+    this.truncated = document.partial
+  }
+
   private async load(retry: boolean = false): Promise<void> {
     if (this.loading || this.disposed || this.officeOpen || !this.valid()) return
     const asText = this.mime === 'text/plain'
@@ -220,7 +292,7 @@ export struct DocumentPreview {
     if (!asText && !asPdf && !asImage && !this.office) return
     this.loading = true
     this.status = ''
-    const limit = (asText ? 1 : 32) * 1024 * 1024
+    const limit = (asText ? 2 : 32) * 1024 * 1024
     try {
       if (this.office && !canIUse('SystemCapability.FileManagement.FilePreview.Core')) throw new Error('office')
       if (asPdf && this.passwordRequired) {
@@ -237,22 +309,20 @@ export struct DocumentPreview {
           ticket = await OnlineReader.renew(this.refresh, current, this.bytes)
           if (!current()) throw new Error('cancelled')
         }
-        const reader = new OnlineReader(ticket.url, ticket.headers, this.cloud)
+        const reader = new OnlineReader(ticket.url, ticket.headers, this.cloud, current)
         this.reader = reader
         const block = await reader.read(limit, ticket.bytes, asText ? 0 : -1)
         if (!current()) throw new Error('cancelled')
-        if (block.type === 'text/html' && extension(this.title, this.url) !== 'html') throw new Error('denied')
+        if (block.type === 'text/html' && !['html', 'htm'].includes(extension(this.title, this.url))) throw new Error('denied')
         if (asText) {
-          this.text = decodeBytes(new Uint8Array(block.data)) +
-            (block.total > block.data.byteLength ? '\n\n仅显示前 1 MiB' : '')
+          this.showDocument(new Uint8Array(block.data), block.total > block.data.byteLength)
           return
         }
         if (!block.data.byteLength) throw new Error('empty')
         path = await this.temporary(block.data)
       } else if (asText) {
         const bytes = await readBytes(path, limit + 1)
-        if (!this.disposed) this.text = decodeBytes(bytes.subarray(0, limit)) +
-          (bytes.byteLength > limit ? '\n\n仅显示前 1 MiB' : '')
+        if (!this.disposed && this.valid()) this.showDocument(bytes.subarray(0, limit), bytes.byteLength > limit)
         return
       } else if (!asImage && path.startsWith('file://')) path = await this.temporary()
       if (this.disposed || !this.valid()) return
@@ -323,17 +393,10 @@ export struct DocumentPreview {
               TapGesture({ count: 2 }).onAction(() => this.zoomTo(this.imageZoom > 1 ? 1 : 2, 0, 0))
             ))
         } else if (this.mime === 'text/plain') {
-          Column() {
-            Scroll() {
-              Text(this.text).fontSize(this.font).fontColor($r('app.color.ink')).width('100%').padding(18)
-                .lineHeight(this.font * 1.65).copyOption(CopyOptions.LocalDevice)
-            }.layoutWeight(1).align(Alignment.TopStart)
-            Row({ space: 14 }) {
-              IconAction({ glyph: $r('sys.symbol.minus'), label: '缩小字号', action: () => { this.font = Math.max(12, this.font - 2) } })
-              Text(this.font.toString()).fontColor($r('app.color.ink'))
-              IconAction({ glyph: $r('sys.symbol.plus'), label: '放大字号', action: () => { this.font = Math.min(32, this.font + 2) } })
-            }.padding(12)
-          }.height('100%')
+          if (this.encoding && !this.loading && !this.status) {
+            TextPreview({ title: this.title, content: this.text, encoding: this.encoding,
+              truncated: this.truncated, copy: (content: string) => { if (this.valid()) this.onCopyText(content) } })
+          }
         } else if (!this.office && !this.mime.startsWith('image/')) {
           Text('该格式请用其他应用打开').fontColor($r('app.color.muted'))
         }

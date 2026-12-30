@@ -31,8 +31,17 @@ export struct DirectoryList {
     // keep displaying its own rows even as the new folder finishes loading.
     if (!this.current()) return
     this.empty = this.rows.length === 0
-    this.data.replace(this.rows)
+    let append = !this.drive && this.platform === 'lanzou' && this.data.totalCount() > 0 &&
+      this.rows.length > this.data.totalCount()
+    // Preserve the active gesture only while every displayed row still
+    // targets the same object in the same position after sorting.
+    for (let i = 0; append && i < this.data.totalCount(); i++) {
+      append = this.data.getData(i) === this.rows[i]
+    }
+    this.data.replace(this.rows, append)
   }
+  @Prop pageState: string = ''
+  loadPage: (automatic: boolean) => void = () => {}
   @Prop grid: boolean
   @Prop picking: boolean
   @Prop chosen: string[]
@@ -226,9 +235,23 @@ export struct DirectoryList {
       .onClick(() => this.action('打开', item))
   }
 
+  @Builder
+  private pageFooter() {
+    Row({ space: 8 }) {
+      if (this.pageState === 'loading') {
+        LoadingProgress().width(20).height(20)
+        Text('正在加载').fontColor($r('app.color.muted')).fontSize(14)
+      } else {
+        Button(this.pageState === 'refresh' ? '刷新目录' : this.pageState === 'retry' ? '加载失败，点击重试' : '加载更多')
+          .attributeModifier(pressLight).fontSize(14).fontColor($r('app.color.link'))
+          .backgroundColor(Color.Transparent).height(44).onClick(() => this.loadPage(false))
+      }
+    }.width('100%').height(52).justifyContent(FlexAlign.Center)
+  }
+
   build() {
     List({ scroller: this.scroller }) {
-      if (this.empty) {
+      if (this.empty && !this.pageState) {
         ListItem() { EmptyList({ label: '目录为空' }) }
       }
       LazyForEach(this.data, (item: DriveFile) => {
@@ -241,6 +264,7 @@ export struct DirectoryList {
           }
         }
       }, (_item: DriveFile, index: number) => this.data.key(index))
+      if (this.pageState) { ListItemGroup({ header: this.pageFooter() }) {} }
     }.lanes(this.grid && !this.empty ? this.lanes : 1).cachedCount(4)
       .divider(this.grid ? undefined : { strokeWidth: 0.5, color: $r('app.color.files_divider'), startMargin: 62, endMargin: 8 })
       .padding({ left: 8, right: 8 }).contentEndOffset(76).height('100%').width('100%')
@@ -251,7 +275,8 @@ export struct DirectoryList {
           if (this.current()) this.scroller.scrollTo({ xOffset: 0, yOffset: y, animation: false })
         } })
       })
-      .onDidScroll(() => this.onOffset(Math.max(0, this.scroller.currentOffset().yOffset)))
+      .onReachEnd(() => { if (this.current() && this.pageState === 'more') this.loadPage(true) })
+    .onDidScroll(() => this.onOffset(Math.max(0, this.scroller.currentOffset().yOffset)))
       .onAreaChange((_old: Area, area: Area) => {
         const columns = Math.max(2, Math.min(8, Math.floor((Number(area.width) - 16) / 106)))
         if (this.lanes !== columns) this.lanes = columns

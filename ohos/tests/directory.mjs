@@ -180,6 +180,21 @@ test('animating the old folder out freezes its list, including while the next fo
   const View=new Function(stripTypeScriptTypes('class View {\n'+changed+'\n}',{mode:'transform'})+'\nreturn View')()
   let stamp=1
   const view=key=>Object.assign(new View(),{current:()=>key===stamp,data:new DirectoryRows()})
+  const paged=Object.assign(view(1),{drive:false,platform:'lanzou'})
+  const first=dir('first')
+  paged.rows=[first]
+  paged.changed()
+  const old=paged.data.key(0)
+  paged.rows=[first,dir('last')]
+  paged.changed()
+  assert.equal(paged.data.key(0),old)
+  paged.rows=[dir('earlier'),first,dir('last')]
+  paged.changed()
+  assert.notEqual(paged.data.key(0),old)
+  const reordered=paged.data.key(0)
+  paged.rows=[{...paged.rows[0],grant:'new'},first,paged.rows[2],dir('other')]
+  paged.changed()
+  assert.notEqual(paged.data.key(0),reordered)
   const parent=view(1)
   parent.rows=[dir('original')]
   parent.changed()

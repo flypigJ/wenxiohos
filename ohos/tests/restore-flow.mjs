@@ -3,9 +3,9 @@ import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {driveFixture,loadDrive} from './support/drive.mjs'
 
-const {ShareRestore,shareRestore,Tianyi,RecordDisk}=loadDrive(
+const {ShareRestore,shareRestore,Tianyi,RecordDisk,restoreFiles}=loadDrive(
   ['Capabilities.ts','Restore.ts','drives/Tianyi.ts','drives/RecordDisk.ets'],
-  ['ShareRestore','shareRestore','Tianyi','RecordDisk'],{recordField:async()=> 'time'})
+  ['ShareRestore','shareRestore','Tianyi','RecordDisk','restoreFiles'],{recordField:async()=> 'time'})
 const a={id:'12',name:'report.txt',folder:false,bytes:42,download:''}
 const b={id:'33',name:'photos',folder:true,bytes:0,download:''}
 const target={id:'d',folder:true,name:'destination',grant:'101'}
@@ -242,4 +242,73 @@ test('package selection is not interchangeable with a folder, a preview item or 
   const s=fastFixture()
   await assert.rejects(s.run(undefined,[b]),/重新/)
   assert.equal(s.writes,0)
+})
+
+function groupedSave(){
+  const state={entries:[],reads:0,writes:[],opened:0,active:true}
+  const groups=['one','two','three'].map((id,i)=>({path:[{id,folder:true}],
+    files:[{...a,id:'reused',name:'file'+i}]}))
+  const source=()=>{
+    const index=state.opened++
+    return {async prepareRestore(items,path) {
+      assert.equal(path[0].id,groups[index].path[0].id)
+      if(state.block===index) throw Error('已变化')
+      return {...input('quark',items),parent:path[0].id}
+    }}
+  }
+  const owner={
+    async list(){state.reads++;return state.entries.slice()},
+    async restore(request,parent){
+      assert.equal(parent,target.id)
+      state.writes.push([request.parent,request.items.map(item=>item.name)])
+      if(state.reject===request.parent) throw Error('lost response')
+      const id='new'+state.writes.length
+      state.entries.push({...request.items[0],id})
+      return [id]
+    }
+  }
+  state.task=new ShareRestore()
+  state.groups=groups
+  state.run=()=>state.task.runGroups('quark',source,owner,groups,target.id,target,()=>state.active)
+  return state
+}
+
+test('a cross-directory save confirms each group in a fresh source context before proceeding',async()=>{
+  const s=groupedSave()
+  await s.run()
+  assert.equal(s.opened,3)
+  assert.deepEqual(s.writes,[['one',['file0']],['two',['file1']],['three',['file2']]])
+  assert.equal(s.task.report(3),'已转存 3 项')
+  await assert.rejects(s.run())
+  assert.equal(s.writes.length,3)
+})
+
+test('conflicting last-group names and forbidden paths fail before any search result is saved',async()=>{
+  const s=groupedSave()
+  s.entries=[{...a,name:'File2'}]
+  await assert.rejects(s.run(),/同名/)
+  assert.equal(s.opened+s.writes.length,0)
+  const other=groupedSave()
+  other.groups[2].files[0].name='file0'
+  await assert.rejects(other.run(),/重名/)
+  assert.equal(other.reads+other.writes.length,0)
+  const folder=groupedSave()
+  folder.groups[1].path[0].restoreBlocked=true
+  assert.throws(()=>restoreFiles(folder.groups),/不允许/)
+  assert.throws(()=>restoreFiles(Array.from({length:101},(_,i)=>({path:[],files:[{...a,name:String(i)}]}))),/100/)
+})
+
+test('a missing receipt stops all later writes and never reports an unsubmitted group as uncertain',async()=>{
+  for(const fail of ['prepare','write']){
+    const s=groupedSave()
+    if(fail==='prepare') s.block=1
+    else s.reject='two'
+    await assert.rejects(s.run())
+    assert.ok(s.task.submitted)
+    assert.equal(s.opened,2)
+    assert.equal(s.writes.length,fail==='prepare'?1:2)
+    assert.equal(s.task.report(3),fail==='prepare'?'已转存 1 项，2 项未提交':'已转存 1 项，1 项待核对，1 项未提交')
+    await assert.rejects(s.run())
+    assert.equal(s.opened,2)
+  }
 })

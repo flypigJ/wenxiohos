@@ -51,6 +51,7 @@ export struct MediaPanel {
   refresh?: MediaRefresh
   download?: DownloadPlayback
   folder?: FolderPlaylist
+  onCopyText: (content: string) => void = () => {}
   onOriginal?: (index: number) => Promise<boolean>
   @State private reservingOriginal: boolean = false
   @State private originalTasks: number[] = []
@@ -1730,7 +1731,7 @@ export struct MediaPanel {
   build() {
     if (this.preview && !this.download) {
       DocumentPreview({ title: this.title, url: this.url, headers: this.headers, bytes: this.bytes, cloud: this.cloud,
-        valid: this.checkAccount, refresh: this.refresh, onClose: this.onClose,
+        valid: this.checkAccount, refresh: this.refresh, onClose: this.onClose, onCopyText: this.onCopyText,
         canDownload: this.cloud && !!this.onOriginal, saving: this.reservingOriginal,
         added: this.originalTasks.includes(-1), onOriginal: () => this.saveOriginal() })
     } else {

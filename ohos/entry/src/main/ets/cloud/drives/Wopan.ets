@@ -1,11 +1,11 @@
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { util } from '@kit.ArkTS'
 import { hash as woHash } from '@kit.CoreFileKit'
-import { deviceInfo } from '@kit.BasicServicesKit'
+import { BusinessError, deviceInfo } from '@kit.BasicServicesKit'
 import { AccountStore } from '../AccountStore'
 import { publicAllowed, publicContent } from '../ContentLinks'
 import { DriveFile, fileType } from '../Files'
-import { FamilySpaces } from './FamilySpaces'
+import { FamilyEntry, FamilySpaces } from './FamilySpaces'
 import { woHeader, woEnvelope } from '../ShareCodec'
 import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, record } from './Protocol'
 
@@ -22,6 +22,7 @@ interface WoTarget {
   bytes: number
   modified?: number
   fid: string
+  home?: FamilyEntry
   revision: string
   contentRevision?: string
 }
@@ -38,7 +39,8 @@ function woAllowed(row: Json): boolean {
     if (row[key] !== undefined && !['false', '0'].includes(String(row[key]).toLowerCase())) return false
   }
   return (row['code'] === undefined || /^(?:0+|200)$/.test(String(row['code']))) &&
-    row['success'] !== false && !row['error'] && !['denied', 'forbidden', 'blocked', 'restricted', 'failed',
+    (row['success'] === undefined || ['true', '1'].includes(String(row['success']).toLowerCase())) &&
+    !row['error'] && !['denied', 'forbidden', 'blocked', 'restricted', 'failed',
     '401', '403', '429', '451'].includes(String(row['status']).toLowerCase())
 }
 
@@ -74,6 +76,7 @@ export class Wopan extends Adapter {
   private probes: Set<rcp.Session> = new Set()
   private closed: boolean = false
   private family: string = ''
+  private downloadFamily: string = ''
   private areas?: FamilySpaces
 
   close(): void {
@@ -123,6 +126,8 @@ export class Wopan extends Adapter {
       if (woExpired(resp)) throw new Error('登录已过期，请重新登录')
       throw new Error('联通云盘未完成操作，请检查账号权限和文件状态')
     }
+    const restricted = !woAllowed(result) || !woAllowed(resp)
+    if (restricted && (key === 'GetDownloadUrl' || key === 'GetDownloadUrlV2')) throw new Error('联通云盘未授权此操作')
     const value = resp['DATA']
     if (!value) return {}
     // DriveTransport preserves numeric identifiers in plain JSON. Do the
@@ -132,7 +137,9 @@ export class Wopan extends Adapter {
         (s: string) => /^\d{16,}$/.test(s) ? '"' + s + '"' : s)) as Object : value
     // The legacy download dispatcher returns DATA as an array, V2 wraps it.
     if (key === 'GetDownloadUrl' && Array.isArray(decoded)) return { 'list': decoded }
-    return record(decoded)
+    const data = record(decoded)
+    if (restricted && (key === 'FamilyUserCurrentEncode' || key === 'QueryAllFiles')) data['canDownload'] = false
+    return data
   }
 
   async identify(): Promise<string> {
@@ -155,6 +162,21 @@ export class Wopan extends Adapter {
     return capacityOf(field(data, ['byteUsedSize']), field(data, ['byteTotalSize']))
   }
 
+  private confirmFamilyDownload(data: Json, home: string): boolean {
+    if (woAllowed(data) && field(data, ['defaultHomeId']) === home &&
+      (data['familyId'] === undefined || field(data, ['familyId']) === home)) {
+      this.downloadFamily = home
+      return true
+    }
+    // Membership can still allow browsing. A child listing cannot override
+    // a refusal from the household or revive its previously issued grants.
+    this.downloadFamily = ''
+    this.downloadIds.forEach((entry: WoTarget, id: string) => {
+      if (entry.home) this.downloadIds.delete(id)
+    })
+    return false
+  }
+
   async list(parent: string): Promise<DriveFile[]> {
     const spaces = this.spaces()
     if (parent === '@spaces') {
@@ -165,9 +187,11 @@ export class Wopan extends Adapter {
       const roots = spaces.publish(version, home === '0' ? [] :
         [{ id: home, name: field(data, ['defaultHomeName', 'groupName']) || '家庭云' }])
       this.family = home
+      this.confirmFamilyDownload(data, home)
       return roots
     }
     const scope = spaces.locate(parent, true)
+    const home = scope ? spaces.locate(scope.space, true) : undefined
     const listing = new Listing()
     const generation = ++this.revision
     this.listing.set(parent, generation)
@@ -177,7 +201,8 @@ export class Wopan extends Adapter {
         'pageNum': page, 'pageSize': 100, 'sortRule': 1 }
       if (scope) args['familyId'] = scope.family
       const data = await this.dispatch('QueryAllFiles', args)
-      if (scope && data['familyId'] && field(data, ['familyId']) !== scope.family) throw new Error('联通家庭空间已变化')
+      if (scope && (spaces.locate(scope.space, true) !== home ||
+        (data['familyId'] !== undefined && field(data, ['familyId']) !== scope.family))) throw new Error('联通家庭空间已变化')
       if (this.closed || this.listing.get(parent) !== generation ||
         (data['parentDirectoryId'] !== undefined && field(data, ['parentDirectoryId']) !== args['parentDirectoryId']) ||
         (data['spaceType'] !== undefined && field(data, ['spaceType']) !== args['spaceType'])) {
@@ -188,10 +213,15 @@ export class Wopan extends Adapter {
         const id = field(entry, ['id', 'fileId'])
         const type = field(entry, ['type'])
         if (type !== '0' && type !== '1') throw new Error('联通网盘项目类型无效')
-        if (scope && entry['familyId'] && field(entry, ['familyId']) !== scope.family) throw new Error('联通家庭空间已变化')
-        listing.add(id, field(entry, ['name', 'fileName']), type === '0', field(entry, ['size', 'fileSize']),
+        if (scope && entry['familyId'] !== undefined && field(entry, ['familyId']) !== scope.family) throw new Error('联通家庭空间已变化')
+        const name = field(entry, ['name', 'fileName'])
+        const size = field(entry, ['size', 'fileSize'])
+        listing.add(id, name, type === '0', size,
           field(entry, ['createTime']), thumbnail(this.login.platform, entry))
         if (type === '1' && woAllowed(data) && woAllowed(entry) &&
+          (entry['fileId'] === undefined || field(entry, ['fileId']) === id) &&
+          (entry['fileName'] === undefined || field(entry, ['fileName']) === name) &&
+          (entry['fileSize'] === undefined || field(entry, ['fileSize']) === size) &&
           (entry['parentDirectoryId'] === undefined || field(entry, ['parentDirectoryId']) === args['parentDirectoryId']) &&
           (entry['spaceType'] === undefined || field(entry, ['spaceType']) === args['spaceType'])) {
           downloads.set(id, field(entry, ['fid']))
@@ -205,7 +235,7 @@ export class Wopan extends Adapter {
           if (file.folder) continue
           const raw = spaces.locate(file.id, false, file)?.id ?? file.id
           const fid = downloads.get(raw)
-          if (!fid) {
+          if (!fid || (scope && scope.family !== this.downloadFamily)) {
             this.downloadIds.delete(file.id)
             file.downloadBlocked = true
             continue
@@ -213,7 +243,7 @@ export class Wopan extends Adapter {
           // An opaque revision distinguishes reused directory IDs without
           // publishing the provider's content identifier outside the adapter.
           const previous = this.downloadIds.get(file.id)
-          if (previous && previous.parent === parent && previous.fid === fid && previous.name === file.name &&
+          if (previous && previous.home === home && previous.parent === parent && previous.fid === fid && previous.name === file.name &&
             previous.bytes === file.bytes && previous.modified === file.modified) {
             file.grant = previous.revision
             if (previous.contentRevision) file.contentRevision = previous.contentRevision
@@ -222,7 +252,7 @@ export class Wopan extends Adapter {
             file.grant = this.namespace + ':' + String(++this.revision)
             file.contentRevision = this.contentRevision(parent, file.id, fid)
             this.downloadIds.set(file.id, { id: file.id, remoteId: raw, parent, name: file.name, bytes: file.bytes,
-              modified: file.modified, fid, revision: file.grant, contentRevision: file.contentRevision })
+              modified: file.modified, fid, home, revision: file.grant, contentRevision: file.contentRevision })
           }
           live.add(file.id)
         }
@@ -300,14 +330,30 @@ export class Wopan extends Adapter {
       item.name !== known.name || item.bytes !== known.bytes || item.modified !== known.modified) {
       throw new Error('联通云盘未能确认对应文件，请刷新目录')
     }
+    this.spaces().locate(item.id, false, item)
+    this.parentScope(known)
     return known
+  }
+
+  // Use only entries issued by this adapter. A household which disappears
+  // and later returns under the same ID must not revive an old file grant.
+  private parentScope(target: WoTarget): FamilyEntry | undefined {
+    const spaces = this.spaces()
+    const parent = spaces.locate(target.parent, true)
+    const file = spaces.locate(target.id, false)
+    if (!parent && !file && !target.home) return undefined
+    if (!parent || !file || !target.home || file.space !== parent.space || file.id !== target.remoteId ||
+      parent.family !== this.family || spaces.locate(parent.space, true) !== target.home) {
+      throw new Error('联通家庭空间已变化')
+    }
+    return parent
   }
 
   private checkDownload(item: DriveFile, expected: WoTarget): void {
     if (this.target(item) !== expected || !AccountStore.valid(this.login)) throw new Error('登录状态已变更，请重新打开')
   }
 
-  private async available(url: string, item: DriveFile, expected: WoTarget): Promise<boolean> {
+  private async available(url: string, item: DriveFile, expected: WoTarget): Promise<boolean | undefined> {
     this.checkDownload(item, expected)
     if (!publicContent('wopan', url) || !/^https:\/\/[a-z0-9.-]+\.pan\.wo\.cn(?::443)?\//i.test(url)) {
       throw new Error('联通云盘未返回有效下载节点')
@@ -318,15 +364,26 @@ export class Wopan extends Adapter {
     let status = 0
     let fields: rcp.ResponseHeaders = {}
     let count = 0
+    let cancelled = false
+    let received = false
+    let waiting = false
     const events: rcp.HttpEventsHandler = {
-      onHeaderReceive: (value: rcp.ResponseHeaders) => { fields = value }
+      onHeaderReceive: (value: rcp.ResponseHeaders) => { received = true; fields = value },
+      onCanceled: () => { cancelled = true },
+      onTimeInfo: (info: rcp.TimeInfo) => {
+        // RCP timeout also covers TLS negotiation. Only a completed secure
+        // send with no first response byte permits keeping the same URL.
+        waiting = info.connectTimeMs > 0 && info.tlsHandshakeTimeMs >= info.connectTimeMs &&
+          info.preTransferTimeMs >= info.tlsHandshakeTimeMs && Number.isFinite(info.preTransferTimeMs) &&
+          info.startTransferTimeMs === 0 && info.redirectTimeMs === 0
+      }
     }
     if (deviceInfo.sdkApiVersion >= 20) {
-      events.onStatusCodeReceive = (value: number) => { status = value }
+      events.onStatusCodeReceive = (value: number) => { received = true; status = value }
     }
     const client = rcp.createSession({ requestConfiguration: {
       transfer: { autoRedirect: false, timeout: { connectMs: 5000, transferMs: 8000 } },
-      tracing: { httpEventsHandler: events }
+      tracing: { httpEventsHandler: events, collectTimeInfo: true }
     } })
     this.probes.add(client)
     try {
@@ -344,17 +401,28 @@ export class Wopan extends Adapter {
         const response = await client.fetch(request)
         status = response.statusCode
         fields = response.headers
-      } catch {
+      } catch (error) {
         this.checkDownload(item, expected)
-        if (count <= 1 || !status) throw new Error('联通云盘下载节点检查失败，请稍后重试')
+        const code = (error as BusinessError)?.code
+        if (code === 1007900028 && waiting && !cancelled && !received && !count && !status && expected.bytes > 0) {
+          return undefined
+        }
+        // Only our own size guard may interrupt a successful unbounded 200.
+        if (count <= 1 || status !== 200 || code !== 1007900992) {
+          throw new Error('联通云盘下载节点检查失败，请稍后重试')
+        }
       }
       this.checkDownload(item, expected)
-      if ([500, 502, 503, 504].includes(status) && !woHeaderValue(fields, 'retry-after') &&
-        !woHeaderValue(fields, 'www-authenticate')) return false
       const length = woHeaderValue(fields, 'content-length')
       const range = woHeaderValue(fields, 'content-range')
       const type = woHeaderValue(fields, 'content-type').split(';')[0].trim().toLowerCase()
       const encoding = woHeaderValue(fields, 'content-encoding').toLowerCase()
+      // Business refusals and throttles can arrive as HTTP 5xx as well.
+      // An ambiguous or truncated reply never authorizes a second endpoint.
+      if ([500, 502, 503, 504].includes(status) && !cancelled && !count && !range &&
+        (!length || length === '0') && (!type || type === 'text/plain') && (!encoding || encoding === 'identity') &&
+        !Object.keys(fields).some((key: string) =>
+          /retry-after|auth|rate-?limit|location|captcha|challenge|error|thrott|forbid|denied|transfer-encoding/i.test(key))) return false
       if ((encoding && encoding !== 'identity') || type === 'text/html' || type === 'application/xhtml+xml') {
         throw new Error('联通云盘未返回文件内容')
       }
@@ -371,22 +439,29 @@ export class Wopan extends Adapter {
   }
 
   async direct(item: DriveFile): Promise<string> {
-    const scope = this.spaces().locate(item.id, false, item)
     const target = this.target(item)
     const original = await this.requestDownload(target.fid, false, target)
     if (this.target(item) !== target) throw new Error('联通云盘文件已变化，请刷新目录')
-    this.spaces().locate(item.id, false, item)
-    if (scope || !/^https:\/\/[a-z0-9.-]+\.pan\.wo\.cn(?::443)?\//i.test(original)) return original
-    if (await this.available(original, item, target)) return original
-    // Only a proven unavailable personal node may use the alternate API.
-    // Re-read membership so a removed, moved or replaced file cannot reuse a grant.
+    if (!/^https:\/\/[a-z0-9.-]+\.pan\.wo\.cn(?::443)?\//i.test(original)) return original
+    const available = await this.available(original, item, target)
     this.checkDownload(item, target)
+    if (available !== false) return original
+    if (target.home) {
+      const membership = await this.dispatch('FamilyUserCurrentEncode', {})
+      this.checkDownload(item, target)
+      if (!this.confirmFamilyDownload(membership, target.home.family)) {
+        throw new Error('联通家庭空间已变化')
+      }
+    }
+    // Only a confirmed node outage can reach the scoped alternate API.
+    // Re-list the original parent and require the exact grant to survive.
     await this.list(target.parent)
     this.checkDownload(item, target)
     const fresh = await this.requestDownload(target.fid, true, target)
-    if (fresh === original || !await this.available(fresh, item, target)) {
+    if (fresh === original || await this.available(fresh, item, target) === false) {
       throw new Error('联通下载节点暂时不可用，请稍后重试')
     }
+    this.checkDownload(item, target)
     return fresh
   }
 
@@ -411,9 +486,15 @@ export class Wopan extends Adapter {
 
   private async requestDownload(fid: string, alternate: boolean, source?: WoTarget, share?: DriveFile): Promise<string> {
     if (!fid || fid.length > 512 || /[\x00-\x1f\x7f]/.test(fid)) throw new Error('联通文件标识无效')
-    if (alternate && (!source || source.id.startsWith('@') || source.fid !== fid)) throw new Error('联通下载请求无效')
-    const data = alternate ? await this.dispatch('GetDownloadUrl', { 'spaceType': '0', 'fidList': [fid] }) :
-      await this.dispatch('GetDownloadUrlV2', { 'type': '1', 'fidList': [fid] })
+    if (alternate && (!source || share || source.fid !== fid || this.downloadIds.get(source.id) !== source ||
+      this.listing.has(source.parent) || !AccountStore.valid(this.login))) throw new Error('联通下载请求无效')
+    const scope = source ? this.parentScope(source) : undefined
+    const params: Json = { 'fidList': [fid] }
+    if (alternate) {
+      params['spaceType'] = scope ? '1' : '0'
+      if (scope) params['familyId'] = scope.family
+    } else params['type'] = '1'
+    const data = await this.dispatch(alternate ? 'GetDownloadUrl' : 'GetDownloadUrlV2', params)
     const rows = dataRows(data['list']).filter((row: Json) => field(row, ['fid']) === fid)
     if (rows.length !== 1) throw new Error('联通云盘未返回对应文件的下载地址')
     const matched = rows[0]
@@ -423,15 +504,14 @@ export class Wopan extends Adapter {
       (share.exactBytes !== false && ['fileSize', 'size'].some((key: string) => matched[key] !== undefined &&
         field(matched, [key]) !== String(share.bytes))))) throw new Error('联通分享文件已变化，请重新选择')
     if (source) {
-      const scope = this.spaces().locate(source.parent, true)
+      this.parentScope(source)
       const parent = scope ? scope.id || '0' : source.parent
-      if ((matched['fileId'] !== undefined && field(matched, ['fileId']) !== source.remoteId) ||
-        (matched['fileName'] !== undefined && field(matched, ['fileName']) !== source.name) ||
-        (matched['parentDirectoryId'] !== undefined && field(matched, ['parentDirectoryId']) !== parent) ||
-        (matched['spaceType'] !== undefined && field(matched, ['spaceType']) !== (scope ? '1' : '0')) ||
-        (matched['fileSize'] !== undefined && field(matched, ['fileSize']) !== String(source.bytes)) ||
-        (matched['size'] !== undefined && field(matched, ['size']) !== String(source.bytes))) {
-        throw new Error('联通云盘未授权此文件下载或文件已变化')
+      const expected: Fields = { 'fileId': source.remoteId, 'fileName': source.name, 'parentDirectoryId': parent,
+        'spaceType': scope ? '1' : '0', 'fileSize': String(source.bytes), 'size': String(source.bytes), 'fid': fid }
+      if (scope) expected['familyId'] = scope.family
+      for (const reply of [data, matched]) {
+        if (Object.keys(expected).some((key: string) => reply[key] !== undefined &&
+          field(reply, [key]) !== expected[key])) throw new Error('联通云盘未授权此文件下载或文件已变化')
       }
     }
     return checkLink(field(matched, ['downloadUrl']))

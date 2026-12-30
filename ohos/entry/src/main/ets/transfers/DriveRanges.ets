@@ -1,4 +1,6 @@
 import { RangePool, RangeReply, RangeRetries } from './RangePool'
+import { Pan115Ticket } from './Pan115Ticket'
+import { AccountStore } from '../cloud/AccountStore'
 import { VerifiedRanges, PROBE_SIZE, BLOCK_SIZE, CHECKPOINT_LIMIT, encodeRanges, decodeRanges } from './RangeCheckpoint'
 import { PlaybackWindow } from './PlaybackWindow'
 import { util } from '@kit.ArkTS'
@@ -117,6 +119,7 @@ export class DriveRanges {
   private restored: boolean = false
   private networkLost: boolean = false
   private readonly source?: DownloadSource
+  private ticket?: Pan115Ticket
   private readonly fallback?: () => void
   private needsSource: boolean = false
 
@@ -134,6 +137,13 @@ export class DriveRanges {
 
   private profile(): string {
     return this.item.platform === 'quark' && this.item.fast ? 'quark_fast' : this.item.platform
+  }
+
+  // Avoid occupying a queue slot just to wait for a known busy URL.
+  // Each actual fetch still takes its own slot, including after renewal.
+  canStart(): boolean {
+    if (this.item.platform !== 'pan115' || this.needsSource) return true
+    return Pan115Ticket.from(this.source?.url() ?? this.config.url)?.canStart() ?? true
   }
 
   // A checkpoint keeps its original geometry. Its admission limit can
@@ -386,20 +396,24 @@ export class DriveRanges {
 
   private async fetch(fd: number, index: number, piece: ByteSlice): Promise<void> {
     const pool = this.pool
+    const ticket = this.ticket
     if (!this.retry) throw new Error('cancelled')
     try {
       let repeated = false
       const previous = this.item.rangeReason
       await this.retry.request<void>(index, async (): Promise<void> => {
-        if (pool) return this.pooled(fd, index, piece, pool)
+        if (ticket) await ticket.take(this)
         try {
+          if (ticket && (this.failed || this.stopped || (this.item.owner &&
+            !AccountStore.ownerAvailable(this.item.platform, this.item.owner)))) throw new Error('cancelled')
+          if (pool) return await this.pooled(fd, index, piece, pool)
           await this.scheduledRange(fd, index, piece)
         } catch (err) {
-          if ((err as Error).message !== 'wrong-interval') throw err as Error
+          if (pool || (err as Error).message !== 'wrong-interval') throw err as Error
           if (repeated || !this.item.retryLimit || this.changed || this.stopped || this.failed) throw new Error('invalid')
           repeated = true
           throw new Error('wrong-interval')
-        }
+        } finally { ticket?.release() }
       }, this.systemLanes)
       if (repeated && !this.failed && !this.changed && this.item.rangeReason === 'range-mismatch') {
         this.item.rangeReason = previous === 'range-mismatch' ? '' : previous
@@ -526,7 +540,7 @@ export class DriveRanges {
         this.item.detail = message === 'denied' ? '下载地址已失效，请重新解析' : message === 'invalid' ? '文件已变化，请重新解析' : message === 'limited' ?
           '网盘限制了并发请求，请稍后重试' : '传输中断，可继续下载'
       }
-      this.retry?.cancel()
+      this.cancelRetries()
       this.pool?.cancel()
       this.abort.forEach((cancel: () => void) => cancel())
     }
@@ -580,17 +594,28 @@ export class DriveRanges {
     } catch {}
   }
 
+  private cancelRetries(): void {
+    this.retry?.cancel()
+    this.ticket?.cancel(this)
+  }
+
   private async run(path: string): Promise<boolean> {
     this.checkpoint = path + '.ranges'
     this.retry = new RangeRetries(this.item, () => this.done)
     let pool: RangePool | undefined
     try {
-      const cap = this.routeLimit(path)
-      if (cap >= 16 || (cap > 1 && isMedia(this.item.name))) {
-        const metered = this.item.rangeMode === 'auto' ? lanesFor(this.profile(), 0, false) : 0
+      const url = this.source?.url() ?? this.config.url
+      this.ticket = this.item.platform === 'pan115' ? Pan115Ticket.from(url) : undefined
+      // Refresh and cold resume must read the current ticket. Keep the saved
+      // block geometry and the user's choice independent of its live limit.
+      const route = this.routeLimit(path)
+      const maximum = Math.min(this.ceiling(), this.ticket?.limit ?? Number.MAX_SAFE_INTEGER)
+      const cap = Math.min(route, maximum)
+      if (route >= 16 || (route > 1 && isMedia(this.item.name))) {
+        const metered = this.item.rangeMode === 'auto' ? Math.min(maximum, lanesFor(this.profile(), 0, false)) : 0
         const headers = this.source?.headers() ?? (this.config.headers ?? {}) as Record<string, string>
-        pool = new RangePool(this.source?.url() ?? this.config.url, headers,
-          this.item.wifi, cap, metered, (delta: number) => this.activity(delta), this.ceiling())
+        pool = new RangePool(url, headers,
+          this.item.wifi, cap, metered, (delta: number) => this.activity(delta), maximum)
         pool.observation = {
           version: rangeVersion,
           probe: (status: number, version?: string) => this.probeResult(status, version),
@@ -602,7 +627,7 @@ export class DriveRanges {
         }
         this.pool = pool
         if (await pool.open()) {
-          pool.onCancel = () => this.retry?.cancel()
+          pool.onCancel = () => this.cancelRetries()
         } else {
           this.item.rangeReason = pool.unavailable || 'pool-unavailable'
           await pool.close()
@@ -622,7 +647,7 @@ export class DriveRanges {
         this.chooseBlock()
         if (!this.complete.has(-1)) await this.fetch(file.fd, -1, new ByteSlice(0, this.probe - 1))
         if (this.stopped) return false
-        const count = Math.min(this.pool ? this.ceiling() : this.systemLanes,
+        const count = Math.min(this.pool ? maximum : this.systemLanes,
           Math.ceil((this.item.total - this.probe) / this.block))
         this.item.detail = ''
         const workers: Promise<void>[] = []
@@ -662,6 +687,7 @@ export class DriveRanges {
       if (pool) await pool.close()
       this.retry = undefined
       this.pool = undefined
+      this.ticket = undefined
       this.item.activeLanes = 0
       this.update(true)
     }
@@ -801,7 +827,7 @@ export class DriveRanges {
     this.stopped = true
     SystemRangeBudget.cancel(this)
     this.source?.cancel()
-    this.retry?.cancel()
+    this.cancelRetries()
     this.pool?.cancel()
     this.abort.forEach((cancel: () => void) => cancel())
     if (this.work) await this.work

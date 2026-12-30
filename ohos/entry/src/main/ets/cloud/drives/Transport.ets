@@ -4,8 +4,10 @@ import { TianyiSpace } from './TianyiSpace'
 import { TianyiProbe } from './TianyiProbe'
 import { tianyiMobileAgent, tianyiTokenExpired, tianyiWebAgent } from './Tianyi'
 import { util } from '@kit.ArkTS'
+import { BusinessError } from '@kit.BasicServicesKit'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { Call, Json, Login, Transport, record } from './Protocol'
+import { recoverRead } from './ReadRetry'
 import { aliyunFastError } from '../../core/Links'
 
 const sites: Record<string, string[]> = {
@@ -73,14 +75,47 @@ function aliOriginalUnavailable(raw: string): boolean {
   } catch { return false }
 }
 
+// Match only DriveV1.direct's normal single-file GET. In particular no
+// list cursor, task query, challenge, signed share or alternate endpoint.
+function v1Original(login: Login, call: Call): boolean {
+  if (!['xunlei', 'pikpak'].includes(login.platform) || login.cookie || login.verification ||
+    call.method !== 'GET' || call.body !== undefined || call.location || call.uploadCreate ||
+    call.tianyiCookie !== undefined || call.headers['Authorization'] !== 'Bearer ' + login.access ||
+    Object.keys(call.headers).some((key: string) => ['cookie', 'x-captcha-token'].includes(key.toLowerCase()))) return false
+  const query = /^\/drive\/v1\/files\/[A-Za-z0-9_-]{1,256}\?([^?]+)$/.exec(call.path)?.[1]
+  return query === (login.platform === 'pikpak' ? 'thumbnail_size=SIZE_SMALL' :
+    '_magic=2021&usage=PLAY&thumbnail_size=SIZE_LARGE&with=hdr10&with=subtitle_files&with=task&with=public_share_tag')
+}
+
 export class DriveTransport implements Transport {
   private login: Login
   private family?: TianyiSpace
   private skyProbes: Set<TianyiProbe> = new Set()
   private closed: boolean = false
   private client?: rcp.Session
+  private waiting: Set<() => void> = new Set()
 
   constructor(login: Login) { this.login = login }
+
+  private async original(client: rcp.Session, address: string, headers: Record<string, string>): Promise<rcp.Response> {
+    const frozen: Record<string, string> = {}
+    for (const name of Object.keys(headers)) frozen[name] = headers[name]
+    const send = (): Promise<rcp.Response> => client.fetch(new rcp.Request(address, 'GET', frozen))
+    let response: rcp.Response | undefined
+    let failure: Error | undefined
+    try { response = await send() }
+    catch (error) {
+      if (!(error as BusinessError)?.code) throw error as Error
+      failure = error as Error
+    }
+    if (response && ![408, 425, 500, 502, 503, 504].includes(response.statusCode)) return response
+    return recoverRead({
+      budget: { attempts: 0, waited: 0, current: (): boolean => AccountStore.valid(this.login) },
+      active: (): boolean => !this.closed && this.client === client && frozen['Authorization'] === 'Bearer ' + this.login.access,
+      confirm: (): Promise<boolean> => AccountStore.confirm(this.login),
+      waiting: this.waiting, send
+    }, response, failure)
+  }
 
   async send(call: Call): Promise<Json> {
     const site = sites[this.login.platform]
@@ -168,7 +203,8 @@ export class DriveTransport implements Transport {
         ['/user/disk/quota/detail', '/user/disk/getPersonalDiskInfo'].includes(call.path)) {
         origin = 'https://user-njs.yun.139.com'
       }
-      const response = await client.fetch(new rcp.Request(origin + call.path, call.method, headers, call.body))
+      const response = v1Original(this.login, call) ? await this.original(client, origin + call.path, headers) :
+        await client.fetch(new rcp.Request(origin + call.path, call.method, headers, call.body))
       if (this.closed) throw new Error('已关闭网盘')
       if (!AccountStore.valid(this.login)) throw new Error('登录状态已变更，请重新打开')
       if (call.location && ['feijipan', 'ilanzou'].includes(this.login.platform)) {
@@ -273,6 +309,7 @@ export class DriveTransport implements Transport {
 
   close(): void {
     this.closed = true
+    this.waiting.forEach((resume: () => void) => resume())
     this.family = undefined
     this.skyProbes.forEach((probe: TianyiProbe) => probe.cancel())
     this.skyProbes.clear()

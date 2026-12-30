@@ -1,6 +1,7 @@
 // AGPL-3.0-only. Personal-drive operations adapted from lib/data/providers/quark_uc.dart.
 // The current app's ArkWeb session stays bound to a single HTTPS API origin.
 import { Login, Adapter, RestoreRequest } from './drives/Protocol'
+import { ReadBudget, recoverRead } from './drives/ReadRetry'
 import { createAdapter } from './drives/Factory'
 import { WebEdit, WebDisk } from './WebDisk'
 import { CookieDrive } from './CookieDrive'
@@ -9,6 +10,7 @@ import { UcContent, UcMedia, UcQuality, UcVersion, ucAllowed, ucSelect, ucVideo 
 import { accountCookie, AccountStore, CopyBinding } from './AccountStore'
 import { checkShare, shareName, ShareOptions, shareReceipt } from './ShareCapabilities'
 import { rcp } from '@kit.RemoteCommunicationKit'
+import { BusinessError } from '@kit.BasicServicesKit'
 import { util } from '@kit.ArkTS'
 import { DriveFile, DriveSource, QuarkMetadata, contentMd5, fileTime, quarkFolder, quarkLength, ticketLength } from './Files'
 import { providerContent, publicAllowed, thumbnailUrl } from './ContentLinks'
@@ -123,6 +125,7 @@ export class Personal {
   private readonly query: string
   private closed: boolean = false
   private client?: rcp.Session
+  private waiting: Set<() => void> = new Set()
   private session: string = ''
   private fastRequest?: QuarkFast
   private ucProbes: Set<UcContent> = new Set()
@@ -225,6 +228,7 @@ export class Personal {
     this.ucProbes.forEach((probe: UcContent) => probe.cancel())
     this.closed = true
     this.session = ''
+    this.waiting.forEach((resume: () => void) => resume())
     try { this.client?.cancel() } catch {}
   }
 
@@ -265,11 +269,16 @@ export class Personal {
       (this.quark ? 'Chrome/130.0.0.0 Safari/537.36 quark-cloud-drive/2.5.20' : 'Chrome/120.0.0.0 Safari/537.36')
   }
 
-  private async send(path: string, more: string = '', body?: Mutation): Promise<Result> {
+  private async send(path: string, more: string = '', body?: Mutation, budget?: ReadBudget): Promise<Result> {
     if (this.closed) throw new Error('操作已取消')
     if (this.extra || this.other || this.disk) throw new Error('此网盘不支持该操作')
+    // quark_uc.dart marks only file/download as postJsonRead. No task
+    // polling, sharing, fast transfer, mutation or media conversion retries.
+    const read = path === 'file/sort' && !body || path === 'file/download' && body &&
+      Object.keys(body).length === 1 && body.fids?.length === 1 && !!body.fids[0] ? budget : undefined
     const current = this.bound ?? AccountStore.watching(this.quark ? 'quark' : 'uc')
     const cookie = await accountCookie(this.base, this.pinned, this.binding)
+    if (read && !read.current()) throw new Error('操作已取消')
     if (!cookie || this.closed || !current()) throw new Error('请先在该网盘的官方网页登录')
     if (this.session && this.session !== cookie) throw new Error('登录状态已变更，请重新打开网盘')
     this.session = cookie
@@ -289,21 +298,38 @@ export class Personal {
     let raw = ''
     let status = 0
     try {
-      const response = await session.fetch(new rcp.Request(address, body ? 'POST' : 'GET', headers,
-        body ? JSON.stringify(body) : undefined))
+      const payload = body ? JSON.stringify(body) : undefined
+      const send = (): Promise<rcp.Response> =>
+        session.fetch(new rcp.Request(address, body ? 'POST' : 'GET', headers, payload))
+      let response: rcp.Response | undefined
+      let failure: Error | undefined
+      try { response = await send() }
+      catch (error) {
+        if (!read || !(error as BusinessError)?.code) throw error as Error
+        failure = error as Error
+      }
+      if (read && (!response || [408, 425, 500, 502, 503, 504].includes(response.statusCode))) {
+        response = await recoverRead({ budget: read, waiting: this.waiting, send,
+          active: (): boolean => !this.closed && this.client === session && current() && this.session === cookie,
+          confirm: async (): Promise<boolean> => cookie === await accountCookie(this.base, this.pinned, this.binding)
+        }, response, failure)
+      }
+      if (!response) throw new Error('网盘未返回有效信息')
       status = response.statusCode
       raw = response.toString() ?? ''
     } catch {
+      if (read && (this.closed || !read.current())) throw new Error('操作已取消')
+      if (read && !current()) throw new Error('登录状态已变更，请重新打开')
       throw new Error('连接网盘失败，请检查操作结果后再试')
     } finally {
-      this.client = undefined
+      if (this.client === session) this.client = undefined
       session.close()
     }
-    if (this.closed) throw new Error('操作已取消')
+    if (this.closed || read && !read.current()) throw new Error('操作已取消')
     if (!current() || cookie !== await accountCookie(this.base, this.pinned, this.binding) || !current()) {
       throw new Error('登录状态已变更，请重新打开')
     }
-    if (this.closed) throw new Error('操作已取消')
+    if (this.closed || read && !read.current()) throw new Error('操作已取消')
     if (status === 401) throw new Error('登录已过期，请重新登录')
     if (status === 429) throw new Error('请求过于频繁，请稍后再试')
     if (!raw || raw.length > 8 * 1024 * 1024) throw new Error('网盘未返回有效信息，请稍后重试')
@@ -375,13 +401,15 @@ export class Personal {
       if (this.platform === 'ctfile' && parent === '@spaces') return this.disk.spaces()
       return this.disk.list(parent)
     }
-    if (this.other) return this.other.list(parent, firstPageOnly)
+    if (this.other) return this.other.list(parent, firstPageOnly, this.bound ?? AccountStore.watching(this.platform))
     const files: DriveFile[] = []
     const ids = new Set<string>()
     const count = this.loginPageSize
+    const budget: ReadBudget = { attempts: 0, waited: 0, current: this.bound ?? AccountStore.watching(this.platform) }
     for (let page = 1; page <= 100; page++) {
       const data = await this.send('file/sort', '&pdir_fid=' + encodeURIComponent(parent || '0') +
-        '&_page=' + page + '&_size=' + count + '&_fetch_total=1&_sort=file_type%3Aasc%2Cupdated_at%3Adesc')
+        '&_page=' + page + '&_size=' + count + '&_fetch_total=1&_sort=file_type%3Aasc%2Cupdated_at%3Adesc',
+        undefined, firstPageOnly ? undefined : budget)
       if (!Array.isArray(data.list)) throw new Error('无法读取网盘目录')
       for (const row of data.list) {
         if (row.pdir_fid !== undefined && (typeof row.pdir_fid !== 'string' && row.pdir_fid !== 0 ||
@@ -539,7 +567,7 @@ export class Personal {
   async download(item: DriveFile, fast: boolean, current: () => boolean, create: boolean = true): Promise<DriveSource> {
     if (this.closed || !current()) throw new Error('下载已停止')
     if (!this.quark || !fast || this.binding || !this.pinned || item.folder || item.downloadBlocked) {
-      return this.direct(item)
+      return this.direct(item, false, current)
     }
     const valid = AccountStore.watching('quark')
     const active = (): boolean => !this.closed && valid() && current()
@@ -560,7 +588,7 @@ export class Personal {
       this.fastRequest = undefined
       request.close()
     }
-    const source = await this.direct(item)
+    const source = await this.direct(item, false, current)
     source.fastReason = request.reason
     return source
   }
@@ -605,16 +633,18 @@ export class Personal {
     return this.ucSource(version.url, version.quality.size, true, true, active)
   }
 
-  async direct(item: DriveFile, playback: boolean = false): Promise<DriveSource> {
+  async direct(item: DriveFile, playback: boolean = false, current: () => boolean = () => true): Promise<DriveSource> {
     if (item.folder || item.downloadBlocked) throw new Error('请选择可下载的文件')
-    if (this.other) return this.other.direct(item, '', playback && this.platform === 'baidu')
+    if (this.other) return this.other.direct(item, '', playback && this.platform === 'baidu', current)
     const adapter = this.extra ?? this.disk
     if (adapter) {
       const url = await adapter.direct(item)
       return { url, headers: this.downloadHeaders(url) }
     }
-    const active = this.bound ?? AccountStore.watching(this.platform)
-    const data = await this.send('file/download', '&sys=win32&ve=' + (this.quark ? '3.23.2' : '1.6.1'), { fids: [item.id] })
+    const valid = this.bound ?? AccountStore.watching(this.platform)
+    const active = (): boolean => valid() && current()
+    const data = await this.send('file/download', '&sys=win32&ve=' + (this.quark ? '3.23.2' : '1.6.1'),
+      { fids: [item.id] }, { attempts: 0, waited: 0, current: active })
     const rows = (Array.isArray(data) ? data : [data]) as CloudRow[]
     const matches = rows.filter((entry: CloudRow) => entry?.fid === item.id)
     const row = matches.length === 1 ? matches[0] : rows.length === 1 &&

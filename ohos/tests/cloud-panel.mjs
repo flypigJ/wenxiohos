@@ -35,7 +35,7 @@ test('multi-select download follows the selected rows, independent of unselected
 })
 function panel() {
   const names = ['showWeb','beginAccounts','changeAccount','finishAccounts','chooseAccount','mutate','expired','loadDrive','loginContext','parent','presentSheet','closeSheet','finishSheet','clearSelection','clearFavorites','continueExpiry','restorePath',
-    'load','previous','setDirection','folderFrame','refreshFolder','folderAction','liveFile','reloadHit','openHit','searchBatch',
+    'load','nextPage','previous','setDirection','folderFrame','refreshFolder','folderAction','liveFile','reloadHit','openHit','searchBatch',
     'action','favoriteLocation','hitFavorite','showFavorites','updateFavorite','showFavoriteRows',
     'destination','beginSelection','submitDestination','chooseSpace','switchWorkspace','spaceId','readOnly','remove','movable','webEdit']
   const owner = { close() {}, async list() { throw new Error('expired') } }
@@ -51,14 +51,15 @@ function panel() {
   const direction = read('Files.ts').match(/function changeDirection\([^]*?\n\}/)[0]
   const key = read('Files.ts').match(/function fileKey\([^]*?\n\}/)[0]
   const searchModel=read('DirectorySearchModel.ts').replace(/^import .+$/gm,'').replace(/^export /gm,'')
-  const source = [trail,direction,key,searchModel,'class Panel {',...names.map(method),'}'].join('\n')
+  const restore=read('Restore.ts').replace(/^import .+$/gm,'').replace(/^export /gm,'')
+  const source = [trail,direction,key,searchModel,restore,'class Panel {',...names.map(method),'}'].join('\n')
   const {Panel, DirectoryTrail} = new Function('AccountStore','DriveLogin','touchFeedback','Presence','webview','$r',
     stripTypeScriptTypes(source, {mode:'transform'})+'; return {Panel,DirectoryTrail}')(store,
       {expired: e => e.message === 'expired'},()=>{},{Check:'check',Off:'off'}, { WebviewController:class{} },key=>key)
   const model = Object.assign(new Panel(),{
     link:{platform:'quark'}, owner, account:owner, drive:true, info:'ready', pending:false, web:false,
     driveRead:0, webRevision:0, busy:false, disposed:false, stack:[{id:'here'}], items:[{id:'old'}], error:'',
-    history:new DirectoryTrail(), folderStamp:1, refreshingStamp:-1, folderDirection:0, scrollOffset:0,
+    history:new DirectoryTrail(), pages:new WeakMap(), folderStamp:1, refreshingStamp:-1, folderDirection:0, scrollOffset:0,
     getUIContext:()=>({animateTo:(_options,fn)=>fn()}), action:(name,[row])=>events.push([name,row]),
     stopSearch(){}, onPresence(){}, capacity(){}, bindFavorites(){}, toast(){}, failure(e){ throw e }
   })
@@ -735,4 +736,96 @@ test('changing from inside a drive or share clears the previous listing before o
     model.finishSheet()
     assert.equal(events.length,n)
   }
+})
+
+test('Lanzou paging preserves the first page across failure, child navigation and a late last page', async () => {
+  const {model}=panel()
+  const folder={id:'sub',folder:true,name:'sub'}
+  const file={id:'late',name:'late'}
+  const calls=[]
+  let more=true,finish
+  const child={firstLanzouPage:async()=>[{id:'child'}],hasMoreLanzou:()=>false,cancel(){}}
+  const parent={
+    fork:()=>child, cancel(){}, hasMoreLanzou:()=>more,
+    async firstLanzouPage(id,valid){assert.equal(id,'root');assert.ok(valid());return [folder]},
+    async nextLanzouPage(){
+      calls.push('next')
+      if(calls.length===1) throw Error('offline')
+      await new Promise(resolve=>finish=resolve)
+      more=false
+      return [folder,file]
+    }
+  }
+  Object.assign(model,{link:{platform:'lanzou'},session:{fork:()=>parent},stack:[],account:undefined,drive:false})
+  const path=[{id:'root',folder:true}]
+  await model.load(path)
+  const stamp=model.folderStamp
+  assert.equal(model.pageState,'more')
+  await model.nextPage(stamp,true)
+  assert.equal(model.pageState,'retry')
+  assert.deepEqual(model.items,[folder])
+  await model.nextPage(stamp,true)
+  assert.equal(calls.length,1)
+  const task=model.nextPage(stamp,false)
+  await model.nextPage(stamp,false)
+  assert.equal(calls.length,2)
+  assert.equal(model.pageState,'loading')
+  await model.load([...path,folder])
+  assert.equal(model.pageState,'')
+  finish()
+  await task
+  assert.deepEqual(model.items,[{id:'child'}])
+  await model.load(path)
+  assert.deepEqual(model.items,[folder,file])
+  assert.equal(model.pageState,'')
+  await model.nextPage(stamp,false)
+  assert.equal(calls.length,2)
+})
+
+test('an account change invalidates a Lanzou continuation without exposing later rows or marking a partial list complete',async()=>{
+  const {model}=panel()
+  const before=[{id:'first'}]
+  let current=true
+  const session={hasMoreLanzou:()=>true, async nextLanzouPage(){ current=false; return [...before,{id:'second'}] }}
+  Object.assign(model,{session,drive:false,items:before,pageState:'more'})
+  model.pages.set(session,{rows:before,state:'more',current:()=>current})
+  await model.nextPage(model.folderStamp,true)
+  assert.equal(model.pageState,'refresh')
+  assert.deepEqual(model.items,[{id:'first'}])
+  assert.equal(model.pages.get(session).rows,before)
+})
+
+test('a save-only share search checks the whole live path and all selected entries before showing a destination', async()=>{
+  const dir={id:'d',folder:true,name:'dir',downloadBlocked:true}
+  const a={id:'a',name:'a.txt',bytes:2,downloadBlocked:true}, b={...a,id:'b',name:'b.txt'}
+  for (const change of ['none','parent','second','removed','snapshot']) {
+    const {model}=panel()
+    const actions=[],calls=[]
+    const child={
+      async list(id){
+        calls.push(id)
+        return id===''?[{...dir,restoreBlocked:change==='parent'}]:change==='removed'?[a]:
+          [{...a,grant:'new'}, {...b,grant:'live',restoreBlocked:change==='second'}]
+      },cancel(){}
+    }
+    Object.assign(model,{drive:false,account:undefined,searching:true,canShare:()=>true,
+      session:{fork:()=>child,cancel(){}},reveal(){},action:(verb,files)=>actions.push([verb,...files.map(f=>f.grant)]),
+      failure(){},stopSearch(){this.searching=false}})
+    await model.openHit('转存',[dir],a,[{...b,restoreBlocked:change==='snapshot'}])
+    assert.deepEqual(calls,change==='snapshot'?[]:['','d'])
+    assert.deepEqual(actions,change==='none'?[['转存','new','live']]:[])
+  }
+})
+
+test('a mixed-directory save uses one destination and retains each source path after initial validation',()=>{
+  const {model}=panel()
+  const events=[]
+  Object.assign(model,{searching:true,drive:false,session:{},canShare:()=>true,openHit:(...args)=>events.push(args),
+    destination:(...args)=>events.push(args),toast:msg=>events.push(msg)})
+  const a={id:'a',name:'one'},b={id:'b',name:'two'}
+  const groups=[{path:[],files:[a]},{path:[{id:'d',folder:true}],files:[b]}]
+  model.searchBatch('转存',groups)
+  assert.deepEqual(events,[[[a,b],false,groups]])
+  model.searchBatch('转存',[{path:[],files:[a,b]}])
+  assert.deepEqual(events.slice(1),[['转存',[],a,[b]]])
 })

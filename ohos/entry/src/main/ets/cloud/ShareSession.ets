@@ -748,6 +748,32 @@ export class ShareSession {
     } finally { this.pan123Content = undefined }
   }
 
+  // Browsing is opt-in. A fork or a fresh full listing must never inherit a
+  // partially consumed form from another directory.
+  async firstLanzouPage(folder: string, current: () => boolean): Promise<DriveFile[]> {
+    if (this.disposed || this.restoreBinding || this.link.platform !== 'lanzou' || !current()) {
+      throw new Error('请重新打开分享')
+    }
+    this.extra?.cancel()
+    const listing = new ExtraShares(this.link)
+    this.extra = listing
+    const files = await listing.firstLanzouPage(folder, current)
+    if (this.disposed || this.extra !== listing || !current()) throw new Error('蓝奏分页已失效，请刷新目录')
+    return files
+  }
+
+  hasMoreLanzou(): boolean {
+    return !this.disposed && this.link.platform === 'lanzou' && this.extra?.hasMoreLanzou() === true
+  }
+
+  async nextLanzouPage(): Promise<DriveFile[]> {
+    const listing = this.extra
+    if (!listing || !this.hasMoreLanzou()) throw new Error('蓝奏分页已失效，请刷新目录')
+    const files = await listing.nextLanzouPage()
+    if (this.disposed || this.extra !== listing) throw new Error('蓝奏分页已失效，请刷新目录')
+    return files
+  }
+
   async list(folder: string, path: DriveFile[] = []): Promise<DriveFile[]> {
     if (this.disposed) throw new Error('已停止')
     if (this.link.platform === 'aliyun') {

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
-import {extension, mimeOf} from '../entry/src/main/ets/media/MediaFormat.ts'
+import {extension, mimeOf, textDocumentName} from '../entry/src/main/ets/media/MediaFormat.ts'
 import { stripTypeScriptTypes } from 'node:module'
 
 const source = name => readFileSync(new URL('../entry/src/main/ets/'+name,import.meta.url),'utf8')
@@ -22,7 +22,7 @@ const panel = ['finishScan','stopBatch','downloadBatch','preview'].map(key => {
   return page.slice(start,page.indexOf('\n  }',start)+4)
 }).join('\n')
 const factory = new Function('AccountStore','DriveLogin','accountCookie','rcp','fs','hash','util','request',
-  'setTimeout','clearTimeout','touchFeedback','canList','WifiAccess','DriveRanges','extension','mimeOf',
+  'setTimeout','clearTimeout','touchFeedback','canList','WifiAccess','DriveRanges','extension','mimeOf','textDocumentName',
   stripTypeScriptTypes(modules+'\nconst withCloudProgress = folder => folder\nclass Panel {\n'+panel+'\n}',{mode:'transform'})+
   '\nreturn {Queue,Options,Phase,TemporaryCopies,ShareSession,ShareDownload,shareRoute,Personal,Panel}')
 const cookie = '__pus=onlyme; __puus=synthetic'
@@ -131,7 +131,7 @@ async function environment(item=selected, platform='quark'){
   }
   const api=factory(store,login,async()=>{s.accountReads=(s.accountReads??0)+1;return cookie},rcp,fs,hash,util,{agent},
     fn=>{if (fn.length===1) queueMicrotask(fn);else s.timers.add(fn);return fn},fn=>s.timers.delete(fn),()=>s.events.push('vibrate'),
-    ()=>false,{unmetered:()=>true},class{},extension,mimeOf)
+    ()=>false,{unmetered:()=>true},class{},extension,mimeOf,textDocumentName)
   const {Queue,Phase,TemporaryCopies,ShareSession,Panel}=api
   Queue.schedule=()=>{}
   Queue.start=async row=>{row.phase=Phase.Paused}
@@ -467,9 +467,9 @@ test('suspending after the restore POST must never repeat it on episode resume o
   const s=await environment(second)
   const player=['core/Links.ts','cloud/FolderPlaylist.ets','media/FolderCaptions.ets','cloud/SharePlayback.ets']
     .map(source).join('\n')
-  const attach=new Function('extension','mimeOf','Options','ShareSession','ShareDownload','AccountStore',
+  const attach=new Function('extension','mimeOf','textDocumentName','Options','ShareSession','ShareDownload','AccountStore',
     stripTypeScriptTypes(player,{mode:'transform'})+'\nreturn sharePlayback')(
-      extension,mimeOf,s.Options,s.ShareSession,s.ShareDownload,s.store)
+      extension,mimeOf,textDocumentName,s.Options,s.ShareSession,s.ShareDownload,s.store)
   const group=attach(s.link,[],[first,second],first,{owner:s.active,lease:{release(){}}},new s.Options())
   const next=group.folder.episode(1)
   await assert.rejects(next.refresh(()=>true, cancel=>{s.onSave=cancel}))

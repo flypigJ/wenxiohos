@@ -12,10 +12,10 @@ const source = ['core/Providers.ts','core/Links.ts','cloud/Files.ts','cloud/Capa
   'cloud/shares/WeiyunShare.ets','cloud/shares/WopanShare.ets','cloud/shares/BaiduShare.ets','cloud/shares/ShareContent.ets','cloud/Pan123Listing.ets','cloud/ExtraShares.ets','cloud/ShareSession.ets'].map(file =>
   readFileSync(new URL('../entry/src/main/ets/' + file, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
-const build = new Function('duckFileMatches', 'rcp', 'util', 'planeTime', 'packShare', 'unpackShare', 'woHeader', 'accountCookie', 'recordField', 'AccountStore', 'hash', stripTypeScriptTypes(source, { mode: 'transform' }) +
+const build = new Function('duckFileMatches', 'rcp', 'util', 'planeTime', 'packShare', 'unpackShare', 'woHeader', 'accountCookie', 'recordField', 'AccountStore', 'hash', 'setTimeout', stripTypeScriptTypes(source, { mode: 'transform' }) +
   '\nreturn { ExtraShares, ShareSession, parseLinks, canList, shareReceipt }')
 
-function browse(address, fixtures, code = '', read = async()=>'') {
+function browse(address, fixtures, code = '', read = async()=>'', timer = setTimeout) {
   const calls = []
   const rcp = {
     Request: class {
@@ -48,7 +48,7 @@ function browse(address, fixtures, code = '', read = async()=>'') {
     async () => 'fixture', async s => s, async s => s, async () => ({ key: 'ShareFileDetail' }), read,
     async (ts,plane) => { assert.match(ts, /^\d+$/); assert.equal(plane,false); return 'premium-time' },
     {watching:id=>{assert.ok(['baidu','tianyi'].includes(id));return ()=>true}},
-    {createHash:name=>{const h=createHash(name);return {update:b=>h.update(Buffer.from(b)),digest:()=>h.digest('hex')}}})
+    {createHash:name=>{const h=createHash(name);return {update:b=>h.update(Buffer.from(b)),digest:()=>h.digest('hex')}}}, timer)
   const [link] = api.parseLinks(address)
   assert.ok(api.canList(link.platform))
   if (code) link.code = code
@@ -238,6 +238,166 @@ test('Lanzou rejects external forms and untrusted folder paths', async () => {
   await assert.rejects(session.list(''))
   assert.equal(calls.length, 1)
   assert.equal(calls[0].body, undefined)
+})
+
+const lanFolder = '<div class="mbxfolder"><a href="/child">Sub</a></div>' +
+  '<script>$.ajax({url:"/filemoreajax.php",data:{lx:2,fid:34,t:"a",k:"b"}})</script>'
+const lanRow = id => ({id, name_all: id + '.txt', size: '2 K'})
+const lanPage = (...ids) => ({zt: 1, text: ids.map(lanRow)})
+function lanBrowser(fixtures, timer) {
+  const waits = []
+  const client = browse('https://www.lanzouu.com/bFolder', fixtures, 'p2', undefined, (resume, ms) => {
+    waits.push(ms)
+    if (timer) timer(resume)
+    else resume()
+  })
+  return {...client, waits}
+}
+
+test('Lanzou browsing defers later pages, keeps row identities and isolates child sessions', async () => {
+  const {share, calls, waits} = lanBrowser([lanFolder, lanPage('iA'), lanFolder, lanPage('iChild'),
+    lanPage('iA', 'iB'), {zt: 2}, {zt: 2}])
+  const first = await share.firstLanzouPage('', () => true)
+  assert.deepEqual(first.map(f => f.id), ['/child', 'iA'])
+  assert.equal(first[1].exactBytes, false)
+  assert.equal(calls.length, 2)
+  assert.deepEqual(waits, [])
+  assert.ok(share.hasMoreLanzou())
+  const child = share.fork()
+  assert.equal(child.hasMoreLanzou(), false)
+  const nested = await child.firstLanzouPage('/child', () => true)
+  assert.deepEqual(nested.map(f => f.id), ['iChild'])
+  const next = await share.nextLanzouPage()
+  assert.deepEqual(next.map(f => f.id), ['/child', 'iA', 'iB'])
+  assert.equal(first.length, 2)
+  assert.equal(next[0], first[0])
+  assert.equal(next[1], first[1])
+  assert.deepEqual(await child.nextLanzouPage(), nested)
+  assert.equal(child.hasMoreLanzou(), false)
+  assert.ok(share.hasMoreLanzou())
+  const complete = await share.nextLanzouPage()
+  assert.notEqual(complete, next)
+  assert.equal(complete[2], next[2])
+  assert.equal(share.hasMoreLanzou(), false)
+  await assert.rejects(share.nextLanzouPage())
+  const posts = calls.filter(req => req.method === 'POST')
+  assert.deepEqual(posts.map(req => new URLSearchParams(req.body).get('pg')), ['1', '1', '2', '2', '3'])
+  assert.deepEqual(posts.map(req => new URL(req.headers.Referer).pathname),
+    ['/bFolder', '/child', '/bFolder', '/child', '/bFolder'])
+  assert.ok(posts.every(req => new URLSearchParams(req.body).get('pwd') === 'p2' && !req.headers.Cookie))
+  assert.deepEqual(waits, [350, 350, 350])
+})
+
+test('Lanzou rejects a failed or changed page atomically and retries only that page', async () => {
+  const {share, calls, waits} = lanBrowser([lanFolder, lanPage('iA'), {http: 429},
+    {zt: 1, text: [lanRow('iB'), lanRow('../bad')]}, lanPage('iA'),
+    {zt: 1, text: [lanRow('iB'), {...lanRow('iA'), size: '3 K'}]}, lanPage('iB'), {zt: 1, text: []}])
+  const first = await share.firstLanzouPage('', () => true)
+  for (let i = 0; i < 4; i++) {
+    await assert.rejects(share.nextLanzouPage())
+    assert.ok(share.hasMoreLanzou())
+    assert.deepEqual(first.map(f => f.id), ['/child', 'iA'])
+  }
+  const next = await share.nextLanzouPage()
+  assert.deepEqual(next.map(f => f.id), ['/child', 'iA', 'iB'])
+  assert.equal(next[1], first[1])
+  assert.deepEqual(await share.nextLanzouPage(), next)
+  assert.equal(share.hasMoreLanzou(), false)
+  assert.deepEqual(calls.slice(1).map(req => new URLSearchParams(req.body).get('pg')), ['1', '2', '2', '2', '2', '2', '3'])
+  assert.deepEqual(waits, [350, 350, 350, 350, 350, 350])
+})
+
+test('Lanzou keeps temporary query values and request errors out of rows and later requests', async () => {
+  const item = {...lanRow('iA'), id: 'iA?value=temporary%20query'}
+  const {share, calls} = lanBrowser([lanFolder, {zt: 1, text: [item]},
+    () => { throw new Error('https://example.invalid/?value=temporary') },
+    {zt: 1, text: [{...item, id: 'iB?value=%zz'}]}, {zt: 1, text: [{...item, id: 'iA'}, lanRow('iB')]}])
+  const first = await share.firstLanzouPage('', () => true)
+  assert.equal(first[1].id, 'iA')
+  assert.doesNotMatch(JSON.stringify(first), /temporary/)
+  await assert.rejects(share.nextLanzouPage(), {message: '蓝奏目录读取失败，请稍后重试'})
+  await assert.rejects(share.nextLanzouPage(), /完整目录/)
+  assert.deepEqual((await share.nextLanzouPage()).map(f => f.id), ['/child', 'iA', 'iB'])
+  assert.doesNotMatch(JSON.stringify(calls), /temporary/)
+})
+
+test('Lanzou keeps full listings independent and stops at a confirmed short page or single file', async () => {
+  const shortPage = lanFolder + '<script>if (rows.length < 50) end()</script>'
+  const file = '<title>Example.zip</title><iframe src="/fn"></iframe>'
+  const {share, calls} = lanBrowser([lanFolder, lanPage('iA'), lanFolder, lanPage('iB'), lanPage('iC'), {zt: 2},
+    shortPage, lanPage('iD'), file, lanFolder, lanPage('iE'), {zt: 1, text: 'invalid'}])
+  const first = await share.firstLanzouPage('', () => true)
+  assert.ok(share.hasMoreLanzou())
+  const all = await share.list('')
+  assert.deepEqual(all.map(f => f.id), ['/child', 'iB', 'iC'])
+  assert.equal(share.hasMoreLanzou(), false)
+  assert.deepEqual(first.map(f => f.id), ['/child', 'iA'])
+  const short = await share.firstLanzouPage('', () => true)
+  assert.deepEqual(short.map(f => f.id), ['/child', 'iD'])
+  assert.equal(share.hasMoreLanzou(), false)
+  const single = await share.firstLanzouPage('/iExample', () => true)
+  assert.equal(single[0].name, 'Example.zip')
+  assert.equal(share.hasMoreLanzou(), false)
+  await assert.rejects(share.listAfterLogin(''), /完整目录/)
+  assert.equal(calls.length, 12)
+})
+
+test('Lanzou rejects duplicate advances and invalidates a waiting page on cancel, account change or refresh', async () => {
+  for (const action of ['cancel', 'account', 'refresh']) {
+    let resume
+    let active = true
+    const {share, calls} = lanBrowser([lanFolder, lanPage('iA'), lanFolder, lanPage('iNew')], cb => { resume = cb })
+    const first = await share.firstLanzouPage('', () => active)
+    const pending = share.nextLanzouPage()
+    await assert.rejects(share.nextLanzouPage(), /正在读取/)
+    if (action === 'cancel') share.cancel()
+    if (action === 'account') active = false
+    if (action === 'refresh') await share.firstLanzouPage('', () => true)
+    resume()
+    await assert.rejects(pending)
+    assert.equal(share.hasMoreLanzou(), action === 'refresh')
+    assert.equal(calls.length, action === 'refresh' ? 4 : 2)
+    assert.deepEqual(first.map(f => f.id), ['/child', 'iA'])
+  }
+})
+
+test('Lanzou rejects replies arriving for a stale account and expires an idle form', async t => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  let active = true
+  const {share, calls} = lanBrowser([lanFolder, lanPage('iA'), () => {
+    active = false
+    return lanPage('iOld')
+  }, lanFolder, lanPage('iNew')])
+  const first = await share.firstLanzouPage('', () => active)
+  await assert.rejects(share.nextLanzouPage(), /刷新/)
+  assert.equal(share.hasMoreLanzou(), false)
+  assert.deepEqual(first.map(f => f.id), ['/child', 'iA'])
+  await share.firstLanzouPage('', () => true)
+  now += 15 * 60 * 1000
+  await assert.rejects(share.nextLanzouPage(), /刷新/)
+  assert.equal(share.hasMoreLanzou(), false)
+  assert.equal(calls.length, 5)
+})
+
+test('Lanzou paging enforces the original host, path, page and cumulative file bounds', async () => {
+  const other = browse('https://www.123pan.com/s/test', [])
+  await assert.rejects(other.share.firstLanzouPage('', () => true))
+  assert.equal(other.calls.length, 0)
+  const {share, calls} = lanBrowser([lanFolder, ...Array.from({length: 100}, (_, n) => lanPage('i' + n))])
+  await assert.rejects(share.firstLanzouPage('//elsewhere.example/share', () => true))
+  await assert.rejects(share.firstLanzouPage('', () => false))
+  assert.equal(calls.length, 0)
+  await share.firstLanzouPage('', () => true)
+  for (let n = 2; n < 100; n++) await share.nextLanzouPage()
+  await assert.rejects(share.nextLanzouPage(), /完整目录/)
+  assert.equal(calls.length, 101)
+  const many = lanBrowser([lanFolder, {zt: 1, text: Array.from({length: 9999}, (_, n) => lanRow('i' + n))},
+    lanPage('iExtra'), {zt: 2}])
+  const first = await many.share.firstLanzouPage('', () => true)
+  assert.equal(first.length, 10000)
+  await assert.rejects(many.share.nextLanzouPage(), /过大/)
+  assert.equal((await many.share.nextLanzouPage()).length, first.length)
 })
 
 test('Mobile and Feijipan share receipts reopen with their exact route, ID and explicit extraction code', async () => {

@@ -23,7 +23,15 @@ function scenario(replies,probes=[],version=26) {
         s.edge.push(request)
         const reply=probes.shift()
         assert.ok(reply,'unexpected probe')
-        if(reply.fail)throw new Error('network')
+        if(reply.fail){
+          if(reply.timing)events?.onTimeInfo?.(reply.timing)
+          if(reply.cancelled)events?.onCanceled?.()
+          if(reply.status)events?.onStatusCodeReceive?.(reply.status)
+          if(reply.headers)events?.onHeaderReceive?.(reply.headers)
+          if(reply.size)request.destination(new ArrayBuffer(reply.size))
+          reply.during?.(s)
+          throw Object.assign(new Error('network'),{code:reply.code})
+        }
         const headers=reply.headers||{}
         events?.onStatusCodeReceive?.(reply.status,request)
         events?.onHeaderReceive?.(headers,request)
@@ -33,7 +41,7 @@ function scenario(replies,probes=[],version=26) {
           request.destination?.(data)
           events?.onDataReceive?.(data,request)
         }
-        if(reply.abort)throw new Error('stopped')
+        if(reply.abort)throw Object.assign(new Error('stopped'),{code:1007900992})
         return {statusCode:reply.status,headers}
       },cancel(){s.cancel++},close(){s.closed++}}
     }
@@ -146,20 +154,164 @@ test('Wopan cannot use a stale directory row after content replacement, deletion
   assert.equal(s.calls.length,1)
 })
 
-test('No fallback for share or household. A second failing node never rewrites a signed hostname',async()=>{
+test('No fallback for shares. A second failing node never rewrites a signed hostname',async()=>{
   const denied=scenario([listing(),ticket(),listing(),success([grant(replacement)])],[unavailable,unavailable])
   await assert.rejects(denied.get())
   assert.deepEqual(denied.edge.map(q=>q.address),[v2,replacement])
   assert.equal(denied.calls.length,4)
-  const family=scenario([success({defaultHomeId:'home'}),success({familyId:'home',files:[row]}),ticket()])
+  const family=scenario([success({defaultHomeId:'home'}),success({familyId:'home',files:[row]}),ticket()],[range()])
   const [,area]=await family.drive.list('@spaces')
   const [file]=await family.drive.list(area.id)
   assert.equal(await family.drive.direct(file),v2)
-  assert.equal(family.edge.length,0)
+  assert.equal(family.edge.length,1)
+  assert.equal(family.calls.length,3)
   const share=scenario([ticket()])
   assert.equal(await share.drive.downloadByFid(row.fid),v2)
   assert.deepEqual(share.operations(),['GetDownloadUrlV2'])
   assert.equal(share.edge.length,0)
+})
+
+const timing={connectTimeMs:30,tlsHandshakeTimeMs:50,preTransferTimeMs:51,startTransferTimeMs:0,redirectTimeMs:0}
+const timeout={fail:true,code:1007900028,timing}
+test('a confirmed post-handshake timeout with no HTTP response leaves the signed URL to the real transfer',async()=>{
+  const first=scenario([listing(),ticket()],[timeout])
+  assert.equal(await first.get(),v2)
+  assert.deepEqual(first.operations(),['QueryAllFiles','GetDownloadUrlV2'])
+  assert.equal(first.edge.length,1)
+  const second=scenario([listing(),ticket(),listing(),success([grant(replacement)])],[unavailable,timeout])
+  assert.equal(await second.get(),replacement)
+  assert.equal(second.calls.length,4)
+  assert.equal(second.edge.length,2)
+})
+
+test('no TLS, cancellation, authentication, throttling or ambiguous gateway failure is retried',async()=>{
+  for(const patch of [{code:1007900035},{code:1007900060},{code:1007900992},{code:1007900007},
+    {timing:undefined},{timing:{...timing,tlsHandshakeTimeMs:0}},{timing:{...timing,preTransferTimeMs:0}},
+    {timing:{...timing,startTransferTimeMs:70}},{timing:{...timing,redirectTimeMs:1}},
+    {cancelled:true},{headers:{}},{status:429},{size:1},{during:s=>{s.active=false}},{during:s=>s.drive.close()}]){
+    const s=scenario([listing(),ticket()],[{...timeout,...patch}])
+    await assert.rejects(s.get())
+    assert.equal(s.calls.length,2)
+    assert.equal(s.edge.length,1)
+  }
+  for(const reply of [{status:503,size:3,abort:true},{status:502,size:1},
+    ...[{'Retry-After':''},{'WWW-Authenticate':'Bearer'},{'Content-Type':'application/json'},
+      {'X-RateLimit-Remaining':'0'},{'Content-Length':'42'},{Location:'other'}].map(headers=>({status:503,headers}))]){
+    const s=scenario([listing(),ticket()],[reply])
+    await assert.rejects(s.get())
+    assert.equal(s.calls.length,2)
+    assert.equal(s.edge.length,1)
+  }
+})
+
+const home=()=>success({defaultHomeId:'home'})
+const familyListing=(entry=row,extra={})=>success({familyId:'home',spaceType:'1',files:entry?[entry]:[],...extra})
+const familyTarget=async s=>{
+  const [,area]=await s.drive.list('@spaces')
+  return (await s.drive.list(area.id))[0]
+}
+
+test('a failed household node rechecks membership and parent, then uses only that household in the alternate API',async()=>{
+  const folder={id:'parent',type:'0',name:'资料'}
+  const selected={...row,parentDirectoryId:folder.id}
+  const receipt={familyId:'home',spaceType:'1',fileId:row.id,fileName:row.fileName,parentDirectoryId:folder.id,size:row.size}
+  const s=scenario([home(),familyListing(folder),familyListing(selected),ticket(),home(),familyListing(selected),
+    success([grant(replacement,receipt)])],[unavailable,range()])
+  const parent=await familyTarget(s)
+  const [file]=await s.drive.list(parent.id)
+  assert.equal(await s.drive.direct(file),replacement)
+  assert.deepEqual(s.operations(),['FamilyUserCurrentEncode','QueryAllFiles','QueryAllFiles','GetDownloadUrlV2',
+    'FamilyUserCurrentEncode','QueryAllFiles','GetDownloadUrl'])
+  const args=s.calls.map(call=>JSON.parse(call.payload.body.param))
+  for(const i of [1,2,5,6]){
+    assert.equal(args[i].familyId,'home')
+    assert.equal(args[i].spaceType,'1')
+  }
+  assert.equal(args[5].parentDirectoryId,folder.id)
+  assert.deepEqual(args[6].fidList,[row.fid])
+  assert.deepEqual(s.edge.map(q=>q.address),[v2,replacement])
+})
+
+test('household outage cannot fall through to personal space after revoke, replacement, denial or sign-out',async()=>{
+  for(const [replies,steps] of [
+    [[success({defaultHomeId:'other'})],4],[[success({defaultHomeId:'0'})],4],
+    [[success({defaultHomeId:'home',canDownload:false})],4],
+    [[home(),familyListing(null)],5],[[home(),familyListing({...row,fid:'changed'})],5],
+    [[home(),familyListing({...row,fileId:'other'})],5],[[home(),familyListing({...row,fileSize:30})],5],
+    [[home(),familyListing({...row,name:'different'})],5],[[home(),familyListing({...row,createTime:1735689610})],5],
+    [[home(),familyListing({...row,parentDirectoryId:'other'})],5],[[home(),familyListing({...row,size:38})],5],
+    [[home(),familyListing({...row,canDownload:false})],5],[[home(),familyListing(row,{spaceType:'0'})],5],
+    [[home(),familyListing(row,{familyId:'other'})],5]
+  ]){
+    const s=scenario([home(),familyListing(),ticket(),...replies],[unavailable])
+    const file=await familyTarget(s)
+    await assert.rejects(s.drive.direct(file))
+    assert.equal(s.calls.length,steps)
+    assert.equal(s.edge.length,1)
+    assert.ok(!s.operations().includes('GetDownloadUrl'))
+  }
+  for(const extra of [{familyId:'other'},{spaceType:'0'},{fileId:'other'},{parentDirectoryId:'other'},{size:38},
+    {allowDownload:false},{code:429}]){
+    const s=scenario([home(),familyListing(),ticket(),home(),familyListing(),success([grant(replacement,extra)])],[unavailable])
+    await assert.rejects(s.drive.direct(await familyTarget(s)))
+    assert.equal(s.calls.length,6)
+    assert.equal(s.edge.length,1)
+  }
+  const s=scenario([home(),familyListing(),ticket(),()=>{s.active=false;return home()}],[unavailable])
+  await assert.rejects(s.drive.direct(await familyTarget(s)))
+  assert.equal(s.calls.length,4)
+})
+
+test('family grants are invalidated on removal even if the same home and file IDs are reissued',async()=>{
+  const s=scenario([home(),familyListing(),success({defaultHomeId:'0'}),home(),familyListing()])
+  const old=await familyTarget(s)
+  await s.drive.list('@spaces')
+  const current=await familyTarget(s)
+  assert.equal(current.id,old.id)
+  assert.notEqual(current.grant,old.grant)
+  await assert.rejects(s.drive.direct(old))
+  assert.equal(s.calls.length,5)
+})
+
+test('an explicit family download restriction preserves browsing and cannot be undone by a child listing',async()=>{
+  for(const denied of [success({defaultHomeId:'home',canDownload:false}),{...home(),allowDownload:false},
+    success({defaultHomeId:'home',familyId:'other'})]){
+    const s=scenario([home(),familyListing(),denied,familyListing(),home(),familyListing()])
+    const old=await familyTarget(s)
+    const visible=await familyTarget(s)
+    assert.equal(visible.name,old.name)
+    assert.equal(visible.downloadBlocked,true)
+    await assert.rejects(s.drive.direct(old))
+    await assert.rejects(s.drive.direct(visible))
+    assert.equal(s.calls.length,4)
+    const fresh=await familyTarget(s)
+    assert.ok(fresh.grant && fresh.grant!==old.grant)
+    assert.equal(s.calls.length,6)
+  }
+})
+
+test('contradictory V2 or alternate responses, revoked access and failed replacement nodes stop in the same family',async()=>{
+  for(const data of [{spaceType:'0'},{familyId:'different'},{canDownload:false},{success:'false'},{code:429}]){
+    const s=scenario([home(),familyListing(),success({...data,list:[grant(v2)]})])
+    await assert.rejects(s.drive.direct(await familyTarget(s)))
+    assert.equal(s.edge.length,0)
+    assert.equal(s.calls.length,3)
+  }
+  for(const reply of [{...home(),allowDownload:false},success({defaultHomeId:'home',familyId:'wrong'})]){
+    const s=scenario([home(),familyListing(),ticket(),reply],[unavailable])
+    await assert.rejects(s.drive.direct(await familyTarget(s)))
+    assert.equal(s.calls.length,4)
+  }
+  for(const edge of [unavailable,{status:429},{status:403},{...timeout,code:1007900060},
+    {...timeout,during:s=>s.drive.close()},{...timeout,during:s=>{s.active=false}}]){
+    const s=scenario([home(),familyListing(),ticket(),home(),familyListing(),success([grant(replacement)])],
+      [unavailable,edge])
+    await assert.rejects(s.drive.direct(await familyTarget(s)))
+    assert.equal(s.calls.length,6)
+    assert.equal(s.edge.length,2)
+    const params=JSON.parse(s.calls[5].payload.body.param)
+    assert.deepEqual([params.familyId,params.spaceType],['home','1'])
+  }
 })
 
 test('Wopan directory receipts cannot cross accounts with identical metadata or be reused during revalidation',async()=>{

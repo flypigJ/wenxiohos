@@ -3,17 +3,18 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
-const src=['Files.ts','DirectorySearchModel.ts','DirectorySearch.ets'].map(name=>
+const src=['../media/MediaFormat.ts','Files.ts','DirectorySearchModel.ts','DirectorySearch.ets',
+  'uploads/UploadFile.ets','copy/CopyPolicy.ets','copy/ShareOrigin.ets','copy/ShareCopy.ets'].map(name=>
   readFileSync(new URL('../entry/src/main/ets/cloud/'+name,import.meta.url),'utf8')
     .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
 const load=new Function('AccountStore','DriveLogin',stripTypeScriptTypes(src,{mode:'transform'})+
-  '\nreturn {DirectoryCache, DirectoryHistory, DirectorySearch, directoryTypes, matchesDirectory, directorySelection, refreshSearchGroup}')
+  '\nreturn {DirectoryCache, DirectoryHistory, DirectorySearch, restorableHit, directoryTypes, matchesDirectory, directorySelection, refreshSearchGroup,copySelection,shareCopySelection}')
 const store={version:0,watching(platform){
   assert.notEqual(platform,'github')
   const version=this.version
   return ()=>version===this.version
 }}
-const {DirectoryCache,DirectoryHistory,DirectorySearch,directoryTypes,matchesDirectory,directorySelection,refreshSearchGroup}=load(store,
+const {DirectoryCache,DirectoryHistory,DirectorySearch,restorableHit,directoryTypes,matchesDirectory,directorySelection,refreshSearchGroup,copySelection,shareCopySelection}=load(store,
   {expired:err=>err.message==='登录已过期，请重新登录'})
 const file=(id,name=id)=>({id,name,folder:false,bytes:31,download:'',thumbnail:'https://example.org/t'})
 const folder=(id,name=id)=>({id,name,folder:true,bytes:0,download:''})
@@ -102,14 +103,15 @@ test('scope changes and account replacement retire old search data, including ca
 function finderView(platform,rows,reader,path=[],session) {
   const finder=readFileSync(new URL('../entry/src/main/ets/cloud/DirectoryFinder.ets',import.meta.url),'utf8')
   const methods=['aboutToAppear','private stop','private filter','private display','private async submit',
-    'private eligible','private endSelection','private begin','private open','private apply','aboutToDisappear'].map(prefix=>{
+    'private eligible','private restorable','private copyable','private splitSelection','private selectFor','private allowed',
+    'private endSelection','private begin','private open','private apply','aboutToDisappear'].map(prefix=>{
     const start=finder.indexOf('  '+prefix+'(')
     assert.ok(start>=0,prefix)
     return finder.slice(start,finder.indexOf('\n  }',start)+4)
   })
-  const Finder=new Function('DirectorySearch','DirectoryCache','matchesDirectory','ThumbnailSession','touchFeedback','directorySelection',
+  const Finder=new Function('DirectorySearch','DirectoryCache','matchesDirectory','ThumbnailSession','touchFeedback','directorySelection','restorableHit','copySelection','shareCopySelection',
     stripTypeScriptTypes('class Finder {\n'+methods.join('\n')+'\n}',{mode:'transform'})+
-    '\nreturn Finder')(DirectorySearch,DirectoryCache,matchesDirectory,class {close(){}},()=>{},directorySelection)
+    '\nreturn Finder')(DirectorySearch,DirectoryCache,matchesDirectory,class {close(){}},()=>{},directorySelection,restorableHit,copySelection,shareCopySelection)
   const ui=Object.assign(new Finder(),{platform,rows,path,word:'name',type:'全部',everywhere:true,
     owner:reader,session,errors:[],actions:[],hits:[],recent:new DirectoryHistory(),onBackReady(){},
     data:{replace(hits){ui.hits=hits},getData(i){return ui.hits[i]},totalCount(){return ui.hits.length}},
@@ -274,6 +276,7 @@ test('category and name filters match upstream CloudSearchCategory and accept an
   assert.deepEqual(directoryTypes,['全部','视频','文档','图片','音频','压缩包','文件夹','其他'])
   for(const [name,type] of [['Movie.MP4','视频'],['stream.ts','视频'],['Book.epub','文档'],['Sheet.XLSX','文档'],
     ['readme','文档'],['notes.txt.zip','文档'],['Project.tsx','文档'],['Avatar.avif','图片'],['Radio.opus','音频'],
+    ['camera.HEIF','图片'],['photo.heic','图片'],['invoice.ofd','文档'],['clip.3gp','视频'],['album.ape','音频'],
     ['file.iso','压缩包'],['App.hap','其他'],['App.apk','其他']]) {
     assert.deepEqual(directoryTypes.filter(t=>matchesDirectory(file(name),'',t)),['全部',type])
   }
@@ -624,4 +627,121 @@ test('a cancelled Weiyun search never shares mutable parent mappings with the br
 test('a failed root refresh cannot pass off the current folder as a global search',async()=>{
   const job=new DirectorySearch('baidu',{list:async()=>{throw new Error('目录读取失败')}})
   await assert.rejects(job.start([folder('d')],[file('x')],'x','全部',undefined,true),/目录读取失败/)
+})
+
+test('searching a partial Lanzou directory reads the entire list in an isolated session',async()=>{
+  const cache=new DirectoryCache('lanzou',false)
+  const initial=[file('a','first.txt')]
+  const calls=[]
+  const reader={fork(){return {async list(id){calls.push(id);return [...initial,file('b','second.txt')]},cancel(){}}}}
+  cache.retireViewport()
+  const result=await new DirectorySearch('lanzou',undefined,reader,cache).start([],initial,'second')
+  assert.deepEqual(calls,[''])
+  assert.equal(result.matches,1)
+  assert.equal(result.groups[0].files[0].id,'b')
+  assert.equal(initial.length,1)
+})
+
+test('share search can save a no-download selection while protecting blocked ancestors and read-only spaces',()=>{
+  const entry={...file('a','name.txt'),downloadBlocked:true}
+  const ui=finderView('quark',[entry],undefined,[],{})
+  ui.canRestore=true
+  ui.begin(0)
+  assert.equal(ui.picking,true)
+  ui.apply('下载')
+  ui.apply('复制到')
+  assert.deepEqual(ui.actions,[])
+  ui.apply('转存')
+  assert.deepEqual(ui.actions,['转存'])
+  ui.endSelection()
+  for(const blocked of [{restoreBlocked:true},{readOnly:true},{space:true}]) {
+    ui.open('转存',{file:entry,path:[{...folder('d'),...blocked}]})
+    ui.open('转存',{file:{...entry,...blocked},path:[]})
+  }
+  ui.canRestore=false
+  ui.open('转存',ui.hits[0])
+  assert.deepEqual(ui.actions,['转存'])
+})
+
+test('mixed search permissions offer explicit download, save and copy sets and never silently shrink a batch',()=>{
+  const rows=[{...file('d','name-d.txt'),restoreBlocked:true},
+    {...file('r','name-r.txt'),downloadBlocked:true},file('c','name-c.txt'),file('m','name-m.m3u8')]
+  const ui=finderView('quark',rows,undefined,[],{})
+  ui.canRestore=ui.canCopy=ui.downloadable=true
+  ui.batch=(action,groups)=>ui.actions.push([action,groups.flatMap(group=>group.files.map(item=>item.id))])
+  ui.begin()
+  assert.equal(ui.splitSelection(),true)
+  ui.chosen=[0,1]
+  ui.begin(2)
+  assert.deepEqual(ui.chosen,[0,1])
+  for (const action of ['下载','下载到…','复制到','转存']) ui.apply(action)
+  assert.deepEqual(ui.actions,[])
+  assert.deepEqual(ui.chosen,[0,1])
+  assert.equal(ui.errors.length,4)
+  ui.selectFor('下载')
+  assert.deepEqual(ui.chosen,[0,2,3])
+  ui.apply('下载到…')
+  ui.selectFor('转存')
+  assert.deepEqual(ui.chosen,[1,2,3])
+  ui.apply('转存')
+  ui.selectFor('复制到')
+  assert.deepEqual(ui.chosen,[2])
+  ui.apply('复制到')
+  rows[2].restoreBlocked=true
+  ui.apply('复制到')
+  assert.deepEqual(ui.chosen,[2])
+  assert.deepEqual(ui.actions,[['下载到…',['d','c','m']],['转存',['r','c','m']],['复制到',['c']]])
+  ui.selectFor('清空')
+  assert.deepEqual(ui.chosen,[])
+  ui.endSelection()
+  ui.selectFor('下载')
+  assert.deepEqual(ui.chosen,[])
+})
+
+test('uniform permissions preserve one-click select all and only explicit copy candidates can be sent',()=>{
+  const ui=finderView('quark',[file('a','name-a.txt'),file('b','name-b.txt')],query())
+  ui.canCopy=ui.downloadable=true
+  ui.begin()
+  assert.equal(ui.splitSelection(),false)
+  ui.selectFor('全选')
+  assert.deepEqual(ui.chosen,[0,1])
+  ui.selectFor('全选')
+  assert.deepEqual(ui.chosen,[])
+  ui.endSelection()
+  ui.hits[1].file.bytes=0
+  ui.begin(1)
+  assert.equal(ui.splitSelection(),true)
+  ui.apply('复制到')
+  ui.apply('下载')
+  assert.deepEqual(ui.actions,['下载'])
+  ui.selectFor('复制到')
+  assert.deepEqual(ui.chosen,[0])
+  ui.apply('复制到')
+  assert.deepEqual(ui.actions,['下载','复制到'])
+  store.version++
+  ui.selectFor('下载')
+  assert.deepEqual(ui.chosen,[0])
+  ui.apply('下载')
+  assert.match(ui.errors.at(-1).message,/账号已变更/)
+  assert.deepEqual(ui.actions,['下载','复制到'])
+})
+
+test('share save forwards distinct directory groups to the owner and respects restrictions on ancestors',()=>{
+  const ui=finderView('quark',[file('a','name-a.txt'),file('b','name-b.txt')],undefined,[],{})
+  ui.canRestore=ui.canCopy=ui.downloadable=true
+  ui.hits[0].path=[{...folder('one'),downloadBlocked:true}]
+  ui.hits[1].path=[folder('two')]
+  ui.batch=(name,groups)=>ui.actions.push([name,groups.map(group=>group.parent)])
+  ui.open('下载',ui.hits[0])
+  ui.open('复制到',ui.hits[0])
+  ui.begin()
+  ui.selectFor('转存')
+  ui.apply('转存')
+  assert.deepEqual(ui.chosen,[0,1])
+  assert.deepEqual(ui.actions,[['转存',['one','two']]])
+  ui.hits[1].path[0].restoreBlocked=true
+  ui.apply('转存')
+  ui.selectFor('复制到')
+  ui.apply('复制到')
+  assert.deepEqual(ui.actions,[['转存',['one','two']]])
 })

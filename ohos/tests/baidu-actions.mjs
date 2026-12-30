@@ -13,7 +13,7 @@ const method = name => {
   assert.ok(start>=0,name)
   return page.slice(start,page.indexOf('\n  }',start)+4)
 }
-const code = ['core/Providers.ts','core/Links.ts','cloud/Files.ts','cloud/Capabilities.ts',
+const code = ['core/Providers.ts','media/MediaFormat.ts','core/Links.ts','cloud/Files.ts','cloud/Capabilities.ts',
   'cloud/Personal.ets','cloud/Original.ets','cloud/PreviewDownload.ets'].map(read).join('\n')+
   '\nconst withCloudProgress = folder => folder\nclass Panel {\n'+['preview','previous'].map(method).join('\n')+'\n}'
 const create = new Function('CookieDrive','DriveLogin','AccountStore','ShareSession',

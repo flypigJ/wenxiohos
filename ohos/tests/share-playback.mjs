@@ -4,11 +4,11 @@ import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {stripTypeScriptTypes} from 'node:module'
-import {extension,mimeOf} from '../entry/src/main/ets/media/MediaFormat.ts'
+import {extension,mimeOf,textDocumentName} from '../entry/src/main/ets/media/MediaFormat.ts'
 const read=file=>readFileSync(new URL('../entry/src/main/ets/'+file,import.meta.url),'utf8')
   .replace(/^import .+$/gm,'').replace(/^export /gm,'')
 const code=['core/Links.ts','cloud/FolderPlaylist.ets','media/FolderCaptions.ets','cloud/SharePlayback.ets'].map(read).join('\n')
-const create=new Function('extension','mimeOf','Options','ShareSession','ShareDownload','AccountStore',
+const create=new Function('extension','mimeOf','textDocumentName','Options','ShareSession','ShareDownload','AccountStore',
   stripTypeScriptTypes(code,{mode:'transform'})+'\nreturn sharePlayback')
 const always=()=>true
 const account='a'
@@ -42,7 +42,7 @@ function fixture(platform='quark'){
       return issue(file.id)
     }
   }
-  const bind=create(extension,mimeOf,class{},Session,Route,{watching:()=>()=>s.live,expired:()=>false,downloadId:()=>s.owner,ownerId:()=>s.legacy?'':s.owner})
+  const bind=create(extension,mimeOf,textDocumentName,class{},Session,Route,{watching:()=>()=>s.live,expired:()=>false,downloadId:()=>s.owner,ownerId:()=>s.legacy?'':s.owner})
   const bound=bind(link,[],rows,rows[0],issue('ep1'),{temporaryShares:true})
   rows[1].name='changed in page'
   return Object.assign(s,bound)

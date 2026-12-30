@@ -81,6 +81,23 @@ export function extension(title: string, url: string): string {
   return ''
 }
 
+// Match the upstream document candidates. A .zip suffix can be a share
+// rename, so the reader still checks the bytes before decoding any text.
+const textSuffixes: Set<string> = new Set<string>(('txt text log csv tsv srt lrc conf config properties env vtt ass ssa ' +
+  'gitignore gitattributes lock js mjs cjs jsx ts tsx py pyw sh bash zsh ps1 psm1 dart java kt kts c h cpp ' +
+  'cc hpp cs go rs php rb lua swift sql json jsonc yaml yml xml html htm svg vue css scss ini toml bat cmd md markdown ' +
+  'ets m3u nfo').split(' '))
+
+export function textDocumentName(name: string): boolean {
+  const base = (name.replace(/\\/g, '/').split('/').pop() ?? '').toLowerCase()
+  const candidate = base.endsWith('.zip') ? base.slice(0, -4) : base
+  const suffix = candidate.slice(candidate.lastIndexOf('.') + 1)
+  // MPEG transport streams keep playback priority.
+  if (suffix === 'ts' && !base.endsWith('.zip')) return false
+  return ['readme', 'license', 'licence', 'makefile', 'dockerfile', '.bashrc', '.zshrc'].includes(candidate) ||
+    textSuffixes.has(suffix)
+}
+
 export function officeFormat(ext: string): boolean {
   return /^(docx?|xlsx?|pptx?|ofd)$/.test(ext)
 }
@@ -101,10 +118,7 @@ export function mimeOf(ext: string): string {
     'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     'pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
   }
-  if (['txt', 'md', 'json', 'log', 'srt', 'vtt', 'xml', 'csv', 'ini', 'm3u', 'tsv', 'js', 'ets',
-    'yaml', 'yml', 'nfo', 'ass', 'ssa', 'html', 'css', 'py', 'dart', 'java', 'c', 'cpp'].includes(ext)) {
-    return 'text/plain'
-  }
+  if (ext !== 'ts' && textSuffixes.has(ext)) return 'text/plain'
   return types[ext] ?? 'application/octet-stream'
 }
 

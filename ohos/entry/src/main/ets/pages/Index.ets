@@ -1393,7 +1393,7 @@ struct Index {
             onBackReady: (handler: (() => boolean) | undefined) => { this.searchBack = handler } })
         } else if (name === 'media') {
           MediaPanel({ url: this.mediaUrl, title: this.mediaTitle, preview: this.preview, playlist: this.playlist,
-            appearance: windowAppearance,
+            appearance: windowAppearance, onCopyText: (content: string) => { this.copy(content, true) },
             headers: this.mediaHeaders, bytes: this.mediaSize, cloud: this.mediaCloud, valid: this.mediaValid,
             refresh: this.renewMedia, download: this.downloading, folder: this.mediaFolder, onOriginal: this.downloadOriginal,
             onBackReady: (handler: (() => boolean) | undefined) => { this.mediaBack = handler },

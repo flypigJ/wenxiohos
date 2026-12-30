@@ -6,6 +6,7 @@ import { DownloadDestination } from './DownloadDestination'
 import { DownloadPlayback, MediaRefresh } from '../media/MediaFormat'
 import { Hls } from './Hls'
 import { DriveRanges } from './DriveRanges'
+import { Pan115Ticket } from './Pan115Ticket'
 import { Parallel } from './Parallel'
 import { WifiAccess } from './WifiAccess'
 import { common } from '@kit.AbilityKit'
@@ -49,6 +50,7 @@ export class Queue {
   private static hls: Map<string, Hls> = new Map<string, Hls>()
   private static fast: Map<string, Parallel | DriveRanges> = new Map<string, Parallel | DriveRanges>()
   private static sources: Map<string, DownloadSource> = new Map()
+  private static systemTickets: Map<string, Pan115Ticket | undefined> = new Map()
   private static renewing: Map<string, boolean> = new Map()
   private static originals?: OriginalRecovery
   private static initialized: boolean = false
@@ -262,6 +264,7 @@ export class Queue {
   }
 
   private static hold(item: Download): void {
+    Queue.releaseTicket(item)
     item.phase = Phase.Paused
     item.rangeReason = 'reservation-mismatch'
     item.detail = '未能核对原下载任务'
@@ -848,7 +851,33 @@ export class Queue {
     return false
   }
 
+  // A whole-file OS request owns one slot until a terminal state or a
+  // confirmed pause. Never wait for it inside tick(), which also polls for
+  // completion and releases other slots on the same signed URL.
+  private static claimTicket(item: Download, task: request.agent.Task, running: boolean): boolean {
+    if (item.platform !== 'pan115' || Queue.systemTickets.has(item.tid)) return true
+    const ticket = Pan115Ticket.from(task.config.url)
+    if (ticket && !ticket.claim(running)) return false
+    Queue.systemTickets.set(item.tid, ticket)
+    Pan115Ticket.resolved(item.tid)
+    return true
+  }
+
+  private static releaseTicket(item: Download): void {
+    if (item.platform !== 'pan115') return
+    Queue.systemTickets.get(item.tid)?.release()
+    Queue.systemTickets.delete(item.tid)
+    Pan115Ticket.resolved(item.tid)
+  }
+
+  private static expectTicket(item: Download): boolean {
+    if (item.platform !== 'pan115' || Queue.systemTickets.has(item.tid)) return false
+    Pan115Ticket.expect(item.tid)
+    return true
+  }
+
   private static checkFile(item: Download): void {
+    Queue.releaseTicket(item)
     Queue.clearSource(item.tid)
     item.sourceExpired = false
     item.original = undefined
@@ -879,7 +908,7 @@ export class Queue {
       item.rangeLanes || Queue.hls.has(item.tid) || Queue.fast.has(item.tid)) return
     // Polling must never lock out a pause/delete gesture. If the user changed
     // state before show() returned, its snapshot no longer applies.
-    const before = item.phase
+    let before = item.phase
     const tid = item.tid
     try {
       const info = await request.agent.show(tid)
@@ -889,14 +918,24 @@ export class Queue {
       // The system may already be running the transfer on cold start.
       // Reattach only to a live, matching reservation. Do not start it,
       // reissue its URL, or let a late getTask revive a removed row.
-      if (item.original && !item.sourceExpired && item.retryLimit && !Queue.sources.has(tid) &&
-        (p.state === request.agent.State.RUNNING || p.state === request.agent.State.WAITING ||
-          p.state === request.agent.State.RETRYING)) {
+      const running = p.state === request.agent.State.RUNNING || p.state === request.agent.State.WAITING ||
+        p.state === request.agent.State.RETRYING
+      if (!running) Queue.releaseTicket(item)
+      const recover = !!item.original && !item.sourceExpired && !!item.retryLimit && !Queue.sources.has(tid)
+      const count = running && Queue.expectTicket(item)
+      if (count) {
+        // A system notification can resume a formerly paused task. Keep
+        // polling and allow pause/remove even if getTask is unavailable.
+        item.phase = p.state === request.agent.State.RUNNING ? Phase.Running : Phase.Waiting
+        before = item.phase
+      }
+      if (running && (recover || count)) {
         const task = await request.agent.getTask(Queue.ctx, tid)
         if (item.busy || item.phase !== before || item.tid !== tid || Queue.controls.has(item) ||
-          !Queue.index.items.includes(item) || Queue.sources.has(tid)) return
+          !Queue.index.items.includes(item) || (recover && Queue.sources.has(tid))) return
         if (!Queue.matchesTask(item, task)) { Queue.hold(item); return }
-        Queue.recoverSource(item, task)?.watch(task)
+        if (count) Queue.claimTicket(item, task, true)
+        if (recover) Queue.recoverSource(item, task)?.watch(task)
       }
       item.detail = ''
       if (p.sizes.length > 0 && p.sizes[0] >= 0) item.total = p.sizes[0]
@@ -939,8 +978,12 @@ export class Queue {
       sample(item, p.processed, Date.now())
     } catch (err) {
       if (item.busy || item.phase !== before || item.tid !== tid) return
-      if ((err as BusinessError).code === 21900006) item.phase = Phase.Lost
-      else item.detail = '暂时无法读取传输状态'
+      if ((err as BusinessError).code === 21900006) {
+        Queue.releaseTicket(item)
+        item.phase = Phase.Lost
+        item.detail = ''
+      } else item.detail = active(item.phase) && Queue.expectTicket(item) ?
+        '暂时无法核对 115 下载任务，正在重试' : '暂时无法读取传输状态'
     }
   }
 
@@ -980,6 +1023,7 @@ export class Queue {
     } catch (err) {
       if ((err as BusinessError).code !== 21900006) throw new Error('未能停止系统下载任务')
     }
+    Queue.releaseTicket(item)
     return true
   }
 
@@ -1222,6 +1266,7 @@ export class Queue {
     }
     const fast = Queue.fast.get(item.tid)
     if (fast) {
+      if (item.platform === 'pan115' && fast instanceof DriveRanges && !fast.canStart()) return
       Queue.runParallel(item, fast)
       return
     }
@@ -1231,6 +1276,7 @@ export class Queue {
       return
     }
     item.busy = true
+    let observed = false
     try {
       const info = await request.agent.show(item.tid)
       if (!Queue.matchesStatus(item, info)) { Queue.hold(item); return }
@@ -1242,12 +1288,19 @@ export class Queue {
         return
       }
       if (state === request.agent.State.STOPPED || state === request.agent.State.REMOVED) {
+        Queue.releaseTicket(item)
         Queue.clearSource(item.tid)
         item.phase = Phase.Lost
         return
       }
+      if (state === request.agent.State.RUNNING || state === request.agent.State.WAITING ||
+        state === request.agent.State.RETRYING) {
+        observed = Queue.expectTicket(item)
+        if (observed) item.phase = state === request.agent.State.RUNNING ? Phase.Running : Phase.Waiting
+      }
       const task = await request.agent.getTask(Queue.ctx, item.tid)
       if (!Queue.matchesTask(item, task)) { Queue.hold(item); return }
+      if (observed) Queue.claimTicket(item, task, true)
       // Relinquish the range-only proof durably before handing this task
       // to the OS. An ambiguous handoff cannot mint a new placeholder.
       const recovery = Queue.originals
@@ -1268,7 +1321,8 @@ export class Queue {
         state === request.agent.State.FAILED) {
         if (Queue.syncAll || Queue.batching || Queue.controls.has(item) || !Queue.allowed(item) ||
           Queue.usingSlots().length >= Queue.options().concurrency) return
-      }
+        if (!Queue.claimTicket(item, task, false)) return
+      } else Queue.claimTicket(item, task, true)
       if (state === request.agent.State.PAUSED) await task.resume()
       else if (state === request.agent.State.INITIALIZED || state === request.agent.State.FAILED) await task.start()
       item.phase = Phase.Waiting
@@ -1276,6 +1330,11 @@ export class Queue {
       resetRate(item)
     } catch (err) {
       const code = (err as BusinessError).code
+      if (observed && code !== 21900006) {
+        item.detail = '暂时无法核对 115 下载任务，正在重试'
+        return
+      }
+      Queue.releaseTicket(item)
       item.phase = code === 21900006 ? Phase.Lost : Phase.Failed
       item.detail = '系统错误 ' + code
     } finally {
@@ -1306,6 +1365,14 @@ export class Queue {
     try {
       let changed = false
       const items = Queue.index.items.slice()
+      // Count all surviving whole-file requests before the first async
+      // status check can wake a reader waiting on the same signed URL.
+      if (restore) {
+        for (const item of items) {
+          if (active(item.phase) && !item.busy && item.original !== '' && !item.publishing &&
+            !item.rangeLanes && !Queue.fast.has(item.tid) && !Queue.hls.has(item.tid)) Queue.expectTicket(item)
+        }
+      }
       for (const item of items) {
         if (restore || active(item.phase)) {
           const before = item.phase
@@ -1327,7 +1394,7 @@ export class Queue {
           continue
         }
         await Queue.start(item)
-        changed = true
+        if (item.phase !== Phase.Ready || item.platform !== 'pan115') changed = true
         // A system start already dispatched before a reduction must settle
         // and be paused before any successor can be admitted.
         count = await Queue.enforceLimit()
@@ -1452,6 +1519,7 @@ export class Queue {
           }
           if (now.state !== request.agent.State.PAUSED) throw new Error('任务未暂停')
         }
+        Queue.releaseTicket(item)
       }
       item.phase = Phase.Paused
       item.detail = ''

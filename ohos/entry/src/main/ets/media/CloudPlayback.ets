@@ -108,7 +108,8 @@ export class CloudPlayback {
         }
         if (!/^(audio|video)\//.test(this.mime)) throw new Error('manifest')
       }
-      const reader = this.download ? undefined : new OnlineReader(this.url, this.headers, true)
+      const reader = this.download ? undefined :
+        new OnlineReader(this.url, this.headers, true, (): boolean => this.authorized())
       const id = ++this.serial
       this.handles.set(id, new StreamHandle(request, reader))
       return id

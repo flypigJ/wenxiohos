@@ -16,7 +16,7 @@ function method(name){
 }
 const panel=['destination','submitDestination','presentSheet','closeSheet','finishSheet','clearSelection','sheetError']
   .map(method).join('\n')
-const code=['Files.ts','Capabilities.ts','Restore.ts','ManualDestination.ets'].map(source).join('\n')+
+const code=['Files.ts','Capabilities.ts','DirectorySearchModel.ts','Restore.ts','ManualDestination.ets'].map(source).join('\n')+
   '\n'+sheet+'\nclass Panel {\n'+panel+'\n}'
 const text=stripTypeScriptTypes(code,{mode:'transform'})+'\nreturn {Panel,Destination,ManualDestination}'
 const flush=()=>new Promise(resolve=>setImmediate(resolve))

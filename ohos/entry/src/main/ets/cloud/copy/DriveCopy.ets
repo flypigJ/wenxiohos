@@ -230,7 +230,7 @@ export class DriveCopy implements CopySource {
     this.guard(check)
     checkCopyTarget(this.platform, ticket.url, ticket.headers)
     if (ticket.bytes !== undefined && ticket.bytes !== this.bytes) throw new Error('copy-changed')
-    const reader = new OnlineReader(ticket.url, ticket.headers, true)
+    const reader = new OnlineReader(ticket.url, ticket.headers, true, (): boolean => { this.guard(check); return true })
     this.reader = reader
     const sample = await this.network(reader.read(1, this.bytes, 0, '', true))
     this.guard(check)
@@ -335,7 +335,7 @@ export class DriveCopy implements CopySource {
       }
       if (!writer) throw new Error('copy-space')
       if (ticket.bytes !== undefined && ticket.bytes !== this.bytes) throw new Error('copy-changed')
-      const reader = new OnlineReader(url, headers, true)
+      const reader = new OnlineReader(url, headers, true, (): boolean => { this.guard(check); return true })
       this.reader = reader
       // A stable length and ETag can still describe another object. Use
       // the provider's original checksum before handing any bytes to upload.
