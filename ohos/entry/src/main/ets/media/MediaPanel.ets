@@ -4,7 +4,8 @@ import { WindowAppearance } from '../core/WindowAppearance'
 import { Sections } from '../core/Controls'
 import { sheetMaterial } from '../core/SystemMaterial'
 import { FrameChoice, PlaybackRates, OptionTitle, OptionRow, PlayerSwitch, PlayerAdjust, SkipTime, ToolButton, EpisodeList } from './PlayerOptions'
-import { PlayerChip, PlayerIcon, PlayerLabel } from './PlayerControls'
+import { MediaNotice, MediaAction, PlayerIcon, PlayerLabel } from './PlayerControls'
+import { AudioStage } from './AudioStage'
 import { VideoControls } from './purapily/components/VideoControls'
 import { HeaderGlassControl } from './purapily/components/HeaderGlassControl'
 import { PlayerLevelBar } from './purapily/components/PlayerLevelBar'
@@ -1730,6 +1731,7 @@ export struct MediaPanel {
   }
 
   private panelTitle(): string {
+    if (this.panel === '选集' && this.isAudio) return '播放列表'
     if (this.panel === '速度') return '倍速'
     if (this.panel === '设置') return '播放设置'
     if (this.panel === '字幕') return this.audioTracks.length ? '音轨与字幕' : '字幕'
@@ -1757,8 +1759,56 @@ export struct MediaPanel {
     this.closePanel()
   }
 
+  @Builder
+  private audioTransport() {
+    Row() {
+      Column() {
+        PlayerLabel({ label: '定时', selected: this.nap > 0, action: () => this.flip('定时暂停') })
+      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      Row({ space: this.screenWidth >= 380 ? 16 : 4 }) {
+        if (this.screenWidth >= 298) {
+          if (this.hasEpisodes()) {
+            PlayerIcon({ fixed: true, label: '上一项', glyph: $r('sys.symbol.backward_end_fill'),
+              available: this.adjacent(-1) >= 0, action: () => this.stepEpisode(-1) })
+          } else {
+            PlayerIcon({ fixed: true, label: '后退 10 秒', glyph: $r('sys.symbol.gobackward_10'),
+              available: this.duration > 0, action: () => { this.seek(this.playhead - 10000) } })
+          }
+        }
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph(this.playing ? $r('sys.symbol.pause_fill') : $r('sys.symbol.play_fill'))
+            .fontSize(28).fontColor(['#10151C'])
+        }.id('audio-play-pause').attributeModifier(supportsPressLight() ? fixedLight : pressLight)
+          .height(56).width(56).backgroundColor(Color.White)
+          .accessibilityText(this.playing ? '暂停' : '播放').onClick(() => this.toggle())
+        if (this.screenWidth >= 298) {
+          if (this.hasEpisodes()) {
+            PlayerIcon({ fixed: true, label: '下一项', glyph: $r('sys.symbol.forward_end_fill'),
+              available: this.adjacent(1) >= 0, action: () => this.stepEpisode(1) })
+          } else {
+            PlayerIcon({ fixed: true, label: '前进 10 秒', glyph: $r('sys.symbol.goforward_10'),
+              available: this.duration > 0, action: () => { this.seek(this.playhead + 10000) } })
+          }
+        }
+      }
+      Column() {
+        PlayerLabel({ label: this.activeRate === 1 ? '倍速' : this.activeRate + '×',
+          action: () => this.flip('速度') })
+      }.layoutWeight(1).alignItems(HorizontalAlign.End)
+    }.width('100%').constraintSize({ maxWidth: 630 }).alignItems(VerticalAlign.Center).enabled(this.ready)
+  }
+
   @LocalBuilder
   private transport() {
+    if (this.isAudio) {
+      this.audioTransport()
+    } else {
+      this.videoTransport()
+    }
+  }
+
+  @Builder
+  private videoTransport() {
     Row({ space: this.sideWidth > 0 ? 4 : 0 }) {
       Button({ type: ButtonType.Circle }) {
         SymbolGlyph(this.playing ? $r('sys.symbol.pause_fill') : $r('sys.symbol.play_fill'))
@@ -1784,10 +1834,10 @@ export struct MediaPanel {
   @LocalBuilder
   private toolsRow() {
     Row({ space: this.sideWidth > 0 ? 10 : 0 }) {
-      PlayerLabel({ label: this.isAudio ? '音轨' : '字幕', action: () => this.flip('字幕') })
+      PlayerLabel({ label: '字幕', action: () => this.flip('字幕') })
       PlayerLabel({ label: this.activeRate === 1 ? '倍速' : this.activeRate + '×',
         action: () => this.flip('速度') })
-      if (!this.isAudio && this.screenWidth >= 292) {
+      if (this.screenWidth >= 292) {
         PlayerLabel({ label: this.sourceLabel(), action: () => this.flip('画面') })
       }
     }.alignItems(VerticalAlign.Center)
@@ -1801,6 +1851,9 @@ export struct MediaPanel {
           glyph: this.originalTasks.includes(this.currentIndex) ? $r('sys.symbol.checkmark') :
             $r('sys.symbol.arrow_down'), selected: this.originalTasks.includes(this.currentIndex),
           action: () => { if (!this.reservingOriginal) this.saveOriginal() } })
+      }
+      if (this.isAudio && this.hasEpisodes()) {
+        HeaderGlassControl({ label: '播放列表', glyph: $r('sys.symbol.music_note_list'), action: () => this.flip('选集') })
       }
       if (!this.isAudio && this.ready && this.screenWidth >= 340) {
         HeaderGlassControl({ label: this.pipActive ? '回到应用' : '画中画',
@@ -1819,7 +1872,7 @@ export struct MediaPanel {
 
   @Builder
   private extraActions() {
-    if (this.ready && (this.duration > 0 || !this.isAudio)) {
+    if (this.ready && (!this.isAudio || (this.duration > 0 && (this.hasEpisodes() || this.screenWidth < 298)))) {
       Row({ space: 8 }) {
         if (this.duration > 0) {
           Column() {
@@ -1870,9 +1923,13 @@ export struct MediaPanel {
   @Builder
   private settings() {
     this.extraActions()
-    if ((!this.isAudio && deviceInfo.deviceType === 'phone') || !this.protectedMedia() || this.activeMark) {
+    if ((this.isAudio ? this.ready : deviceInfo.deviceType === 'phone') || !this.protectedMedia() || this.activeMark) {
       Column() {
-        if (!this.isAudio && deviceInfo.deviceType === 'phone') {
+        if (this.isAudio && this.ready) {
+          OptionRow({ label: this.audioTracks.length ? '音轨与字幕' : '字幕', glyph: this.audioTracks.length ?
+            $r('sys.symbol.headphones') : $r('sys.symbol.text_bubble_left_2'), opensPage: true,
+            insetLine: !this.protectedMedia() || !!this.activeMark, action: () => this.flip('字幕') })
+        } else if (!this.isAudio && deviceInfo.deviceType === 'phone') {
           PlayerSwitch({ label: '随视频方向旋转', glyph: $r('sys.symbol.rectangle_portrait_rotate'),
             value: this.autoRotate, change: (value: boolean) => {
               this.autoRotate = value
@@ -1886,18 +1943,28 @@ export struct MediaPanel {
           PlayerSwitch({ label: '记住播放进度', glyph: $r('sys.symbol.clock'), value: this.resumeEnabled,
             change: (value: boolean) => { this.resumeEnabled = value } })
         }
-      }.width('100%').borderRadius(18).backgroundColor('#14FFFFFF')
+      }.width('100%').borderRadius(18).backgroundColor('#14FFFFFF').clip(true)
     }
     Column() {
       SkipTime({ label: '跳过片头', seconds: this.intro, change: (value: number) => { this.intro = value } })
       Divider().strokeWidth(0.5).color('#24FFFFFF').margin({ left: 16, right: 16 })
       SkipTime({ label: '跳过片尾', seconds: this.outro, change: (value: number) => { this.outro = value } })
     }.width('100%').borderRadius(18).backgroundColor('#14FFFFFF')
-    Column({ space: 8 }) {
-      OptionTitle({ label: '定时暂停' })
-      Sections({ darkSurface: true, labels: ['关闭', '15 分', '30 分', '60 分'], selected: [0, 15, 30, 60].indexOf(this.nap),
-        choose: (index: number) => this.schedule([0, 15, 30, 60][index]) })
-    }.width('100%')
+    if (!this.isAudio) {
+      Column({ space: 8 }) {
+        OptionTitle({ label: '定时暂停' })
+        this.timerOptions()
+      }.width('100%')
+    }
+  }
+
+  @Builder
+  private timerOptions() {
+    Sections({ darkSurface: true, labels: ['关闭', '15 分', '30 分', '60 分'], selected: [0, 15, 30, 60].indexOf(this.nap),
+      choose: (index: number) => {
+        this.schedule([0, 15, 30, 60][index])
+        if (this.panel === '定时暂停') this.closePanel()
+      } })
   }
 
   @Builder
@@ -1983,7 +2050,7 @@ export struct MediaPanel {
   private episodes() {
     Column({ space: 10 }) {
       if (this.findingEpisode) {
-        Search({ value: this.episodeQuery, placeholder: '搜索选集' })
+        Search({ value: this.episodeQuery, placeholder: this.isAudio ? '搜索播放列表' : '搜索选集' })
           .backgroundColor('#1AFFFFFF').fontColor(Color.White).placeholderColor('#A6FFFFFF')
           .searchIcon({ color: '#A6FFFFFF', size: 18 }).height(40).width('100%').margin(0)
           .defaultFocus(true).onChange((value: string) => this.searchEpisodes(value))
@@ -1998,7 +2065,7 @@ export struct MediaPanel {
             progressOf: (index: number) => this.episodeProgress(index), choose: (index: number) => this.chooseEpisode(index) })
         }.width('100%').layoutWeight(1)
       } else {
-        Text('没有匹配的选集').fontColor('#A6FFFFFF').fontSize(14).layoutWeight(1)
+        Text(this.isAudio ? '没有匹配的音频' : '没有匹配的选集').fontColor('#A6FFFFFF').fontSize(14).layoutWeight(1)
       }
     }.height(Math.min(this.panelLimit(), 66 + 52 * Math.max(1, this.episodeRows.length) + Math.max(0, this.episodeRows.length - 1) * 0.5))
       .padding({ left: 16, right: 16, bottom: 16 }).width('100%')
@@ -2016,6 +2083,8 @@ export struct MediaPanel {
         } else if (this.panel === '速度') {
           PlaybackRates({ regular: RATES, held: HOLD_RATES, speed: this.speed, holdRate: this.holdRate,
             choose: (rate: number, held: boolean) => this.chooseRate(rate, held) })
+        } else if (this.panel === '定时暂停') {
+          this.timerOptions()
         } else if (this.panel === '画面') {
           Row({ space: 12 }) {
             Column() {
@@ -2040,29 +2109,35 @@ export struct MediaPanel {
   private dock() {
     WithTheme({ colorMode: ThemeColorMode.DARK }) {
       Column() {
-        Row({ space: 10 }) {
+        Row({ space: this.panel === '选集' ? 4 : 10 }) {
           if (this.fromSettings) {
             PlayerIcon({ label: '返回播放设置', glyph: $r('sys.symbol.chevron_left'), fixed: true,
               action: () => { this.backToOptions() } })
           }
-          Text(this.panelTitle()).fontSize(20).fontColor('#F2FFFFFF').fontWeight(FontWeight.Bold)
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          if (this.panel === '画面' && this.videoWidth > 0 && this.videoHeight > 0) {
-            Text(this.videoWidth + ' × ' + this.videoHeight).fontSize(14).fontColor('#A6FFFFFF')
-              .maxLines(1).layoutWeight(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          } else if (this.panel === '选集') {
-            Text(this.episodeRows.length + ' 集').fontSize(14).fontColor('#A6FFFFFF').layoutWeight(1)
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (this.panel === '选集') {
+            Column({ space: 1 }) {
+              Text(this.panelTitle()).fontColor('#F2FFFFFF').fontWeight(FontWeight.Bold)
+                .minFontSize(14).maxFontSize(18).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              Text(this.episodeRows.length + (this.isAudio ? ' 项' : ' 集')).fontSize(12).fontColor('#A6FFFFFF')
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
             Row({ space: 4 }) {
               Text('连播').fontColor('#F2FFFFFF').fontSize(14)
               Toggle({ type: ToggleType.Switch, isOn: this.autoNext }).selectedColor('#317AF7')
                 .accessibilityText('自动连播').onChange((value: boolean) => { this.autoNext = value })
             }
-            PlayerIcon({ fixed: true, label: this.findingEpisode ? '结束搜索' : '搜索选集',
+            PlayerIcon({ fixed: true, label: this.findingEpisode ? '结束搜索' : this.isAudio ? '搜索播放列表' : '搜索选集',
               glyph: this.findingEpisode ? $r('sys.symbol.list_bullet') : $r('sys.symbol.magnifyingglass'),
               action: () => this.toggleEpisodeSearch() })
           } else {
-            Blank()
+            Text(this.panelTitle()).fontSize(20).fontColor('#F2FFFFFF').fontWeight(FontWeight.Bold)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (this.panel === '画面' && this.videoWidth > 0 && this.videoHeight > 0) {
+              Text(this.videoWidth + ' × ' + this.videoHeight).fontSize(14).fontColor('#A6FFFFFF')
+                .maxLines(1).layoutWeight(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            } else {
+              Blank()
+            }
           }
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.xmark')).fontSize(18).fontColor(['#F2FFFFFF'])
@@ -2172,9 +2247,17 @@ export struct MediaPanel {
           .scale({ x: this.zoom, y: this.zoom })
           .onAppear(() => { this.startSurface() })
       }
-      if (this.isAudio && this.ready) {
-        Text(this.currentTitle).fontSize(24).fontWeight(FontWeight.Bold).textAlign(TextAlign.Center)
-          .fontColor('#DAE6FF').maxLines(3).padding(20)
+      if (this.isAudio && this.ready && !this.error) {
+        Column() {
+          AudioStage({ title: this.currentTitle, format: extension(this.currentTitle, this.currentUrl),
+            availableWidth: this.screenWidth - this.safeLeft - this.safeRight - 48,
+            availableHeight: this.screenHeight - this.safeTop - 64 - Math.max(this.barHeight, 130 + this.safeBottom) })
+        }.width('100%').height('100%').justifyContent(FlexAlign.Center)
+          .padding({ left: this.safeLeft + 24, right: this.safeRight + 24, top: this.safeTop + 64,
+            bottom: Math.max(this.barHeight, 130 + this.safeBottom) })
+          .linearGradient({ direction: GradientDirection.Bottom,
+            colors: [['#172D4B', 0], ['#101D30', 0.48], ['#070B12', 1]] })
+          .hitTestBehavior(HitTestMode.None)
       }
       if (this.caption.length > 0) {
         Column() {
@@ -2185,16 +2268,16 @@ export struct MediaPanel {
         }.width('100%').height('100%').justifyContent(FlexAlign.End)
       }
       if (this.error.length > 0) {
-        Column({ space: 16 }) {
-          Text(this.error).fontColor(Color.White).fontSize(16).textAlign(TextAlign.Center)
-          if (this.retryAllowed) {
-            PlayerChip({ label: '重试', selected: true, action: () => { this.load(this.currentUrl, this.currentTitle, true) } })
-          } else {
-            PlayerChip({ label: '返回传输', selected: true, action: () => this.onClose() })
-          }
-        }.padding(15)
+        Column() {
+          MediaNotice({ message: this.error, actionLabel: this.retryAllowed ? '重试' : '返回传输', action: () => {
+            if (this.retryAllowed) this.load(this.currentUrl, this.currentTitle, true)
+            else this.onClose()
+          } })
+        }.width('100%').height('100%').backgroundColor('#E5000000')
+          .padding({ top: this.safeTop + 64, bottom: this.safeBottom + 12,
+            left: this.safeLeft + 24, right: this.safeRight + 24 })
       } else if (this.playbackDelayed && !this.screenLocked) {
-        PlayerChip({ label: '重试', selected: true, action: () => { this.load(this.currentUrl, this.currentTitle, true) } })
+        MediaAction({ action: () => { this.load(this.currentUrl, this.currentTitle, true) } })
       } else if (!this.ready) {
         LoadingProgress().color('#97B9FF').width(44).height(44)
       }
@@ -2234,7 +2317,8 @@ export struct MediaPanel {
         if (this.panel && this.sideWidth > 0) {
           this.floatingOptions()
         } else if (!this.panel && (this.showControls || this.error.length > 0 || this.isAudio)) {
-          VideoControls({ title: this.currentTitle, currentTime: this.playhead, duration: this.duration,
+          VideoControls({ title: this.isAudio && this.ready && !this.error ? '音频播放' : this.currentTitle,
+            audioOnly: this.isAudio, currentTime: this.playhead, duration: this.duration,
             bufferedUntil: this.bufferedUntil, ready: this.ready && !this.error,
             wide: this.sideWidth > 0, safeLeft: this.safeLeft, safeTop: this.safeTop,
             safeRight: this.safeRight, safeBottom: this.safeBottom,

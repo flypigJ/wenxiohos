@@ -1,7 +1,7 @@
 import { PdfControls } from './PdfControls'
 import { displaySize } from '../transfers/TransferModel'
 import { TextPreview } from './TextPreview'
-import { pressLight } from '../core/TouchLight'
+import { MediaNotice } from './PlayerControls'
 import { fileIo as fs, fileUri } from '@kit.CoreFileKit'
 import { IconAction } from '../core/Controls'
 import { common, wantConstant, ApplicationStateChangeCallback } from '@kit.AbilityKit'
@@ -373,7 +373,8 @@ export struct DocumentPreview {
     const canFetch = this.canDownload && (online(this.url) || !this.url && this.cloud) && !this.localPath
     if ((reason === 'limit' || reason === 'range') && canFetch) {
       this.nextAction = this.added && !this.receipt.read ? 'close' : 'open'
-      this.status = this.bytes > 0 ? displaySize(this.bytes) : '请先下载完整文件'
+      this.status = this.nextAction === 'close' ? '已加入下载列表，可在传输页查看' :
+        '需先下载完整文件' + (this.bytes > 0 ? '（' + displaySize(this.bytes) + '）' : '')
     } else if (['office', 'binary', 'archive', 'encoding', 'limit', 'range', 'changed'].includes(reason)) {
       this.nextAction = canFetch && !this.added && reason !== 'changed' ? 'save' : 'close'
     }
@@ -447,6 +448,15 @@ export struct DocumentPreview {
     }
   }
 
+  private imageFailed(): void {
+    if (this.disposed || !this.imagePath) return
+    // A local retry can resolve synchronously to the same URI. Remove the
+    // failed Image now so the next attempt creates a fresh decoder.
+    this.imagePath = ''
+    this.zoomTo(1, 0, 0)
+    this.status = '图片读取失败'
+  }
+
   private zoomTo(scale: number, left: number, top: number): void {
     this.imageZoom = Math.max(1, Math.min(5, scale))
     const dx = this.imageWidth * (this.imageZoom - 1) / 2
@@ -494,7 +504,7 @@ export struct DocumentPreview {
               this.imageWidth = Number(area.width)
               this.imageHeight = Number(area.height)
             })
-            .onError(() => { this.status = '图片读取失败' })
+            .onError(() => this.imageFailed())
             .gesture(GestureGroup(GestureMode.Exclusive,
               PinchGesture().onActionStart(() => { this.startScale = this.imageZoom })
                 .onActionUpdate((e: GestureEvent) => this.zoomTo(e.scale * this.startScale, this.shiftX, this.shiftY)),
@@ -507,40 +517,40 @@ export struct DocumentPreview {
             TextPreview({ title: this.title, content: this.text, encoding: this.encoding,
               truncated: this.truncated, copy: (content: string) => { if (this.valid()) this.onCopyText(content) } })
           }
-        } else if (!this.office && !this.mime.startsWith('image/')) {
-          Text('该格式请用其他应用打开').fontColor($r('app.color.muted'))
+        } else if (!this.office && !this.mime.startsWith('image/') && !this.loading && !this.status && !this.following) {
+          MediaNotice({ document: true, message: '该格式请用其他应用打开', glyph: $r('sys.symbol.doc_text'),
+            actionLabel: '' })
         }
         if (this.following) {
-          Column({ space: 12 }) {
+          Column({ space: 16 }) {
             if (this.total > 0) {
-              Progress({ value: this.progress, total: this.total, type: ProgressType.Linear })
-                .width('100%').color($r('app.color.link'))
+              Stack() {
+                Progress({ value: this.progress, total: this.total, type: ProgressType.Ring })
+                  .width(64).height(64).color($r('app.color.link'))
+                SymbolGlyph($r('sys.symbol.arrow_down')).fontSize(26).fontColor([$r('app.color.link')])
+                  .accessibilityLevel('no')
+              }
               Text(displaySize(this.progress) + ' / ' + displaySize(this.total))
-                .fontSize(14).fontColor($r('app.color.muted'))
+                .fontSize(14).fontColor($r('app.color.muted')).textAlign(TextAlign.Center)
             } else {
-              LoadingProgress().width(38).height(38).color($r('app.color.link'))
+              LoadingProgress().width(42).height(42).color($r('app.color.link'))
             }
           }.width('80%').constraintSize({ maxWidth: 320 })
         } else if (this.loading || (this.officeOpen && !this.status)) {
           LoadingProgress().width(38).height(38).color($r('app.color.link'))
         } else if (this.status.length > 0) {
-          Column({ space: 12 }) {
-            Text(this.status).fontColor($r('app.color.ink')).textAlign(TextAlign.Center)
-            if (this.passwordRequired) {
-              TextInput({ text: this.password, placeholder: '文档密码' }).type(InputType.Password)
-                .maxLength(512).enableAutoFill(false).onChange((text: string) => { this.password = text })
-                .onSubmit(() => { this.load() })
-            }
-            Button(this.passwordRequired ? '打开' : this.nextAction === 'open' ? '下载并预览' :
-              this.nextAction === 'save' ? '下载原件' : this.nextAction === 'close' ? '返回' : '重试')
-              .attributeModifier(pressLight).enabled(!this.saving)
-              .onClick(() => {
-                if (this.nextAction === 'open' || this.nextAction === 'save') this.save(this.nextAction === 'open')
-                else if (this.nextAction === 'close') this.onClose()
-                else this.load(true)
-              })
-          }.padding(18).margin(16).constraintSize({ maxWidth: 400 })
-            .backgroundColor($r('app.color.start_window_background')).borderRadius(16)
+          MediaNotice({ message: this.status, document: true, busy: this.saving,
+            glyph: this.passwordRequired ? $r('sys.symbol.lock') : this.nextAction === 'open' ?
+              $r('sys.symbol.arrow_down_circle') : $r('sys.symbol.exclamationmark_circle'),
+            field: this.passwordField,
+            actionLabel: this.passwordRequired ? '打开' : this.nextAction === 'open' ? '下载并预览' :
+              this.nextAction === 'save' ? '下载原件' : this.nextAction === 'close' ? '返回' : '重试',
+            action: () => {
+              if (this.nextAction === 'open' || this.nextAction === 'save') this.save(this.nextAction === 'open')
+              else if (this.nextAction === 'close') this.onClose()
+              else this.load(true)
+            } })
+            .backgroundColor($r('app.color.surface'))
         }
       }.layoutWeight(1).width('100%').clip(true).backgroundColor($r('app.color.surface'))
       if (this.pdfReady && !this.status) {
@@ -551,5 +561,16 @@ export struct DocumentPreview {
       if (this.following) this.follow()
       else this.load()
     })
+  }
+
+  @LocalBuilder
+  private passwordField() {
+    if (this.passwordRequired) {
+      TextInput({ text: this.password, placeholder: '文档密码' }).type(InputType.Password)
+        .width('100%').height(48).backgroundColor($r('app.color.soft'))
+        .enterKeyType(EnterKeyType.Done).accessibilityText('文档密码')
+        .maxLength(512).enableAutoFill(false).onChange((text: string) => { this.password = text })
+        .onSubmit(() => { this.load() })
+    }
   }
 }

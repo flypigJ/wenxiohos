@@ -16,6 +16,7 @@ export struct VideoControls {
   @Prop bufferedUntil: number
   @Prop ready: boolean
   @Prop wide: boolean
+  @Prop audioOnly: boolean = false
   @Prop lockable: boolean = false
   @Prop locked: boolean = false
   @Prop safeTop: number = 0
@@ -87,7 +88,7 @@ export struct VideoControls {
   @Builder
   ReferenceLandscapeBottomControls() {
     Column() {
-      if (this.wide) {
+      if (this.wide && !this.audioOnly) {
         Row() {
           Text(clock(this.currentTime) + '/' + clock(this.duration))
             .fontSize(12).fontColor('#FFFFFF').maxLines(1)
@@ -104,13 +105,16 @@ export struct VideoControls {
       }
       Row() {
         this.transport()
-        Blank().hitTestBehavior(HitTestMode.None)
-        this.tools()
-      }.width('100%').height(this.wide ? 52 : 48).alignItems(VerticalAlign.Center)
+        if (!this.audioOnly) {
+          Blank().hitTestBehavior(HitTestMode.None)
+          this.tools()
+        }
+      }.width('100%').height(this.audioOnly ? 68 : this.wide ? 52 : 48).alignItems(VerticalAlign.Center)
+        .justifyContent(this.audioOnly ? FlexAlign.Center : FlexAlign.Start)
     }.width('100%')
       .padding({ left: Math.max(this.wide ? 18 : 8, this.safeLeft + 4),
         right: Math.max(this.wide ? 18 : 8, this.safeRight + 4),
-        top: 18, bottom: Math.max(8, this.safeBottom) })
+        top: 18, bottom: Math.max(this.audioOnly && !this.wide ? 20 : 8, this.safeBottom) })
       .onAreaChange((_old: Area, area: Area) => this.onBarHeight(Number(area.height)))
       .linearGradient({ direction: GradientDirection.Bottom, colors: [['#00000000', 0], ['#99000000', 1]] })
   }

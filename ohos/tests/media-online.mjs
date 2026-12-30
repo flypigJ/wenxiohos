@@ -1034,6 +1034,8 @@ test('large remote PDFs wait for an explicit download, follow the exact queue re
     doc.aboutToAppear()
     await doc.load()
     assert.equal(doc.nextAction,'open')
+    assert.match(doc.status,/需先下载完整文件/)
+    assert.ok(doc.status.includes(String(total)))
     assert.equal(adds,0)
     await doc.save(true)
     assert.equal(doc.progress,1024)
@@ -1324,4 +1326,29 @@ test('late resume confirmation and native position updates unlock cloud progress
       assert.equal(p.playhead,58000)
     } finally { await p.release() }
   }
+})
+
+test('a failed local image detaches its view so retry can mount the same URI', async () => {
+  const f = fixture(() => assert.fail('a local image must not use the network'))
+  const Doc = documentClass(f.OnlineReader, f.previewError, {}, {}, {}, {},
+    { PdfController: class {} }, {}, () => true)
+  const doc = new Doc()
+  const path = 'file://docs/retry.png'
+  Object.assign(doc, { title: 'retry.png', url: path })
+  doc.aboutToAppear()
+  await doc.load()
+  assert.equal(doc.imagePath, path)
+  doc.imageWidth = 320
+  doc.zoomTo(3, 40, 0)
+  doc.imageFailed()
+  assert.equal(doc.imagePath, '')
+  assert.equal(doc.status, '图片读取失败')
+  await doc.load(true)
+  assert.equal(doc.imagePath, path)
+  assert.equal(doc.imageZoom, 1)
+  assert.equal(doc.shiftX, 0)
+  assert.equal(doc.status, '')
+  doc.aboutToDisappear()
+  doc.imageFailed()
+  assert.equal(doc.status, '')
 })

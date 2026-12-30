@@ -36,6 +36,7 @@ import { Provider, providers } from '../core/Providers'
 import { Library, colors, tabForeground } from '../core/Library'
 import { CloudPanel } from '../cloud/CloudPanel'
 import { DocumentReceipt, DownloadPlayback, FolderPlaylist, MediaOpening, MediaRefresh, PrepareMedia, SaveOriginal } from '../media/MediaFormat'
+import { MediaNotice } from '../media/PlayerControls'
 import { MediaPanel, MediaItem } from '../media/MediaPanel'
 import { VideoControls } from '../media/purapily/components/VideoControls'
 import { windowAppearance } from '../core/WindowAppearance'
@@ -1799,19 +1800,19 @@ struct Index {
     Stack({ alignContent: Alignment.TopStart }) {
       Column({ space: 18 }) {
         if (this.openProblem) {
-          Text(this.openProblem).fontSize(16).textAlign(TextAlign.Center)
-            .fontColor(this.preview ? ink : Color.White)
-          Button('重试').fontSize(16).height(40).onClick(() => { this.loadFile() })
+          MediaNotice({ message: this.openProblem, document: this.preview, action: () => { this.loadFile() } })
         } else {
           LoadingProgress().width(42).height(42).color(this.preview ? $r('app.color.link') : '#97B9FF')
             .accessibilityText(this.preview ? '正在载入预览' : '正在载入媒体')
         }
-      }.padding(24).width('100%').height('100%').justifyContent(FlexAlign.Center)
+      }.padding({ left: 24, right: 24, top: this.openProblem ? (this.preview ? 56 : 60 + this.edgeTop) : 0,
+        bottom: this.openProblem ? this.edgeBottom + 12 : 0 })
+        .width('100%').height('100%').justifyContent(FlexAlign.Center)
       if (this.preview) {
         Row({ space: 12 }) {
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(22).fontColor([ink])
-          }.width(40).height(40).backgroundColor($r('app.color.surface'))
+          }.width(40).height(40).attributeModifier(pressLight).backgroundColor($r('app.color.surface'))
             .accessibilityText('返回').onClick(() => this.routeBack('media'))
           Text(this.mediaTitle).fontSize(16).fontWeight(FontWeight.Medium).maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor(ink).layoutWeight(1)

@@ -1,7 +1,7 @@
 // Run with Node 24. Tests use local input and make no media or network calls.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { parseCaptions, captionAt, extension, mimeOf, clock } from '../entry/src/main/ets/media/MediaFormat.ts'
+import { parseCaptions, captionAt, extension, mimeOf, clock, audioDisplayTitle } from '../entry/src/main/ets/media/MediaFormat.ts'
 import { receiverURL, parseDevice, xmlEscape, localHost } from '../entry/src/main/ets/media/CastProtocol.ts'
 
 test('Identify by display name first and ignore URL signatures and fragments', () => {
@@ -14,6 +14,15 @@ test('Identify by display name first and ignore URL signatures and fragments', (
   assert.equal(mimeOf(extension('音频', 'file://docs/music/sample.FLAC')), 'audio/flac')
   assert.equal(mimeOf(extension('', 'https://example.test/movie.M3U8?a=3')), 'application/vnd.apple.mpegurl')
   assert.equal(mimeOf('unknown'), 'application/octet-stream')
+})
+
+test('Audio display keeps the track name without exposing a path or a signed source', () => {
+  assert.equal(audioDisplayTitle('现场录音 #01?.M4A'), '现场录音 #01?')
+  assert.equal(audioDisplayTitle('原声.第一辑.flac'), '原声.第一辑')
+  assert.equal(audioDisplayTitle('录音.2026'), '录音.2026')
+  assert.equal(audioDisplayTitle('https://example.test/signed.mp3?signature=private'), '音频文件')
+  assert.equal(audioDisplayTitle('file://docs/example.wav'), '音频文件')
+  assert.equal(audioDisplayTitle(''), '音频文件')
 })
 
 test('Display elapsed time without wrapping long videos', () => {

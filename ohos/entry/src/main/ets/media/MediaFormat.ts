@@ -96,6 +96,14 @@ export function clock(ms: number): string {
     ':' + (all % 60).toString().padStart(2, '0')
 }
 
+export function audioDisplayTitle(title: string): string {
+  const name = title.trim()
+  if (!name || /[/\\]/.test(name)) return '音频文件'
+  const suffix = /\.(\w{1,16})$/.exec(name)
+  if (!suffix || !mimeOf(suffix[1].toLowerCase()).startsWith('audio/')) return name
+  return name.substring(0, name.lastIndexOf('.')).trim() || name
+}
+
 export function extension(title: string, url: string): string {
   // A literal '#01' or '?' in a drive filename is part of the title.
   // Only a source URL or URI path has a fragment or query to remove.

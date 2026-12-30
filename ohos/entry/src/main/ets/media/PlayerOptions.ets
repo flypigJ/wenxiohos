@@ -96,6 +96,7 @@ export struct OptionRow {
   @Prop glyph: Resource
   @Prop selected: boolean = false
   @Prop busy: boolean = false
+  @Prop opensPage: boolean = false
   @Prop insetLine: boolean = false
   action: () => void = () => {}
 
@@ -114,6 +115,8 @@ export struct OptionRow {
           if (this.busy || this.selected) {
             SymbolGlyph(this.busy ? $r('sys.symbol.xmark') : $r('sys.symbol.checkmark')).fontSize(18)
               .fontColor([this.selected ? accent : secondary])
+          } else if (this.opensPage) {
+            SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(16).fontColor([secondary])
           }
         }.width('100%').constraintSize({ minHeight: 50 })
           .padding({ left: 16, right: 16, top: 8, bottom: 8 })
