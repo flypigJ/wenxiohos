@@ -45,9 +45,14 @@ function unpack(value: Object | undefined): Object | undefined {
   return current
 }
 
-function object(value: Object | undefined): Json {
+function object(value: Object | undefined, selected: boolean = false): Json {
   if (value === undefined || value === null || value === '') return {}
-  return record(unpack(value))
+  // A quoted empty optional field cannot identify a different file. Only
+  // accept it after an explicit fid match, never as evidence of empty history.
+  if (selected && value === '""') return {}
+  const decoded = unpack(value)
+  if (selected && decoded === null) return {}
+  return record(decoded)
 }
 
 function rows(value: Object | undefined): Json[] {
@@ -63,10 +68,15 @@ interface FileMatch {
 }
 
 function match(row: Json, fid: string): FileMatch {
-  const extra = object(row['extra'])
-  const custom = object(extra['custom_extra'])
-  const attached = object(custom['file'])
-  const file = object(row['file'])
+  const selected = identifier(row['fid']) === fid
+  if (selected && !publicAllowed(row)) throw new Error(denied)
+  const extra = object(row['extra'], selected)
+  const custom = object(extra['custom_extra'], selected)
+  const attached = object(custom['file'], selected)
+  const identified = selected || identifier(attached['fid']) === fid
+  // A boolean file marker has no nested metadata. A real file object
+  // still has to agree with all other IDs and permission flags.
+  const file: Json = identified && row['file'] === true ? {} : object(row['file'], identified)
   let mentions = false
   let conflict = false
   for (const item of [row, file, attached]) {
@@ -82,6 +92,7 @@ function one(value: Object, fid: string): Json {
   const decoded = unpack(value)
   const items = Array.isArray(decoded) ? rows(decoded) : [record(decoded)]
   const matches = items.filter((row: Json) => {
+    if (items.length === 1 && !publicAllowed(row)) throw new Error(denied)
     const info = match(row, fid)
     const selected = !info.conflict && (info.mentions || items.length === 1)
     if ((selected || info.mentions) && !info.allowed) throw new Error(denied)
@@ -114,6 +125,7 @@ function localId(): string {
 export class QuarkFast {
   private client?: rcp.Session
   private stopped: boolean = false
+  private stage: string = 'conversation'
   private readonly cookie: string
   private readonly current: () => boolean
 
@@ -122,6 +134,9 @@ export class QuarkFast {
       .filter((v: string) => /^__(?:pus|puus|pugs|puuid)=[!-~]+$/.test(v)).join('; ')
     this.current = current
   }
+
+  // Only a fixed stage may cross into the ordinary download record.
+  get reason(): string { return this.stage }
 
   close(): void {
     this.stopped = true
@@ -146,7 +161,7 @@ export class QuarkFast {
     if (status === 429) throw new Error(limited)
     const result = record(parse(response.toString() ?? ''))
     const code = String(result['code'])
-    if (String(result['status']) === '401' || code === '31001') throw new Error(expired)
+    if (String(result['status']) === '401' || code === '31001' || code === '401') throw new Error(expired)
     if (String(result['status']) === '403' || code === '403') throw new Error(denied)
     if (String(result['status']) === '429' || code === '429') throw new Error(limited)
     if (!publicAllowed(result)) throw new Error(denied)
@@ -172,18 +187,21 @@ export class QuarkFast {
   }
 
   private async message(conversation: string, file: DriveFile, create: boolean): Promise<string> {
+    this.stage = 'history'
     const data = record(await this.post('/msg/list', { 'conversation_id': conversation,
       'conversation_type': 3, 'size': 50, 'order': 'desc' }))
+    const messages = rows(data['msgs'])
+    this.stage = 'message'
     if (!own(data, conversation)) throw new Error(unavailable)
     let seen = false
     let existing = ''
-    for (const row of rows(data['msgs'])) {
+    for (const row of messages) {
       if (identifier(row['conversation_id']) !== conversation) continue
       const info = match(row, file.id)
       if (!info.mentions) continue
       seen = true
       if (!info.allowed) throw new Error(denied)
-      if (!existing && !info.conflict && info.attachment && String(row['conversation_type']) === '3' &&
+      if (!existing && !info.conflict && info.attachment && String(row['conversation_type'] ?? row['conv_type']) === '3' &&
         own(row, conversation)) {
         existing = identifier(row['store_msg_id'])
       }
@@ -191,6 +209,7 @@ export class QuarkFast {
     if (existing) return existing
     // A matching but unusable record is not permission to send it again.
     if (seen || !create) throw new Error(unavailable)
+    this.stage = 'send'
     const extra: Json = { 'group_id': localId(), 'device_model': 'HarmonyOS', 'local_msg_id': localId() }
     const row: Json = { 'fid': file.id, 'content': file.name, 'client_extra': extra }
     const target: Json = { 'merge_file': 0, 'conversation_id': conversation, 'conversation_type': 3, 'file_list': [row] }
@@ -212,20 +231,25 @@ export class QuarkFast {
       } })
       const conversation = await this.conversation()
       const id = await this.message(conversation, file, create)
+      this.stage = 'token'
       const data = record(await this.post('/file/acquire_dl_token', { 'conversation_id': conversation,
         'conversation_type': 3, 'msg_id': id }))
       const token = data['token']
       if (!own(data, conversation) || typeof token !== 'string' || !token || token.length > 32768 ||
         token.toLowerCase() === 'null' || /[\s\x00-\x1f\x7f]/.test(token)) return undefined
+      this.stage = 'ticket'
       const reply = await this.post('download', { 'fids': [file.id], 'token': token })
       const item = one(Array.isArray(reply) ? reply : record(reply)['data'] ?? reply, file.id)
+      this.stage = 'origin'
       const primary = item['download_url']
       const url = primary === '' || primary === undefined || primary === null ? item['url'] : primary
       if (typeof url !== 'string' || !providerContent(url, ['drive.quark.cn']) ||
         !/^https:\/\/[a-z0-9.-]+\.drive\.quark\.cn(?::443)?\//i.test(url)) return undefined
+      this.stage = 'size'
       const bytes = ticketLength(item as QuarkMetadata, file, true)
       if (!bytes) return undefined
       this.check()
+      this.stage = ''
       return { url, bytes, fast: true, headers: { 'User-Agent': FAST_AGENT, 'Referer': 'https://pan.quark.cn/',
         'Origin': 'https://pan.quark.cn', 'Cookie': this.cookie.split('; ').filter((v: string) => !v.startsWith('__puuid=')).join('; ') } }
     } catch (err) {

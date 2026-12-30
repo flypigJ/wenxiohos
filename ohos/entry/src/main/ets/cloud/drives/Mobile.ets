@@ -4,7 +4,7 @@ import { DriveFile } from '../Files'
 import { packShare } from '../ShareCodec'
 import { RestoreRequest } from './Protocol'
 import { checkRestoreSelection, RestoreTransport, restoreFlags } from './RestoreTransport'
-import { shareReceipt } from '../ShareCapabilities'
+import { shareName, ShareOptions, shareReceipt } from '../ShareCapabilities'
 import { publicAllowed } from '../ContentLinks'
 import { FamilyEntry, FamilyRoot, FamilySpaces } from './FamilySpaces'
 import { cookieValue } from './Session'
@@ -219,14 +219,15 @@ export class Mobile extends Adapter {
     return data
   }
 
-  async share(items: DriveFile[], pass: string, days: number): Promise<string> {
-    this.shareSelection(items, pass, days)
+  async share(items: DriveFile[], pass: string, days: number, options?: ShareOptions): Promise<string> {
+    this.shareSelection(items, pass, days, options)
     this.spaces.writable(items)
-    const req: Json = { 'subLinkType': 0, 'encrypt': 1, 'pubType': 1, 'dedicatedName': items[0].name,
+    const req: Json = { 'subLinkType': 0, 'encrypt': 1, 'pubType': 1, 'dedicatedName': shareName(items, options?.title),
       'coIDLst': items.filter((item: DriveFile) => !item.folder).map((item: DriveFile) => item.id),
       'caIDLst': items.filter((item: DriveFile) => item.folder).map((item: DriveFile) => item.id),
-      'periodUnit': 1, 'period': days, 'viewerLst': new Array<string>(),
+      'periodUnit': 1, 'viewerLst': new Array<string>(),
       'extInfo': { 'isWatermark': 0, 'shareChannel': '3001' } as Json, 'commonAccountInfo': this.familyIdentity(true) }
+    if (days !== 0) req['period'] = days
     const data = await this.api('outlink/v1.0/getOutLink', { 'getOutLinkReq': req })
     const result = data['getOutLinkRes'] ? record(data['getOutLinkRes']) : data
     const rows = dataRows(result['getOutLinkResSet'])
@@ -239,7 +240,7 @@ export class Mobile extends Adapter {
         !['', '0', '0000', '200'].includes(field(row, ['resultCode', 'code'])) ||
         (row['encrypt'] !== undefined && field(row, ['encrypt']) !== '1') ||
         (row['periodUnit'] !== undefined && field(row, ['periodUnit']) !== '1')
-    })
+    }, options)
   }
 
   async capacity(): Promise<Capacity | undefined> {

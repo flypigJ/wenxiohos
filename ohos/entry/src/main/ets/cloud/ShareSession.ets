@@ -586,7 +586,7 @@ export class ShareSession {
     else if (platform === 'quark' || platform === 'uc') request.parent = this.parent
     if (platform === 'pikpak') {
       request.items = items.map((file: DriveFile): DriveFile => ({ id: exactId(file.id), name: file.name,
-        folder: file.folder, bytes: file.bytes, modified: file.modified, download: '' }))
+        folder: file.folder, bytes: file.bytes, modified: file.modified, contentRevision: file.contentRevision, download: '' }))
     }
     verify()
     if (!request.shareId || this.restoreDenied) throw new Error('分享已失效或不允许转存')

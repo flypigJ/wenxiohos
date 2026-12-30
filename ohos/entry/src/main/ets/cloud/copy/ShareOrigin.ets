@@ -4,12 +4,12 @@ import { Link } from '../../core/Links'
 import { Options } from '../../transfers/TransferModel'
 import { AccountStore, CopyBinding } from '../AccountStore'
 import { baiduMedia } from '../ContentLinks'
-import { DriveFile, DriveSource, contentMd5 } from '../Files'
+import { DriveFile, DriveSource, contentMd5, copyEntryKey, hasPikpakRevision } from '../Files'
 import { shareDownload } from '../Capabilities'
 import { ShareDownload, shareRoute } from '../ShareDownload'
 import { ShareSession } from '../ShareSession'
 import { TemporaryLease } from '../TemporaryCopies'
-import { copySelection } from './CopyPolicy'
+import { copyRateLimited, copySelection } from './CopyPolicy'
 
 export function shareEntry(file: DriveFile, platform: string = ''): boolean {
   return !!file && typeof file.folder === 'boolean' && !!file.id && file.id !== '0' &&
@@ -19,12 +19,13 @@ export function shareEntry(file: DriveFile, platform: string = ''): boolean {
 
 function shareError(error: Error): Error {
   const message = error.message || ''
-  if (['copy-login', 'copy-denied', 'copy-changed', 'copy-reply', 'copy-network', 'copy-wifi', 'account',
+  if (copyRateLimited(message)) return new Error('rate-limit')
+  if (['copy-login', 'copy-denied', 'copy-changed', 'copy-reply', 'copy-save-first', 'copy-network', 'copy-wifi', 'account',
     'stopped', 'tree'].includes(message)) return new Error(message)
   if (/登录|登陆|账号|身份验证|授权已过期/.test(message)) return new Error('copy-login')
   if (/不允许|禁止|权限|拒绝|需开启临时转存/.test(message)) return new Error('copy-denied')
   if (/变化|不存在|不匹配|不一致|已失效|已删除|已移除|取消分享|撤回/.test(message)) return new Error('copy-changed')
-  if (/不支持|未提供|直链|地址无效|文件地址|不完整|提取码|临时转存文件未确认/.test(message)) return new Error('copy-reply')
+  if (/不支持|未提供|直链|地址无效|文件地址|不完整|提取码|临时(?:转存)?文件未确认/.test(message)) return new Error('copy-reply')
   return new Error('copy-network')
 }
 
@@ -56,13 +57,14 @@ export class ShareOrigin {
     this.owner = AccountStore.ownerId(link.platform)
     this.validate(selected)
     if (path.length > 64) throw new Error('tree')
-    const seen = new Set<string>([selected.id])
+    const seen = new Set<string>([copyEntryKey(link.platform, selected)])
     this.path = []
     for (const folder of path) {
       this.validate(folder)
-      if (!folder.folder || seen.has(folder.id)) throw new Error('copy-changed')
+      const key = copyEntryKey(link.platform, folder)
+      if (!folder.folder || seen.has(key)) throw new Error('copy-changed')
       this.path.push(shareIdentity(folder, link.platform))
-      seen.add(folder.id)
+      seen.add(key)
     }
     this.selected = shareIdentity(selected, link.platform)
   }
@@ -99,6 +101,10 @@ export class ShareOrigin {
   // requirement or missing direct grant is not an empty destination folder.
   checkRoute(row: DriveFile): void {
     const platform = this.link.platform
+    if (platform === 'pikpak') {
+      if (row.download) return
+      if (!hasPikpakRevision(row.contentRevision)) throw new Error('copy-save-first')
+    }
     // A directory may be public even though the service requires login
     // to serve its children. Discover that before creating the target tree.
     if (!this.owner && (['pan115', 'tianyi', 'wopan'].includes(platform) ||
@@ -165,7 +171,9 @@ export class ShareReader {
   }
 
   private match(rows: DriveFile[], expected: DriveFile): DriveFile {
-    const matches = rows.filter((row: DriveFile) => row.id === expected.id)
+    const platform = this.origin.link.platform
+    const key = copyEntryKey(platform, expected)
+    const matches = rows.filter((row: DriveFile) => copyEntryKey(platform, row) === key)
     if (matches.length !== 1) throw new Error('copy-changed')
     this.origin.compare(expected, matches[0])
     return matches[0]
@@ -200,11 +208,12 @@ export class ShareReader {
       this.check()
       const session = this.session
       if (!session || selected.folder || this.download) throw new Error('copy-reply')
+      this.origin.checkRoute(selected)
       this.origin.guardRestore(false)
       const download = new ShareDownload(this.origin.link, this.origin.options, session, () => this.current(),
         () => this.origin.guardRestore(true))
       this.download = download
-      const ready = await download.select([selected], this.parents, !!this.origin.owner)
+      const ready = await download.select([selected], this.parents, !!this.origin.owner, true)
       this.check()
       const fresh = this.match(ready, this.origin.selected)
       const ticket = await download.ticket(fresh, this.parents, false, true)

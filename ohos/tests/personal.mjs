@@ -81,6 +81,11 @@ for (const platform of ['quark','uc']) {
       await assert.rejects(account.list('0'),/登录已过期/)
       assert.equal(calls.length,1)
     }
+    for (const reply of [{http:429},{envelope:{status:'429'}},{envelope:{status:200,code:429}}]){
+      const {account,calls}=fixture(platform,[reply])
+      await assert.rejects(account.list('0'),/请求过于频繁/)
+      assert.equal(calls.length,1)
+    }
     const data={list:[]}
     const {account}=fixture(platform,[{envelope:{status:200,code:41060,data}},{envelope:{code:'0',data}},
       {envelope:{status:'200',data}},{envelope:{status:200,code:0,data:{task_id:'t'}}},
@@ -219,12 +224,32 @@ test('batch saves preserve ID and grant pairs and require a task acknowledgement
   assert.equal(calls[0].body.pdir_fid,'parent')
   await assert.rejects(account.saveBatch([file],'st','share','parent'),/任务号/)
 })
-test('share expiry is restricted to supported finite durations',async()=>{
-  for(const [days,wire] of [[1,2],[7,3],[30,4]]){
+test('share expiry accepts only supported durations and explicitly selected long-lived links',async()=>{
+  for(const [days,wire] of [[1,2],[7,3],[30,4],[0,1]]){
     const {account,calls}=fixture('quark',[{share_id:'x'},{pwd_id:'public'}])
-    await assert.rejects(account.share(file,'Aa12',0),/期限/)
+    await assert.rejects(account.share(file,'Aa12',2),/期限/)
     await account.share(file,'Aa12',days)
     assert.equal(calls[0].body.expired_type,wire)
+  }
+})
+test('Quark and UC public shares omit the passcode only on explicit choice, honoring the title and both replies',async()=>{
+  for(const platform of ['quark','uc']){
+    const {account,calls}=fixture(platform,[{share_id:'x'},{pwd_id:'public',url_type:1},
+      {share_id:'y',url_type:2},{share_id:'z'},{pwd_id:'bad',passcode:'a123'}])
+    const opts={access:'public',title:'自定义标题'}
+    await assert.rejects(account.shareBatch([file],'',0))
+    await assert.rejects(account.shareBatch([file],'aaaa',0,opts))
+    assert.equal(calls.length,0)
+    const result=await account.shareBatch([file],'',0,opts)
+    assert.equal(result,'https://'+(platform==='uc'?'drive.uc.cn':'pan.quark.cn')+'/s/public')
+    assert.equal(calls[0].body.title,opts.title)
+    assert.equal(calls[0].body.expired_type,1)
+    assert.equal(calls[0].body.url_type,1)
+    assert.equal('passcode' in calls[0].body,false)
+    if(platform==='uc')assert.equal(calls[0].body.public_search,0)
+    await assert.rejects(account.shareBatch([file],'',0,opts),/未确认/)
+    await assert.rejects(account.shareBatch([file],'',0,opts),/未确认/)
+    assert.equal(calls.length,5)
   }
 })
 test('Batch move and deletion carry only the selection, reject self and duplicate ids', async () => {

@@ -23,6 +23,7 @@ export interface DriveSource {
   headers: Record<string, string>
   bytes?: number
   fast?: boolean
+  fastReason?: string
 }
 
 // Keep missing lengths distinct from empty files. Do not coerce booleans,
@@ -65,6 +66,31 @@ export function ticketLength(row: QuarkMetadata, file: DriveFile, required: bool
 
 export function contentMd5(value: string): string {
   return typeof value === 'string' && /^[a-f0-9]{32}$/i.test(value) ? value.toLowerCase() : ''
+}
+
+// PikPak's "hash" is the GCID of the original file. A provider-specific
+// revision keeps it out of the MD5 and whole-file SHA-1 paths.
+export function pikpakRevision(value: Object | undefined): string {
+  return typeof value === 'string' && /^[a-f0-9]{40}$/i.test(value) ? 'gcid:' + value.toLowerCase() : ''
+}
+
+export function hasPikpakRevision(value: string | undefined): boolean {
+  return !!value && /^gcid:[a-f0-9]{40}$/.test(value)
+}
+
+// Match pikpak.dart, including the exact 256 MiB boundary. All block
+// widths divide the relay's 4 MiB read, including the 2 MiB maximum.
+export function pikpakBlockSize(bytes: number): number {
+  if (bytes < 0x8000000) return 0x40000
+  if (bytes < 0x10000000) return 0x80000
+  return bytes === 0x10000000 || bytes > 0x20000000 ? 0x200000 : 0x100000
+}
+
+export function gcidPartBytes(hex: string): ArrayBuffer {
+  if (!/^[0-9a-f]{40}$/i.test(hex)) throw new Error('checksum')
+  const binary = new Uint8Array(20)
+  for (let i = 0; i < 20; i++) binary[i] = parseInt(hex.slice(2 * i, 2 * i + 2), 16)
+  return binary.buffer as ArrayBuffer
 }
 
 // Match lib/core/natural_name.dart. Keep the display name unchanged and
@@ -188,6 +214,12 @@ export function changeDirection(before: number, after: number): number {
 
 export function fileKey(item: DriveFile): string {
   return (item.folder ? 'd:' : 'f:') + item.id
+}
+
+// 123 uses separate numeric ID spaces for files and directories. Keep
+// rejecting ambiguous mixed-kind results from providers with a single ID space.
+export function copyEntryKey(platform: string, item: DriveFile): string {
+  return platform === 'pan123' ? fileKey(item) : item.id
 }
 
 export function sameFile(left: DriveFile, right: DriveFile): boolean {

@@ -1,7 +1,7 @@
 import { DriveLogin } from './DriveLogin'
 import { DriveFile } from './Files'
 import { Personal } from './Personal'
-import { canCreateShare, checkShare } from './ShareCapabilities'
+import { canCreateShare, checkShare, ShareAccess, shareText } from './ShareCapabilities'
 
 export const BATCH_SHARE_LIMIT = 100
 
@@ -24,7 +24,7 @@ export function batchShareText(report: BatchShareReport, index: number): string 
     const row = report.entries[i]
     if (!row.link || (index !== -1 && index !== i)) continue
     const title = row.name.replace(/[\r\n\u2028\u2029]+/g, ' ')
-    text.push(title + '\n' + row.link.replace(' 提取码：', '\n提取码：'))
+    text.push(shareText(title, row.link))
   }
   return text.join('\n\n')
 }
@@ -35,19 +35,23 @@ interface BatchSharePlan {
   files: DriveFile[]
   pass: string
   days: number
+  access: ShareAccess
+  changePassword: boolean
 }
 
 const changed = '文件或权限已变化，请刷新目录后重试'
 
 function validate(plan: BatchSharePlan, web: boolean): void {
   const files = plan.files
-  if (!canCreateShare(plan.platform) || files.length < 2 || files.length > BATCH_SHARE_LIMIT ||
-    (web && plan.pass !== '')) throw new Error(changed)
+  if (!canCreateShare(plan.platform) || files.length < 2 || files.length > BATCH_SHARE_LIMIT) throw new Error(changed)
+  if (plan.changePassword) {
+    if (plan.platform !== 'lanzou' || !/^[A-Za-z0-9]{2,12}$/.test(plan.pass)) throw new Error(changed)
+  } else if (web && plan.pass !== '') throw new Error(changed)
   const ids = new Set<string>()
   for (const file of files) {
     if (file.readOnly || file.space || !file.id || !file.name || file.id === '0' || file.id.startsWith('@') ||
       file.spaceId !== files[0].spaceId || ids.has(file.id)) throw new Error(changed)
-    if (!web) checkShare(plan.platform, [file], plan.pass, plan.days)
+    if (!web) checkShare(plan.platform, [file], plan.pass, plan.days, { access: plan.access })
     ids.add(file.id)
   }
 }
@@ -126,8 +130,8 @@ export class BatchShare {
         let link = ''
         let issue = ''
         try {
-          link = web ? await writer.shareLink(plan.parent, file, '', false) :
-            await writer.shareBatch([file], plan.pass, plan.days)
+          link = web ? await writer.shareLink(plan.parent, file, plan.pass, plan.changePassword) :
+            await writer.shareBatch([file], plan.pass, plan.days, { access: plan.access })
           const address = link.split(' ')[0]
           if (!address || issued.has(address)) throw new Error('未确认')
           issued.add(address)

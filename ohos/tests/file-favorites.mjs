@@ -3,16 +3,16 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
-const code=['core/Providers.ts','cloud/AccountCookies.ets','cloud/AccountStore.ets','cloud/FileFavorites.ets',
+const code=['core/Providers.ts','cloud/AccountCookies.ets','cloud/AccountStore.ets','cloud/Files.ts','cloud/NameTransliterator.ets','cloud/FileFavorites.ets',
   'cloud/ContentLinks.ts','cloud/Personal.ets','cloud/DriveLogin.ets'].map(file=>
   readFileSync(new URL('../entry/src/main/ets/'+file,import.meta.url),'utf8')
     .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
-const load=new Function('relationalStore','preferences','webview','util','cookieSignal','loginSites','rcp',
-  stripTypeScriptTypes(code,{mode:'transform'})+'\nreturn {AccountStore,FileFavorites,DriveLogin}')
+const load=new Function('relationalStore','preferences','webview','util','cookieSignal','loginSites','rcp','hash',
+  stripTypeScriptTypes(code,{mode:'transform'})+'\nreturn {AccountStore,FileFavorites,DriveLogin,visibleFavorites,moveFavorite}')
 
 async function setup(database=new DatabaseSync(':memory:')){
   const db={
@@ -48,12 +48,13 @@ async function setup(database=new DatabaseSync(':memory:')){
       if(path==='/account/info' && state.afterIdentity) await state.afterIdentity()
       return {statusCode:200,toString:()=>JSON.stringify(result)}
     }}}}
-  const {AccountStore:store,FileFavorites,DriveLogin}=load(relationalStore,preferences,web,
-    {generateRandomUUID:()=>randomUUID()},async()=>false,()=>[],rcp)
+  const {AccountStore:store,FileFavorites,DriveLogin,visibleFavorites,moveFavorite}=load(relationalStore,preferences,web,
+    {generateRandomUUID:()=>randomUUID(),TextEncoder:class{encodeInto(text){return new TextEncoder().encode(text)}}},async()=>false,()=>[],rcp,
+    {createHash(name){ const h=createHash(name);return {update:b=>h.update(Buffer.from(b)),digest:()=>h.digest('hex')} }})
   await store.init({})
   const login=async(subject,platform='quark',suffix='one')=>{
     await store.prepareLogin()
-    const auth={platform,subject,access:'__pus=synthetic-'+subject+'; __puus='+suffix,cookie:platform!=='aliyun',device:'',client:''}
+    const auth={platform,subject,access:platform==='baidu'?'BDUSS=synthetic-'+subject:'__pus=synthetic-'+subject+'; __puus='+suffix,cookie:platform!=='aliyun',device:'',client:''}
     await store.accept(store.begin(auth),auth,subject,subject)
     store.finishLogin()
     return FileFavorites.bind(platform)
@@ -71,7 +72,7 @@ async function setup(database=new DatabaseSync(':memory:')){
     store.finishLogin()
     return opened
   }
-  return {store,login,webLogin,state,FileFavorites,stored,database}
+  return {store,login,webLogin,state,FileFavorites,stored,database,visibleFavorites,moveFavorite}
 }
 
 const file=(id='file',name='Study.pdf')=>({id,name,folder:false,bytes:123,modified:10000,
@@ -281,4 +282,202 @@ test('failed purge rolls back the complete sign-out so account and favorites rem
   assert.equal(stored().length,1)
   const restored=await setup(database)
   assert.deepEqual(await restored.FileFavorites.bind('quark').list(),[entry])
+})
+
+test('Baidu resolves a fresh chain of fs IDs, detects path reuse and opens folders directly',async()=>{
+  const s=await setup()
+  const shelf=await s.login('member','baidu')
+  const doc={id:'/docs',name:'docs',folder:true,bytes:0,grant:'120000000001',download:''}
+  const sub={...doc,id:'/docs/sub',name:'sub',grant:'120000000002'}
+  const leaf={...sub,id:'/docs/sub/test.txt',name:'test.txt',folder:false,bytes:14,grant:'120000000003'}
+  const [saved]=await shelf.save([doc,sub],leaf)
+  const stored=JSON.stringify(s.stored())
+  assert.doesNotMatch(stored,/grant|12000000000[123]/)
+  const calls=[]
+  const byFolder=new Map([['0',[doc]],[doc.id,[sub]],[sub.id,[leaf]]])
+  const list=async parent=>{calls.push(parent);return byFolder.get(parent).map(f=>({...f}))}
+  const live=await shelf.open((await shelf.list())[0],list,()=>true)
+  assert.deepEqual(calls,['0',doc.id,sub.id])
+  assert.deepEqual(live.path.map(f=>f.grant),[doc.grant,sub.grant])
+  assert.equal(live.focus.grant,leaf.grant)
+  const [folder]=await shelf.save([doc],sub)
+  calls.length=0
+  const opened=await shelf.open(folder,list,()=>true)
+  assert.deepEqual(opened.path.map(f=>f.id),[doc.id,sub.id])
+  assert.deepEqual(opened.files,[leaf])
+  assert.equal(opened.focus,undefined)
+  calls.length=0
+  byFolder.set('0',[{...doc,grant:'999'}])
+  await assert.rejects(shelf.open(saved,list,()=>true),/移动|变化|重新收藏/)
+  assert.deepEqual(calls,['0'])
+  byFolder.set('0',[doc])
+  byFolder.set(sub.id,[{...leaf,grant:'998'}])
+  await assert.rejects(shelf.open(saved,list,()=>true),/移动|变化|重新收藏/)
+  calls.length=0
+  await assert.rejects(shelf.open(folder,list,()=>calls.length===0))
+  assert.deepEqual(calls,['0'])
+  await s.login('other','baidu')
+  await assert.rejects(shelf.open(folder,list,()=>true))
+  assert.deepEqual(calls,['0'])
+})
+
+test('favorites do not restore grants from disk and resolve an explicit drive space from its root',async()=>{
+  const s=await setup()
+  const shelf=await s.login('member','aliyun')
+  const space={id:'one:root',spaceId:'one:root',name:'私人',folder:true,space:true,bytes:0,download:''}
+  const leaf={id:'one:file',spaceId:'one:root',name:'test.bin',folder:false,bytes:99,grant:'old',download:''}
+  const [saved]=await shelf.save([space],leaf)
+  const calls=[]
+  const live=await shelf.open(saved,async parent=>{
+    calls.push(parent)
+    return parent==='@spaces'?[space]:[{...leaf,grant:'fresh'}]
+  },()=>true)
+  assert.deepEqual(calls,['@spaces','one:root'])
+  assert.equal(live.focus.grant,'fresh')
+  assert.equal(saved.file.grant,undefined)
+  await assert.rejects(shelf.open(saved,async()=>[{...space,readOnly:true}],()=>true))
+})
+
+test('123 bookmarks distinguish equal numeric file and folder IDs including ancestor IDs',async()=>{
+  const {FileFavorites}=await setup()
+  let raw='[]'
+  const shelf=new FileFavorites('pan123',{valid:()=>true,records:async change=>{
+    if(change)raw=change(raw)
+    return raw
+  }})
+  const dir=folder('123')
+  const leaf=file('123')
+  const [saved]=await shelf.save([dir],leaf)
+  const opened=await shelf.open(saved,async parent=>parent==='0'?[dir,leaf]:[leaf],()=>true)
+  assert.equal(opened.focus,leaf)
+  assert.equal(shelf.locate(saved,[dir,leaf]),leaf)
+  assert.equal(shelf.locate(saved,[dir,leaf,leaf]),undefined)
+  await assert.rejects(shelf.save([dir,dir],leaf))
+})
+
+test('legacy Baidu favorites reveal a live row without silently entering a replaced folder',async()=>{
+  const {FileFavorites}=await setup()
+  const root={id:'/docs',name:'docs',folder:true,bytes:0,grant:'201',download:''}
+  const sub={...root,id:'/docs/sub',name:'sub',grant:'202'}
+  const plain=f=>({...f,grant:undefined})
+  const raw=JSON.stringify([{id:randomUUID(),path:[plain(root)],file:plain(sub),note:'',createdAt:1}])
+  const shelf=new FileFavorites('baidu',{valid:()=>true,records:async()=>raw})
+  const [saved]=await shelf.list()
+  const opened=await shelf.open(saved,async parent=>parent==='0'?[root]:[sub],()=>true)
+  assert.deepEqual(opened.path,[root])
+  assert.equal(opened.focus,sub)
+})
+
+test('real account records persist categories, local titles and filters without sharing folder state with other accounts',async()=>{
+  const {login,FileFavorites,database,stored,visibleFavorites}=await setup()
+  const shelf=await login('A')
+  await shelf.organize({kind:'create',name:'  工作  '})
+  const [{id:work}]=shelf.folders()
+  for(const name of [' ', '工作','a'.repeat(81),'https://ex.invalid','a\nb','token=secret']) {
+    await assert.rejects(shelf.organize({kind:'create',name}))
+  }
+  const [one]=await shelf.save([folder()],file('1','笔记.pdf'),'英文 Lesson',work)
+  const [two]=await shelf.save([],file('2','旅行.jpg'))
+  let rows=await shelf.organize({kind:'rename',id:work,name:'TEAM'})
+  assert.equal(shelf.folders()[0].name,'TEAM')
+  await assert.rejects(shelf.organize({kind:'create',name:'teaM'}))
+  const visible=(filter,query)=>visibleFavorites(rows,shelf.folders(),filter,query,'夸克网盘').map(r=>r.id)
+  assert.deepEqual(visible('*','team'),[one.id])
+  assert.deepEqual(visible('*','LESSON'),[one.id])
+  assert.deepEqual(visible(work,'笔记'),[one.id])
+  assert.deepEqual(visible(work,'Folder'),[one.id])
+  assert.deepEqual(visible('',''),[two.id])
+  assert.deepEqual(visible('*','夸克'),[two.id,one.id])
+  assert.deepEqual(visible('absent',''),[])
+  rows=await shelf.organize({kind:'edit',id:two.id,name:'出游',folderId:work})
+  assert.equal(rows[0].file.name,'旅行.jpg')
+  assert.deepEqual(visible(work,'出游'),[two.id])
+  const restored=await setup(database)
+  const now=restored.FileFavorites.bind('quark')
+  assert.deepEqual(await now.list(),rows)
+  assert.deepEqual(now.folders(),shelf.folders())
+  const old=FileFavorites.bind('quark')
+  await old.list()
+  rows=await shelf.organize({kind:'delete',id:work})
+  assert.deepEqual(visible('',''),[two.id,one.id])
+  assert.equal(shelf.folders().length,0)
+  assert.equal(rows.find(r=>r.id===two.id).note,'出游')
+  await assert.rejects(shelf.organize({kind:'edit',id:one.id,name:'lost',folderId:work}))
+  await assert.rejects(old.organize({kind:'rename',id:work,name:'stale'}))
+  await shelf.organize({kind:'create',name:'personal'})
+  const b=await login('B')
+  assert.deepEqual(await b.list(),[])
+  assert.deepEqual(b.folders(),[])
+  await assert.rejects(shelf.organize({kind:'create',name:'stale'}))
+  assert.deepEqual(shelf.folders(),[])
+  assert.doesNotMatch(JSON.stringify(stored()),/https?:|private-grant|secret-cookie|stale|lost|download|TEAM/)
+})
+
+test('sorting, pinning, manual moves in a filtered list and recent-use history survive a restart', async()=>{
+  const {login,database,moveFavorite}=await setup()
+  const s=await login('first')
+  for(const i of [10,2,3,1]) await s.save([],file('k'+i,'Part '+i))
+  const rows=await s.list()
+  const ids=list=>list.map(r=>r.id)
+  const labels=list=>list.map(r=>r.file.id)
+  const [a,b,c,d]=ids(rows)
+  assert.deepEqual(labels(rows),['k1','k3','k2','k10'])
+  let out=await s.organize({kind:'sort',sort:'name'})
+  assert.deepEqual(ids(out),[a,c,b,d])
+  out=await s.organize({kind:'pin',id:d,pinned:true})
+  assert.deepEqual(ids(out),[d,a,c,b])
+  assert.deepEqual(ids(moveFavorite(out,0,3)),[d,a,c,b])
+  assert.deepEqual(ids(moveFavorite(out,3,0)),[d,b,a,c])
+  out=await s.organize({kind:'reorder',ids:[b,a]})
+  assert.deepEqual(ids(out),[d,b,c,a])
+  assert.equal(s.sort(),'manual')
+  for(const requested of [[a,a],[a,'missing'],[a,d],[]]) {
+    await assert.rejects(s.organize({kind:'reorder',ids:requested}))
+  }
+  assert.deepEqual(await s.list(),out)
+  await s.opened(c)
+  await s.opened(a)
+  out=await s.organize({kind:'sort',sort:'recent'})
+  assert.deepEqual(ids(out),[d,a,c,b])
+  assert.ok(out[1].lastOpenedAt>out[2].lastOpenedAt)
+  const restored=await setup(database)
+  const opened=restored.FileFavorites.bind('quark')
+  assert.deepEqual(await opened.list(),out)
+  assert.equal(opened.sort(),'recent')
+  await opened.organize({kind:'pin',id:d,pinned:false})
+  out=await opened.organize({kind:'sort',sort:'manual'})
+  assert.deepEqual(ids(out),[d,b,c,a])
+  await opened.remove(a)
+  await assert.rejects(opened.opened(a))
+  assert.deepEqual(ids(await opened.list()),[d,b,c])
+})
+
+test('legacy arrays migrate on first edit, keep Baidu digests, and never silently replace unreadable records',async()=>{
+  const {FileFavorites}=await setup()
+  let raw='[]'
+  const scope={valid:()=>true,records:async change=>{if(change)raw=change(raw);return raw}}
+  const shelf=new FileFavorites('baidu',scope)
+  const target={...file('/docs/note'),grant:'72300001'}
+  const root={...folder('/docs'),grant:'72300000'}
+  const [saved]=await shelf.save([root],target)
+  raw=JSON.stringify([saved])
+  const legacy=raw
+  const old=new FileFavorites('baidu',scope)
+  assert.deepEqual(await old.list(),[saved])
+  assert.equal(raw,legacy)
+  await old.organize({kind:'create',name:'进度'})
+  const [folderInfo]=old.folders()
+  await old.organize({kind:'edit',id:saved.id,name:'书签',folderId:folderInfo.id})
+  const [pinned]=await old.organize({kind:'pin',id:saved.id,pinned:true})
+  assert.deepEqual(pinned.identities,saved.identities)
+  assert.equal(old.locate(pinned,[{...target,grant:'72300002'}]),undefined)
+  assert.equal(old.locate(pinned,[target]),target)
+  assert.doesNotMatch(raw,/7230000|private|secret|thumbnail|download/)
+  const broken=JSON.parse(raw)
+  broken.folders.push({...broken.folders[0]})
+  raw=JSON.stringify(broken)
+  const corrupt=raw
+  await assert.rejects(old.list())
+  await assert.rejects(old.save([root],target))
+  assert.equal(raw,corrupt)
 })

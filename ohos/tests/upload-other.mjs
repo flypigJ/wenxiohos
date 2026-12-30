@@ -8,8 +8,8 @@ import {loadDrive} from './support/drive.mjs'
 const selected='file://docs/data/docs/'
 const access='synthetic-private-credential'
 const md5=bytes=>createHash('md5').update(bytes).digest('hex')
-const objectUrl=(ali,index)=>'https://'+(ali?'drive.oss-cn-hangzhou.aliyuncs.com':'upload.123pan.cn')+
-  '/volume/object?uploadId=job&partNumber='+index+'&Signature=signed'
+const objectUrl=(ali,index,job='job')=>'https://'+(ali?'drive.oss-cn-hangzhou.aliyuncs.com':'upload.123pan.cn')+
+  '/volume/object?uploadId='+job+'&partNumber='+index+'&Signature=signed'
 const stateFor=(platform='aliyun',opts={})=>{
   const ali=platform==='aliyun'
   const account={platform,cookie:false,subject:'user',device:'device',access,client:'web'}
@@ -83,6 +83,7 @@ const stateFor=(platform='aliyun',opts={})=>{
   }
   s.add=add
   const ok=data=>({code:0,data})
+  const jobs=new Map()
   function api(url,body) {
     const route=url.pathname
     if(route==='/v2/user/get')return {user_id:'user',resource_drive_id:'11',backup_drive_id:opts.single?'11':'22'}
@@ -104,11 +105,13 @@ const stateFor=(platform='aliyun',opts={})=>{
         return ali?{file_id:id,type:'folder'}:ok({Info:{FileId:id,Type:1}})
       }
       assert.equal(body.size,s.bytes.length)
-      s.file={parent,name,id,first:s.exports.length}
+      const job='job'+id
+      s.file={parent,name,id,parts:[]}
+      jobs.set(job,s.file)
       if(ali) {
         const parts=body.part_info_list.map(p=>({part_number:p.part_number,
-          content_type:'text/plain',upload_url:s.url?.(p.part_number)??objectUrl(true,p.part_number)})).reverse()
-        return {file_id:id,drive_id:body.drive_id,upload_id:'job',part_info_list:parts}
+          content_type:'text/plain',upload_url:s.url?.(p.part_number)??objectUrl(true,p.part_number,job)})).reverse()
+        return {file_id:id,drive_id:body.drive_id,upload_id:job,part_info_list:parts}
       }
       assert.equal(body.etag,md5(s.bytes))
       if(opts.rapid) {
@@ -119,36 +122,36 @@ const stateFor=(platform='aliyun',opts={})=>{
         return ok({Reuse:true,FileId:id,Info:{...row,Etag:body.etag}})
       }
       if(opts.reuse)return ok({Reuse:true,FileId:'1000',Info:{...add(parent,id,name),Etag:body.etag}})
-      return ok({Reuse:false,FileId:id,StorageNode:'node',Bucket:'bucket',Key:'object',UploadId:'job',
+      return ok({Reuse:false,FileId:id,StorageNode:'node',Bucket:'bucket',Key:'object',UploadId:job,
         ...(opts.keys?{AccessKeyId:'unsupported',SecretAccessKey:'unsupported'}:{})})
     }
     if(route==='/b/api/file/s3_upload_object/auth'||route==='/b/api/file/s3_repare_upload_parts_batch'){
-      assert.equal(body.uploadId,'job')
+      assert.ok(jobs.has(body.uploadId))
       assert.equal(body.partNumberEnd,body.partNumberStart+1)
       const part=body.partNumberStart
-      return ok({presignedUrls:{[part]:s.url?.(part)??objectUrl(false,part)}})
+      return ok({presignedUrls:{[part]:s.url?.(part)??objectUrl(false,part,body.uploadId)}})
     }
     if(route==='/v2/file/complete'||route==='/b/api/file/upload_complete/v2'){
       s.commits++
-      const {parent,id,name}=s.file
+      const file=jobs.get(ali?body.upload_id:body.uploadId)
+      const {parent,id,name}=file
       assert.equal(ali?body.file_id:body.fileId,id)
-      assert.equal(ali?body.upload_id:body.uploadId,'job')
-      assert.ok(Buffer.concat(s.exports.slice(s.file.first)).equals(s.bytes))
+      assert.ok(Buffer.concat(file.parts).equals(s.bytes))
       const row=add(parent,id,name)
       if(opts.mismatch)ali?row.size++:row.Size++
       s.onCommit?.()
       if(opts.lostAfter)throw new Error('no receipt')
       if(ali)return {...row,status:'available'}
-      s.receipt={...row,Etag:md5(s.bytes)}
+      file.receipt={...row,Etag:md5(s.bytes)}
       if(opts.lost)throw new Error('dropped response')
-      return ok(opts.poll?{}:{file_info:s.receipt})
+      return ok(opts.poll?{}:{file_info:file.receipt})
     }
     if(route==='/b/api/file/upload_complete/result'){
       s.queries++
       if(opts.lostAfter)throw new Error('result unavailable')
-      assert.equal(url.searchParams.get('uploadId'),'job')
-      assert.equal(url.searchParams.get('fileId'),s.file.id)
-      return ok({file_info:s.receipt})
+      const file=jobs.get(url.searchParams.get('uploadId'))
+      assert.equal(url.searchParams.get('fileId'),file.id)
+      return ok({file_info:file.receipt})
     }
     throw new Error('unexpected endpoint '+route)
   }
@@ -164,6 +167,7 @@ const stateFor=(platform='aliyun',opts={})=>{
           assert.ok(!JSON.stringify(headers).includes(access) && !url.href.includes(access))
           assert.deepEqual(Object.keys(headers),['Content-Type'])
           s.exports.push(Buffer.from(req.body))
+          jobs.get(url.searchParams.get('uploadId')).parts.push(Buffer.from(req.body))
           s.onPut?.()
           if(opts.disconnect)throw new Error('lost PUT')
           if(opts.storageReply)req.destination(new TextEncoder().encode(opts.storageReply).buffer)
@@ -194,7 +198,7 @@ const stateFor=(platform='aliyun',opts={})=>{
       async prepare(check,progress,reuse){
         this.prepares++
         check()
-        assert.equal(s.open.size,0)
+        assert.ok(!this.handle||!s.open.has(this.handle))
         if(this.known && reuse && await reuse(md5(s.bytes)))return
         progress(3)
         this.whileReading?.(progress)
@@ -540,6 +544,7 @@ test('a lost cross-drive receipt never replays after removing the row or opening
 test('relay read errors stay distinct from an unknown commit, avoid leaking provider data and clean up',async()=>{
   for(const [failure,pattern,retryable] of [
     ['copy-space',/空间/,true],['copy-network',/读取|网络/,true],['copy-wifi',/Wi-Fi/,true],
+    ['rate-limit',/过于频繁/,true],['copy-save-first',/先转存/,false],
     ['copy-changed',/来源/,false],['copy-reply',/原文件|原件/,false],['account',/登录/,false],
     ['stopped',/停止/,false],['pending',/读取|网络/,true]
   ]) {
@@ -575,12 +580,38 @@ test('a backgrounded relay cancels the active read and starts with a different h
   assert.equal(s.commits,1)
 })
 
-test('removal or account revocation cancels outstanding preparation and waits for disposal before the next file',async()=>{
-  for(const revoke of [false,true]){
+test('removal drains, account revocation stops the selection and throttling blocks even an early manual restart',async()=>{
+  for(const mode of ['remove','revoke','rate-limit']){
     const s=stateFor('pan123')
     s.q.setConcurrency(1)
     const source=s.source('a.txt')
     const next=s.source('b.txt')
+    if(mode==='rate-limit'){
+      let finish
+      source.failure='rate-limit'
+      source.cleanup=new Promise(resolve=>finish=resolve)
+      await s.copy(source,next)
+      await new Promise(resolve=>setImmediate(resolve))
+      assert.equal(source.disposals,1)
+      const other=s.q.rows().find(r=>r.name===next.name)
+      assert.ok(!other.active&&other.retryable)
+      s.lifecycle.onApplicationBackground()
+      s.lifecycle.onApplicationForeground()
+      s.q.setConcurrency(2)
+      await new Promise(resolve=>setImmediate(resolve))
+      assert.equal(next.prepares,0)
+      s.q.start(other.id)
+      await new Promise(resolve=>setImmediate(resolve))
+      assert.equal(next.prepares,0)
+      finish()
+      const rows=await s.wait()
+      assert.equal(source.prepares,1)
+      assert.equal(next.prepares,1)
+      assert.equal(s.commits,1)
+      assert.match(rows.find(r=>r.name===source.name).error,/频繁/)
+      continue
+    }
+    const revoke=mode==='revoke'
     let release
     source.wait=new Promise(resolve=>release=resolve)
     source.cancelRead=release
@@ -594,8 +625,9 @@ test('removal or account revocation cancels outstanding preparation and waits fo
     const rows=await s.wait()
     assert.equal(source.cancels,1)
     assert.equal(source.disposals,1)
-    assert.equal(s.commits,1)
-    assert.equal(rows.find(r=>r.name===next.name).finished,true)
+    assert.equal(s.commits,revoke?0:1)
+    assert.equal(next.prepares,revoke?0:1)
+    assert.equal(rows.find(r=>r.name===next.name).finished,!revoke)
     if(revoke)assert.match(rows.find(r=>r.id===id).error,/登录/)
     else assert.ok(!rows.some(r=>r.id===id))
   }
@@ -745,7 +777,9 @@ test('cross-drive folder preserves empty children and copies leaf names instead 
     const [row]=await s.wait()
     assert.ok(row.finished&&row.folder&&row.copying,JSON.stringify(row))
     assert.deepEqual([row.completed,row.files,row.skipped,row.total,row.done],[2,2,0,26,26])
-    assert.ok(states.some(r=>r.phase==='正在下载'&&r.completed===1&&r.done===16))
+    assert.ok(states.some(r=>r.phase==='正在下载'&&r.done%13===3))
+    assert.ok(states.some(r=>r.completed===0&&r.done===26))
+    assert.ok(states.every(r=>r.done<=r.total))
     assert.deepEqual(s.folders,['library','sub','empty'])
     const parent=source.plan.directories[1].remote.replace(/^11:/,'')
     assert.deepEqual(s.remote.get(parent).map(item=>item.name??item.FileName),['one.txt','two.txt'])
@@ -836,6 +870,7 @@ test('folder resume verifies confirmed receipts before continuing, including rap
 test('folder pause or Wi-Fi loss cancels both the tree and the current leaf after earlier receipts',async()=>{
   for(const pause of [true,false]){
     const s=stateFor()
+    s.q.setConcurrency(1)
     let online=true,resume
     const first=s.source('one.txt')
     const second=s.source('two.txt',{wait:new Promise(resolve=>resume=resolve),cancelRead:()=>resume()})
@@ -862,6 +897,7 @@ test('folder pause or Wi-Fi loss cancels both the tree and the current leaf afte
 
 test('uncertain folder writes lock both the root and a separate direct pick of the exact child',async()=>{
   const s=stateFor('aliyun',{lostAfter:true})
+  s.q.setConcurrency(1)
   const source=folderSource(s,[s.source('one.txt'),s.source('two.txt')])
   await s.copy(source)
   const [row]=await s.wait()

@@ -40,6 +40,18 @@ export function replyValue(data: UploadReply, key: string): string {
   return typeof value === 'string' || typeof value === 'number' ? String(value) : ''
 }
 
+function checkRate(row: UploadReply): void {
+  for (const key of ['status', 'code', 'Code', 'resultCode', 'errno', 'errNo', 'errorCode', 'error_code']) {
+    if (replyValue(row, key) === '429') throw new Error('rate-limit')
+  }
+}
+
+function listingFailure(message: string): string {
+  if (/登录已过期|请重新登录网盘/.test(message)) return 'login'
+  if (/请求过于频繁|服务限流|HTTP 429|^rate-limit$/.test(message)) return 'rate-limit'
+  return 'list'
+}
+
 export function parseReply(raw: string, baidu: boolean = false): UploadReply {
   if (baidu) {
     raw = raw.replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
@@ -48,6 +60,7 @@ export function parseReply(raw: string, baidu: boolean = false): UploadReply {
   let reply: UploadReply
   try { reply = JSON.parse(raw) as UploadReply } catch { throw new Error('reply') }
   if (!reply || typeof reply !== 'object' || Array.isArray(reply)) throw new Error('reply')
+  checkRate(reply)
   return reply
 }
 
@@ -55,6 +68,7 @@ export function parseReply(raw: string, baidu: boolean = false): UploadReply {
 // receipt on one level must not mask an explicit failure on another.
 export function checkUploadFlags(row: UploadReply): void {
   if (!row || typeof row !== 'object' || Array.isArray(row)) throw new Error('reply')
+  checkRate(row)
   if (row['state'] !== undefined && /^(?:false|0|failed|error|denied|rejected)$/i.test(String(row['state']))) {
     throw new Error('refused')
   }
@@ -330,7 +344,7 @@ export class UploadSession implements UploadState {
     this.binding = undefined
     this.storage = ''
     this.verifiedFolder = undefined
-    this.drive.close()
+    try { this.drive.close() } catch {}
     try { this.client?.cancel() } catch {}
   }
 
@@ -352,9 +366,8 @@ export class UploadSession implements UploadState {
     } catch (err) {
       this.check()
       const reason = (err as Error).message
-      if (/登录已过期|请重新登录网盘/.test(reason)) throw new Error('login')
       if (/已变化/.test(reason)) throw new Error('replaced')
-      throw new Error('list')
+      throw new Error(listingFailure(reason))
     }
     this.check()
   }
@@ -376,8 +389,7 @@ export class UploadSession implements UploadState {
     } catch (err) {
       this.check()
       if ((err as Error).message === 'space') throw new Error('space')
-      if (/登录已过期|请重新登录网盘/.test((err as Error).message)) throw new Error('login')
-      throw new Error('list')
+      throw new Error(listingFailure((err as Error).message))
     }
     this.check()
     // An inactive destination is never allowed to fall back to the account
@@ -738,6 +750,7 @@ export class UploadSession implements UploadState {
       this.check()
       if (length > 1024 * 1024) throw new Error('reply')
       const status = response.statusCode
+      if (status === 429) throw new Error('rate-limit')
       if (this.platform === 'wopan' && signed && method === 'HEAD') {
         // An unsupported HEAD still proves reachability. Never reroute an
         // explicit rate limit, redirect or authorization failure to another node.
@@ -747,7 +760,7 @@ export class UploadSession implements UploadState {
       }
       if (status === 401 && !object) throw new Error('login')
       if (status >= 300 && status < 400) throw new Error('host')
-      if ([408, 429, 500, 502, 503, 504].includes(status)) throw new Error('network')
+      if ([408, 500, 502, 503, 504].includes(status)) throw new Error('network')
       if (![200, 201, 204].includes(status)) throw new Error('refused')
       const data = new Uint8Array(length)
       let offset = 0

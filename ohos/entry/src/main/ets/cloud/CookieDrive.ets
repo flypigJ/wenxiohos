@@ -2,7 +2,8 @@
 // Only call after the user explicitly chooses the current sign-in. Never attach
 // these credentials to share links or arbitrary download URLs.
 import { accountCookie, AccountStore, CopyBinding } from './AccountStore'
-import { checkShare, shareReceipt, wrongShareItems } from './ShareCapabilities'
+import { checkShare, generatedShareCode, shareDuration, ShareOptions, shareReceipt, wrongShareItems } from './ShareCapabilities'
+import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { hash } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
 import { Pan115Content } from './Pan115Content'
@@ -756,9 +757,11 @@ export class CookieDrive {
       failedReceipt(receipt as Result))) throw new Error('115 未确认转存，请刷新目标目录核对')
   }
 
-  async share(items: DriveFile[], pass: string, days: number): Promise<string> {
-    checkShare(this.baidu ? 'baidu' : 'pan115', items, pass, days)
+  async share(items: DriveFile[], pass: string, days: number, options?: ShareOptions): Promise<string> {
+    checkShare(this.baidu ? 'baidu' : 'pan115', items, pass, days, options)
     if (this.baidu) {
+      // Generate at the creation boundary, once for each link in a split batch.
+      if (options?.access === 'random') pass = generatedShareCode(cryptoFramework.createRandom().generateRandomSync(4).data)
       const checked = await this.verifiedBaiduTargets(items)
       const paths = checked.map((item: BaiduTarget) => item.path)
       const ids = checked.map((item: BaiduTarget) => item.fsid)
@@ -778,16 +781,19 @@ export class CookieDrive {
     const code = value(created, 'share_code')
     if (!/^[a-z0-9]+$/i.test(code)) throw new Error('未返回分享标识，请在官网核对分享记录')
     try {
-      const result = await this.send('share/updateshare', {}, { 'share_code': code, 'share_duration': String(days),
-        'receive_code': pass })
+      const period = String(shareDuration('pan115', days))
+      const update: Params = { 'share_code': code, 'share_duration': period }
+      if (pass) update['receive_code'] = pass
+      const result = await this.send('share/updateshare', {}, update)
       await this.current()
       const data = (result['data'] as Result) ?? result
-      return shareReceipt('pan115', pass, days, { id: code, password: data['receive_code'], period: data['share_duration'],
+      const password = pass || value(created, 'receive_code') || value(data, 'receive_code') || value(result, 'receive_code')
+      return shareReceipt('pan115', password, days, { id: code, password: data['receive_code'], period: data['share_duration'],
         invalid: failedReceipt(result) || failedReceipt(data) || result['data'] === false ||
           (data['share_code'] !== undefined && value(data, 'share_code') !== code) ||
           (result['share_code'] !== undefined && value(result, 'share_code') !== code) ||
-          (result['receive_code'] !== undefined && value(result, 'receive_code') !== pass) ||
-          (result['share_duration'] !== undefined && value(result, 'share_duration') !== String(days)) })
+          (result['receive_code'] !== undefined && value(result, 'receive_code') !== password) ||
+          (result['share_duration'] !== undefined && value(result, 'share_duration') !== period) })
     } catch {
       throw new Error('分享已创建，但有效期和提取码未确认。请到 115 官网检查或取消分享。')
     }

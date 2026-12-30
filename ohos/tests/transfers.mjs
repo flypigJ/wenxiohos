@@ -1158,11 +1158,134 @@ test('signed range renewal drains old writers, rechecks ETag, keeps verified off
   }
 })
 
+test('renewed Quark ranges follow the actual grant, retain the selected ordinary budget and preserve verified offsets',async t=>{
+  const root=sys.mkdtempSync(join(tmpdir(),'wenxi-reauth-ranges-'))
+  t.after(()=>sys.rmSync(root,{recursive:true,force:true}))
+  const bytes=315*1024*1024
+  for(const [mode,global,fast,direct,expected] of [
+    ['auto',32,0,0,512],['manual',64,32,128,128],['inherit',32,128,-1,32],['disabled',0,64,16,16],
+    ['stay',32,64,128,64],['partial',0,0,0,512],['upgrade',0,64,32,0],['twice',0,64,128,128]
+  ]){
+    const filesDir=join(root,mode)
+    sys.mkdirSync(filesDir)
+    const accounts={onRevoked(){},ownerAvailable:()=>true,downloadId:()=>'local'}
+    const {agent,task}=singleTask(), net=wifiNetwork()
+    const sessions=[],requests=[],permissions=[]
+    const rcp={Request:class {constructor(url,method,headers){Object.assign(this,{url,headers})}},
+      createSession(config){
+        const pass=sessions.push(config.connectionConfiguration.maxConnectionsPerHost)
+        let closed=false
+        return {cancel(){closed=true},close(){closed=true},async fetch(req){
+          const [first,last]=req.headers.Range.slice(6).split('-').map(Number)
+          requests.push({pass,first,last,validator:req.headers['If-Range']})
+          if(mode==='partial'&&pass===1&&first<=8192){
+            const headers={ETag:'"stable"','Content-Range':'bytes '+first+'-'+last+'/'+bytes}
+            const events=req.configuration.tracing.httpEventsHandler
+            events.onStatusCodeReceive(206)
+            events.onHeaderReceive(headers)
+            req.destination(new ArrayBuffer(last-first+1))
+            return {statusCode:206,httpVersion:'1.1',headers,timeInfo:{connectTimeMs:5,tlsHandshakeTimeMs:10}}
+          }
+          await new Promise(r=>setImmediate(r))
+          if(closed)throw Error('cancelled')
+          return {statusCode:pass===1||mode==='twice'&&pass===2?403:429,headers:{}}
+        }}
+      }}
+    const {Queue}=load(agent,null,null,rcp,net,{accounts})
+    await Queue.init({filesDir,cacheDir:filesDir})
+    Queue.configure(1,true,0,false,global)
+    Queue.setConnections('quark_fast',fast)
+    Queue.setConnections('quark',direct)
+    const url='https://cdn.quark.cn/original'
+    const refresh=async (valid,register,allowFast)=>{
+      permissions.push(allowFast)
+      return {url:mode==='partial'?url:url+'?fresh='+permissions.length,
+        bytes,headers:{Referer:'https://pan.quark.cn/'},fast:mode==='stay'||mode==='upgrade'}
+    }
+    await Queue.add(url,'task.bin',{Cookie:'initial'},undefined,bytes,'quark','local',()=>true,refresh,mode!=='upgrade')
+    const job=Queue.fast.get('one'),row=Queue.all()[0]
+    Queue.setConnections('quark',256)
+    Queue.setConnections('',128)
+    if(mode==='disabled')Queue.configureSources(false,false,true,true)
+    await job.work
+    assert.deepEqual(permissions,mode==='twice'?[true,false]:[!['disabled','upgrade'].includes(mode)],mode)
+    assert.equal(row.fast,mode==='stay',mode)
+    assert.equal(task.started,0)
+    if(mode==='upgrade'){
+      assert.deepEqual(sessions,[direct])
+      assert.equal(row.rangeLanes,direct)
+      continue
+    }
+    assert.equal(sessions.at(-1),expected,mode)
+    assert.equal(row.rangeLanes,expected,mode)
+    assert.equal(row.rangeMode,['partial','auto'].includes(mode)?'auto':'manual',mode)
+    if(mode==='partial'){
+      const next=requests.filter(req=>req.pass===2)
+      assert.ok(next.length>0)
+      assert.equal(Math.min(...next.map(req=>req.first)),8192+262144)
+      assert.ok(next.every(req=>req.validator==='"stable"'))
+      assert.equal(row.received,8192+262144)
+      assert.equal(row.timedRanges+row.usedLanes+row.tlsRanges+row.rate,0)
+      assert.equal(row.httpStatus,0)
+      assert.equal(row.httpVersion,'')
+    }
+  }
+})
+
+test('a renewed single-lane Quark job completes only with the new grant and one active range',async t=>{
+  const filesDir=sys.mkdtempSync(join(tmpdir(),'wenxi-reauth-single-'))
+  t.after(()=>sys.rmSync(filesDir,{recursive:true,force:true}))
+  const {agent,task}=singleTask(), initial=agent.create
+  const input=Buffer.alloc(16*1024*1024+111,0x5a)
+  input[8192]=1
+  input[input.length-1]=2
+  const issued=[]
+  const ordinary='https://cdn.quark.cn/ordinary'
+  agent.Mode.FOREGROUND=1
+  agent.remove=async()=>{}
+  agent.create=async(ctx,cfg)=>{
+    if(cfg.mode!==agent.Mode.FOREGROUND)return initial(ctx,cfg)
+    const events={}
+    issued.push(cfg)
+    return {tid:'piece'+issued.length,on(name,cb){events[name]=cb},async start(){
+      const {begins,ends}=cfg
+      const body=input.subarray(begins,ends+1)
+      const headers=new Map([['Content-Range',['bytes '+begins+'-'+ends+'/'+input.length]],['ETag',['"ordinary"']]])
+      await new Promise(r=>setImmediate(r))
+      sys.writeFileSync(cfg.saveas,body)
+      events.response({statusCode:206,headers,version:'1.1'})
+      events.progress({processed:body.length})
+      events.completed()
+    }}
+  }
+  const accounts={onRevoked(){},ownerAvailable:()=>true,downloadId:()=>'local'}
+  const {Queue,Phase}=load(agent,null,null,rangeService(input,'denied'),wifiNetwork(),{accounts})
+  await Queue.init({filesDir,cacheDir:filesDir})
+  Queue.configure(1,true,0,false,0)
+  Queue.setConnections('quark',1)
+  const refresh=async()=>({url:ordinary,headers:{Referer:'https://pan.quark.cn/'},bytes:input.length})
+  await Queue.add('https://cdn.quark.cn/fast','task.bin',{Cookie:'fixture-only'},undefined,
+    input.length,'quark','local',()=>true,refresh,true)
+  await Queue.fast.get('one').work
+  await new Promise(r=>setImmediate(r))
+  const row=Queue.all()[0]
+  assert.equal(row.phase,Phase.Done)
+  assert.equal(row.fast,false)
+  assert.equal(row.peakLanes,1)
+  assert.equal(row.usedLanes,1)
+  assert.equal(task.started,0)
+  assert.deepEqual(issued.map(c=>c.begins),[0,8192,8192+8*1024*1024])
+  assert.ok(issued.every(c=>c.url===ordinary&&c.network===1&&!c.metered&&
+    c.headers.Cookie===undefined&&c.headers.Referer==='https://pan.quark.cn/'))
+  assert.ok(sys.readFileSync(task.path).equals(input))
+})
+
 function renewableService(){
   const {agent}=singleTask()
   const all=[]
   agent.create=async(_,config)=>{
     const task={tid:'t'+all.length,status:0,processed:0,config,starts:0,removed:false,
+      async setMaxSpeed(speed){this.limit=speed},
       on(type,listener){assert.equal(type,'response');this.receive=listener},
       off(type,listener){assert.equal(type,'response');if(this.receive===listener)this.receive=undefined},
       async start(){this.status=1;this.starts++},
@@ -1179,6 +1302,41 @@ function renewableService(){
   agent.remove=async tid=>{(await agent.getTask(null,tid)).removed=true}
   return {agent,all}
 }
+
+test('empty Quark system reservations switch profiles atomically without bypassing speed or single-lane limits',async t=>{
+  const root=sys.mkdtempSync(join(tmpdir(),'wenxi-reauth-system-'))
+  t.after(()=>sys.rmSync(root,{recursive:true,force:true}))
+  const bytes=315*1024*1024
+  for(const mode of ['direct','limited','single','rollback']){
+    const filesDir=join(root,mode)
+    sys.mkdirSync(filesDir)
+    const {agent,all}=renewableService()
+    const accounts={onRevoked(){},ownerAvailable:()=>true,downloadId:()=>'local'}
+    const {Queue}=load(agent,null,null,null,wifiNetwork(),{accounts})
+    await Queue.init({filesDir,cacheDir:filesDir})
+    Queue.configure(1,true,mode==='limited'?64:0,false,0)
+    Queue.setConnections('quark_fast',1)
+    Queue.setConnections('quark',mode==='single'?1:128)
+    const renew=async()=>({url:'https://cdn.quark.cn/ordinary',headers:{},bytes})
+    await Queue.add('https://cdn.quark.cn/fast','task.bin',{},undefined,bytes,'quark','local',()=>true,renew,true)
+    const row=Queue.all()[0]
+    assert.equal(row.rangeLanes,0)
+    if(mode==='rollback')Queue.save=()=>false
+    all[0].respond(403)
+    await Queue.tick()
+    for(let i=0;i<25&&row.busy;i++)await new Promise(done=>setImmediate(done))
+    assert.equal(row.fast,mode==='rollback',mode)
+    assert.equal(row.tid,mode==='rollback'?'t0':'t1',mode)
+    assert.equal(all[0].removed,mode!=='rollback')
+    assert.equal(all[1].removed,mode==='rollback')
+    assert.equal(Queue.fast.has(row.tid),mode==='direct',mode)
+    assert.equal(row.rangeLanes,mode==='direct'?128:0,mode)
+    assert.equal(row.rangeReason,mode==='direct'?'':mode==='limited'?'rate-cap':'manual-single',mode)
+    const saved=JSON.parse(sys.readFileSync(join(filesDir,'transfers/queue.json'),'utf8')).items[0]
+    assert.equal(saved.fast,row.fast)
+    assert.equal(saved.rangeLanes,row.rangeLanes)
+  }
+})
 
 test('system renewal only replaces a confirmed empty refused task and never touches an existing partial',async t=>{
   const root=sys.mkdtempSync(join(tmpdir(),'wenxi-renew-system-'))

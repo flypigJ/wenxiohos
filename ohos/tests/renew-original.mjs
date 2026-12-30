@@ -139,6 +139,13 @@ function download({platform='quark', personal=false, account=true, selected=file
     async connect(){record('connect')}
     async list(parent){record('list:'+parent);await state.wait;return state.rows.get(parent)}
     async direct(row){record('direct');assert.equal(row,state.fresh);return state.source}
+    async download(row,fast,current,create){
+      record('reuse')
+      assert.equal(row,state.fresh)
+      assert.ok(current() && fast)
+      assert.equal(create,false)
+      return state.source
+    }
     close(){record('close')}
   }
   const login={async open(p){record('open');assert.equal(p,platform);await state.opening;return state.noLogin ? undefined:new Drive()}}
@@ -147,9 +154,21 @@ function download({platform='quark', personal=false, account=true, selected=file
       record('length');assert.equal(current(),true);assert.equal(wifi,true);assert.equal(url,state.source.url)
       return state.length
     })
-  state.create=(owner=local,auth=account&&!personal,measured)=>downloadRefresh(state.route,state.selected,state.path,personal,auth,owner,'',false,false,measured)
+  state.create=(owner=local,auth=account&&!personal,measured,fast=false)=>downloadRefresh(state.route,state.selected,state.path,personal,auth,owner,'',false,fast,measured)
   return state
 }
+
+test('Quark renewal reuses only an allowed existing self message and reports the actual ticket route',async()=>{
+  for(const mode of ['fast','miss','direct','disabled']){
+    const s=download({personal:true})
+    if(mode==='fast')s.source.fast=true
+    const renew=s.create(undefined,undefined,undefined,mode!=='direct')
+    const ticket=await renew(s.valid,undefined,mode!=='disabled')
+    assert.equal(ticket.fast===true,mode==='fast',mode)
+    assert.equal(s.calls.includes('reuse'),['fast','miss'].includes(mode),mode)
+    assert.equal(s.calls.includes('direct'),['direct','disabled'].includes(mode),mode)
+  }
+})
 
 test('download renewal snapshots the original share and path and never replays expired grants',async()=>{
   const s=download()

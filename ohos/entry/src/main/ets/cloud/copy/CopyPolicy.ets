@@ -2,6 +2,13 @@ import { baiduMedia, providerContent } from '../ContentLinks'
 import { DriveFile } from '../Files'
 import { validName } from '../uploads/UploadFile'
 
+// Preserve a provider's explicit throttle signal through all source readers.
+// A timeout or generic "retry later" is still an ordinary read error.
+export function copyRateLimited(message: string): boolean {
+  return ['rate-limit', 'HTTP 429', '服务返回 HTTP 429', '请求过于频繁，请稍后重试', '请求过于频繁，请稍后再试',
+    '123 请求过于频繁，请稍后重试', '服务限流，请稍后重试', '网盘请求过于频繁，请稍后核对目标目录'].includes(message)
+}
+
 // Only an already-authorized original returned by Personal.direct can enter
 // the reader. Login cookies have a stricter host policy than anonymous CDNs.
 function cookieTarget(platform: string, url: string): boolean {

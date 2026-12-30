@@ -158,6 +158,7 @@ test('preview reader bounds both declared and streamed size, handles text prefix
   reader.close()
   for (const [reason, status, headers, size] of [
     ['denied', 403, {}, 0], ['denied', 401, {}, 0], ['limit', 200, {}, 513],
+    ['network', 429, {}, 0],
     ['changed', 200, { 'content-length': '512' }, 511],
     ['changed', 206, { 'content-range': 'bytes 1-2/5' }, 2],
     ['changed', 206, { 'content-range': 'bytes 0-1/5' }, 2],

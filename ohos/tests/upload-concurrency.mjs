@@ -9,7 +9,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve))
 
 function setup() {
   const s = {started: [], completed: [], checks: [], running: new Map(), selected: [],
-    open: new Set(), uncertain: new Set(), peak: 0, revoked: new Set()}
+    open: new Set(), uncertain: new Set(), peak: 0, revoked: new Set(), verified: [], failures: new Map()}
   const stat = {size: 8, location: 1, mtime: 10, isFile:() => true, isDirectory:() => false,
     isSymbolicLink:() => false}
   const handle = name => {
@@ -39,6 +39,12 @@ function setup() {
       check() {if (this.stopped || !this.current()) throw new Error('stopped')}
       async checkAccount() {this.check()}
       async copyVacancy(name) {s.checks.push(name); return true}
+      async directory(name) {this.check(); return {id: 'remote-' + name}}
+      async verifyCompleted(name, bytes, identity) {
+        this.check()
+        assert.deepEqual([bytes, identity], [8, 'remote-' + name])
+        s.verified.push(name)
+      }
       close() {this.stopped = true; this.unblock?.()}
     },
     async sendFile(session, file) {
@@ -51,6 +57,7 @@ function setup() {
       try {
         await new Promise(resolve => {session.unblock = resolve})
         session.check()
+        if (s.failures.has(name)) throw new Error(s.failures.get(name))
         session.submitted = true
         if (s.uncertain.has(name)) throw new Error('reply')
         s.completed.push(name)
@@ -69,12 +76,84 @@ function setup() {
     cancel() {}, async dispose() {assert.ok(!s.open.has(this.file.fd)); this.disposed++}
   })
   s.copy = (platform, ...sources) => q.copy(context, platform, '0', sources, platform === 'ctfile' ? '1' : '')
+  s.folder = (name, count) => {
+    let checking = false
+    const parent = {name, identity:'', remote:'', async verify(check) {check()}}
+    const files = Array.from({length:count}, (_, i) => ({
+      parent, name:name + i, source:s.source(name + i), identity:'', remote:'',
+      async verify(check) {
+        check()
+        assert.ok(!checking, 'the shared directory reader must stay single-flight')
+        checking = true
+        try { await Promise.resolve(); check() } finally { checking = false }
+      }
+    }))
+    return {name, bytes:0, folder:true, valid:() => true, files, disposed:0,
+      async scan() {return {directories:[parent], files, total:8 * count}},
+      cancel() {}, async dispose() {this.disposed++}}
+  }
   s.release = async (...names) => {
     for (const name of names) s.running.get(name).unblock()
     await tick()
   }
   return s
 }
+
+test('folder leaves rotate across groups under one live file budget including direct uploads', async () => {
+  const s = setup()
+  s.q.setConcurrency(2)
+  await s.copy('quark', s.folder('a', 6))
+  await tick()
+  assert.deepEqual(s.started, ['a0', 'a1'])
+  await s.copy('uc', s.folder('b', 4))
+  await tick()
+  assert.equal(s.started.length, 2)
+  await s.release('a1')
+  assert.deepEqual(s.started.slice(-1), ['b0'])
+  await s.release('a0')
+  assert.deepEqual(s.started.slice(-1), ['a2'])
+  s.q.setConcurrency(4)
+  await tick()
+  assert.deepEqual([...s.running.keys()].sort(), ['a2', 'a3', 'b0', 'b1'])
+  await s.pick('pan123', 'direct')
+  await s.release('b1','b0')
+  assert.ok(s.running.has('direct'))
+  s.q.setConcurrency(1)
+  await s.release('direct', 'b2', 'a3')
+  assert.deepEqual([...s.running.keys()], ['a2'])
+  while (s.running.size) {
+    assert.equal(s.running.size, 1)
+    await s.release(...s.running.keys())
+  }
+  assert.equal(new Set(s.completed).size, 11)
+  assert.equal(s.peak, 4)
+  assert.ok(s.q.rows().every(row => row.finished && row.done === row.total))
+  assert.equal(s.open.size, 0)
+})
+
+test('an ordinary child failure drains the rest and explicit retry verifies rather than rewrites all receipts', async () => {
+  const s = setup()
+  const folder = s.folder('file', 5)
+  s.failures.set('file0','network')
+  s.failures.set('file3','checksum')
+  await s.copy('uc', folder)
+  await tick()
+  while (s.running.size) await s.release(...s.running.keys())
+  const [failed] = s.q.rows()
+  assert.deepEqual([failed.retryable,failed.completed,failed.done,failed.total], [true,3,24,40])
+  assert.equal(folder.disposed, 1)
+  s.failures.clear()
+  s.q.start(failed.id)
+  await tick()
+  assert.deepEqual(s.verified, ['file1','file2','file4'])
+  assert.deepEqual([...s.running.keys()], ['file0','file3'])
+  await s.release('file0','file3')
+  const [finished] = s.q.rows()
+  assert.ok(finished.finished && finished.done === 40 && finished.completed === 5)
+  assert.equal(new Set(s.completed).size, 5)
+  assert.equal(s.completed.length, 5)
+  assert.equal(s.open.size, 0)
+})
 
 test('a 3000-item drive batch is queued independently from the local document picker limit', async () => {
   const s = setup()

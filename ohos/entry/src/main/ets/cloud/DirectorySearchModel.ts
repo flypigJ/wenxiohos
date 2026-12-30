@@ -1,6 +1,6 @@
 // Categories and filename handling follow lib/domain/cloud_search_options.dart
 // and lib/domain/file_types.dart.
-import { DriveFile } from './Files'
+import { DriveFile, fileKey } from './Files'
 
 export const directoryTypes: string[] = ['全部', '视频', '文档', '图片', '音频', '压缩包', '文件夹', '其他']
 
@@ -9,6 +9,113 @@ export interface DirectoryGroup {
   relative: string
   parent: string
   files: DriveFile[]
+}
+
+export interface DirectoryHit {
+  file: DriveFile
+  path: DriveFile[]
+  location: string
+}
+
+// Scope keys to the whole breadcrumb, never a translated label. Some
+// providers reuse an ID for a file and folder or across storage spaces.
+function searchKey(file: DriveFile): string {
+  return JSON.stringify([file.spaceId ?? '', fileKey(file)])
+}
+
+function selectionPath(path: DriveFile[]): string {
+  if (path.length > 64) throw new Error('目录层级过多')
+  const seen = new Set<string>()
+  let key = ''
+  for (const dir of path) {
+    const next = searchKey(dir)
+    if (!dir.folder || !dir.id || seen.has(next)) throw new Error('目录已变化，请重新搜索')
+    seen.add(next)
+    key += next
+  }
+  return key
+}
+
+export function directorySelection(hits: DirectoryHit[]): DirectoryGroup[] {
+  const folders = new Set<string>()
+  const files = new Map<string, DriveFile>()
+  const paths = new Map<DriveFile[], string>()
+  const groups = new Map<string, DirectoryGroup>()
+  for (const hit of hits) {
+    if (!paths.has(hit.path)) paths.set(hit.path, selectionPath(hit.path))
+    if (hit.file.folder) folders.add(paths.get(hit.path)! + searchKey(hit.file))
+  }
+  for (const hit of hits) {
+    const row = hit.file
+    const parent = paths.get(hit.path)!
+    let covered = false
+    let prefix = ''
+    for (const dir of hit.path) {
+      prefix += searchKey(dir)
+      if (folders.has(prefix)) { covered = true; break }
+    }
+    if (covered) continue
+    if (!row.id || row.space || (row.folder && hit.path.some((dir: DriveFile) => searchKey(dir) === searchKey(row)))) {
+      throw new Error('请选择有效文件或文件夹')
+    }
+    const key = parent + searchKey(row)
+    const other = files.get(key)
+    if (other) {
+      if (other.name !== row.name || other.bytes !== row.bytes || other.modified !== row.modified ||
+        other.contentRevision !== row.contentRevision || other.md5 !== row.md5 || other.grant !== row.grant ||
+        other.downloadBlocked !== row.downloadBlocked) throw new Error('文件已变化，请重新搜索')
+      continue
+    }
+    files.set(key, row)
+    let group = groups.get(parent)
+    if (!group) {
+      group = { path: hit.path.slice(), parent: hit.path.length ? hit.path[hit.path.length - 1].id : '0',
+        relative: hit.location, files: [] }
+      groups.set(parent, group)
+    }
+    group.files.push(row)
+  }
+  return Array.from(groups.values())
+}
+
+// Search results may be several navigation steps old. Reissue grants from
+// the selected root and reject any replaced parent before reading its child.
+export async function refreshSearchGroup(platform: string, group: DirectoryGroup, personal: boolean,
+  list: (parent: string, path: DriveFile[]) => Promise<DriveFile[]>, current: () => boolean): Promise<DirectoryGroup> {
+  const path: DriveFile[] = []
+  const changed = '搜索结果已变化，请重新搜索'
+  let parent = personal ? (group.path[0]?.space ? '@spaces' : '0') : ''
+  const read = async (): Promise<Map<string, DriveFile>> => {
+    if (!current()) throw new Error('已停止')
+    const rows = await list(parent, path.slice())
+    if (!current()) throw new Error('已停止')
+    const entries = new Map<string, DriveFile>()
+    for (const row of rows) {
+      const key = searchKey(row)
+      if (entries.has(key)) throw new Error(changed)
+      entries.set(key, row)
+    }
+    return entries
+  }
+  const match = (file: DriveFile, entries: Map<string, DriveFile>): DriveFile => {
+    const row = entries.get(searchKey(file))
+    if (!row || row.name !== file.name || !!row.space !== !!file.space || !!row.readOnly !== !!file.readOnly ||
+      row.downloadBlocked || (!personal && row.restoreBlocked && !file.restoreBlocked) ||
+      (platform === 'baidu' && (personal || file.folder) && (!file.grant || row.grant !== file.grant)) ||
+      (!file.folder && (row.bytes !== file.bytes || row.modified !== file.modified || row.md5 !== file.md5 ||
+        row.contentRevision !== file.contentRevision || (file.exactBytes !== false && row.exactBytes === false)))) {
+      throw new Error(changed)
+    }
+    return row
+  }
+  for (const expected of group.path) {
+    const folder = match(expected, await read())
+    path.push(folder)
+    parent = folder.id
+  }
+  const rows = await read()
+  const files = group.files.map((file: DriveFile) => match(file, rows))
+  return { path, files, parent, relative: group.relative }
 }
 
 export interface DirectoryProgress {

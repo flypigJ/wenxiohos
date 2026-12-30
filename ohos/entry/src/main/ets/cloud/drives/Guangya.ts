@@ -1,6 +1,6 @@
 import { contentMd5, DriveFile } from '../Files'
 import { publicAllowed } from '../ContentLinks'
-import { shareReceipt, wrongShareItems } from '../ShareCapabilities'
+import { shareName, ShareOptions, shareReceipt, wrongShareItems } from '../ShareCapabilities'
 import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, RestoreRequest, checkLink, dataRows, field, record } from './Protocol'
 
 function duckResult(row: Json): void {
@@ -170,16 +170,17 @@ export class Guangya extends Adapter {
     return []
   }
 
-  async share(items: DriveFile[], pass: string, days: number): Promise<string> {
-    const ids = this.shareSelection(items, pass, days)
-    const data = await this.request('share_file', { 'fileIds': ids, 'title': items[0].name,
-      'validateDuration': days, 'shareType': 1, 'code': pass, 'autoFillCode': false, 'trafficLimit': '0',
+  async share(items: DriveFile[], pass: string, days: number, options?: ShareOptions): Promise<string> {
+    const ids = this.shareSelection(items, pass, days, options)
+    const type = options?.access === 'public' ? 0 : 1
+    const data = await this.request('share_file', { 'fileIds': ids, 'title': shareName(items, options?.title),
+      'validateDuration': days, 'shareType': type, 'code': pass, 'autoFillCode': false, 'trafficLimit': '0',
       'maxRestoreCount': 0, 'downloadType': 1 })
     return shareReceipt('guangya', pass, days, {
       id: field(data, ['shareId', 'id']), url: field(data, ['shareUrl']), password: data['code'],
-      period: data['validateDuration'], invalid: (data['shareType'] !== undefined && field(data, ['shareType']) !== '1') ||
+      period: data['validateDuration'], invalid: (data['shareType'] !== undefined && field(data, ['shareType']) !== String(type)) ||
         wrongShareItems(ids, data['fileIds'])
-    })
+    }, options)
   }
 
   async writeName(parent: string, name: string, target?: DriveFile, created?: (id: string) => void): Promise<void> {

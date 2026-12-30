@@ -1,6 +1,6 @@
 import { AccountStore } from '../cloud/AccountStore'
 import { Batch, BatchResult } from './Folder'
-import { DownloadSource } from './DownloadSource'
+import { configureRanges, DownloadSource } from './DownloadSource'
 import { DownloadPlayback, MediaRefresh } from '../media/MediaFormat'
 import { Hls } from './Hls'
 import { DriveRanges } from './DriveRanges'
@@ -11,7 +11,7 @@ import { request } from '@kit.BasicServicesKit'
 import { util } from '@kit.ArkTS'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { fileIo as fs, picker } from '@kit.CoreFileKit'
-import { connectionChoices, lanesFor, limitsFor, driveLimits, active, isMedia, canPause, canResume, checkedUrl, Download, Options, Phase, safeName, resetRate, sample, terminal } from './TransferModel'
+import { connectionChoices, limitsFor, driveLimits, active, isMedia, canPause, canResume, checkedUrl, Download, Options, Phase, safeName, resetRate, sample, terminal } from './TransferModel'
 
 class Index {
   options: Options = new Options()
@@ -277,6 +277,11 @@ export class Queue {
     return typeof value === 'number' ? value : -1
   }
 
+  private static configuredLanes(profile: string): number {
+    const setting = Queue.connectionSetting(profile)
+    return setting < 0 ? Queue.options().driveConnections : setting
+  }
+
   static setConnections(platform: string, count: number): void {
     if (!Queue.initialized || !limitsFor(platform).includes(count)) return
     const config = Queue.options()
@@ -316,7 +321,7 @@ export class Queue {
   static async add(url: string, name: string, headers: Record<string, string> = {}, batch?: Batch,
     expectedSize: number = 0, platform: string = '', owner: string = '',
     valid: () => boolean = () => true, refresh?: MediaRefresh, fast: boolean = false,
-    temporary: string = ''): Promise<void> {
+    temporary: string = '', fastReason: string = ''): Promise<void> {
     if (!Queue.initialized) throw new Error('下载服务尚未就绪')
     const current = (): boolean => valid() && (!owner || AccountStore.downloadId(platform) === owner)
     if (!current()) throw new Error('账号已变更或下载已停止')
@@ -325,6 +330,10 @@ export class Queue {
     item.platform = platform
     item.owner = owner
     item.fast = !!owner && platform === 'quark' && fast
+    if (owner && platform === 'quark' && !item.fast &&
+      ['conversation', 'history', 'message', 'send', 'token', 'ticket', 'origin', 'size'].includes(fastReason)) {
+      item.fastReason = fastReason
+    }
     if (temporary && (!owner || !platform || !/^[0-9a-f-]{32,36}$/i.test(temporary))) {
       throw new Error('临时文件标识无效')
     }
@@ -346,9 +355,8 @@ export class Queue {
     item.file = util.generateRandomUUID(true) + '_' + item.name
     item.limit = Queue.options().limit
     item.wifi = Queue.options().wifi
-    const profile = item.fast ? 'quark_fast' : platform
-    const setting = Queue.connectionSetting(profile)
-    const configured = setting < 0 ? Queue.options().driveConnections : setting
+    const ordinary = Queue.configuredLanes(platform)
+    const configured = item.fast ? Queue.configuredLanes('quark_fast') : ordinary
     // Authenticated files must be saved as-is. Never relay their credentials to child URLs.
     if (!platform && Object.keys(headers).length === 0 &&
       (/\.m3u8$/i.test(source.split('?')[0]) || /\.m3u8$/i.test(item.name))) {
@@ -374,18 +382,7 @@ export class Queue {
       try { await request.agent.remove(item.tid) } catch {}
       throw new Error('账号已变更或下载已停止')
     }
-    if (platform) {
-      item.rangeMode = configured ? 'manual' : 'auto'
-      const maximum = lanesFor(profile, configured, true)
-      if (configured === 1) item.rangeReason = 'manual-single'
-      else if (maximum <= 1) item.rangeReason = 'unsupported'
-      else if (item.limit) item.rangeReason = 'rate-cap'
-      else if (!item.expectedSize) item.rangeReason = 'unknown-size'
-      else if (item.expectedSize < 16 * 1024 * 1024) item.rangeReason = 'small-file'
-      else if (!source.startsWith('https://')) item.rangeReason = 'insecure-url'
-      else item.rangeLanes = configured ? maximum : lanesFor(profile, 0, WifiAccess.unmetered())
-      if (!item.rangeLanes) item.transport = 'system'
-    }
+    if (platform) configureRanges(item, source, configured)
     Queue.index.items.push(item)
     if (!Queue.save()) {
       Queue.index.items.pop()
@@ -393,7 +390,8 @@ export class Queue {
       throw new Error(Queue.warning)
     }
     const resolver = refresh && platform && item.expectedSize > 0 && source.startsWith('https://') ?
-      new DownloadSource(source, headers, item.expectedSize, refresh, () => Queue.save(), item.retryLimit) : undefined
+      new DownloadSource(source, headers, item.expectedSize, refresh, () => Queue.save(), item.retryLimit,
+        ordinary, () => Queue.options().quarkFast) : undefined
     if (resolver) Queue.sources.set(item.tid, resolver)
     if (item.rangeLanes) {
       Queue.fast.set(item.tid, new DriveRanges(Queue.ctx, config, item, item.rangeLanes, resolver))
@@ -676,6 +674,10 @@ export class Queue {
       if (!await Queue.emptyFailure(item) || !current()) throw new Error('partial')
       // Publish the fresh reservation before retiring the failed one. A
       // failed index write leaves the old task and file completely intact.
+      const previousMode = item.rangeMode
+      const previousReason = item.rangeReason
+      const previousTransport = item.transport
+      const changed = source.reprofile(item, ticket)
       item.tid = reservation
       item.sourceExpired = false
       item.file = next
@@ -683,6 +685,13 @@ export class Queue {
       item.detail = ''
       item.retries++
       if (!Queue.save()) {
+        if (changed) {
+          item.fast = true
+          item.rangeLanes = 0
+          item.rangeMode = previousMode
+          item.rangeReason = previousReason
+          item.transport = previousTransport
+        }
         item.tid = tid
         item.sourceExpired = true
         item.file = file
@@ -690,9 +699,12 @@ export class Queue {
         throw new Error('storage')
       }
       reservation = ''
-      source.accept(ticket)
+      source.accept(ticket, changed ? item : undefined, true)
       Queue.sources.delete(tid)
       Queue.sources.set(item.tid, source)
+      if (changed && item.rangeLanes > 1) {
+        Queue.fast.set(item.tid, new DriveRanges(Queue.ctx, config, item, item.rangeLanes, source))
+      }
       try { await request.agent.remove(tid) } catch {}
     } catch (error) {
       const paused = !Queue.renewing.get(tid) || !Queue.allowed(item) || (error as Error).message === 'offline'

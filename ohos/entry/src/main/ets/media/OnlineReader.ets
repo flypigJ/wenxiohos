@@ -107,7 +107,8 @@ export class OnlineReader {
     try { this.session.close() } catch {}
   }
 
-  async read(cap: number, expected: number, offset: number = -1, version: string = ''): Promise<MediaBlock> {
+  async read(cap: number, expected: number, offset: number = -1, version: string = '',
+    purposeCopy: boolean = false): Promise<MediaBlock> {
     if (this.stopped) throw new Error('cancelled')
     if (!Number.isSafeInteger(cap) || cap < 1 || cap > 32 * 1024 * 1024 || !Number.isSafeInteger(offset) ||
       offset < -1 || !Number.isSafeInteger(expected) || expected < 0) throw new Error('limit')
@@ -148,6 +149,7 @@ export class OnlineReader {
     }
     if (this.generation !== serial) throw new Error('cancelled')
     const code = response.statusCode
+    if (purposeCopy && code === 429) throw new Error('rate-limit')
     if (code === 401 || code === 403) throw new Error('denied')
     if (code >= 300 && code < 400) throw new Error('redirect')
     if (code !== 200 && code !== 206) throw new Error('network')

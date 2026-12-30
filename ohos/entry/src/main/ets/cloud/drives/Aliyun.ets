@@ -2,7 +2,7 @@ import { util } from '@kit.ArkTS'
 import { DriveFile, contentMd5 } from '../Files'
 import { publicAllowed } from '../ContentLinks'
 import { aliyunFastError } from '../../core/Links'
-import { shareReceipt, wrongExpiry, wrongShareItems } from '../ShareCapabilities'
+import { shareName, ShareOptions, shareReceipt, wrongExpiry, wrongShareItems } from '../ShareCapabilities'
 import { signDevice } from './AliDevice'
 import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, record, RestoreRequest } from './Protocol'
 
@@ -382,8 +382,8 @@ export class Aliyun extends Adapter {
     return listing.files
   }
 
-  async share(items: DriveFile[], pass: string, days: number): Promise<string> {
-    this.shareSelection(items, pass, days)
+  async share(items: DriveFile[], pass: string, days: number, options?: ShareOptions): Promise<string> {
+    this.shareSelection(items, pass, days, options)
     // Resolve every item against this already opened, writable drive before
     // registering a device or creating a link. A mixed-space batch is invalid.
     const locations = items.map((item: DriveFile) => this.fileLocation(item, true))
@@ -392,14 +392,14 @@ export class Aliyun extends Adapter {
       throw new Error('请在同一个阿里云盘空间中选择文件')
     }
     const ids = locations.map((loc: Location) => loc.file)
-    const expiry = new Date(Date.now() + days * 86400000).toISOString()
+    const expiry = days === 0 ? '' : new Date(Date.now() + days * 86400000).toISOString()
     const result = await this.api('/adrive/v2/share_link/create', { 'drive_id': drive, 'file_id_list': ids,
-      'share_name': items[0].name, 'share_pwd': pass, 'expiration': expiry })
+      'share_name': shareName(items, options?.title), 'share_pwd': pass, 'expiration': expiry })
     return shareReceipt('aliyun', pass, days, {
       id: field(result, ['share_id']), url: field(result, ['share_url']), password: result['share_pwd'],
       invalid: (result['drive_id'] !== undefined && field(result, ['drive_id']) !== drive) ||
         wrongExpiry(expiry, result['expiration']) || wrongShareItems(ids, result['file_id_list'])
-    })
+    }, options)
   }
 
   async restore(request: RestoreRequest, destination: string): Promise<string[]> {

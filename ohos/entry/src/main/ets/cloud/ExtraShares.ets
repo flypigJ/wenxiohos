@@ -7,6 +7,7 @@ import { baiduThumbnail, lanzouHost, pan123Thumbnail, publicAllowed, publicConte
 import { CookieDrive } from './CookieDrive'
 import { Pan123Listing } from './Pan123Listing'
 import { panFileMatches } from './drives/Pan123'
+import { duckFileMatches } from './drives/Guangya'
 import { BaiduShare } from './shares/BaiduShare'
 import { WeiyunShare } from './shares/WeiyunShare'
 import { WopanShare } from './shares/WopanShare'
@@ -20,7 +21,7 @@ import { rcp } from '@kit.RemoteCommunicationKit'
 import { util } from '@kit.ArkTS'
 import { hash } from '@kit.CoreFileKit'
 import { Link, hostOf, classify, publicShareRoute } from '../core/Links'
-import { DriveFile, DriveSource, contentMd5, exactLength, fileKey, fileTime } from './Files'
+import { DriveFile, DriveSource, contentMd5, exactLength, fileKey, fileTime, pikpakRevision } from './Files'
 
 type Json = Record<string, Object>
 type Fields = Record<string, string>
@@ -155,11 +156,16 @@ function shareThumbnail(platform: string, row: Json): string | undefined {
 
 // Only consume an explicit content link on a file. Never reinterpret a
 // preview, share page, file ID or personal-drive link as a download grant.
+function pikpakBinary(row: Json): Json {
+  const links = (row['links'] as Json) ?? {}
+  return (links['application/octet-stream'] as Json) ?? {}
+}
+
 function publicFileLink(platform: string, row: Json): string {
   if (!publicAllowed(row)) return ''
   if (platform === 'pikpak') {
-    const links = (row['links'] as Json) ?? {}
-    const binary = (links['application/octet-stream'] as Json) ?? {}
+    const binary = pikpakBinary(row)
+    if (!publicAllowed(binary)) return ''
     return publicContent(platform, field(binary, ['url'])) || publicContent(platform, field(row, ['web_content_link']))
   }
   if (platform === 'ilanzou' || platform === 'feijipan') return publicContent(platform, field(row, ['downloadUrl']))
@@ -1174,7 +1180,10 @@ export class ExtraShares {
     if (response['success'] === false || response['error'] || Number(response['code'] ?? 0) !== 0) {
       throw new Error(NOT_AVAILABLE)
     }
-    return response['data'] ? unpack(response['data']) : response
+    const data = response['data'] ? unpack(response['data']) : response
+    if (!publicAllowed(response)) data['allow_download'] = false
+    this.checkRestore(response)
+    return data
   }
 
   private async guangya(id: string, folder: string): Promise<DriveFile[]> {
@@ -1185,11 +1194,13 @@ export class ExtraShares {
     this.restoreToken = token
     this.checkRestore(access)
     const args: Json = { 'parentId': folder, 'pageSize': 100, 'orderBy': 0, 'sortType': 0, 'accessToken': token }
+    let restricted = !publicAllowed(access)
     const cursors = new Set<string>()
     const result = new Directory()
     for (let page = 0; page < MAX_PAGES; page++) {
       const data = await this.guangRequest('get_share_page_files_list', args)
       this.checkRestore(data)
+      if (!publicAllowed(data)) restricted = true
       const items = array(data['list'] ?? data['files'] ?? data['items'] ?? data['records'] ?? data['content'])
       for (const item of items) {
         const name = field(item, ['fileName', 'name', 'filename', 'dirName', 'title'])
@@ -1200,11 +1211,25 @@ export class ExtraShares {
           ['folder', 'dir', 'directory', '0'].includes(type)))
         result.add(field(item, ['fileId', 'file_id', 'id', 'resId', 'resourceId']), name, dir,
           field(item, ['fileSize', 'size', 'file_size']), undefined, 'guangya', item)
+        const file = result.files[result.files.length - 1]
+        if (!publicAllowed(item)) file.downloadBlocked = true
+        if (!dir && file.bytes > 0 && !file.downloadBlocked) {
+          const algorithm = field(item, ['contentHashAlgorithm', 'content_hash_name']).toLowerCase().replace(/-/g, '')
+          const keys = algorithm === 'md5' ? ['md5', 'MD5', 'contentHash', 'content_hash'] : ['md5', 'MD5']
+          const digest = contentMd5(field(item, keys))
+          if (digest && duckFileMatches(item, folder || '0', file.id, file.bytes, digest)) {
+            file.md5 = digest
+            file.contentRevision = digest
+          }
+        }
       }
       const cursor = field(data, ['cursor'])
       const more = data['hasMore'] !== undefined ? isSet(data['hasMore']) : data['total'] !== undefined ?
         Number(cursor || result.files.length) < Number(data['total']) : items.length >= 100 && cursor.length > 0
-      if (!more) return result.files
+      if (!more) {
+        if (restricted) result.files.forEach((file: DriveFile) => { file.downloadBlocked = true })
+        return result.files
+      }
       if (!cursor || cursors.has(cursor)) throw new Error(BAD_LIST)
       cursors.add(cursor)
       args['cursor'] = data['cursor']
@@ -1240,23 +1265,35 @@ export class ExtraShares {
     this.restoreToken = grant
     this.checkRestore(first)
     const params: Fields = { 'share_id': id, 'limit': '100', 'thumbnail_size': 'SIZE_SMALL', 'pass_code_token': grant }
+    let restricted = !publicAllowed(first)
     if (ancestors.length) params['parent_id'] = ancestors[ancestors.length - 1]
     const result = new Directory()
     const cursors = new Set<string>()
     for (let page = 0; page < MAX_PAGES; page++) {
       const data = await this.fetch(buildUrl(base + '/detail', params), headers)
       this.checkPikPak(data)
-      result.restrict(publicAllowed(first) && publicAllowed(data))
+      if (!publicAllowed(data)) restricted = true
+      result.restrict(!restricted)
       this.checkRestore(data)
       for (const item of array(data['files'])) {
         const key = field(item, ['id'])
         const dir = item['kind'] === 'drive#folder'
         if (!/^[a-zA-Z0-9_-]{1,128}$/.test(key) || dir && ancestors.includes(key)) throw new Error(BAD_LIST)
+        if (folder && item['parent_id'] !== undefined && item['parent_id'] !== params['parent_id']) throw new Error(BAD_LIST)
         result.add(dir && folder ? folder + '/' + key : key, field(item, ['name']), dir, field(item, ['size']),
           field(item, ['modified_time', 'created_time']), 'pikpak', item)
+        const file = result.files[result.files.length - 1]
+        if (!publicAllowed(item) || !publicAllowed(pikpakBinary(item))) file.downloadBlocked = true
+        if (item['kind'] === 'drive#file' && file.bytes > 0 && exactLength(item['size']) === file.bytes) {
+          const revision = pikpakRevision(item['hash'])
+          if (revision) file.contentRevision = revision
+        }
       }
       const cursor = field(data, ['next_page_token'])
-      if (!cursor) return result.files
+      if (!cursor) {
+        if (restricted) result.files.forEach((file: DriveFile) => { file.downloadBlocked = true })
+        return result.files
+      }
       if (cursor.length > 8192 || /[\x00-\x1f\x7f]/.test(cursor) || cursors.has(cursor)) throw new Error(BAD_LIST)
       cursors.add(cursor)
       params['page_token'] = cursor

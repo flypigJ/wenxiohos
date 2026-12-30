@@ -370,3 +370,17 @@ test('space selection loads the requested root during dismissal, never a second 
     assert.equal(calls.length,1)
   }
 })
+
+test('a sibling search hit of equal depth reloads the actual folder before acting',async()=>{
+  const {model,events}=panel()
+  const here={id:'a',folder:true,name:'A'},there={id:'b',folder:true,name:'B'}
+  const row={id:'id',folder:false,name:'equal.bin',bytes:20}
+  model.searching=true
+  model.stack=[here]
+  model.items=[{...row,grant:'wrong'}]
+  model.reveal=()=>{}
+  model.load=async path=>{model.stack=path;model.items=[{...row,grant:'right'}]}
+  await model.openHit('下载',[there],row)
+  assert.equal(events[0][1].grant,'right')
+  assert.deepEqual(model.stack,[there])
+})

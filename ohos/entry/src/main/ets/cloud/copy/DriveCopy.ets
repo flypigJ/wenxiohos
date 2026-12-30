@@ -5,8 +5,8 @@ import { common } from '@kit.AbilityKit'
 import { fileIo as fs, hash } from '@kit.CoreFileKit'
 import { CopySource, ReuseFile } from './CopySource'
 import { CopyCache } from './CopyCache'
-import { checkCopyContent, checkCopyTarget, copyable } from './CopyPolicy'
-import { DriveFile, DriveSource, contentMd5 } from '../Files'
+import { checkCopyContent, checkCopyTarget, copyable, copyRateLimited } from './CopyPolicy'
+import { DriveFile, DriveSource, contentMd5, gcidPartBytes, hasPikpakRevision, pikpakBlockSize, pikpakRevision } from '../Files'
 import { ShareOrigin, ShareReader } from './ShareOrigin'
 import { DriveLogin } from '../DriveLogin'
 import { AccountStore, CopyBinding } from '../AccountStore'
@@ -20,7 +20,8 @@ const COPY_CHUNK = 4 * 1024 * 1024
 
 function copyFailure(error: Error, fallback: string): Error {
   const message = error.message ?? ''
-  if (['copy-space', 'copy-changed', 'copy-reply', 'copy-network', 'copy-wifi', 'copy-login',
+  if (copyRateLimited(message)) return new Error('rate-limit')
+  if (['copy-space', 'copy-changed', 'copy-reply', 'copy-save-first', 'copy-network', 'copy-wifi', 'copy-login',
     'copy-denied', 'account', 'stopped'].includes(message)) {
     return new Error(message)
   }
@@ -78,9 +79,9 @@ export class DriveCopy implements CopySource {
     this.modified = file.modified
     this.space = file.spaceId
     this.baiduId = platform === 'baidu' ? file.grant : undefined
-    this.contentRevision = platform === 'wopan' ? file.contentRevision : undefined
+    this.contentRevision = platform === 'wopan' || platform === 'pikpak' ? file.contentRevision : undefined
     const checksum = share && platform === 'uc' ? file.contentRevision ?? file.md5 : file.md5
-    this.originalMd5 = share || ['uc', 'aliyun', 'xunlei', 'pan123', 'guangya', 'tianyi'].includes(platform) ?
+    this.originalMd5 = (share && platform !== 'pikpak') || ['uc', 'aliyun', 'xunlei', 'pan123', 'guangya', 'tianyi'].includes(platform) ?
       contentMd5(checksum ?? '') : ''
     this.wifi = wifi
     this.selected = share ? share.selected === file && share.link.platform === platform && copyable(file, platform) :
@@ -170,6 +171,7 @@ export class DriveCopy implements CopySource {
       file.modified !== this.modified || file.spaceId !== this.space ||
       (!!this.originalMd5 && contentMd5(file.md5 ?? '') !== this.originalMd5) ||
       (this.platform === 'wopan' && (!this.contentRevision || this.contentRevision !== file.contentRevision)) ||
+      (this.platform === 'pikpak' && this.contentRevision !== file.contentRevision) ||
       (this.platform === 'baidu' && (!this.baiduId || file.grant !== this.baiduId))) throw new Error('copy-changed')
     return file
   }
@@ -248,7 +250,7 @@ export class DriveCopy implements CopySource {
         const size = await this.network(driveLength(url, headers, this.wifi, (): boolean => {
           if (this.cache !== cache) return false
           try { this.guard(check); return true } catch { return false }
-        }))
+        }, true))
         this.guard(check)
         if (size === undefined || !Number.isSafeInteger(size) || size <= 0) throw new Error('copy-reply')
         if (ticket.bytes !== undefined && ticket.bytes !== size) throw new Error('copy-changed')
@@ -269,6 +271,8 @@ export class DriveCopy implements CopySource {
       // A stable length and ETag can still describe another object. Use
       // the provider's original checksum before handing any bytes to upload.
       const checksum = expected ? hash.createHash('md5') : undefined
+      const gcid = this.platform === 'pikpak' && hasPikpakRevision(this.contentRevision) ? hash.createHash('sha1') : undefined
+      const partSize = gcid ? pikpakBlockSize(this.bytes) : 0
       let version = ''
       let offset = 0
       progress(0)
@@ -276,7 +280,7 @@ export class DriveCopy implements CopySource {
         this.guard(check)
         const length = Math.min(COPY_CHUNK, this.bytes - offset)
         fallback = 'copy-network'
-        const block = await this.network(reader.read(length, this.bytes, offset, version))
+        const block = await this.network(reader.read(length, this.bytes, offset, version, true))
         this.guard(check)
         if (block.total !== this.bytes || block.data.byteLength !== length) throw new Error('copy-changed')
         if (offset === 0) {
@@ -285,6 +289,15 @@ export class DriveCopy implements CopySource {
         } else if (block.version !== version) throw new Error('copy-changed')
         checkCopyContent(this.name, block.type, block.data, offset === 0)
         checksum?.update(block.data)
+        if (gcid) {
+          // Each complete 4 MiB read ends at a GCID piece boundary. Feed
+          // raw SHA-1 bytes immediately, retaining at most one extra piece.
+          for (let start = 0; start < length; start += partSize) {
+            const part = hash.createHash('sha1')
+            part.update(length <= partSize ? block.data : block.data.slice(start, Math.min(start + partSize, length)))
+            gcid.update(gcidPartBytes(part.digest()))
+          }
+        }
         fallback = 'copy-space'
         if (await fs.write(writer.fd, block.data, { offset }) !== length) throw new Error('copy-space')
         cache.consumed(length)
@@ -296,6 +309,7 @@ export class DriveCopy implements CopySource {
       reader.close()
       this.reader = undefined
       if (checksum && checksum.digest().toLowerCase() !== expected) throw new Error('copy-changed')
+      if (gcid && pikpakRevision(gcid.digest()) !== this.contentRevision) throw new Error('copy-changed')
       await fs.fsync(writer.fd)
       await fs.close(writer)
       writer = undefined

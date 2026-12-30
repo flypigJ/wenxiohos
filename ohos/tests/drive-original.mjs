@@ -90,6 +90,23 @@ test('Mobile retries only unavailable quota detail on the second official capaci
   }
 })
 
+test('PikPak checks the private GCID again when a download response repeats the hash',async()=>{
+  const hash='a1'.repeat(20)
+  const list={files:[{...item,kind:'drive#file',size:987,hash:hash.toUpperCase()}]}
+  for(const directHash of [hash,undefined,'b'.repeat(40),'a'.repeat(32),{md5:'a'.repeat(32)}]){
+    const {drive}=driveFixture(DriveV1,'pikpak',[list,{id:item.id,hash:directHash,web_content_link:url}])
+    const [row]=await drive.list('0')
+    assert.equal(row.contentRevision,'gcid:'+hash)
+    assert.equal(row.md5,undefined)
+    if(directHash===hash||directHash===undefined)assert.equal(await drive.direct(row),url)
+    else await assert.rejects(drive.direct(row),/变化/)
+  }
+  const links={'application/octet-stream':{url,hash:'b'.repeat(40)}}
+  const {drive}=driveFixture(DriveV1,'pikpak',[list,{id:item.id,hash,links}])
+  const [row]=await drive.list('0')
+  await assert.rejects(drive.direct(row),/变化/)
+})
+
 for (const platform of ['xunlei', 'pikpak']) {
   test(platform + ' chooses an original ticket and keeps the account out of its CDN headers', async () => {
     const xunlei = platform === 'xunlei'

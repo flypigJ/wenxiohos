@@ -15,7 +15,7 @@ const modules = ['core/Providers.ts','core/Links.ts','transfers/TransferModel.ts
 const code = modules.map(read).join('\n') + '\n' +
   read('cloud/uploads/PersonalUpload.ets').match(/function uploadError[\s\S]*?\n}/)[0]
 const script = stripTypeScriptTypes(code, {mode:'transform'}) +
-  '\nreturn {createShareCopy,shareCopySelection,Options,UploadQueue}'
+  '\nreturn {createShareCopy,shareCopySelection,Options,UploadQueue,ShareDownload}'
 const tick = () => new Promise(resolve => setImmediate(resolve))
 const folder = (id, name = id) => ({name, id, bytes:0, folder:true, download:''})
 const sourceFile = () => ({name:'original.bin', id:'file', bytes:6, folder:false, modified:1200,
@@ -26,11 +26,11 @@ function setup(platform = 'quark', owner = 'source-user', serialize = false) {
     active:0, writes:[], dirs:[], pins:0, cache:0, content:Buffer.from('abcdef'), row:sourceFile(),
     root:folder('folder'), nested:folder('nested'), path:[], url:'https://cdn.' + platform + '.cn/original'}
   s.entries = new Map([['', [s.row]]])
-  const host = {uc:'drive.uc.cn', quark:'pan.quark.cn', pan115:'115cdn.com', tianyi:'cloud.189.cn',
-    wopan:'panservice.mail.wo.cn', baidu:'pan.baidu.com'}[platform] ?? 'www.'+platform+'.com'
+  const host = {uc:'drive.uc.cn', quark:'pan.quark.cn', pan115:'115cdn.com', pan123:'www.123pan.com', tianyi:'cloud.189.cn',
+    wopan:'panservice.mail.wo.cn', baidu:'pan.baidu.com', pikpak:'mypikpak.com', guangya:'www.guangyapan.com'}[platform] ?? 'www.'+platform+'.com'
   s.link = {platform, url:'https://'+host+'/s/sample',
     code:'private-code', name:'private-title', label:'private-label'}
-  const binding = {platform:'pan123', ownerId:'destination-user', valid:() => s.bound}
+  const binding = {platform:platform === 'pan123' ? 'quark' : 'pan123', ownerId:'destination-user', valid:() => s.bound}
   const account = {
     ownerId: id => id === platform ? s.owner : binding.ownerId, knownWeb: () => s.legacy, watching: () => () => s.current,
     downloadId: () => s.owner, downloadOwner: async () => s.owner, watchCopy: target => target.valid
@@ -95,11 +95,12 @@ function setup(platform = 'quark', owner = 'source-user', serialize = false) {
       s.leases++
       s.events.push('lease')
       await s.onLease?.()
-      return {confirmed:!s.unverified,item:{file:{...s.row, id:'private-copy'}, path:[]}, release() {s.releases++; s.events.push('release')}}
+      return {confirmed:!s.unverified,item:{file:{...s.row, id:'private-copy', ...s.privateRow}, path:[]}, release() {s.releases++; s.events.push('release')}}
     }},
     originalFile:async (_platform, item) => {
       s.events.push('direct')
       assert.equal(item.grant,'fresh-grant')
+      if (s.needRestore) throw new Error('光鸭要求先转存，此文件无法直接下载')
       if (item.exactBytes === false || !item.bytes) {
         if (platform === 'ctfile') item.bytes = s.ctSize ?? s.content.length
         return {url:item.download, headers:s.headers ?? {}}
@@ -170,6 +171,7 @@ function setup(platform = 'quark', owner = 'source-user', serialize = false) {
   const app = new Function(...Object.keys(env), script)(...Object.values(env))
   const context = {cacheDir:'/cache',getApplicationContext:() => ({on() {},off() {}})}
   s.options = Object.assign(new app.Options(), {wifi:true})
+  s.local = () => new app.ShareDownload(s.link,s.options,new ShareSession(s.link),()=>s.current)
   s.selected = app.shareCopySelection
   s.source = (file = s.row) => app.createShareCopy(context,s.link,s.path,file,s.options,() => s.current,binding)
   s.run = source => app.UploadQueue.copy(context, binding.platform, '0', Array.isArray(source) ? source : [source], '', binding)
@@ -204,6 +206,22 @@ test('only authorized rounded listings use a one-byte probe on their original ti
     assert.equal(s.queue.rows()[0].total, 6)
     assert.equal(source.bytes, 6)
     assert.equal(s.leases, 0)
+    s.check()
+  }
+})
+
+test('only explicit rate limits during a one-byte probe reach the copy queue as throttling',async()=>{
+  for(const status of [401,403,429,503]) {
+    const s=setup('feijipan','')
+    Object.assign(s.row,{bytes:1024,exactBytes:false})
+    s.status=status
+    await s.run(s.source())
+    await tick()
+    const row=s.queue.rows()[0]
+    assert.equal(row.error.includes('频繁'),status===429,String(status))
+    assert.ok(!s.events.includes('read'))
+    assert.equal(s.writes.length,0)
+    if(row.retryable)s.queue.remove(row.id)
     s.check()
   }
 })
@@ -331,6 +349,35 @@ test('a whole shared folder is checked before creation and child grants retain t
   }
 })
 
+test('123 share copies distinguish files from folders that use the same numeric ID', async () => {
+  for (const mode of ['file', 'tree', 'parent', 'duplicate', 'other-provider']) {
+    const s = setup(mode === 'other-provider' ? 'quark' : 'pan123')
+    s.root.id = mode === 'parent' ? '7' : '1'
+    s.nested.id = s.row.id = '7'
+    const rows = [s.nested, s.row]
+    if (mode === 'duplicate') rows.push({...s.row, name:'second.bin'})
+    if (mode === 'tree' || mode === 'parent') {
+      s.entries.set('', [s.root])
+      s.entries.set(s.root.id, mode === 'parent' ? [s.row] : rows)
+      if (mode === 'tree') s.entries.set(s.nested.id, [])
+      await s.run(s.source(s.root))
+    } else {
+      s.entries.set('',rows)
+      await s.run(s.source())
+    }
+    await tick()
+    if (mode === 'duplicate' || mode === 'other-provider') {
+      assert.equal(s.writes.length + s.leases, 0, mode)
+      assert.match(s.queue.rows()[0].error, /来源文件已变化/, mode)
+    } else {
+      assert.deepEqual(s.writes, [['quark', mode === 'file' ? '0' : 'target-folder', 'original.bin', 'abcdef']], mode)
+      assert.deepEqual(s.copies, [mode === 'file' ? [] : [s.root.id]], mode)
+      if (mode === 'tree') assert.deepEqual(s.dirs, ['folder','nested'])
+    }
+    s.check()
+  }
+})
+
 test('denials, source or destination replacement, changed bytes and late leases never reach the target', async () => {
   for (const mode of ['denied', 'owner', 'binding', 'changed', 'digest', 'wifi', 'late']) {
     const s = setup(mode === 'digest' ? 'uc' : 'quark')
@@ -408,18 +455,61 @@ test('public listings that need an account for the actual file cannot leave empt
   }
 })
 
-test('a name and length match in a temporary directory cannot export a private substitute',async()=>{
-  for (const mode of ['no-proof','wrong-content','verified-content']) {
-    const s=setup('pikpak')
+test('a missing source digest still allows the original temporary local download',async()=>{
+  for(const platform of ['pikpak','guangya']){
+    const s=setup(platform)
     s.unverified=true
-    s.link.url='https://mypikpak.com/s/demo'
-    if(mode!=='no-proof')s.row.md5=createHash('md5').update('abcdef').digest('hex')
-    if(mode==='wrong-content')s.content=Buffer.from('secret')
-    await s.run(s.source())
-    await tick()
-    assert.equal(s.writes.length,mode==='verified-content'?1:0,mode)
-    if(mode==='no-proof')assert.ok(!s.events.includes('read'))
-    assert.equal(s.leases,1,mode)
+    s.needRestore=platform==='guangya'
+    const local=s.local()
+    const [selected]=await local.select([{...s.row,grant:'fresh-grant',download:''}],[],false)
+    const ticket=await local.ticket(selected,[])
+    assert.equal(ticket.source.url,s.url)
+    assert.equal(s.leases,1)
+    ticket.lease.release()
+    local.close()
     s.check()
   }
+})
+
+test('an unconfirmed private file can leave the account only after checking the source digest and actual bytes',async()=>{
+  const gcid = 'gcid:' + createHash('sha1').update(createHash('sha1').update('abcdef').digest()).digest('hex')
+  for (const platform of ['pikpak','guangya']) {
+    for (const mode of ['no-proof','wrong-content','verified-content','direct','missing-private','wrong-private']) {
+      if (platform !== 'pikpak' && mode.endsWith('-private')) continue
+      const s=setup(platform)
+      s.unverified=true
+      s.missing=mode!=='direct'
+      s.needRestore=platform==='guangya' && mode!=='direct'
+      if (mode!=='no-proof' && mode!=='direct') {
+        if (platform==='pikpak') s.row.contentRevision = gcid
+        else s.row.md5=createHash('md5').update('abcdef').digest('hex')
+      }
+      if (mode==='wrong-content') s.content=Buffer.from('secret')
+      if (mode==='missing-private') s.privateRow={contentRevision:undefined}
+      if (mode==='wrong-private') s.privateRow={contentRevision:'gcid:'+'a'.repeat(40)}
+      await s.run(s.source())
+      await tick()
+      const msg=platform+' '+mode
+      const succeeds = mode==='verified-content'||mode==='direct'
+      assert.equal(s.writes.length,succeeds?1:0,msg)
+      assert.equal(s.leases,mode==='no-proof'||mode==='direct'?0:1,msg)
+      if (mode==='no-proof' || mode.endsWith('-private')) assert.ok(!s.events.includes('read'),msg)
+      if (mode==='no-proof') assert.match(s.queue.rows()[0].error,/请先转存到个人网盘再复制/,msg)
+      assert.ok(!s.reused,msg)
+      s.check()
+    }
+  }
+})
+
+test('a PikPak folder lacking an original link and a GCID fails before creating any destination directory',async()=>{
+  const s=setup('pikpak')
+  s.missing=true
+  s.row.md5=createHash('md5').update(s.content).digest('hex')
+  s.entries.set('',[s.root])
+  s.entries.set(s.root.id,[s.row])
+  await s.run(s.source(s.root))
+  await tick()
+  assert.match(s.queue.rows()[0].error,/请先转存到个人网盘再复制/)
+  assert.equal(s.dirs.length+s.writes.length+s.leases,0)
+  s.check()
 })

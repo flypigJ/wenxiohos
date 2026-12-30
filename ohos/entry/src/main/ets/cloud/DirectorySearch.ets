@@ -74,7 +74,7 @@ export class DirectorySearch {
   }
 
   async start(stack: DriveFile[], items: DriveFile[], keyword: string, type: string = '全部',
-    onProgress?: (progress: DirectoryProgress) => void): Promise<DirectoryProgress> {
+    onProgress?: (progress: DirectoryProgress) => void, all: boolean = false): Promise<DirectoryProgress> {
     this.check()
     if (this.started || !!this.owner === !!this.source) throw new Error('请重新发起搜索')
     this.started = true
@@ -85,7 +85,8 @@ export class DirectorySearch {
     const state: DirectoryProgress = { groups: [], directories: 0, scanned: 0, matches: 0, skipped: 0, partial: false }
     if (!term && type === '全部') return state
     const root = this.owner ? '0' : ''
-    const first = stack.slice()
+    const fromRoot = all && stack.length > 0
+    const first: DriveFile[] = fromRoot ? [] : stack.slice()
     const known: Set<string> = new Set<string>(['', '0', '/'])
     for (const folder of first) {
       if (!usable(folder) || !folder.folder || known.has(folder.id)) throw new Error('请重新打开目录')
@@ -104,7 +105,7 @@ export class DirectorySearch {
         state.directories++
         let rows: DriveFile[]
         try {
-          rows = cursor ? await this.children(parent) : items
+          rows = cursor || fromRoot ? await this.children(parent) : items
           this.check()
           if (!Array.isArray(rows)) throw new Error('未获取完整目录')
           failures = 0
@@ -119,6 +120,7 @@ export class DirectorySearch {
             this.stopped = true
             throw new Error(CHANGED)
           }
+          if (fromRoot && !cursor) throw reason
           state.skipped++
           state.partial = true
           failures++
@@ -154,7 +156,7 @@ export class DirectorySearch {
           }
         }
         if (matches.length) {
-          const relative = cursor ? path.slice(first.length).map((folder: DriveFile) => folder.name).join(' / ') : '当前目录'
+          const relative = cursor ? path.slice(first.length).map((folder: DriveFile) => folder.name).join(' / ') : fromRoot ? '全部文件' : '当前目录'
           const group: DirectoryGroup = { path: path.slice(), parent, relative, files: matches }
           state.groups.push(group)
         }

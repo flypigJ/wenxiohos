@@ -177,6 +177,37 @@ function fixture(data = Buffer.from('fixture-data')) {
   return {state,source,fs,handles,entries,requests,events,timers,cleanup,tick,DriveCopy,context,put}
 }
 
+test('PikPak relays verify binary GCID pieces across range boundaries, including the last short piece', async()=>{
+  const data=Buffer.alloc(chunk+262144+17)
+  for(let i=0;i<data.length;i++) data[i]=(i*7)%256
+  const checksum=createHash('sha1')
+  for(let offset=0;offset<data.length;offset+=262144){
+    checksum.update(createHash('sha1').update(data.subarray(offset,offset+262144)).digest())
+  }
+  const revision='gcid:'+checksum.digest('hex')
+  for(const mode of ['valid','replaced','changed-last-byte','empty']) {
+    const bytes=mode==='empty'?Buffer.alloc(0):Buffer.from(data)
+    if(mode==='changed-last-byte') bytes[bytes.length-1]^=1
+    const f=fixture(bytes)
+    f.state.headers={'User-Agent':'test'}
+    f.state.url='https://cdn.mypikpak.com/original'
+    f.state.row.contentRevision=revision
+    const copy=f.source(true,f.state.row,'pikpak')
+    if(mode==='replaced')f.state.row.contentRevision='gcid:'+'a'.repeat(40)
+    const read=copy.prepare(()=>{},()=>{},async()=>assert.fail('GCID cannot authorize MD5 reuse'))
+    if(mode==='valid') {
+      const file=await read
+      assert.deepEqual(f.handles.get(file.fd).node.bytes,data)
+      assert.equal(f.state.peak,chunk)
+      await f.cleanup(copy,file)
+    }else{
+      await assert.rejects(read, mode==='empty'?/copy-reply/:/copy-changed/)
+      await f.cleanup(copy)
+    }
+    assert.equal(f.requests.length,mode==='empty'||mode==='replaced'?0:2,mode)
+  }
+})
+
 test('personal copies retain the rounded listing separately from the exact, measured file length', async () => {
   for (const platform of ['ilanzou','feijipan','lanzou','ctfile']) {
     const f = fixture()
@@ -361,6 +392,25 @@ test('cancel and dispose are idempotent even with a stalled transport; retries r
       assert.equal(f.state.directs,2)
       await f.cleanup(copy,file)
     }
+  }
+})
+
+test('a rate limit stops a copy batch while transient failures remain retryable',async()=>{
+  for(const [message,reason] of [['123 请求过于频繁，请稍后重试','rate-limit'],['请求过于频繁，请稍后再试','rate-limit'],
+    ['HTTP 429','rate-limit'],['请稍后重试','copy-network']]){
+    const f=fixture(),copy=f.source()
+    f.state.directError=message
+    await reject(prepare(copy),reason)
+    assert.equal(f.requests.length,0)
+    await f.cleanup(copy)
+  }
+  for(const [status,reason] of [[429,'rate-limit'],[503,'copy-network'],[403,'copy-reply']]) {
+    const f=fixture(),copy=f.source()
+    f.state.onResponse=reply=>{reply.statusCode=status}
+    await reject(prepare(copy),reason)
+    assert.equal(f.requests.length,1)
+    assert.ok(!f.events.includes('write'))
+    await f.cleanup(copy)
   }
 })
 

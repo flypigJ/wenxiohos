@@ -18,9 +18,12 @@ export interface MediaSourceTicket {
   url: string
   headers: Record<string, string>
   bytes: number
+  // Set only when the renewed original actually used Quark self transfer.
+  fast?: boolean
 }
 
-export type MediaRefresh = (current: () => boolean, register?: (cancel: () => void) => void) => Promise<MediaSourceTicket>
+export type MediaRefresh = (current: () => boolean, register?: (cancel: () => void) => void,
+  allowFast?: boolean) => Promise<MediaSourceTicket>
 
 // Folder entries expose names and one-file resolvers. A playlist never
 // contains an authorized URL, provider credentials or a reusable stream.

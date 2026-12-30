@@ -7,13 +7,13 @@ const src=['Files.ts','DirectorySearchModel.ts','DirectorySearch.ets'].map(name=
   readFileSync(new URL('../entry/src/main/ets/cloud/'+name,import.meta.url),'utf8')
     .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
 const load=new Function('AccountStore','DriveLogin',stripTypeScriptTypes(src,{mode:'transform'})+
-  '\nreturn {DirectoryHistory, DirectorySearch, directoryTypes, matchesDirectory}')
+  '\nreturn {DirectoryHistory, DirectorySearch, directoryTypes, matchesDirectory, directorySelection}')
 const store={version:0,watching(platform){
   assert.notEqual(platform,'github')
   const version=this.version
   return ()=>version===this.version
 }}
-const {DirectoryHistory,DirectorySearch,directoryTypes,matchesDirectory}=load(store,
+const {DirectoryHistory,DirectorySearch,directoryTypes,matchesDirectory,directorySelection}=load(store,
   {expired:err=>err.message==='登录已过期，请重新登录'})
 const file=(id,name=id)=>({id,name,folder:false,bytes:31,download:'',thumbnail:'https://example.org/t'})
 const folder=(id,name=id)=>({id,name,folder:true,bytes:0,download:''})
@@ -175,4 +175,41 @@ test('a file and a folder with the same numeric ID are independent in either ord
     assert.equal(state.partial, false)
     assert.deepEqual(state.groups.map(group => group.files[0].name), ['demo.txt','demo-child.txt'])
   }
+})
+
+test('searching all files from a subfolder visits sibling paths and uses the correct personal/share root',async()=>{
+  for(const drive of [true,false]){
+    const calls=[]
+    const root=drive?'0':''
+    const a=folder('a','same'),b=folder('b','same')
+    const reader={list:async parent=>{
+      calls.push(parent)
+      if(parent===root)return [a,b]
+      return [file(parent,'same.jpg')]
+    },cancel(){}}
+    const job=new DirectorySearch('quark',drive?reader:undefined,drive?undefined:{fork:()=>reader})
+    const result=await job.start([a],[file('stale','old.jpg')],'','图片',undefined,true)
+    assert.deepEqual(calls,[root,'a','b'])
+    assert.deepEqual(result.groups.map(g=>[g.path[0].id,g.files[0].id]),[['a','a'],['b','b']])
+    assert.equal(result.partial,false)
+  }
+})
+
+test('search selection preserves same-named files in different directories and removes children of selected folders',()=>{
+  const a=folder('a','same'),b=folder('b','same'),sub=folder('sub')
+  const hit=(path,file)=>({path,file,location:'ignored'})
+  const hits=[hit([a,sub],file('c')),hit([b],file('x','same.pdf')),hit([a],file('x','same.pdf')),
+    hit([a],sub),hit([a],file('x','same.pdf')),hit([a],file('sub','same.bin'))]
+  const grouped=directorySelection(hits)
+  assert.deepEqual(grouped.map(g=>[g.parent,g.files.map(f=>(f.folder?'folder:':'file:')+f.id)]),
+    [['b',['file:x']],['a',['file:x','folder:sub','file:sub']]])
+  assert.deepEqual(directorySelection(hits.concat(hit([],a))).map(g=>g.files.map(f=>f.id)),[['x'],['a']])
+  assert.deepEqual(directorySelection([hit([a],file('a','same-id'))])[0].files[0].name,'same-id')
+  assert.throws(()=>directorySelection([hit([a,a],file('x'))]))
+  assert.throws(()=>directorySelection([hit([],file('x','a')),hit([],file('x','b'))]))
+})
+
+test('a failed root refresh cannot pass off the current folder as a global search',async()=>{
+  const job=new DirectorySearch('baidu',{list:async()=>{throw new Error('目录读取失败')}})
+  await assert.rejects(job.start([folder('d')],[file('x')],'x','全部',undefined,true),/目录读取失败/)
 })

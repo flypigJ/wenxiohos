@@ -60,11 +60,24 @@ interface Collected {
 export class FolderJob {
   private cancelled: boolean = false
   private result: BatchResult = new BatchResult()
+  private rootNames: SiblingNames = new SiblingNames()
+  private collectedCount: number = 0
   private visited: number = 0
   private seen: Set<string> = new Set<string>()
   private current: () => boolean = () => true
 
   cancel(): void { this.cancelled = true }
+
+  summary(): BatchResult {
+    this.result.stopped = this.stopped()
+    return this.result
+  }
+
+  failSelection(count: number, error: Error): void {
+    if (this.stopped() || !count) return
+    this.failed(error)
+    this.result.failed += count - 1
+  }
 
   private stopped(): boolean {
     if (!this.cancelled && !this.current()) this.cancelled = true
@@ -109,7 +122,7 @@ export class FolderJob {
       this.result.empty++
       this.result.emptyPaths.push(path)
     }
-    const names = new SiblingNames()
+    const names = parents.length ? new SiblingNames() : this.rootNames
     for (const item of rows) {
       if (++this.visited % 128 === 0) await new Promise<void>((resolve) => setTimeout(resolve, 0))
       if (this.stopped()) return
@@ -120,7 +133,7 @@ export class FolderJob {
       }
       const next = path.concat([names.take(item.name)])
       if (!item.folder) {
-        if (collected.length >= 10000) throw new Error(TOO_LARGE)
+        if (++this.collectedCount > 10000) throw new Error(TOO_LARGE)
         const batch: Batch = { id, title, path: next.join('/'), safePath: next, parents: parents.slice() }
         collected.push({ file: item, batch })
         continue

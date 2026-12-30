@@ -9,13 +9,18 @@ import { CopySource } from '../copy/CopySource'
 import { copyByteLimit, MAX_COPY_SELECTION, uploadSupported, validName, validParent } from './UploadFile'
 import { UploadSelection } from './UploadSelection'
 import { uploadError } from './PersonalUpload'
-import { UploadRow, UploadTask, uploadKey, copyCurrent } from './UploadTask'
+import { UploadRow, UploadSlots, UploadTask, uploadKey, copyCurrent } from './UploadTask'
 
 export { UploadRow }
 
 type Changed = (rows: UploadRow[]) => void
 type Saved = (platform: string, parent: string, ownerId: string) => void
 const MAX_PICKER_SELECTION = 500
+
+interface FileWaiter {
+  task: UploadTask
+  ready: (granted: boolean) => void
+}
 
 export class UploadQueue {
   private static jobs: UploadTask[] = []
@@ -26,6 +31,11 @@ export class UploadQueue {
   private static picking: boolean = false
   private static concurrency: number = 3
   private static active: Set<UploadTask> = new Set()
+  private static waiting: FileWaiter[] = []
+  private static transferring: number = 0
+  private static lastFileTask: string = ''
+  private static lastGroup: number = 0
+  private static draining: Set<number> = new Set()
   private static pumping: boolean = false
   private static foreground: boolean = true
   private static app?: common.ApplicationContext
@@ -112,7 +122,10 @@ export class UploadQueue {
       if (!UploadQueue.foreground) return
       let changed = false
       for (const job of UploadQueue.jobs) {
-        if (job.revoked()) job.stop('account')
+        if (job.revoked()) {
+          job.stop('account')
+          UploadQueue.stopGroup(job, 'account')
+        }
         else if (job.networkInterrupted()) job.stop('copy-wifi')
         else continue
         changed = true
@@ -177,10 +190,11 @@ export class UploadQueue {
       const binding = uploadKey(platform + '\n' + secret)
       const pending: UploadTask[] = []
       const targets = new Set<string>()
+      const group = UploadQueue.serial + 1
       const add = (selection: UploadSelection | CopySource): void => {
         const id = 'upload-' + (++UploadQueue.serial)
         const task = new UploadTask(id, platform, destination, selection, binding, current, UploadQueue.unconfirmed,
-          scope, workspace, target)
+          scope, workspace, target, group)
         if (UploadQueue.unconfirmed.has(task.target)) throw new Error('pending')
         if (targets.has(task.target) || UploadQueue.jobs.some((item: UploadTask) =>
           item.target === task.target && (item.pending() || item.running))) throw new Error('repeat')
@@ -248,28 +262,90 @@ export class UploadQueue {
   }
 
   private static next(): UploadTask | undefined {
-    const earlier = Array.from(UploadQueue.active)
+    const active = Array.from(UploadQueue.active)
+    const queued = new Set<string>()
+    const trees = new Set<string>()
+    let first: UploadTask | undefined
     for (const task of UploadQueue.jobs) {
-      if (!task.queued || task.removed || task.running || !task.pending()) continue
-      if (!earlier.some((prior: UploadTask) => task.conflictsWith(prior))) return task
-      // Don't starve a pending tree by letting later writes enter its
-      // account. Other accounts can still use the available slots.
-      if (task.folder) earlier.push(task)
+      if (!task.queued || task.removed || task.running || !task.pending() || UploadQueue.draining.has(task.group)) continue
+      // Keep the existing account barrier on both sides of a queued tree.
+      // A later batch may only jump ahead when its targets are independent.
+      const blocked = trees.has(task.scope) || task.folder && queued.has(task.scope)
+      queued.add(task.scope)
+      if (task.folder) trees.add(task.scope)
+      if (blocked || active.some((prior: UploadTask) => task.conflictsWith(prior))) continue
+      if (task.group > UploadQueue.lastGroup ||
+        UploadQueue.lastGroup >= UploadQueue.jobs[UploadQueue.jobs.length - 1].group) return task
+      if (!first) first = task
     }
-    return undefined
+    return first
+  }
+
+  private static stopGroup(task: UploadTask, reason: string): void {
+    if (UploadQueue.draining.has(task.group)) return
+    if (Array.from(UploadQueue.active).some((active: UploadTask) => active.group === task.group)) {
+      UploadQueue.draining.add(task.group)
+    }
+    for (const other of UploadQueue.jobs) {
+      if (other !== task && other.group === task.group && !other.removed && (other.running || other.queued)) {
+        other.stop(reason)
+      }
+    }
   }
 
   private static async execute(task: UploadTask): Promise<void> {
+    const slots: UploadSlots = {
+      acquire: (): Promise<boolean> => new Promise<boolean>((resolve) => {
+        UploadQueue.waiting.push({ task, ready: resolve })
+        UploadQueue.assign()
+      }),
+      release: (): void => {
+        UploadQueue.transferring--
+        UploadQueue.assign()
+      },
+      cancel: (): void => {
+        UploadQueue.waiting = UploadQueue.waiting.filter((entry: FileWaiter) => {
+          if (entry.task !== task) return true
+          entry.ready(false)
+          return false
+        })
+      },
+      stopGroup: (reason: string): void => UploadQueue.stopGroup(task, reason)
+    }
     try {
-      await task.run(() => UploadQueue.publish(), (parent: string) => UploadQueue.confirmed(task, parent))
+      await task.run(() => UploadQueue.publish(), (parent: string) => UploadQueue.confirmed(task, parent), slots)
     } finally {
       // A cancelled relay still owns its slot until its handle, cache and
       // network binding have all been released.
       UploadQueue.active.delete(task)
+      if (UploadQueue.draining.has(task.group) &&
+        !Array.from(UploadQueue.active).some((active: UploadTask) => active.group === task.group)) {
+        UploadQueue.draining.delete(task.group)
+      }
       if (UploadQueue.foreground) task.start(true)
       UploadQueue.collect()
       UploadQueue.publish()
       UploadQueue.pump()
+    }
+  }
+
+  // A directory scan occupies a job, not a file slot. Rotate among jobs
+  // ready to transfer, preserving the original file order within each one.
+  private static assign(): void {
+    if (!UploadQueue.foreground || !UploadQueue.waiting.length) return
+    const groups = Array.from(UploadQueue.active)
+    let last = groups.findIndex((group: UploadTask) => group.id === UploadQueue.lastFileTask)
+    while (UploadQueue.transferring < UploadQueue.concurrency && UploadQueue.waiting.length) {
+      let index = -1
+      for (let i = 0; i < groups.length && index < 0; i++) {
+        last = (last + 1) % groups.length
+        index = UploadQueue.waiting.findIndex((entry: FileWaiter) => entry.task === groups[last])
+      }
+      if (index < 0) return
+      const waiter = UploadQueue.waiting.splice(index, 1)[0]
+      UploadQueue.lastFileTask = waiter.task.id
+      UploadQueue.transferring++
+      waiter.ready(true)
     }
   }
 
@@ -283,8 +359,10 @@ export class UploadQueue {
         const task = UploadQueue.next()
         if (!task) break
         UploadQueue.active.add(task)
+        UploadQueue.lastGroup = task.group
         UploadQueue.execute(task)
       }
+      UploadQueue.assign()
     } finally {
       UploadQueue.pumping = false
     }

@@ -2,6 +2,7 @@
 // passes. No local path, grant, content hash or retry ticket is persisted.
 import { fileIo as fs, hash } from '@kit.CoreFileKit'
 import { extension, mimeOf } from '../../media/MediaFormat'
+import { gcidPartBytes, pikpakBlockSize } from '../Files'
 
 export interface UploadProgress {
   name: string
@@ -190,20 +191,14 @@ export class UploadFile {
     if (platform === 'xunlei') {
       while (this.size / block > 0x200 && block < 0x200000) block *= 2
     } else if (platform === 'pikpak') {
-      if (this.size >= 0x8000000 && this.size < 0x10000000) block = 0x80000
-      else if (this.size === 0x10000000 || this.size > 0x20000000) block = 0x200000
-      else if (this.size > 0x10000000) block = 0x100000
+      block = pikpakBlockSize(this.size)
     } else throw new Error('unsupported')
     const all = hash.createHash('sha1')
     for (let start = 0; start < this.size; start += block) {
       const piece = hash.createHash('sha1')
       const data = await this.read(start, Math.min(block, this.size - start))
       piece.update(data)
-      const hex = piece.digest()
-      if (!/^[0-9a-f]{40}$/i.test(hex)) throw new Error('checksum')
-      const binary = new Uint8Array(20)
-      for (let i = 0; i < 20; i++) binary[i] = parseInt(hex.slice(2 * i, 2 * i + 2), 16)
-      all.update(binary.buffer as ArrayBuffer)
+      all.update(gcidPartBytes(piece.digest()))
       this.report('检查文件', start + data.byteLength)
     }
     await this.unchanged()

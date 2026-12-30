@@ -7,7 +7,7 @@ import { CookieDrive } from './CookieDrive'
 import { QuarkFast } from './QuarkFast'
 import { UcContent, UcMedia, UcQuality, UcVersion, ucAllowed, ucSelect, ucVideo } from './UcContent'
 import { accountCookie, AccountStore, CopyBinding } from './AccountStore'
-import { checkShare, shareReceipt } from './ShareCapabilities'
+import { checkShare, shareName, ShareOptions, shareReceipt } from './ShareCapabilities'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { util } from '@kit.ArkTS'
 import { DriveFile, DriveSource, QuarkMetadata, contentMd5, fileTime, quarkFolder, quarkLength, ticketLength } from './Files'
@@ -302,11 +302,13 @@ export class Personal {
     }
     if (this.closed) throw new Error('操作已取消')
     if (status === 401) throw new Error('登录已过期，请重新登录')
+    if (status === 429) throw new Error('请求过于频繁，请稍后再试')
     if (!raw || raw.length > 8 * 1024 * 1024) throw new Error('网盘未返回有效信息，请稍后重试')
     const response = JSON.parse(raw) as Envelope
     if (!response || typeof response !== 'object') throw new Error('网盘未返回有效信息')
     const state = response.status
     const code = response.code
+    if (state === 429 || state === '429' || code === 429 || code === '429') throw new Error('请求过于频繁，请稍后再试')
     if (state === 401 || state === '401' || code === 31001 || code === '31001') {
       throw new Error('登录已过期，请重新登录')
     }
@@ -534,7 +536,9 @@ export class Personal {
       this.fastRequest = undefined
       request.close()
     }
-    return this.direct(item)
+    const source = await this.direct(item)
+    source.fastReason = request.reason
+    return source
   }
 
   private async ucSource(url: string, expected: number | undefined, video: boolean, mp4: boolean,
@@ -615,27 +619,28 @@ export class Personal {
     return this.disk.shareLink(parent, item, code, changePassword)
   }
 
-  async share(item: DriveFile, pass: string, days: number = 7): Promise<string> {
-    return this.shareBatch([item], pass, days)
+  async share(item: DriveFile, pass: string, days: number = 7, options?: ShareOptions): Promise<string> {
+    return this.shareBatch([item], pass, days, options)
   }
 
-  async shareBatch(items: DriveFile[], pass: string, days: number = 7): Promise<string> {
+  async shareBatch(items: DriveFile[], pass: string, days: number = 7, options?: ShareOptions): Promise<string> {
     if (items.some((f: DriveFile) => f.readOnly || f.space)) throw new Error('不能分享此空间')
     if (this.closed) throw new Error('操作已取消')
-    if (this.extra) return this.extra.share(items, pass, days)
-    if (this.other) return this.other.share(items, pass, days)
+    if (this.extra) return this.extra.share(items, pass, days, options)
+    if (this.other) return this.other.share(items, pass, days, options)
     if (this.disk) throw new Error('此网盘不支持限时加密分享')
     const platform = this.quark ? 'quark' : 'uc'
-    checkShare(platform, items, pass, days)
-    const op: Mutation = { fid_list: items.map((f: DriveFile) => f.id), title: items[0].name,
-      expired_type: days === 1 ? 2 : days === 7 ? 3 : 4, url_type: 2, passcode: pass }
+    checkShare(platform, items, pass, days, options)
+    const op: Mutation = { fid_list: items.map((f: DriveFile) => f.id), title: shareName(items, options?.title),
+      expired_type: days === 0 ? 1 : days === 1 ? 2 : days === 7 ? 3 : 4, url_type: options?.access === 'public' ? 1 : 2 }
+    if (pass) op.passcode = pass
     if (this.quark) op.support_error_code = ['41060']
     else op.public_search = 0
     const task = await this.finish(await this.send('share', '', op))
     if (!task.share_id) throw new Error('没有返回分享编号，请在网页中核对')
     const conflict = (reply: Result): boolean =>
       (reply.expired_type !== undefined && Number(reply.expired_type) !== op.expired_type) ||
-      (reply.url_type !== undefined && Number(reply.url_type) !== 2) ||
+      (reply.url_type !== undefined && Number(reply.url_type) !== op.url_type) ||
       (reply.passcode !== undefined && reply.passcode !== pass)
     const failure = '分享结果未确认，请到网盘官网检查或取消分享，勿重复创建'
     if (conflict(task)) throw new Error(failure)
@@ -645,6 +650,6 @@ export class Personal {
     const link = info.share_url || this.origin + '/s/' + info.pwd_id
     if (!link.startsWith(this.origin + '/') || hostOf(link) !== hostOf(this.origin)) throw new Error('分享域名异常')
     return shareReceipt(platform, pass, days, { id: info.pwd_id, url: link, password: info.passcode,
-      invalid: info.share_id !== undefined && info.share_id !== task.share_id })
+      invalid: info.share_id !== undefined && info.share_id !== task.share_id }, options)
   }
 }

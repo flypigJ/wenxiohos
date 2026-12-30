@@ -6,7 +6,7 @@ import {readFileSync} from 'node:fs'
 
 const source = ['Files.ts','ContentLinks.ts','ShareCapabilities.ts','BaiduContent.ets','CookieDrive.ets'].map(f => readFileSync(new URL('../entry/src/main/ets/cloud/'+f,import.meta.url),'utf8')).join('\n')
   .replace(/^import .+$/gm,'').replace(/^export /gm,'')
-const build = new Function('accountCookie','rcp','hash','util','AccountStore','Pan115Content',stripTypeScriptTypes(source,{mode:'transform'})+'\nreturn {CookieDrive,BaiduContent}')
+const build = new Function('accountCookie','rcp','hash','util','AccountStore','Pan115Content','cryptoFramework',stripTypeScriptTypes(source,{mode:'transform'})+'\nreturn {CookieDrive,BaiduContent}')
 function fixture(platform,replies,pinned){
   const state={cookie:platform==='baidu'?'BDUSS=mock':'mock',calls:[],checks:[],version:0}
   const {CookieDrive,BaiduContent}=build(async (url,source)=>{state.checks.push({url,source});return source ?? state.cookie},{
@@ -24,7 +24,8 @@ function fixture(platform,replies,pinned){
   }, {createHash:name=>{const h=createHash(name);return{update:a=>h.update(Buffer.from(a)),digest:()=>h.digest('hex')}}},
     {generateRandomUUID:()=> 'e99a367c-f3ff-4e82-8f80-7def97c3d020', TextEncoder:class {encodeInto(s){return new TextEncoder().encode(s)}}},
     {watching(id){ assert.equal(id,platform); const v=state.version; return ()=>v===state.version }},
-    class { async direct(item,cookie){return state.issue(item,cookie)} })
+    class { async direct(item,cookie){return state.issue(item,cookie)} },
+    {createRandom:()=>({generateRandomSync:n=>({data:new Uint8Array(n).fill(state.draws=(state.draws??0)+1)})})})
   state.drive=new CookieDrive(platform,pinned)
   state.content=BaiduContent
   return state
@@ -134,6 +135,37 @@ test('Baidu validates every metadata batch before one immutable write, including
     assert.deepEqual(reads.flatMap(req=>JSON.parse(req.url.searchParams.get('target'))),expected)
     assert.equal(writes.length,replaced?0:1)
     if(!replaced)assert.deepEqual(JSON.parse(writes[0].body.get('path_list')),expected)
+  }
+})
+
+test('Baidu generates a fresh code for every automatic share and remains protected for long-lived links', async()=>{
+  const metadata={errno:0,info:[baiduFile]}
+  const s=fixture('baidu',[metadata,shareOk,metadata,shareOk],'BDUSS=synthetic')
+  const files=[baiduItem(baiduFile)]
+  await assert.rejects(s.drive.share(files,'',0))
+  await assert.rejects(s.drive.share(files,'',0,{access:'public'}))
+  assert.equal(s.calls.length,0)
+  for(const i of [1,3]) {
+    const result=await s.drive.share(files,'',0,{access:'random'})
+    const body=s.calls[i].body
+    assert.equal(body.get('schannel'),'4')
+    assert.equal(body.get('period'),'0')
+    assert.match(body.get('pwd'),/^[a-z0-9]{4}$/)
+    assert.equal(result,shareOk.shorturl+' 提取码：'+body.get('pwd'))
+  }
+  assert.notEqual(s.calls[1].body.get('pwd'),s.calls[3].body.get('pwd'))
+})
+
+test('115 uses the original server code, omits receive_code updates and verifies the actual duration',async()=>{
+  for(const reply of [{},{receive_code:'aB23'},{receive_code:'bad1'},{share_duration:30}]) {
+    const s=fixture('pan115',[{state:true,data:{share_code:'id',receive_code:'aB23'}},
+      {state:true,data:{share_duration:-1,...reply}}])
+    const operation=s.drive.share([{id:'12'}],'',0,{access:'server'})
+    if(reply.receive_code==='bad1'||reply.share_duration===30) await assert.rejects(operation,/已创建/)
+    else assert.equal(await operation,'https://115cdn.com/s/id 提取码：aB23')
+    assert.equal(s.calls[1].body.get('share_duration'),'-1')
+    assert.equal(s.calls[1].body.has('receive_code'),false)
+    assert.equal(s.calls.length,2)
   }
 })
 

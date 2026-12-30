@@ -32,6 +32,7 @@ export struct CopyDestination {
   parent: string = ''
   share?: Link
   sharePath: DriveFile[] = []
+  sourcePaths: DriveFile[][] = []
   selection: DriveFile[] = []
   close: () => void = () => {}
   onQueued: (count: number) => void = () => {}
@@ -142,10 +143,14 @@ export struct CopyDestination {
       const wifi = Queue.options().wifi
       const share = this.share
       if (share && (share.platform !== this.platform || target.platform === this.platform)) throw new Error('请重新选择网盘')
-      const sources = this.selection.map((file: DriveFile): CopySource => share ?
-        createShareCopy(context, share, this.sharePath, file, Queue.options(), this.source, binding) : file.folder ?
-        new CopyTree(context, this.platform, this.parent, file, wifi, this.source, binding) :
-        new DriveCopy(context, this.platform, this.parent, file, wifi, this.source, binding))
+      if (this.sourcePaths.length && this.sourcePaths.length !== this.selection.length) throw new Error('请重新选择原文件')
+      const sources = this.selection.map((file: DriveFile, index: number): CopySource => {
+        const path = this.sourcePaths[index]
+        if (share) return createShareCopy(context, share, path ?? this.sharePath, file, Queue.options(), this.source, binding)
+        const parent = path ? (path.length ? path[path.length - 1].id : '0') : this.parent
+        return file.folder ? new CopyTree(context, this.platform, parent, file, wifi, this.source, binding) :
+          new DriveCopy(context, this.platform, parent, file, wifi, this.source, binding)
+      })
       const count = await UploadQueue.copy(context, target.platform, destination, sources, owner.uploadSpace(directory), binding)
       if (count && !this.disposed) {
         touchFeedback()

@@ -13,6 +13,7 @@ import { openOutside } from '../media/Preview'
 import { FolderExport } from './FolderExport'
 import { sections, TransferSection } from './Folder'
 import { Queue } from './Queue'
+import { WifiAccess } from './WifiAccess'
 import { UploadList } from './UploadList'
 import { Provider, providers } from '../core/Providers'
 import { limitsFor, active, canPause, canResume, displaySize, Download, isMedia, Phase } from './TransferModel'
@@ -48,6 +49,27 @@ function rangeNote(reason: string): string {
     case 'unsupported': return '此来源不支持分片'
     case 'insecure-url': return '直链未使用 HTTPS'
     case 'pool-unavailable': return '流式连接不可用'
+    case 'pool-session': return '流式会话创建失败'
+    case 'wifi-default': return '默认网络已切换'
+    case 'wifi-capabilities': return '未能读取网络能力'
+    case 'wifi-type': return '未确认 Wi-Fi 连接'
+    case 'wifi-metered': return '未确认 Wi-Fi 为非计费网络'
+    case 'wifi-app': return '未能读取应用网络'
+    case 'wifi-occupied': return '应用已指定其他网络'
+    case 'wifi-check': return '未能核对网络列表'
+    case 'wifi-vpn': return '由 VPN 管理连接'
+    case 'wifi-bind': return 'Wi-Fi 绑定失败'
+    case 'wifi-confirm': return 'Wi-Fi 绑定未生效'
+    case 'wifi-release': return '尚未解除上次绑定'
+    case 'wifi-ready': return '非计费 Wi-Fi'
+    case 'conversation': return '未确认本人会话'
+    case 'history': return '未能读取快传记录'
+    case 'message': return '原快传记录不可用'
+    case 'send': return '本人快传未确认'
+    case 'token': return '未取得快传授权'
+    case 'ticket': return '未取得快传地址'
+    case 'origin': return '快传来源未确认'
+    case 'size': return '快传大小未确认'
     case 'range-ignored': return '服务器返回了完整文件'
     case 'no-validator': return '缺少可靠的文件版本标识'
     case 'version-changed': return '远端文件版本已变化'
@@ -69,15 +91,19 @@ function rangeNote(reason: string): string {
 
 // Display only measured numbers and known labels. Task titles, URLs, account
 // identifiers, temporary object keys and raw provider errors stay outside.
-function transferFacts(item: Download): TransferFact[] {
+function transferFacts(item: Download, route: string = ''): TransferFact[] {
   const facts: TransferFact[] = []
   if (item.platform === 'quark') facts.push({ title: '下载方式', value: item.fast ? '夸克快传' : '夸克直链' })
+  if (item.platform === 'quark' && !item.fast && item.fastReason && rangeNote(item.fastReason)) {
+    facts.push({ title: '快传回退', value: rangeNote(item.fastReason) })
+  }
   if (item.platform) facts.push({ title: '临时转存', value: item.temporary ? '是' : '否' })
   const mode = item.transport === 'stream' ? '流式分片' : item.transport === 'agent-ranges' ? '系统分片' :
     item.transport === 'public' ? '公开直链分片' : item.transport === 'system' ? '系统下载' : ''
   if (mode) facts.push({ title: '传输方式', value: mode })
   const note = rangeNote(item.rangeReason)
   if (note) facts.push({ title: '分片状态', value: note })
+  if (route && rangeNote(route)) facts.push({ title: '当前网络', value: rangeNote(route) })
   if (item.phase === Phase.Running) facts.push({ title: '当前速度', value: displaySize(item.rate) + '/s' })
   facts.push({ title: '限速', value: item.limit > 0 ? displaySize(item.limit * 1024) + '/s' : '不限速' })
   if (Number.isInteger(item.peakLanes) && item.peakLanes > 0) {
@@ -186,6 +212,7 @@ export struct TransferPanel {
   @State private inspecting: boolean = false
   @State private facts: TransferFact[] = []
   private inspectedId: string = ''
+  private inspectedRoute: string = ''
   @State @Watch('groupDownloads') private tab: number = 0
   @State private uploads: boolean = false
   @State private concurrent: number = 3
@@ -261,7 +288,7 @@ export struct TransferPanel {
     this.rows = Queue.all()
     if (this.inspecting) {
       const current = this.rows.find((row: Download) => row.tid === this.inspectedId)
-      if (current) this.facts = transferFacts(current)
+      if (current) this.facts = transferFacts(current, this.inspectedRoute)
       else this.inspecting = false
     }
     this.groupDownloads()
@@ -384,7 +411,8 @@ export struct TransferPanel {
 
   private inspect(item: Download): void {
     this.inspectedId = item.tid
-    this.facts = transferFacts(item)
+    this.inspectedRoute = item.wifi ? WifiAccess.status() || 'wifi-ready' : ''
+    this.facts = transferFacts(item, this.inspectedRoute)
     this.inspecting = true
   }
 
@@ -614,23 +642,25 @@ export struct TransferPanel {
 
   @Builder
   private diagnostics() {
-    Column({ space: 12 }) {
-      Column() {
-        ForEach(this.facts, (fact: TransferFact, index: number) => {
-          if (index) { this.divider() }
-          Row({ space: 12 }) {
-            Text(fact.title).fontSize(15).fontColor($r('app.color.ink')).layoutWeight(1)
-            Text(fact.value).fontSize(14).fontColor($r('app.color.muted')).textAlign(TextAlign.End)
-              .constraintSize({ maxWidth: '55%' })
-          }.width('100%').constraintSize({ minHeight: 48 }).padding({ top: 6, bottom: 6 })
-        }, (fact: TransferFact, index: number) => index + ':' + fact.title + ':' + fact.value)
-      }.padding({ left: 12, right: 12 }).width('100%').borderRadius(16)
-        .backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
-      TransferChoice({ title: '多选', tap: () => {
-        this.inspecting = false
-        this.toggle(this.inspectedId)
-      } })
-    }.width('100%').padding({ top: 8, left: 16, right: 16, bottom: 24 })
+    Scroll() {
+      Column({ space: 12 }) {
+        Column() {
+          ForEach(this.facts, (fact: TransferFact, index: number) => {
+            if (index) { this.divider() }
+            Row({ space: 12 }) {
+              Text(fact.title).fontSize(15).fontColor($r('app.color.ink')).layoutWeight(1)
+              Text(fact.value).fontSize(14).fontColor($r('app.color.muted')).textAlign(TextAlign.End)
+                .constraintSize({ maxWidth: '55%' })
+            }.width('100%').constraintSize({ minHeight: 48 }).padding({ top: 6, bottom: 6 })
+          }, (fact: TransferFact, index: number) => index + ':' + fact.title + ':' + fact.value)
+        }.padding({ left: 12, right: 12 }).width('100%').borderRadius(16)
+          .backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
+        TransferChoice({ title: '多选', tap: () => {
+          this.inspecting = false
+          this.toggle(this.inspectedId)
+        } })
+      }.width('100%').padding({ top: 8, left: 16, right: 16, bottom: 24 })
+    }.width('100%').scrollBar(BarState.Auto)
   }
 
   @Builder

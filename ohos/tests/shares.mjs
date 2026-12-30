@@ -4,12 +4,15 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
+import { loadDrive } from './support/drive.mjs'
+
+const {duckFileMatches} = loadDrive(['drives/Guangya.ts'], ['duckFileMatches'])
 
 const source = ['core/Providers.ts','core/Links.ts','cloud/Files.ts','cloud/Capabilities.ts','cloud/ShareCapabilities.ts','cloud/ContentLinks.ts','cloud/BaiduContent.ets','cloud/CookieDrive.ets','cloud/LanzouContent.ets',
   'cloud/shares/WeiyunShare.ets','cloud/shares/WopanShare.ets','cloud/shares/BaiduShare.ets','cloud/shares/ShareContent.ets','cloud/Pan123Listing.ets','cloud/ExtraShares.ets','cloud/ShareSession.ets'].map(file =>
   readFileSync(new URL('../entry/src/main/ets/' + file, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
-const build = new Function('rcp', 'util', 'planeTime', 'packShare', 'unpackShare', 'woHeader', 'accountCookie', 'recordField', 'AccountStore', 'hash', stripTypeScriptTypes(source, { mode: 'transform' }) +
+const build = new Function('duckFileMatches', 'rcp', 'util', 'planeTime', 'packShare', 'unpackShare', 'woHeader', 'accountCookie', 'recordField', 'AccountStore', 'hash', stripTypeScriptTypes(source, { mode: 'transform' }) +
   '\nreturn { ExtraShares, ShareSession, parseLinks, canList, shareReceipt }')
 
 function browse(address, fixtures, code = '', read = async()=>'') {
@@ -41,7 +44,7 @@ function browse(address, fixtures, code = '', read = async()=>'') {
       }
     }
   }
-  const api = build(rcp, { generateRandomUUID: () => 'fixture', TextEncoder:class {encodeInto(s){return new TextEncoder().encode(s)}}, TextDecoder: { create: () => ({ decodeToString: value => new TextDecoder().decode(value) }) } },
+  const api = build(duckFileMatches, rcp, { generateRandomUUID: () => 'fixture', TextEncoder:class {encodeInto(s){return new TextEncoder().encode(s)}}, TextDecoder: { create: () => ({ decodeToString: value => new TextDecoder().decode(value) }) } },
     async () => 'fixture', async s => s, async s => s, async () => ({ key: 'ShareFileDetail' }), read,
     async (ts,plane) => { assert.match(ts, /^\d+$/); assert.equal(plane,false); return 'premium-time' },
     {watching:id=>{assert.ok(['baidu','tianyi'].includes(id));return ()=>true}},
@@ -100,6 +103,45 @@ test('PikPak passes only the share grant to child pages', async () => {
   assert.equal(calls[1].url.searchParams.get('parent_id'), 'abc')
   assert.equal(calls[1].url.searchParams.get('pass_code_token'), 'page grant')
   assert.equal(calls[1].url.searchParams.has('pass_code'), false)
+})
+
+test('PikPak preserves the labelled GCID during restore and detects a substituted original',async()=>{
+  const hash='A1'.repeat(20)
+  const link='https://mypikpak.com/s/Test'
+  const row={id:'video',name:'video.mp4',kind:'drive#file',size:'987',hash}
+  const replies=patch=>[{pass_code_token:'page grant'},{files:[{...row,...patch}]}]
+  const [file]=await browse(link,replies({})).share.list('')
+  assert.equal(file.contentRevision,'gcid:'+hash.toLowerCase())
+  assert.equal(file.md5,undefined)
+  const request=await browse(link,replies({hash:hash.toLowerCase()})).share.prepareRestore([file],[],()=>true,true)
+  assert.equal(request.items[0].contentRevision,file.contentRevision)
+  for(const hash of ['B2'.repeat(20),'a'.repeat(32),{md5:'f'.repeat(32)},undefined]) {
+    await assert.rejects(browse(link,replies({hash})).share.prepareRestore([file],[],()=>true,true),/变化/)
+  }
+  const [blocked]=await browse(link,[{pass_code_token:'t'},{files:[row],next_page_token:'next'},
+    {files:[],allow_download:false}]).share.list('')
+  assert.equal(blocked.downloadBlocked,true)
+  const [forbidden]=await browse(link,replies({links:{'application/octet-stream':{allow_download:false}}})).share.list('')
+  assert.equal(forbidden.downloadBlocked,true)
+  assert.equal(forbidden.download,'')
+})
+
+test('Guangya relists a verified original MD5 without using unlabelled hashes or conflicting fields',async()=>{
+  const link='https://www.guangyapan.com/s/Test'
+  const digest='A1'.repeat(16)
+  const row={fileId:'2',fileName:'f.bin',resType:'1',fileSize:'6'}
+  const replies=patch=>[{data:{accessToken:'t'}},{data:{files:[{...row,...patch}]}}]
+  const [file]=await browse(link,replies({contentHashAlgorithm:'MD5',contentHash:digest})).share.list('')
+  assert.equal(file.md5,digest.toLowerCase())
+  const request=await browse(link,replies({md5:digest})).share.prepareRestore([file],[],()=>true,true)
+  assert.equal(request.items[0].md5,file.md5)
+  for(const patch of [{contentHash:digest},{contentHashAlgorithm:'sha1',contentHash:digest},
+    {md5:digest,size:8},{md5:digest,parentId:'different'},{md5:digest,MD5:'b'.repeat(32)}]) {
+    assert.equal((await browse(link,replies(patch)).share.list(''))[0].md5,undefined)
+    await assert.rejects(browse(link,replies(patch)).share.prepareRestore([file],[],()=>true,true),/变化/)
+  }
+  const [blocked]=await browse(link,[{data:{accessToken:'t'}},{allowDownload:false,data:{files:[row]}}]).share.list('')
+  assert.equal(blocked.downloadBlocked,true)
 })
 
 test('CTFile restricts server-provided addresses and decodes table rows without executing scripts', async () => {

@@ -4,11 +4,30 @@ import { request } from '@kit.BasicServicesKit'
 import { hash } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
 import { MediaRefresh, MediaSourceTicket } from '../media/MediaFormat'
-import { checkedUrl, Download } from './TransferModel'
+import { checkedUrl, Download, lanesFor, resetRate } from './TransferModel'
 import { WifiAccess } from './WifiAccess'
 
 export function expiredStatus(status: number): boolean {
   return status === 401 || status === 403 || status === 410
+}
+
+// Apply the same eligibility rules to a new ticket and a self-transfer
+// fallback. The requested setting is captured when the task is queued.
+export function configureRanges(item: Download, url: string, configured: number): void {
+  if (!item.platform) return
+  const profile = item.fast ? 'quark_fast' : item.platform
+  item.rangeMode = configured ? 'manual' : 'auto'
+  item.rangeLanes = 0
+  item.rangeReason = ''
+  const maximum = lanesFor(profile, configured, true)
+  if (configured === 1) item.rangeReason = 'manual-single'
+  else if (maximum <= 1) item.rangeReason = 'unsupported'
+  else if (item.limit) item.rangeReason = 'rate-cap'
+  else if (!item.expectedSize) item.rangeReason = 'unknown-size'
+  else if (item.expectedSize < 16 * 1024 * 1024) item.rangeReason = 'small-file'
+  else if (!url.startsWith('https://')) item.rangeReason = 'insecure-url'
+  else item.rangeLanes = configured ? maximum : lanesFor(profile, 0, WifiAccess.unmetered())
+  item.transport = item.rangeLanes ? '' : 'system'
 }
 
 export class DownloadSource {
@@ -23,20 +42,25 @@ export class DownloadSource {
   private issued: MediaSourceTicket
   private readonly rejected: Set<string> = new Set()
   private readonly save: () => boolean
+  private readonly ordinary: number
+  private readonly fastEnabled: () => boolean
+  private staleReservation: boolean = false
 
   constructor(url: string, headers: Record<string, string>, size: number, refresh: MediaRefresh,
-    save: () => boolean, retries: number = 2) {
+    save: () => boolean, retries: number = 2, ordinary: number = 0, fastEnabled: () => boolean = () => false) {
     // Re-authorizing a rejected ticket is different from retrying transport
     // errors. Do not hammer a provider with dozens of credentialed requests.
     this.renewals = Math.min(2, retries)
     this.issued = { url, headers, bytes: size }
     this.save = save
     this.refresh = refresh
+    this.ordinary = ordinary
+    this.fastEnabled = fastEnabled
   }
 
   url(): string { return this.issued.url }
   headers(): Record<string, string> { return this.issued.headers }
-  replaced(): boolean { return this.rejected.size > 0 }
+  replaced(): boolean { return this.staleReservation }
   denied(): boolean { return expiredStatus(this.status) }
   canRenew(): boolean { return !this.closed && this.attempts < this.renewals }
   resetBudget(): void { this.attempts = 0 }
@@ -97,6 +121,7 @@ export class DownloadSource {
         if (!pin) throw new Error('offline')
       }
       if (!valid()) throw new Error('cancelled')
+      const allowFast = item.platform === 'quark' && !!item.owner && item.fast && this.fastEnabled()
       const received = await new Promise<MediaSourceTicket>((resolve, reject) => {
         let close: (() => void) | undefined
         const interrupt = (): void => {
@@ -111,13 +136,17 @@ export class DownloadSource {
         this.refresh(valid, (cancel: () => void) => {
           if (!active) cancel()
           else close = cancel
-        }).then(resolve, reject)
+        }, allowFast).then(resolve, reject)
       })
       if (!valid()) throw new Error('cancelled')
       const url = checkedUrl(received.url)
       if (!url.startsWith('https://') || !Number.isSafeInteger(received.bytes) || received.bytes <= 0 ||
         received.bytes !== item.expectedSize || received.bytes !== this.issued.bytes) throw new Error('version')
       const ticket: MediaSourceTicket = { url, headers: received.headers, bytes: received.bytes }
+      if (received.fast === true) {
+        if (!allowFast || !this.fastEnabled()) throw new Error('denied')
+        ticket.fast = true
+      }
       if (this.rejected.has(this.fingerprint(ticket))) throw new Error('denied')
       return ticket
     } finally {
@@ -128,9 +157,28 @@ export class DownloadSource {
     }
   }
 
-  accept(ticket: MediaSourceTicket): void {
+  // Once the job falls back to an ordinary grant it can never promote
+  // itself again, even if a later refresh finds a reusable message.
+  reprofile(item: Download, ticket: MediaSourceTicket): boolean {
+    if (item.platform !== 'quark' || !item.fast || ticket.fast) return false
+    item.fast = false
+    configureRanges(item, ticket.url, this.ordinary)
+    return true
+  }
+
+  accept(ticket: MediaSourceTicket, changedRoute?: Download, reserved: boolean = false): void {
     this.unwatch()
+    this.staleReservation = !reserved
     this.issued = ticket
     this.status = 0
+    if (!changedRoute) return
+    resetRate(changedRoute)
+    changedRoute.activeLanes = 0
+    changedRoute.peakLanes = 0
+    changedRoute.usedLanes = 0
+    changedRoute.timedRanges = 0
+    changedRoute.tlsRanges = 0
+    changedRoute.httpStatus = 0
+    changedRoute.httpVersion = ''
   }
 }

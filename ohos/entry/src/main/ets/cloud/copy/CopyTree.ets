@@ -5,12 +5,12 @@ import { fileIo as fs } from '@kit.CoreFileKit'
 import { AccountStore, CopyBinding } from '../AccountStore'
 import { personalDownload } from '../Capabilities'
 import { DriveLogin } from '../DriveLogin'
-import { DriveFile, contentMd5 } from '../Files'
+import { DriveFile, contentMd5, copyEntryKey } from '../Files'
 import { Personal } from '../Personal'
 import { validName, validParent } from '../uploads/UploadFile'
 import { WifiAccess } from '../../transfers/WifiAccess'
 import { CopyNode, CopyPlan, CopySource } from './CopySource'
-import { copySelection } from './CopyPolicy'
+import { copyRateLimited, copySelection } from './CopyPolicy'
 import { DriveCopy } from './DriveCopy'
 import { ShareOrigin, ShareReader, shareIdentity } from './ShareOrigin'
 
@@ -79,7 +79,8 @@ class TreeReader {
     } catch (error) {
       this.guard(check)
       const err = error as Error
-      if (['copy-login', 'copy-denied', 'copy-changed', 'copy-reply', 'copy-network', 'copy-wifi',
+      if (copyRateLimited(err.message)) throw new Error('rate-limit')
+      if (['copy-login', 'copy-denied', 'copy-changed', 'copy-reply', 'copy-save-first', 'copy-network', 'copy-wifi',
         'account', 'stopped', 'tree'].includes(err.message)) throw err
       if (DriveLogin.expired(err) || /登录|账号|身份验证/.test(err.message)) throw new Error('account')
       if (/变化|不存在|已删除|已移除/.test(err.message)) throw new Error('copy-changed')
@@ -245,7 +246,7 @@ export class CopyTree implements CopySource {
       exactBytes: row.exactBytes, space: row.space, spaceId: row.spaceId, readOnly: row.readOnly,
       downloadBlocked: row.downloadBlocked, modified: row.modified, md5: contentMd5(row.md5 ?? ''),
       grant: this.platform === 'baidu' ? row.grant : undefined,
-      contentRevision: this.platform === 'wopan' ? row.contentRevision : undefined }
+      contentRevision: this.platform === 'wopan' || this.platform === 'pikpak' ? row.contentRevision : undefined }
   }
 
   private validate(row: DriveFile, parent: string): void {
@@ -286,13 +287,15 @@ export class CopyTree implements CopySource {
       this.platform === 'baidu' && previous.grant !== row.grant || !row.folder &&
       (previous.bytes !== row.bytes || previous.exactBytes !== row.exactBytes ||
        previous.md5 !== contentMd5(row.md5 ?? '') ||
-       this.platform === 'wopan' && previous.contentRevision !== row.contentRevision)) throw new Error('copy-changed')
+       (this.platform === 'wopan' || this.platform === 'pikpak') &&
+       previous.contentRevision !== row.contentRevision)) throw new Error('copy-changed')
   }
 
   private async locate(reader: TreeReader, parentFolder: SourceFolder | undefined, row: DriveFile, check: () => void): Promise<void> {
     const parent = parentFolder?.row.id ?? this.parent
     const items = await reader.list(parent, check, this.share ? sharePath(parentFolder) : [])
-    const matches = items.filter((item: DriveFile) => item?.id === row.id)
+    const key = copyEntryKey(this.platform, row)
+    const matches = items.filter((item: DriveFile) => !!item && copyEntryKey(this.platform, item) === key)
     if (matches.length !== 1) throw new Error('copy-changed')
     this.compare(row, matches[0], parent)
   }
@@ -302,10 +305,12 @@ export class CopyTree implements CopySource {
     if (rows.length !== folder.children.size) throw new Error('copy-changed')
     const seen = new Set<string>()
     for (const row of rows) {
-      const original = folder.children.get(row?.id)
-      if (!original || seen.has(row.id)) throw new Error('copy-changed')
+      if (!row) throw new Error('copy-changed')
+      const key = copyEntryKey(this.platform, row)
+      const original = folder.children.get(key)
+      if (!original || seen.has(key)) throw new Error('copy-changed')
       this.compare(original, row, folder.row.id)
-      seen.add(row.id)
+      seen.add(key)
     }
   }
 
@@ -358,10 +363,11 @@ export class CopyTree implements CopySource {
         }
         const name = row.name.normalize('NFC').toLowerCase()
         if (names.has(name)) throw new Error('duplicate')
-        if (parent.children.has(row.id)) throw new Error('copy-changed')
+        const key = copyEntryKey(this.platform, row)
+        if (parent.children.has(key)) throw new Error('copy-changed')
         names.add(name)
         const stable = this.identity(row)
-        parent.children.set(row.id, stable)
+        parent.children.set(key, stable)
         if (row.folder) {
           if (folders.length >= MAX_DIRECTORIES || visited.has(row.id)) throw new Error('tree')
           visited.add(row.id)

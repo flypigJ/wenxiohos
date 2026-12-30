@@ -3,7 +3,7 @@
 import { util } from '@kit.ArkTS'
 import { independentContent, publicAllowed } from '../ContentLinks'
 import { DriveFile } from '../Files'
-import { shareReceipt } from '../ShareCapabilities'
+import { ShareOptions, shareReceipt } from '../ShareCapabilities'
 import { recordField } from '../ShareCodec'
 import { Adapter, RestoreRequest, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
 
@@ -78,8 +78,8 @@ export class RecordDisk extends Adapter {
     throw new Error('分页不完整，请重新打开目录')
   }
 
-  async share(items: DriveFile[], pass: string, days: number): Promise<string> {
-    this.shareSelection(items, pass, days)
+  async share(items: DriveFile[], pass: string, days: number, options?: ShareOptions): Promise<string> {
+    this.shareSelection(items, pass, days, options)
     if (this.login.platform !== 'feijipan' ||
       items.some((item: DriveFile) => !item.id.startsWith(item.folder ? 'd:' : 'f:'))) {
       throw new Error('请选择小飞机网盘中的文件或目录')
@@ -90,7 +90,7 @@ export class RecordDisk extends Adapter {
       'code': pass, 'term': days, 'amt': '', 'freeDownload': 1, 'showRecommend': 0, 'showUpTime': 1,
       'showDownloads': 0, 'showComments': 0, 'showStars': 0, 'showLikes': 0 })
     return shareReceipt('feijipan', pass, days, { url: field(data, ['shareUrl']), password: data['shareCode'],
-      period: data['term'], invalid: data['success'] === false })
+      period: data['term'], invalid: data['success'] === false }, options)
   }
 
   async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {

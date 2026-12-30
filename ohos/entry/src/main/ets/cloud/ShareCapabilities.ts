@@ -1,6 +1,7 @@
 // Timed links, account-managed defaults and existing links require different
 // user choices. Never substitute a public URL for a protected, expiring one.
 import { DriveFile } from './Files'
+import { parseLinks } from '../core/Links'
 
 const shareHosts: Record<string, string[]> = {
   quark: ['pan.quark.cn'], uc: ['drive.uc.cn'], pan115: ['115cdn.com', '115.com'],
@@ -19,11 +20,70 @@ export function canCreateShare(platform: string): boolean {
 
 export function sharePeriods(platform: string): number[] {
   if (!Object.keys(shareHosts).includes(platform)) return []
-  return platform === 'tianyi' ? [1, 7] : [1, 7, 30]
+  return platform === 'tianyi' ? [1, 7, 0] : [1, 7, 30, 0]
+}
+
+// Zero represents the explicit long-lived selection. The providers use
+// different wire values, some even use a timestamp instead of a day count.
+export function shareDuration(platform: string, days: number): number {
+  if (days !== 0) return days
+  if (platform === 'tianyi') return 2099
+  return ['xunlei', 'pikpak', 'pan115'].includes(platform) ? -1 : 0
+}
+
+export type ShareAccess = 'private' | 'public' | 'server' | 'random'
+
+export interface ShareOptions {
+  access?: ShareAccess
+  title?: string
 }
 
 export function serverShareCode(platform: string): boolean {
   return platform === 'tianyi' || platform === 'c139'
+}
+
+export function shareChoice(platform: string, alternative: boolean): ShareAccess {
+  if (serverShareCode(platform)) return 'server'
+  if (platform === 'baidu') return alternative ? 'private' : 'random'
+  if (alternative && ['pan115', 'xunlei'].includes(platform)) return 'server'
+  if (alternative && ['quark', 'uc', 'aliyun', 'pan123', 'guangya', 'feijipan', 'pikpak'].includes(platform)) {
+    return 'public'
+  }
+  return 'private'
+}
+
+export function shareCodeValid(platform: string, pass: string): boolean {
+  return typeof pass === 'string' &&
+    (platform === 'pikpak' ? /^[A-Za-z0-9]{4,10}$/.test(pass) : /^[A-Za-z0-9]{4}$/.test(pass))
+}
+
+export function generatedShareCode(bytes: Uint8Array): string {
+  if (bytes.length !== 4) throw new Error('无法生成提取码')
+  const alphabet = 'abcdefghijkmnpqrstuvwxyz23456789'
+  let code = ''
+  for (const byte of bytes) code += alphabet.charAt(byte & 31)
+  return code
+}
+
+export function remoteShareTitle(platform: string): boolean {
+  return ['quark', 'uc', 'pan123', 'aliyun', 'c139', 'guangya', 'xunlei'].includes(platform)
+}
+
+export function shareName(items: DriveFile[], title: string = ''): string {
+  const name = title.trim() || (items[0]?.name ?? '') + (items.length > 1 ? ' 等 ' + items.length + ' 项' : '')
+  return name.replace(/[\x00-\x1f\x7f\u2028\u2029]+/g, ' ').trim()
+}
+
+export function shareText(title: string, link: string): string {
+  const receipt = link.replace(' 提取码：', '\n提取码：')
+  const text = title + '\n' + receipt
+  // A file name can itself be a pasted URL or a password label. Keep the
+  // verified link intact if including its title would change what is opened.
+  const plain = parseLinks(receipt)
+  const titled = parseLinks(text)
+  if (plain.length !== 1 || titled.length !== 1 || plain[0].url !== titled[0].url ||
+    plain[0].code !== titled[0].code) return receipt
+  return text
 }
 
 export function shareLimit(platform: string): number {
@@ -32,11 +92,18 @@ export function shareLimit(platform: string): number {
   return platform === 'feijipan' ? 5 : 100
 }
 
-export function checkShare(platform: string, items: DriveFile[], pass: string, days: number): void {
+export function checkShare(platform: string, items: DriveFile[], pass: string, days: number, options?: ShareOptions): void {
   if (!sharePeriods(platform).includes(days)) throw new Error('此网盘不支持所选分享期限')
-  if (serverShareCode(platform)) {
-    if (pass !== '') throw new Error('此网盘的提取码由服务端生成')
-  } else if (typeof pass !== 'string' || !/^[a-zA-Z0-9]{4}$/.test(pass)) throw new Error('提取码需为四位字母或数字')
+  // Clearing a protected field must never turn it into an unprotected link.
+  const access = options?.access ?? (serverShareCode(platform) ? 'server' : 'private')
+  if (access !== shareChoice(platform, false) && access !== shareChoice(platform, true)) {
+    throw new Error('此网盘不支持所选分享方式')
+  }
+  if (access === 'private') {
+    if (!shareCodeValid(platform, pass)) {
+      throw new Error(platform === 'pikpak' ? '提取码需为 4 至 10 位字母或数字' : '提取码需为四位字母或数字')
+    }
+  } else if (pass !== '') throw new Error('此分享方式不接受手动提取码')
   const limit = shareLimit(platform)
   if (!items.length || items.length > limit) throw new Error('请选择 1 至 ' + limit + ' 项')
   const ids = new Set<string>()
@@ -83,11 +150,12 @@ function shareRoute(platform: string, path: string): string {
 
 // A successful write can still return the wrong object, a public link or
 // unrelated redirect. Never expose an unconfirmed result or retry the write.
-export function shareReceipt(platform: string, pass: string, days: number, ack: ShareAck): string {
+export function shareReceipt(platform: string, pass: string, days: number, ack: ShareAck, options?: ShareOptions): string {
   const failure = '分享结果未确认，请到网盘官网检查或取消分享，勿重复创建'
+  const period = shareDuration(platform, days)
   if (!sharePeriods(platform).includes(days) || ack.invalid ||
     (ack.password !== undefined && typeof ack.password !== 'string' && typeof ack.password !== 'number') ||
-    (ack.period !== undefined && ack.period !== days && ack.period !== String(days))) throw new Error(failure)
+    (ack.period !== undefined && ack.period !== period && ack.period !== String(period))) throw new Error(failure)
   const hosts = shareHosts[platform]
   let url = ack.url || ''
   if (!url && ack.id && ['aliyun', 'pan123', 'xunlei', 'guangya', 'pan115'].includes(platform)) {
@@ -102,15 +170,23 @@ export function shareReceipt(platform: string, pass: string, days: number, ack: 
   const id = shareRoute(platform, parts[2])
   if (!id || (ack.id && id !== ack.id)) throw new Error(failure)
   const echoed = ack.password === undefined ? '' : String(ack.password)
-  const server = serverShareCode(platform)
-  const code = server ? echoed : pass
+  const access = options?.access ?? (serverShareCode(platform) ? 'server' : 'private')
+  if (access !== shareChoice(platform, false) && access !== shareChoice(platform, true)) throw new Error(failure)
+  if (access === 'public') {
+    if (pass || echoed || suffix) throw new Error(failure)
+    return url
+  }
+  const server = access === 'server'
+  const code = server ? (echoed || (platform === 'xunlei' ? suffix?.[1] ?? '' : '')) : pass
   if (!/^[A-Za-z0-9]{1,12}$/.test(code) || (suffix && suffix[1] !== code) ||
+    (!serverShareCode(platform) && !shareCodeValid(platform, code)) ||
     (!server && ack.password !== undefined && echoed !== pass) ||
     (['xunlei', 'pikpak'].includes(platform) && !echoed && !suffix)) throw new Error(failure)
   return url + ' 提取码：' + code
 }
 
 export function wrongExpiry(expected: string, actual?: Object): boolean {
+  if (!expected) return actual !== undefined && actual !== ''
   return actual !== undefined && (typeof actual !== 'string' ||
     Math.floor(Date.parse(expected) / 1000) !== Math.floor(Date.parse(actual) / 1000))
 }

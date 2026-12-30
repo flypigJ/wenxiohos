@@ -19,7 +19,7 @@ assert.ok(start >= 0)
 const factory = new Function('AccountStore', 'createAdapter', 'ShareSession', 'DriveLogin', 'Queue', 'util',
   'touchFeedback', 'downloadRefresh', 'kind', 'rcp', 'accountCookie', 'driveLength', 'hostOf',
   stripTypeScriptTypes([
-    source('cloud/Files.ts'), source('cloud/ContentLinks.ts'), source('cloud/WebDisk.ets'), source('cloud/FileFavorites.ets'),
+    source('cloud/Files.ts'), source('cloud/DirectorySearchModel.ts'), source('cloud/ContentLinks.ts'), source('cloud/WebDisk.ets'), source('cloud/FileFavorites.ets'),
     source('cloud/Personal.ets'), source('cloud/Capabilities.ts'), source('cloud/ShareDownload.ets'), source('transfers/Folder.ts'), original.slice(start, original.indexOf('\n}', start) + 2),
     'class Panel {\n' + panel + '\n}'
   ].join('\n'), { mode: 'transform' }) + '\nreturn {Panel, Personal, FileFavorites}')
@@ -62,7 +62,7 @@ function fixture(platform = 'xunlei', share = false, transport = {}) {
     usesAccount() { return false }
     async prepareDownload(parent, selected) { return state.prepare ? state.prepare(this, selected) : selected }
     async direct() { return { url: 'https://invalid.test/share', headers: {}, bytes: state.bytes } }
-    async list() { return [file] }
+    async list(id) { return state.list ? state.list(this,id) : [file] }
   }
   const queue = {
     options: () => ({ quarkGuest: true, temporaryShares: true, quarkFast: false }),
@@ -364,5 +364,64 @@ test('a KiB directory estimate never enters the transfer queue as a byte count',
     await model.downloadBatch([{...file,id:'f:2',bytes:33554432,exactBytes:false}])
     assert.equal(state.tasks.length,1)
     assert.equal(state.tasks[0].bytes,bytes??0)
+  }
+})
+
+for(const share of [false,true]) test((share?'share':'drive')+' search hits use live parents and one collision-safe download batch',async()=>{
+  const {model,state}=fixture(share?'ctfile':'xunlei',share)
+  const a={...dir,id:'a'}, b={...dir,id:'b'}
+  const paths=[]
+  const seen=[]
+  state.list=async (source,id)=>{
+    paths.push(id)
+    return !id||id==='0'?[a,b]:[{...file,grant:'live-'+id}]
+  }
+  state.direct=async(_,row)=>{seen.push(row.grant);return 'https://invalid.test/original'}
+  state.prepare=async (_,rows)=>{seen.push(rows[0].grant);return rows}
+  const groups=[a,b].map(x=>({path:[x],files:[file],parent:x.id,relative:x.name}))
+  model.stack=[{...dir,id:'wrong'}]
+  await model.downloadBatch([file,file],false,groups)
+  assert.deepEqual(paths,[share?'':'0','a',share?'':'0','b'])
+  assert.deepEqual(seen,['live-a','live-b'])
+  assert.equal(state.tasks.length,2,model.batchMessage)
+  assert.equal(state.tasks[0].batch.id,state.tasks[1].batch.id)
+  assert.notEqual(state.tasks[0].batch.path,state.tasks[1].batch.path)
+  assert.equal(state.summaries.length,1)
+  assert.equal(state.summaries[0].added,2)
+  assert.ok(state.sessions.slice(share?1:0).every(s=>s.closed===1))
+})
+
+test('a changed Baidu search folder is refused before a child request, without misrouting the following group',async()=>{
+  const {model,state}=fixture('baidu')
+  const a={...dir,id:'/a',grant:'123'},b={...dir,id:'/b',grant:'456'}
+  const row={...file,grant:'789'}
+  const reads=[]
+  state.list=async (_,id)=>{
+    reads.push(id)
+    return id==='0'?[{...a,grant:'991'},b]:[row]
+  }
+  const groups=[a,b].map(x=>({path:[x],files:[row],parent:x.id,relative:x.name}))
+  await model.downloadBatch([row,row],false,groups)
+  assert.deepEqual(reads,['0','0','/b'])
+  assert.equal(state.tasks.length,1,model.batchMessage)
+  assert.equal(state.summaries[0].failed,1)
+  assert.equal(state.summaries[0].added,1)
+})
+
+test('an account switch or cancellation between groups keeps only the task that was committed',async()=>{
+  for(const reason of ['cancel','account']){
+    const {model,state}=fixture()
+    const a={...dir,id:'a'}, b={...dir,id:'b'}
+    const calls=[]
+    state.list=async (_,id)=>{calls.push(id);return id==='0'?[a,b]:[file]}
+    state.tick=()=>{if(reason==='cancel')model.stopBatch();else state.version++}
+    const groups=[a,b].map(x=>({path:[x],files:[file],parent:x.id,relative:x.name}))
+    await model.downloadBatch([file,file],false,groups)
+    assert.deepEqual(calls,['0','a'])
+    assert.equal(state.tasks.length,1)
+    assert.equal(state.summaries.length,1)
+    assert.equal(state.summaries[0].added,1)
+    assert.equal(state.summaries[0].stopped,true)
+    assert.equal(model.scanning,false)
   }
 })

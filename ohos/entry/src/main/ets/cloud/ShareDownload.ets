@@ -6,7 +6,7 @@ import { Options } from '../transfers/TransferModel'
 import { AccountStore } from './AccountStore'
 import { DriveLogin } from './DriveLogin'
 import { shareDownload, temporaryDownload } from './Capabilities'
-import { contentMd5, DriveFile, DriveSource } from './Files'
+import { contentMd5, DriveFile, DriveSource, hasPikpakRevision } from './Files'
 import { downloadRefresh, originalFile } from './Original'
 import { Personal } from './Personal'
 import { ShareSession } from './ShareSession'
@@ -88,10 +88,12 @@ export class ShareDownload {
     throw new Error('请先登录网盘')
   }
 
-  async select(items: DriveFile[], path: DriveFile[], afterLogin: boolean): Promise<DriveFile[]> {
+  async select(items: DriveFile[], path: DriveFile[], afterLogin: boolean,
+    purposeCopy: boolean = false): Promise<DriveFile[]> {
     this.check()
     const platform = this.link.platform
-    const route = shareRoute(platform, this.signed(), this.options,
+    const directPikpak = purposeCopy && platform === 'pikpak' && items.length === 1 && !items[0].folder && !!items[0].download
+    const route = directPikpak ? 'direct' : shareRoute(platform, this.signed(), this.options,
       shareDownload(platform) || items.every((item: DriveFile) => !!item.download),
       items.every((item: DriveFile) => video(item)))
     if (route === 'disabled') throw new Error('此分享需开启临时转存下载')
@@ -143,6 +145,10 @@ export class ShareDownload {
     if (item.downloadBlocked || item.restoreBlocked || path.some((row: DriveFile) =>
       row.downloadBlocked || row.restoreBlocked)) throw new Error('此分享不允许转存下载')
     const platform = this.link.platform
+    // These two save APIs can acknowledge success without returning the
+    // new file ID. Require a verifiable content identity before any write.
+    if (purposeCopy && (platform === 'pikpak' && !hasPikpakRevision(item.contentRevision) ||
+      platform === 'guangya' && !contentMd5(item.md5 ?? ''))) throw new Error('copy-save-first')
     const drive = await this.personal()
     this.check()
     const fresh = new ShareSession(this.link)
@@ -152,6 +158,8 @@ export class ShareDownload {
       const valid = (): boolean => this.valid()
       const request = await fresh.prepareRestore([item], path, valid, true)
       this.check()
+      if (purposeCopy && (platform === 'pikpak' && request.items[0].contentRevision !== item.contentRevision ||
+        platform === 'guangya' && request.items[0].md5 !== item.md5)) throw new Error('copy-changed')
       if (platform === 'baidu' && request.owner === this.subject) {
         const original = await fresh.direct(request.items[0])
         this.check()
@@ -167,8 +175,11 @@ export class ShareDownload {
       const actual = lease.item.file
       // For a transfer out of this account the relay must prove the
       // destination file ID or verify the original digest before upload.
-      if (purposeCopy && !lease.confirmed && !contentMd5(item.md5 ?? '')) {
-        throw new Error('临时转存文件未确认，请核对后从个人网盘复制')
+      if (purposeCopy && platform === 'pikpak') {
+        if (!hasPikpakRevision(actual.contentRevision)) throw new Error('copy-save-first')
+        if (actual.contentRevision !== item.contentRevision) throw new Error('copy-changed')
+      } else if (purposeCopy && !lease.confirmed && !contentMd5(item.md5 ?? '')) {
+        throw new Error('copy-save-first')
       }
       const source = platform === 'quark' ? await drive.download(actual, this.options.quarkFast && !playback && !purposeCopy, valid) :
         await drive.direct(actual, playback)
@@ -239,6 +250,7 @@ export class ShareDownload {
       } catch (err) {
         if (platform !== 'guangya' || !this.options.temporaryShares ||
           (err as Error).message !== '光鸭要求先转存，此文件无法直接下载') throw new Error((err as Error).message)
+        if (purposeCopy && !contentMd5(item.md5 ?? '')) throw new Error('copy-save-first')
         if (!this.signed()) this.login()
       }
     }
@@ -249,6 +261,7 @@ export class ShareDownload {
       if (DriveLogin.expired(error as Error) || reason.startsWith('请先登录')) this.session.loginRequired = true
       const fallback = platform === 'uc' && this.options.ucGuest || platform === 'quark' && this.options.quarkGuest
       if (fallback && !this.submitted && !this.session.loginRequired && this.valid() &&
+        !(purposeCopy && /限流|rate-limit|HTTP 429/.test(reason)) &&
         !/拒绝|不允许|权限|变化|变更|频繁|未确认|停止|取消|不一致|失效/.test(reason)) {
         try { return await this.guest(item, path) } catch {}
       }

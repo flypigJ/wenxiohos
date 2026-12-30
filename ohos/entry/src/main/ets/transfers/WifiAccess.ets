@@ -15,15 +15,18 @@ export class WifiAccess {
     await next
   }
 
-  private static usable(net: connection.NetHandle): boolean {
-    if (!net.netId) return false
+  private static issue(net: connection.NetHandle): string {
+    if (!net?.netId) return 'wifi-default'
     const caps = connection.getNetCapabilitiesSync(net)
-    if (caps.bearerTypes.length !== 1 || caps.bearerTypes[0] !== connection.NetBearType.BEARER_WIFI) return false
-    if (caps.networkCap !== undefined) return caps.networkCap.includes(connection.NetCap.NET_CAPABILITY_NOT_METERED)
-    // networkCap is optional. The separate cost API describes only the
-    // default route, so make sure that it still names the same Wi-Fi.
-    return connection.getDefaultNetSync().netId === net.netId && connection.isDefaultNetMeteredSync() === false &&
-      connection.getDefaultNetSync().netId === net.netId
+    if (caps.bearerTypes.length !== 1 || caps.bearerTypes[0] !== connection.NetBearType.BEARER_WIFI) return 'wifi-type'
+    if (caps.networkCap !== undefined) {
+      return caps.networkCap.includes(connection.NetCap.NET_CAPABILITY_NOT_METERED) ? '' : 'wifi-metered'
+    }
+    // Some versions omit networkCap. The cost API describes only the
+    // default network, so check the handle on both sides of that call.
+    if (connection.getDefaultNetSync().netId !== net.netId) return 'wifi-default'
+    if (connection.isDefaultNetMeteredSync() !== false) return 'wifi-metered'
+    return connection.getDefaultNetSync().netId === net.netId ? '' : 'wifi-default'
   }
 
   private static hasTunnel(): boolean {
@@ -32,12 +35,23 @@ export class WifiAccess {
   }
 
   // Scheduling must never pin a network or treat a user preference as a route.
-  static unmetered(): boolean {
+  static status(): string {
+    let stage = 'wifi-default'
     try {
       const net = connection.getDefaultNetSync()
+      stage = 'wifi-capabilities'
+      const issue = WifiAccess.issue(net)
+      if (issue) return issue
+      stage = 'wifi-app'
       const app = connection.getAppNetSync()
-      return (!app.netId || app.netId === net.netId) && WifiAccess.usable(net) && !WifiAccess.hasTunnel()
-    } catch { return false }
+      if (app.netId && app.netId !== net.netId) return 'wifi-occupied'
+      stage = 'wifi-check'
+      return WifiAccess.hasTunnel() ? 'wifi-vpn' : ''
+    } catch { return stage }
+  }
+
+  static unmetered(): boolean {
+    return !WifiAccess.status()
   }
 
   // Cheap admission check for an already pinned pool. The periodic check
@@ -52,13 +66,14 @@ export class WifiAccess {
   static valid(): boolean {
     try {
       const net = connection.getAppNetSync()
-      return !!WifiAccess.refs && net.netId === WifiAccess.netId && WifiAccess.usable(net) &&
+      return !!WifiAccess.refs && net.netId === WifiAccess.netId && !WifiAccess.issue(net) &&
         connection.getDefaultNetSync().netId === WifiAccess.netId && !WifiAccess.hasTunnel()
     } catch { return false }
   }
 
-  static async acquire(): Promise<boolean> {
+  static async acquire(report?: (reason: string) => void): Promise<boolean> {
     let granted = false
+    let stage = 'wifi-confirm'
     try {
       await WifiAccess.serial(async () => {
         if (WifiAccess.refs > 0) {
@@ -69,26 +84,36 @@ export class WifiAccess {
           return
         }
         if (WifiAccess.previous) {
+          stage = 'wifi-release'
           await WifiAccess.unbind()
           if (WifiAccess.previous) return
         }
+        stage = 'wifi-default'
         const net = connection.getDefaultNetSync()
-        if (!WifiAccess.usable(net) || WifiAccess.hasTunnel()) return
+        stage = 'wifi-capabilities'
+        const issue = WifiAccess.issue(net)
+        if (issue) { stage = issue; return }
+        stage = 'wifi-check'
+        if (WifiAccess.hasTunnel()) { stage = 'wifi-vpn'; return }
+        stage = 'wifi-app'
         const prior = connection.getAppNetSync()
-        if (prior.netId && prior.netId !== net.netId) return
+        if (prior.netId && prior.netId !== net.netId) { stage = 'wifi-occupied'; return }
         WifiAccess.netId = net.netId
         if (!prior.netId) {
+          stage = 'wifi-bind'
           WifiAccess.previous = prior
           try { await connection.setAppNet(net) } catch {
             await WifiAccess.unbind()
             return
           }
         }
+        stage = 'wifi-confirm'
         WifiAccess.refs = 1
         granted = WifiAccess.valid()
         if (!granted) await WifiAccess.unbind()
       })
-    } catch { return false }
+    } catch { granted = false }
+    if (!granted) report?.(stage)
     return granted
   }
 

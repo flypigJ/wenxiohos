@@ -1,7 +1,7 @@
 // Personal-drive operations are adapted from lib/data/providers. A folder
 // listing is the login check. No account secrets enter a DriveFile.
 import { DriveFile, fileTime } from '../Files'
-import { checkShare } from '../ShareCapabilities'
+import { checkShare, ShareOptions } from '../ShareCapabilities'
 import { thumbnailUrl } from '../ContentLinks'
 
 export type Json = Record<string, Object>
@@ -181,13 +181,13 @@ export abstract class Adapter {
   close(): void { this.http.close() }
   // Empty keeps a successful login isolated from every older account.
   async identify(): Promise<string> { return '' }
-  protected shareSelection(items: DriveFile[], pass: string, days: number): string[] {
+  protected shareSelection(items: DriveFile[], pass: string, days: number, options?: ShareOptions): string[] {
     if (!this.login.access) throw new Error('请登录网盘后分享')
-    checkShare(this.login.platform, items, pass, days)
+    checkShare(this.login.platform, items, pass, days, options)
     return items.map((item: DriveFile) => item.id)
   }
-  async share(_items: DriveFile[], _pass: string, _days: number): Promise<string> {
-    throw new Error('此网盘暂不支持创建限时分享')
+  async share(_items: DriveFile[], _pass: string, _days: number, _options?: ShareOptions): Promise<string> {
+    throw new Error('此网盘暂不支持创建分享')
   }
   // Ordered destination ids when the service supplies them. Even an
   // acknowledged task must still be matched against the destination.

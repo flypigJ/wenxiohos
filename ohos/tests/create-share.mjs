@@ -44,22 +44,102 @@ test('capabilities reject invalid duration, code, empty/duplicate selection and 
     const automatic=['c139','tianyi'].includes(id)
     const code=automatic?'':pass
     assert.equal(serverShareCode(id),automatic)
-    assert.deepEqual(sharePeriods(id),id==='tianyi'?[1,7]:[1,7,30])
+    assert.deepEqual(sharePeriods(id),id==='tianyi'?[1,7,0]:[1,7,30,0])
     for(const invalid of [[],[rows[0],rows[0]],[item('0')],[item('@family:1')],[{...item('3'),readOnly:true}],
       [{...item('4'),space:true}],[{...item('5'),spaceId:'@family'}]]){
       await assert.rejects(drive.share(invalid,code,7))
     }
-    for(const days of [-1,0,2,NaN]) await assert.rejects(drive.share(rows,code,days))
+    for(const days of [-1,2,NaN,'0',null]) await assert.rejects(drive.share(rows,code,days))
     await assert.rejects(drive.share(rows,automatic?pass:'',1))
     await assert.rejects(drive.share(rows,'a3?b',7))
     assert.equal(calls.length,0)
   }
   assert.throws(()=>checkShare('quark',[...rows,rows[0]],pass,1))
-  assert.throws(()=>checkShare('uc',rows,pass,0))
+  assert.throws(()=>checkShare('uc',rows,pass,31))
   assert.throws(()=>checkShare('pan115',rows,'',7))
   const loggedOut=driveFixture(DriveV1,'pikpak',[],{access:''})
   await assert.rejects(loggedOut.drive.share(rows,pass,7))
   assert.equal(loggedOut.calls.length,0)
+})
+
+test('Public links require an explicit supported choice and cannot report a protected receipt',async()=>{
+  for(const id of ['baidu','pan115','xunlei','tianyi','c139']) {
+    const row=item(id==='baidu'?'/a':'7')
+    assert.throws(()=>checkShare(id,[row],'',7,{access:'public'}))
+  }
+  const options={access:'public',title:'合辑'}
+  for (const id of ['quark','uc','aliyun','pan123','pikpak','guangya','feijipan']) {
+    assert.throws(()=>checkShare(id,rows,pass,7,options))
+    assert.throws(()=>checkShare(id,rows,'',7,{access:'server'}))
+    assert.throws(()=>checkShare(id,rows,'',7,{access:'random'}))
+    assert.throws(()=>checkShare(id,rows,'',7,{access:'unknown'}))
+  }
+  const url='https://mypikpak.com/s/safe'
+  const pub={share_url:url,expiration_days:-1,share_to:'publiclink',pass_code_option:'NOT_REQUIRED'}
+  const pik=driveFixture(DriveV1,'pikpak',[pub,{share_url:url,pass_code:'abcde12345'}])
+  assert.equal(await pik.drive.share(rows,'',0,options),url)
+  assert.deepEqual(pik.calls[0].payload,{file_ids:['7','12'],expiration_days:-1,
+    share_to:'publiclink',pass_code_option:'NOT_REQUIRED'})
+  for (const code of ['','abc','abcd1234abc']) await assert.rejects(pik.drive.share(rows,code,0))
+  assert.equal(await pik.drive.share(rows,'abcde12345',0),text(url,'abcde12345'))
+  assert.equal(pik.calls[1].payload.custom_pass_code,'abcde12345')
+  for(const patch of [{share_to:'encryptedlink'},{pass_code:'a123'},{pass_code_option:'REQUIRED'},
+    {share_url:url+'?pwd=a123'},{expiration_days:7},{file_ids:['1']}]) {
+    const bad=driveFixture(DriveV1,'pikpak',[{...pub,...patch}])
+    await assert.rejects(bad.drive.share(rows,'',0,options))
+    assert.equal(bad.calls.length,1)
+  }
+})
+
+test('Xunlei can request a service code without silently accepting a public, stale or missing code',async()=>{
+  const url='https://pan.xunlei.com/s/list'
+  const options={access:'server',title:'合辑'}
+  const fixtures=[{pass_code:pass,expiration_days:'-1'},{share_url:url+'?pass_code='+pass},{},
+    {pass_code:'aB12',share_url:url+'?pass_code=other'},{pass_code:pass,share_to:'publiclink'}]
+  const s=driveFixture(DriveV1,'xunlei',fixtures.map(item=>({share_url:url,...item})))
+  assert.equal(await s.drive.share(rows,'',0,options),text(url))
+  assert.equal(await s.drive.share(rows,'',0,options),text(url))
+  assert.equal(s.calls[0].payload.title,options.title)
+  assert.equal(s.calls[0].payload.expiration_days,'-1')
+  assert.equal('pass_code' in s.calls[0].payload.params,false)
+  for(let i=0;i<3;i++) await assert.rejects(s.drive.share(rows,'',0,options))
+  assert.equal(s.calls.length,5)
+})
+
+test('Aliyun, 123, Guangya and Feijipan map explicit long-lived and no-code requests independently',async()=>{
+  const opts={access:'public',title:'合辑'}
+  const ali=driveFixture(Aliyun,'aliyun',[{user_id:'alt',resource_drive_id:'11',backup_drive_id:'22'}, {result:true},
+    {share_id:'ok',expiration:'',share_pwd:''},{share_id:'bad',expiration:'2026-01-01T08:00:00Z'}],
+    {device:'secondary',subject:'alt'})
+  await ali.drive.list('0')
+  assert.equal(await ali.drive.share([item('11:a')],'',0,opts),'https://www.alipan.com/s/ok')
+  assert.equal(ali.calls.at(-1).payload.share_name,opts.title)
+  assert.equal(ali.calls.at(-1).payload.share_pwd,'')
+  assert.equal(ali.calls.at(-1).payload.expiration,'')
+  await assert.rejects(ali.drive.share([item('11:a')],'',0,opts))
+  const expiry='2099-12-12T08:00:00+08:00'
+  const pn=driveFixture(Pan123,'pan123',[{code:0,data:{ShareKey:'ok',expiration:expiry}},
+    {code:0,data:{ShareKey:'bad',sharePwd:'a123'}},{code:0,data:{ShareKey:'bad',expiration:''}}])
+  assert.equal(await pn.drive.share(rows,'',0,opts),'https://www.123pan.com/s/ok')
+  assert.equal(pn.calls[0].payload.shareName,opts.title)
+  assert.equal(pn.calls[0].payload.expiration,expiry)
+  assert.equal('sharePwd' in pn.calls[0].payload,false)
+  await assert.rejects(pn.drive.share(rows,'',0,opts))
+  await assert.rejects(pn.drive.share(rows,'',0,opts))
+  const gy=driveFixture(Guangya,'guangya',[{code:0,data:{shareId:'ok',shareType:0,validateDuration:0}},
+    {code:0,data:{shareId:'bad',shareType:1}}])
+  assert.equal(await gy.drive.share(rows,'',0,opts),'https://www.guangyapan.com/s/ok')
+  assert.equal(gy.calls[0].payload.title,opts.title)
+  assert.equal(gy.calls[0].payload.validateDuration,0)
+  assert.equal(gy.calls[0].payload.shareType,0)
+  assert.equal(gy.calls[0].payload.code,'')
+  await assert.rejects(gy.drive.share(rows,'',0,opts))
+  const url='https://www.feijipan.com/#/s/AB12'
+  const fp=driveFixture(RecordDisk,'feijipan',[{code:200,shareUrl:url,term:0},{code:200,shareUrl:url,term:7}])
+  assert.equal(await fp.drive.share([item('f:42')],'',0,opts),url)
+  assert.equal(fp.calls[0].payload.term,0)
+  assert.equal(fp.calls[0].payload.code,'')
+  await assert.rejects(fp.drive.share([item('f:42')],'',0,opts))
 })
 
 test('Xunlei and PikPak require the service-confirmed code and a matching protected link, with no retry',async()=>{
@@ -180,6 +260,24 @@ test('Tianyi uses its single GET and batch JSON contracts and requires a real ac
   await assert.rejects(drive.share([rows[0]],'',1))
 })
 
+test('Tianyi only uses 2099 on an explicit long-lived request and Mobile omits its period',async()=>{
+  const row={url:'https://cloud.189.cn/t/Single',accessCode:'b2C3',expireTime:2099}
+  const ty=driveFixture(Tianyi,'tianyi',[{shareLinkList:[row]},{code:'success',data:row},{shareLinkList:[row]}])
+  assert.equal(await ty.drive.share([rows[0]],'',0),text(row.url,row.accessCode))
+  assert.equal(await ty.drive.share(rows,'',0),text(row.url,row.accessCode))
+  assert.equal(ty.calls[0].params.get('expireTime'),'2099')
+  assert.equal(ty.calls[1].payload.expireTime,2099)
+  await assert.rejects(ty.drive.share([rows[0]],'',7))
+  const url='https://yun.139.com/shareweb/#/w/i/share'
+  const reply=patch=>({code:'0',data:{getOutLinkRes:{getOutLinkResSet:[{linkUrl:url,passwd:pass,...patch}]}}})
+  const access='authorization=Basic%20'+encodeURIComponent(Buffer.from('pc:fixture-user:test').toString('base64'))
+  const mobile=driveFixture(Mobile,'c139',[reply({}),reply({period:7})],{cookie:true,access})
+  assert.equal(await mobile.drive.share(rows,'',0,{title:'出游'}),text(url))
+  assert.equal('period' in mobile.calls[0].payload.getOutLinkReq,false)
+  assert.equal(mobile.calls[0].payload.getOutLinkReq.dedicatedName,'出游')
+  await assert.rejects(mobile.drive.share(rows,'',0))
+})
+
 test('Mobile shares the personal IDs only and never supplies a guessed password',async()=>{
   const url='https://yun.139.com/shareweb/#/w/i/share'
   const reply=patch=>({code:'0',data:{getOutLinkRes:{getOutLinkResSet:[{linkUrl:url,passwd:'Ax12',...patch}]}}})
@@ -219,15 +317,18 @@ test('receipts never expose off-site redirects, personal pages, embedded credent
 
 function shareSheet(platform, change = false) {
   const src=readFileSync(new URL('../entry/src/main/ets/cloud/CloudPanel.ets',import.meta.url),'utf8')
-  const methods=['sendShare','closeSheet','finishSheet','clearSelection','parent','canShare','readOnly'].map(name=>{
+  const methods=['sendShare','shareReady','closeSheet','finishSheet','clearSelection','parent','canShare','readOnly'].map(name=>{
     const pos=src.search(new RegExp('^  private (?:async )?'+name+'\\(','m'))
     assert.ok(pos>=0,name)
     return src.slice(pos,src.indexOf('\n  }',pos)+4)
   }).join('\n')
-  const make=new Function('AccountStore','touchFeedback','canCreateShare',
-    stripTypeScriptTypes('class Sheet {\n'+methods+'\n}',{mode:'transform'})+'\nreturn new Sheet()')
+  const caps=['core/Providers.ts','core/Links.ts','cloud/ShareCapabilities.ts'].map(file=>
+    readFileSync(new URL('../entry/src/main/ets/'+file,import.meta.url),'utf8')
+      .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
+  const make=new Function('AccountStore','touchFeedback',
+    stripTypeScriptTypes(caps+'\nconst BATCH_SHARE_LIMIT=100\nclass Sheet {\n'+methods+'\n}',{mode:'transform'})+'\nreturn new Sheet()')
   const state={valid:true,writes:[],copies:[],messages:[],copyOK:false,space:'89'}
-  const panel=make({watching:()=>()=>state.valid},()=>{},canCreateShare)
+  const panel=make({watching:()=>()=>state.valid},()=>{})
   const issue=async (type,args)=>{
     state.writes.push([type,...args])
     if(state.revoke)state.valid=false
@@ -254,7 +355,7 @@ test('the share sheet retries only clipboard access after a successful provider 
     const initial=panel.sendShare()
     await panel.sendShare()
     assert.equal(state.writes.length,1)
-    assert.deepEqual(state.writes[0],platform==='quark'?['timed',panel.targets,pass,7]:
+    assert.deepEqual(state.writes[0],platform==='quark'?['timed',panel.targets,pass,7,{access:'private',title:panel.targets[0].name}]:
       ['link','p',panel.targets[0],change?pass:'',change])
     finish()
     await initial
@@ -273,6 +374,16 @@ test('the share sheet retries only clipboard access after a successful provider 
     assert.equal(panel.mode,'')
     assert.equal(panel.text,'')
   }
+})
+
+test('a timeout closes the submission sheet without replay or a clipboard write',async()=>{
+  const {panel,state}=shareSheet('quark')
+  state.error='请求超时'
+  await panel.sendShare()
+  await panel.sendShare()
+  assert.equal(panel.sheetVisible,false)
+  assert.equal(state.writes.length,1)
+  assert.deepEqual(state.copies,[])
 })
 
 test('expired authority, ambiguous replies and unsupported selections never share another item',async()=>{

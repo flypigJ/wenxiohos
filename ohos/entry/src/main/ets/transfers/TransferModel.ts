@@ -29,6 +29,7 @@ export class Download {
   retryLimit: number = 64
   transport: string = ''
   fast: boolean = false
+  fastReason: string = ''
   temporary: string = ''
   batchId: string = ''
   batchTitle: string = ''

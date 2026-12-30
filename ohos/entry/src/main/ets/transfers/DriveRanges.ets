@@ -480,7 +480,7 @@ export class DriveRanges {
         if (await pool.open()) {
           pool.onCancel = () => this.retry?.cancel()
         } else {
-          this.item.rangeReason = 'pool-unavailable'
+          this.item.rangeReason = pool.unavailable || 'pool-unavailable'
           await pool.close()
           this.pool = undefined
           pool = undefined
@@ -577,7 +577,14 @@ export class DriveRanges {
             this.item.received = 0
             this.item.sampleTime = 0
           }
-          source.accept(ticket)
+          const switched = source.reprofile(this.item, ticket)
+          if (switched) {
+            // The original OS reservation has the refused URL. Even a
+            // single-lane fallback must read only from the renewed grant.
+            this.lanes = Math.max(1, this.item.rangeLanes)
+            this.receiving = 0
+          }
+          source.accept(ticket, switched ? this.item : undefined)
           this.needsSource = false
           this.item.retries++
         } catch (error) {
@@ -589,7 +596,7 @@ export class DriveRanges {
       this.failed = false
       this.cursor = 0
       this.retained = false
-      this.item.rangeReason = ''
+      this.item.rangeReason = this.lanes === 1 ? 'manual-single' : ''
       this.item.detail = ''
       // A restored job has a saved progress value before run() opens the
       // checkpoint. Do not replace that value with zero during a cooldown.
@@ -655,7 +662,8 @@ export class DriveRanges {
     this.item.phase = Phase.Running
     this.item.detail = ''
     this.item.sampleTime = 0
-    this.source?.resetBudget()
+    // A newly migrated system job has already spent a renewal attempt.
+    if (this.work) this.source?.resetBudget()
     this.work = this.attempts(path)
     return this.work
   }

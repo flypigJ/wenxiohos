@@ -12,13 +12,28 @@ const method = name => {
   assert.ok(pos >= 0, name)
   return page.slice(pos, page.indexOf('\n  }', pos) + 4)
 }
-const methods = ['action','sendShare','startIndividual','stopIndividual','copyIndividual','canShare','readOnly',
+const methods = ['action','sendShare','shareReady','chooseSharePeriod','shareChoiceLabels','shareButtonLabel',
+  'startIndividual','stopIndividual','copyIndividual','canShare','readOnly',
   'parent','presentSheet','closeSheet','finishSheet','clearSelection'].map(method).join('\n')
 const expiry = source('DriveLogin.ets').match(/  static expired\(err: Error\)[^]*?\n  }/)[0]
-const body = source('ShareCapabilities.ts') + '\n' + source('BatchShare.ets') + '\nclass DriveLogin {\n' + expiry +
+const caps = ['../core/Providers.ts','../core/Links.ts','ShareCapabilities.ts'].map(source).join('\n')
+const body = caps + '\n' + source('BatchShare.ets') + '\nclass DriveLogin {\n' + expiry +
   '\n}\nclass Panel {\n' + methods + '\n}'
 const load = new Function('AccountStore','touchFeedback',stripTypeScriptTypes(body,{mode:'transform'}) + '\nreturn new Panel()')
 const receipt = i => '文件 '+i+'\nhttps://example.invalid/'+i+'\n提取码：Ab12'
+
+test('copy titles cannot add another address or turn an open link into a password-protected one',()=>{
+  const {parseLinks,shareText,batchShareText}=new Function(stripTypeScriptTypes(body,{mode:'transform'})+
+    '\nreturn {parseLinks,shareText,batchShareText}')()
+  const link='https://pan.quark.cn/s/actual'
+  assert.equal(shareText('周末游',link),'周末游\n'+link)
+  const other='https://mypikpak.com/s/next'
+  for(const title of ['提取码：q123','照片 密码a123.zip','假期 pan.baidu.com/s/unrelated','https://pan.quark.cn/s/unrelated']) {
+    assert.equal(shareText(title,link),link)
+    const text=batchShareText({entries:[{name:title,link},{name:'电影',link:other+' 提取码：x1Y2345678'}]},-1)
+    assert.deepEqual(parseLinks(text).map(item=>[item.url,item.code]),[[link,''],[other,'x1Y2345678']])
+  }
+})
 
 function fixture(platform = 'quark', count = 3) {
   const ct = platform === 'ctfile'
@@ -33,7 +48,7 @@ function fixture(platform = 'quark', count = 3) {
     state.writes.push([type,...args])
     const pos = state.writes.length
     await state.onSubmit?.(pos)
-    return 'https://example.invalid/' + (state.duplicate ? 1 : pos) + ' 提取码：Ab12'
+    return 'https://example.invalid/' + (state.duplicate ? 1 : pos) + (args[3]?.access==='public'?'':' 提取码：Ab12')
   }
   const isolated = {
     list:async () => { await state.onList?.(); return state.live },
@@ -42,7 +57,7 @@ function fixture(platform = 'quark', count = 3) {
     shareLink:(...args) => submit('web',...args),
     close:() => { state.closed++ }
   }
-  const account = { forkReader:()=>isolated, uploadSpace:()=>'7',
+  const account = { forkReader:()=>isolated, uploadSpace:()=>'7',shareLink:(...args)=>submit('web',...args),
     shareBatch:(...args)=>submit('merged',...args), close:()=>assert.fail('the directory must stay open') }
   const panel = Object.assign(load({watching:()=>()=>state.valid},()=>{}),{
     account, drive:true, link:{platform}, stack:[], items:files, pending:false, disposed:false, mode:'',
@@ -73,7 +88,7 @@ test('small selections still merge by default, individual links are sequential a
   resume()
   await pending
   await panel.sendShare()
-  assert.deepEqual(state.writes,files.map(file=>['timed',[file],'Ab12',7]))
+  assert.deepEqual(state.writes,files.map(file=>['timed',[file],'Ab12',7,{access:'private'}]))
   assert.equal(state.closed,1)
   assert.deepEqual(state.copies,[])
   state.throwCopy = true
@@ -99,9 +114,92 @@ test('individual-only options respect server-generated codes, CT defaults, exist
     assert.equal(panel.separateShares,true)
     await panel.sendShare()
     assert.deepEqual(state.writes,files.map(file=>platform==='ctfile'||platform==='lanzou' ?
-      ['web','0',file,'',false] : ['timed',[file],platform==='tianyi'?'':'Ab12',7]))
+      ['web','0',file,'',false] : ['timed',[file],platform==='tianyi'?'':'Ab12',7,{access:platform==='tianyi'?'server':'private'}]))
     assert.deepEqual(state.copies,[])
   }
+})
+
+test('default title, custom copy title, public opt-in and split names are isolated across sheet openings',async()=>{
+  const {panel,state,files}=fixture('quark',2)
+  const title='文件 1 等 2 项'
+  assert.equal(panel.shareTitle,title)
+  panel.text=''
+  await panel.sendShare()
+  assert.equal(state.writes.length,0)
+  panel.shareAlternative=true
+  panel.shareTitle='  假期\n合辑  '
+  panel.chooseSharePeriod(3)
+  assert.equal(panel.days,0)
+  assert.match(panel.shareButtonLabel(),/免码/)
+  await panel.sendShare()
+  assert.deepEqual(state.writes[0],['merged',files,'',0,{access:'public',title:'假期 合辑'}])
+  assert.equal(state.copies[0],'假期 合辑\nhttps://example.invalid/1')
+  panel.finishSheet()
+  panel.action('分享',files)
+  assert.equal(panel.shareAlternative,false)
+  assert.equal(panel.days,7)
+  assert.equal(panel.shareTitle,title)
+  panel.shareTitle='不应该出现在逐项分享'
+  panel.separateShares=true
+  await panel.sendShare()
+  assert.deepEqual(state.writes.slice(1),files.map(file=>['timed',[file],'Ab12',7,{access:'private'}]))
+  await panel.copyIndividual()
+  assert.equal(state.copies[1],'文件 1\nhttps://example.invalid/2\n提取码：Ab12\n\n文件 2\nhttps://example.invalid/3\n提取码：Ab12')
+})
+
+test('the period selector and displayed choices match each provider without changing a pending request',()=>{
+  for(const platform of ['baidu','quark','pan115','pikpak','xunlei','tianyi','c139']){
+    const {panel}=fixture(platform,1)
+    const end=platform==='tianyi'?2:3
+    if(!['tianyi','c139'].includes(platform)){
+      assert.deepEqual(panel.shareChoiceLabels(),platform==='baidu'?['自动生成','自定义']:
+        ['pan115','xunlei'].includes(platform)?['自定义','网盘发码']:['加密','免码'])
+    }
+    panel.chooseSharePeriod(end+1)
+    assert.equal(panel.days,7)
+    panel.pending=true
+    panel.chooseSharePeriod(end)
+    assert.equal(panel.days,7)
+    panel.pending=false
+    panel.chooseSharePeriod(end)
+    assert.equal(panel.days,0)
+    assert.doesNotMatch(panel.shareButtonLabel(),/免码/)
+  }
+})
+
+test('only the selected mode supplies a code, Baidu generates per link and Lanzou changes require explicit opt-in',async()=>{
+  for(const [platform,access] of [['baidu','random'],['xunlei','server'],['pan115','server'],['pikpak','public']]) {
+    const {panel,state,files}=fixture(platform,2)
+    if(platform==='baidu') for(const file of [...files,...state.live]) file.id='/'+file.id
+    panel.separateShares=true
+    panel.shareAlternative=platform!=='baidu'
+    panel.days=0
+    await panel.sendShare()
+    assert.deepEqual(state.writes,files.map(file=>['timed',[file],'',0,{access}]))
+  }
+  const {panel,state,files}=fixture('lanzou',2)
+  panel.changeShareCode=true
+  panel.text='x'
+  await panel.sendShare()
+  assert.equal(state.writes.length,0)
+  panel.text='Travel2026'
+  await panel.sendShare()
+  assert.deepEqual(state.writes,files.map(file=>['web','0',file,'Travel2026',true]))
+  assert.deepEqual(state.copies,[])
+})
+
+test('PikPak accepts exact 4–10 characters in the form, no public fallback on clearing',async()=>{
+  const {panel,state}=fixture('pikpak',1)
+  for(const bad of ['','abc','01234567890']){
+    panel.text=bad
+    await panel.sendShare()
+  }
+  assert.equal(state.writes.length,0)
+  panel.text='sT12345678'
+  panel.shareTitle='短片'
+  await panel.sendShare()
+  assert.equal(state.writes[0][2],panel.text)
+  assert.equal(state.copies[0].split('\n')[0],'短片')
 })
 
 test('stopping interrupts only the isolated request, retains existing receipts and ignores a late response', async () => {

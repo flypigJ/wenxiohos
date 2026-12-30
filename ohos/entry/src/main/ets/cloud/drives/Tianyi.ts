@@ -1,6 +1,6 @@
 import { publicAllowed } from '../ContentLinks'
 import { contentMd5, DriveFile, exactLength } from '../Files'
-import { shareReceipt, wrongShareItems } from '../ShareCapabilities'
+import { shareDuration, ShareOptions, shareReceipt, wrongShareItems } from '../ShareCapabilities'
 import { FamilyRoot, FamilySpaces } from './FamilySpaces'
 import { Adapter, RestoreRequest, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
 
@@ -101,15 +101,16 @@ export class Tianyi extends Adapter {
     return data
   }
 
-  async share(items: DriveFile[], pass: string, days: number): Promise<string> {
-    const ids = this.shareSelection(items, pass, days)
+  async share(items: DriveFile[], pass: string, days: number, options?: ShareOptions): Promise<string> {
+    const ids = this.shareSelection(items, pass, days, options)
     this.spaces.writable(items)
     if (!items.every(mutable)) throw new Error('请选择有效的天翼文件')
     const single = ids.length === 1
+    const period = shareDuration('tianyi', days)
     const reply = single ? await this.api('share/createShareLink', {
-      'fileId': ids[0], 'shareType': '3', 'expireTime': String(days)
+      'fileId': ids[0], 'shareType': '3', 'expireTime': String(period)
     }) : await this.api('share/createBatchShare', {}, true, {
-      'fileIdList': ids, 'shareType': 3, 'expireTime': days
+      'fileIdList': ids, 'shareType': 3, 'expireTime': period
     })
     const rows = single ? dataRows(reply['shareLinkList']) : [record(reply['data'])]
     if (rows.length !== 1) throw new Error('天翼分享结果未确认，请到官网核对')
@@ -120,7 +121,7 @@ export class Tianyi extends Adapter {
         (row['shareType'] !== undefined && field(row, ['shareType']) !== '3') ||
         (single && row['fileId'] !== undefined && field(row, ['fileId']) !== ids[0]) ||
         wrongShareItems(ids, row['fileIdList'])
-    })
+    }, options)
   }
 
   async identify(): Promise<string> {

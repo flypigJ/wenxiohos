@@ -19,7 +19,7 @@ function lengthField(headers: rcp.ResponseHeaders, name: string): string {
 }
 
 export async function driveLength(url: string, headers: Record<string, string>, wifi: boolean,
-  current: () => boolean): Promise<number | undefined> {
+  current: () => boolean, purposeCopy: boolean = false): Promise<number | undefined> {
   if (!current()) throw new Error('已停止')
   if (!independentContent(url, '')) return undefined
   const fields: Record<string, string> = { 'Range': 'bytes=0-0', 'Accept-Encoding': 'identity' }
@@ -58,6 +58,7 @@ export async function driveLength(url: string, headers: Record<string, string>, 
       return undefined
     }
     if (!current() || wifi && !WifiAccess.valid()) throw new Error('下载已停止或网络已变更')
+    if (purposeCopy && reply.statusCode === 429) throw new Error('rate-limit')
     if ([401, 403, 429, 503].includes(reply.statusCode)) throw new Error('网盘暂时拒绝下载，请稍后再试')
     if (!active() || received !== 1 || reply.statusCode !== 206) return undefined
     const encoding = lengthField(reply.headers, 'content-encoding').toLowerCase()

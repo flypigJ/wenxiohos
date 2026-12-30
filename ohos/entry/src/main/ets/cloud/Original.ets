@@ -162,7 +162,9 @@ export function downloadRefresh(link: Link, file: DriveFile, stack: DriveFile[],
   const route: Link = { platform, url: personal ? '' : link.url, code: personal ? '' : link.code, name: '', label: '' }
   const path = stack.map((row: DriveFile): DriveFile => fileIdentity(row, baidu))
   const selected = fileIdentity(file, baidu && personal)
-  return async (current: () => boolean, register?: (cancel: () => void) => void): Promise<MediaSourceTicket> => {
+  return async (current: () => boolean, register?: (cancel: () => void) => void,
+    allowFast: boolean = false): Promise<MediaSourceTicket> => {
+    const reuse = allowFast && fast && personal && !playback && platform === 'quark'
     let release: (() => void) | undefined = undefined
     let closed = false
     const close = (): void => {
@@ -197,7 +199,7 @@ export function downloadRefresh(link: Link, file: DriveFile, stack: DriveFile[],
           check()
         }
         const fresh = matchOriginal(rows, selected, true)
-        ticket = fast && platform === 'quark' ?
+        ticket = reuse ?
           await drive.download(fresh, true, (): boolean => !closed && current() && active(), false) :
           await drive.direct(fresh, baidu && playback && kind(fresh.name) === 'media')
         check()
@@ -222,7 +224,12 @@ export function downloadRefresh(link: Link, file: DriveFile, stack: DriveFile[],
       if (!ticket.url.startsWith('https://') || !hostOf(ticket.url)) throw new Error('文件地址无效')
       if ((platform === 'quark' || platform === 'uc') &&
         !providerContent(ticket.url, [platform + '.cn'])) throw new Error('文件地址无效')
-      return { url: ticket.url, headers: ticket.headers, bytes: expected }
+      const renewed: MediaSourceTicket = { url: ticket.url, headers: ticket.headers, bytes: expected }
+      if (ticket.fast === true) {
+        if (!reuse) throw new Error('文件授权方式已变更')
+        renewed.fast = true
+      }
+      return renewed
     } catch {
       // Provider failures may include signed addresses or extraction codes.
       throw new Error('无法确认原文件或登录状态，请重新打开')

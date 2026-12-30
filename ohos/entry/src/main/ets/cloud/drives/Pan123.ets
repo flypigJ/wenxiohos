@@ -6,7 +6,7 @@ import { Pan123Content, pan123Headers, pan123Original } from '../Pan123Content'
 import { Pan123Listing } from '../Pan123Listing'
 import { RestoreRequest, RestoreDetail } from './Protocol'
 import { checkRestoreSelection, RestoreTransport } from './RestoreTransport'
-import { shareReceipt, wrongExpiry } from '../ShareCapabilities'
+import { shareName, ShareOptions, shareReceipt, wrongExpiry } from '../ShareCapabilities'
 import { Adapter, Capacity, capacityOf, thumbnail, Json, Fields, Listing, checkLink, dataRows, field, idNumber, query, record } from './Protocol'
 
 // Compatibility with the upstream 123 web request checksum. All inputs are ASCII.
@@ -241,16 +241,19 @@ export class Pan123 extends Adapter {
     return data
   }
 
-  async share(items: DriveFile[], pass: string, days: number): Promise<string> {
-    const selected = this.shareSelection(items, pass, days)
+  async share(items: DriveFile[], pass: string, days: number, options?: ShareOptions): Promise<string> {
+    const selected = this.shareSelection(items, pass, days, options)
     const ids = selected.map((id: string) => {
       if (!/^[1-9]\d*$/.test(id)) throw new Error('请选择有效的 123 网盘文件')
       return idNumber(id)
     })
-    const expiry = new Date(Date.now() + days * 86400000 + 8 * 3600000).toISOString().slice(0, 19) + '+08:00'
-    const result = await this.call('/b/api/share/create', { 'driveId': 0, 'fileIdList': ids.length === 1 ? ids[0] : ids,
-      'expiration': expiry, 'shareName': items[0].name, 'event': 'shareCreate', 'fileNum': ids.length,
-      'shareModality': 4, 'trafficLimitSwitch': 1, 'trafficLimit': 0, 'trafficSwitch': 1, 'fillPwdSwitch': 0, 'sharePwd': pass })
+    const expiry = days === 0 ? '2099-12-12T08:00:00+08:00' :
+      new Date(Date.now() + days * 86400000 + 8 * 3600000).toISOString().slice(0, 19) + '+08:00'
+    const body: Json = { 'driveId': 0, 'fileIdList': ids.length === 1 ? ids[0] : ids,
+      'expiration': expiry, 'shareName': shareName(items, options?.title), 'event': 'shareCreate', 'fileNum': ids.length,
+      'shareModality': 4, 'trafficLimitSwitch': 1, 'trafficLimit': 0, 'trafficSwitch': 1, 'fillPwdSwitch': 0 }
+    if (pass) body['sharePwd'] = pass
+    const result = await this.call('/b/api/share/create', body)
     const links: Json = result['shareLinkList'] ? record(result['shareLinkList']) : {}
     const list = links['list']
     const first = Array.isArray(list) && list.length ? (list as Object[])[0] : ''
@@ -258,8 +261,9 @@ export class Pan123 extends Adapter {
       id: field(result, ['ShareKey']), url: typeof first === 'string' && first ? first : field(links, ['standBy']),
       password: result['sharePwd'] !== undefined ? result['sharePwd'] : result['SharePwd'],
       invalid: wrongExpiry(expiry, result['expiration']) || (result['fileNum'] !== undefined &&
-        field(result, ['fileNum']) !== String(ids.length))
-    })
+        field(result, ['fileNum']) !== String(ids.length)) ||
+        (result['SharePwd'] !== undefined && field(result, ['SharePwd']) !== pass)
+    }, options)
   }
 
   async identify(): Promise<string> {

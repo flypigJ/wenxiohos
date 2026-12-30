@@ -368,6 +368,13 @@ test('Cloud credentials and content are blocked on untrusted upload hosts, objec
   await assert.rejects(redirected.run(), /地址无效/)
   assert.equal(redirected.calls.length, 1)
   released(redirected)
+  for (const reply of [{statusCode:429}, {body:{code:'429',status:200}}, {body:{status:200,data:{code:429}}}]) {
+    const limited = quark()
+    limited.respond = () => reply
+    await assert.rejects(limited.run(), /请求过于频繁/)
+    assert.equal(limited.calls.length, 1)
+    released(limited)
+  }
 })
 
 test('No merge on corrupt parts, invalid or repeated indexes, changed local files or late name conflicts', async () => {
@@ -627,14 +634,25 @@ test('Folder selection respects the native capability, empty directories, nested
 })
 
 test('Paused folders resume only remaining files and recheck all completed identities before continuing', async () => {
-  for (const scenario of ['resume', 'file-replaced', 'directory-replaced']) {
+  for (const scenario of ['resume', 'quick-resume', 'file-replaced', 'directory-replaced']) {
     const s = queueFixture({ Docs: 'dir', 'Docs/a.txt': 'file', 'Docs/b.txt': 'file' }, ['Docs'])
+    s.queue.setConcurrency(1) // Pause precisely between the first and second commits.
     const off = s.queue.onSaved(() => {
-      if (s.history.at(-1) === 'save a.txt') s.queue.pause(s.queue.rows()[0].id)
+      if (s.history.at(-1) === 'save a.txt') {
+        const id = s.queue.rows()[0].id
+        s.queue.pause(id)
+        if (scenario === 'quick-resume') s.queue.start(id)
+      }
     })
     assert.equal(await s.pick(true), 1)
     const [paused] = await settled(s)
     off()
+    if (scenario === 'quick-resume') {
+      assert.ok(paused.finished && paused.completed === 2)
+      assert.deepEqual(s.history, ['mkdir Docs', 'save a.txt', 'save b.txt'])
+      released(s)
+      continue
+    }
     assert.ok(paused.retryable && paused.completed === 1 && paused.done === src.length)
     if (scenario === 'file-replaced') s.remote.get('dir1')[0].id = 'replaced'
     if (scenario === 'directory-replaced') s.remote.get('0')[0].id = 'replaced'
@@ -655,6 +673,7 @@ test('Paused folders resume only remaining files and recheck all completed ident
 
 test('Resuming checks completed siblings in one listing and performs fresh checks for the pending file', async () => {
   const s = queueFixture({ Root: 'dir', 'Root/a': 'file', 'Root/b': 'file', 'Root/c': 'file' }, ['Root'])
+  s.queue.setConcurrency(1)
   const off = s.queue.onSaved(() => {
     if (s.history.at(-1) === 'save b') s.queue.pause(s.queue.rows()[0].id)
   })

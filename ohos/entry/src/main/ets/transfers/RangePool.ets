@@ -238,6 +238,7 @@ export class RangePool {
   private networkTimer: number = -1
   private pinned: boolean = false
   private bindingChecked: boolean = false
+  unavailable: string = 'pool-unavailable'
   private stopped: boolean = false
   private source: string
   private readonly host: string
@@ -273,7 +274,7 @@ export class RangePool {
   async open(): Promise<boolean> {
     try {
       if (this.wifi) {
-        this.pinned = await WifiAccess.acquire()
+        this.pinned = await WifiAccess.acquire((reason: string) => { this.unavailable = reason })
         if (!this.pinned) return false
         // Pinning positively rechecks both Wi-Fi and cost. If the route
         // recovered since scheduling, don't retain its stale metered cap.
@@ -297,6 +298,7 @@ export class RangePool {
       if (this.stopped) return false
       // Independent HTTP/1.1 streams match the desktop client's range transport.
       if (deviceInfo.sdkApiVersion >= 26) this.transfer.httpVersionSelectCallback = () => '1.1'
+      this.unavailable = 'pool-session'
       this.session = rcp.createSession({
         connectionConfiguration: { maxConnectionsPerHost: this.maximum, maxTotalConnections: this.maximum },
         requestConfiguration: { transfer: this.transfer }

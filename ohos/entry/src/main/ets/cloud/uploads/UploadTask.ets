@@ -10,6 +10,25 @@ import { UploadNode, UploadSelection } from './UploadSelection'
 import { sendFile, uploadError, reuseOriginal, supportsRapid } from './PersonalUpload'
 import { UploadSession, uploadAccess } from './UploadSession'
 
+export interface UploadSlots {
+  acquire: () => Promise<boolean>
+  release: () => void
+  cancel: () => void
+  stopGroup: (reason: string) => void
+}
+
+// These failures affect only one file and have no outstanding write.
+// A retry is always explicit. Authorization, quota, throttling, identity
+// and uncertain receipts instead stop dispatching the whole directory.
+const FILE_FAILURES: string[] = ['network', 'list', 'checksum', 'refused', 'reply', 'conflict', 'reserved', 'copy-network']
+const GROUP_FAILURES: string[] = ['login', 'copy-login', 'account', 'rate-limit', 'flow', 'quota', 'verification']
+
+function uploadFailure(message: string): string {
+  if (/登录已过期|请重新登录网盘/.test(message)) return 'login'
+  if (/请求过于频繁|服务限流|HTTP 429/.test(message)) return 'rate-limit'
+  return message
+}
+
 export interface UploadRow {
   id: string
   platform: string
@@ -57,6 +76,7 @@ export class UploadTask {
   finished: boolean = false
   uncertain: boolean = false
   private stopped: string = ''
+  private resumeAfterDrain: boolean = false
   private phase: string = '排队中'
   private error: string = ''
   private done: number = 0
@@ -66,12 +86,15 @@ export class UploadTask {
   private skipped: number = 0
   private verified: number = 0
   private binding: string
-  private readonly scope: string
+  readonly scope: string
+  readonly group: number
   private workspace: string
   private blocked: Set<string>
   private activeTarget: string = ''
-  private reservationTarget: string = ''
-  private reservation: string = ''
+  private reservations: Map<string, string> = new Map()
+  private workers: Set<UploadTask> = new Set()
+  private cancelWaiting?: () => void
+  private interruptBatch?: (reason: string) => void
   private owner: () => boolean
   private selection?: UploadSelection
   private source?: CopySource
@@ -82,7 +105,8 @@ export class UploadTask {
 
   constructor(id: string, platform: string, parent: string, selection: UploadSelection | CopySource,
     binding: string, owner: () => boolean, blocked: Set<string>, scope: string, workspace: string = '',
-    account?: CopyBinding) {
+    account?: CopyBinding, group: number = 0) {
+    this.group = group
     this.account = account
     this.ownerId = account?.ownerId ?? ''
     this.scope = scope
@@ -133,9 +157,11 @@ export class UploadTask {
   }
 
   snapshot(): UploadRow {
+    let progress = this.done
+    for (const worker of this.workers) progress += worker.done
     return { id: this.id, platform: this.platform, parent: this.parent, name: this.name, folder: this.folder,
       copying: this.copying, ownerId: this.ownerId,
-      phase: this.phase, error: this.error, done: this.done, total: this.total, files: this.files,
+      phase: this.phase, error: this.error, done: progress, total: this.total, files: this.files,
       completed: this.completed, skipped: this.skipped, active: this.running || this.queued, finished: this.finished,
       retryable: this.pending() && !this.queued && !this.running && !this.uncertain, uncertain: this.uncertain }
   }
@@ -148,6 +174,9 @@ export class UploadTask {
     if (!this.source || !this.running || !!this.stopped || (!this.folder && this.completed > 0)) return false
     try {
       this.source.checkNetwork?.()
+      for (const worker of this.workers) {
+        if (worker.networkInterrupted()) return true
+      }
       return false
     } catch { return true }
   }
@@ -162,8 +191,7 @@ export class UploadTask {
   }
 
   private forget(): void {
-    this.reservationTarget = ''
-    this.reservation = ''
+    this.reservations.clear()
     this.binding = ''
     this.workspace = ''
     this.selection = undefined
@@ -174,9 +202,15 @@ export class UploadTask {
 
   stop(reason: string): void {
     if (reason === 'remove') this.removed = true
-    if (!this.pending() || (this.stopped && reason === 'background') || (this.copying && !this.folder && this.completed > 0)) return
+    if (reason !== 'background') this.resumeAfterDrain = false
+    if (!this.pending() || (this.stopped && (reason === 'background' || reason === 'pause' && this.stopped !== 'background')) ||
+      (this.copying && !this.folder && this.completed > 0)) return
     this.queued = false
     this.stopped = reason
+    this.cancelWaiting?.()
+    // Only the reporting child owns a pending receipt. Other children are
+    // locked separately if their own sessions had already submitted.
+    for (const worker of this.workers) worker.stop(reason === 'pending' ? 'stopped' : reason)
     this.session?.close(reason === 'account')
     this.cancelSource()
     if (this.running) {
@@ -194,9 +228,12 @@ export class UploadTask {
   }
 
   start(foregroundOnly: boolean = false): void {
+    // A quick pause / resume must not touch caches still in the old run.
+    if (!foregroundOnly && this.running && this.stopped === 'pause') this.resumeAfterDrain = true
     if (!this.pending() || this.running || this.queued || this.uncertain || this.removed ||
-      (foregroundOnly && this.stopped !== 'background')) return
+      (foregroundOnly && this.stopped !== 'background' && !(this.resumeAfterDrain && this.stopped === 'pause'))) return
     if (!this.owner()) { this.stop('account'); return }
+    this.resumeAfterDrain = false
     this.stopped = ''
     this.sourceCancelled = false
     this.phase = '排队中'
@@ -233,7 +270,7 @@ export class UploadTask {
     this.session?.close()
     const session = new UploadSession(this.platform, parent, cookie, this.owner, workspace,
       this.source ? (): boolean => !this.networkInterrupted() : undefined, this.account)
-    if (this.reservationTarget === this.activeTarget) session.reservation = this.reservation
+    session.reservation = this.reservations.get(this.activeTarget) ?? ''
     this.session = session
     return session
   }
@@ -244,9 +281,20 @@ export class UploadTask {
     const handle = await node.open(() => this.check())
     try {
       return await this.send(session, handle, node.stat, cookie, publish)
+    } catch (err) {
+      this.beforeCleanup(err as Error)
+      throw err as Error
     } finally {
       try { await fs.close(handle) } catch {}
     }
+  }
+
+  // Freezing dispatch must precede asynchronous file/cache cleanup. The
+  // slot itself remains held until that cleanup has actually settled.
+  private beforeCleanup(error: Error): void {
+    const reason = uploadFailure(error?.message || '')
+    if (GROUP_FAILURES.includes(reason)) this.interruptBatch?.(reason)
+    else if (this.session?.submitted || reason === 'pending') this.interruptBatch?.('pending')
   }
 
   private async send(session: UploadSession, handle: fs.File, stat: fs.Stat,
@@ -317,8 +365,8 @@ export class UploadTask {
       // Do not surface a source URL or let a read error masquerade as an
       // uncertain write at the destination.
       const reason = (err as Error)?.message ?? ''
-      if (['copy-space', 'copy-changed', 'copy-reply', 'copy-network', 'copy-wifi', 'copy-login', 'copy-denied',
-        'account', 'stopped']
+      if (['copy-space', 'copy-changed', 'copy-reply', 'copy-save-first', 'copy-network', 'copy-wifi', 'copy-login', 'copy-denied',
+        'account', 'rate-limit', 'stopped']
         .includes(reason)) throw new Error(reason)
       throw new Error('copy-network')
     }
@@ -361,6 +409,9 @@ export class UploadTask {
       this.verified += source.bytes
       this.done = this.verified
       saved(session.parent)
+    } catch (err) {
+      this.beforeCleanup(err as Error)
+      throw err as Error
     } finally {
       if (!this.owner() || this.networkInterrupted()) this.cancelSource()
       let failed = false
@@ -391,11 +442,12 @@ export class UploadTask {
     // A large or unavailable last child must not leave half a new directory
     // on the destination. No target I/O starts until the whole plan is safe.
     const limit = copyByteLimit(this.platform, deviceInfo.sdkApiVersion)
-    const folders = new Set<CopyNode>()
+    const folders = new Map<CopyNode, Set<string>>()
     for (const dir of plan.directories) {
       if (!validName(dir.name) || folders.has(dir) || (dir.parent ? !folders.has(dir.parent) :
         folders.size !== 0 || dir.name !== this.name)) throw new Error('copy-changed')
-      folders.add(dir)
+      if (dir.parent) this.reserveName(folders.get(dir.parent), dir.name)
+      folders.set(dir, new Set<string>())
     }
     if (!folders.size) throw new Error('copy-changed')
     let bytes = 0
@@ -407,6 +459,7 @@ export class UploadTask {
       const file = node.source
       if (!node.parent || !folders.has(node.parent) || !file || file.folder || !validName(file.name) ||
         file.name !== node.name || !Number.isSafeInteger(file.bytes) || file.bytes <= 0) throw new Error('copy-reply')
+      this.reserveName(folders.get(node.parent), node.name)
       if (file.bytes > limit) throw new Error('large')
       if (!copyCurrent(file)) throw new Error('account')
       bytes += file.bytes
@@ -424,7 +477,125 @@ export class UploadTask {
     this.files = plan.files.length
   }
 
-  private async tree(source: CopySource, publish: () => void, saved: (parent: string) => void): Promise<void> {
+  private reserveName(names: Set<string> | undefined, name: string): void {
+    const folded = name.normalize('NFC').toLowerCase()
+    if (!names || names.has(folded)) throw new Error('duplicate')
+    names.add(folded)
+  }
+
+  private rememberWrite(worker: UploadTask, reason: string): void {
+    // A pending Drive v1 reservation belongs to one exact child. Multiple
+    // interrupted siblings may each have a different server-issued ID.
+    if (worker.session?.reservation && worker.activeTarget) {
+      this.reservations.set(worker.activeTarget, worker.session.reservation)
+    }
+    if (!worker.session?.submitted && reason !== 'pending') return
+    this.uncertain = true
+    this.blocked.add(this.target)
+    if (worker.activeTarget) this.blocked.add(worker.activeTarget)
+  }
+
+  private async localFile(node: UploadNode, cookie: string, publish: () => void,
+    saved: (parent: string) => void): Promise<void> {
+    node.identity = await this.transfer(node, cookie, publish)
+    if (!node.identity) throw new Error('receipt')
+    if (this.session) this.session.submitted = false
+    this.completed++
+    this.verified += node.stat.size
+    this.done = this.verified
+    saved(node.parent?.remote ?? this.parent)
+  }
+
+  private async folderFiles(files: (UploadNode | CopyNode)[], cookie: string, slots: UploadSlots,
+    publish: () => void, saved: (parent: string) => void, selection?: UploadSelection): Promise<void> {
+    this.session?.close()
+    this.session = undefined
+    this.activeTarget = ''
+    let firstFailure = ''
+    let next = 0
+    // CopyTree has a single reader for path revalidation. Only this short
+    // step is serialized. Each leaf owns its session, cache and progress.
+    let checking: Promise<void> = Promise.resolve()
+    const run = async (): Promise<void> => {
+      while (!this.stopped && next < files.length) {
+        const node = files[next++]
+        if (!await slots.acquire()) return
+        let worker: UploadTask | undefined
+        let confirmed = ''
+        try {
+          this.check()
+          const item = selection ?? (node as CopyNode).source
+          if (!item) throw new Error('copy-changed')
+          const child = new UploadTask(this.id, this.platform, this.parent, item, this.binding,
+            this.owner, this.blocked, this.scope, this.workspace, this.account)
+          worker = child
+          child.queued = false
+          child.running = true
+          child.reservations = this.reservations
+          child.interruptBatch = this.interruptBatch
+          this.workers.add(child)
+          const changed = (): void => {
+            if (this.stopped) return
+            this.phase = child.phase
+            publish()
+          }
+          const received = (parent: string): void => { confirmed = parent }
+          if (selection) {
+            await child.localFile(node as UploadNode, cookie, changed, received)
+          } else {
+            const entry = node as CopyNode
+            const verify = checking.then(async (): Promise<void> => {
+              this.check()
+              await entry.verify(() => this.check())
+            })
+            checking = verify.catch(() => {})
+            await verify
+            this.check()
+            if (!entry.source || entry.source !== child.source || entry.source.name !== entry.name ||
+              !copyCurrent(entry.source)) throw new Error('copy-changed')
+            await child.relay(entry.source, changed, received, entry)
+          }
+        } catch (err) {
+          const reason = uploadFailure((err as Error)?.message || 'stopped')
+          if (worker) this.rememberWrite(worker, reason)
+          if (reason === 'copy-cleanup' || !this.stopped || this.stopped === 'background' && GROUP_FAILURES.includes(reason)) {
+            if (!this.uncertain && (FILE_FAILURES.includes(reason) || reason === 'copy-denied')) {
+              firstFailure = firstFailure || reason
+            } else {
+              this.stop(reason)
+              if (GROUP_FAILURES.includes(reason)) slots.stopGroup(reason)
+            }
+          }
+        } finally {
+          if (worker) {
+            worker.session?.close()
+            this.workers.delete(worker)
+            this.completed += worker.completed
+            this.verified += worker.verified
+            this.done = this.verified
+            this.skipped += worker.skipped
+            if (worker.skipped) this.total -= worker.source?.bytes ?? 0
+            if (worker.completed) this.reservations.delete(worker.activeTarget)
+          }
+          if (confirmed) saved(confirmed)
+          publish()
+          slots.release()
+        }
+      }
+    }
+    // Bound the waiters even for large trees. The global budget may grow
+    // while these workers are waiting, but Lanzou has a single form ID.
+    const running: Promise<void>[] = []
+    const count = Math.min(files.length, this.platform === 'lanzou' ? 1 : 8)
+    for (let i = 0; i < count; i++) running.push(run())
+    await Promise.all(running)
+    if (firstFailure && this.stopped === 'background') this.stopped = firstFailure
+    this.check()
+    if (firstFailure) throw new Error(firstFailure)
+  }
+
+  private async tree(source: CopySource, publish: () => void, saved: (parent: string) => void,
+    slots: UploadSlots): Promise<void> {
     if (!source.scan) throw new Error('copy-reply')
     const guard = (): void => this.check()
     try {
@@ -451,14 +622,8 @@ export class UploadTask {
         }
         await verifier.verifyCompleted(node.name, node.source.bytes, node.identity)
       }
-      for (const node of plan.files) {
-        if (node.identity || node.skipped) continue
-        await node.verify(guard)
-        if (!node.source || node.source.name !== node.name || !copyCurrent(node.source)) throw new Error('copy-changed')
-        await this.relay(node.source, publish, saved, node)
-        publish()
-      }
-      this.check()
+      const pending = plan.files.filter((node: CopyNode) => !node.identity && !node.skipped)
+      await this.folderFiles(pending, cookie, slots, publish, saved)
     } finally {
       try { await source.dispose() } catch { throw new Error('copy-cleanup') }
     }
@@ -468,7 +633,8 @@ export class UploadTask {
     return new Set<string>([this.platform === 'baidu' ? this.workspace : this.parent])
   }
 
-  private async process(plan: UploadSelection, publish: () => void, saved: (parent: string) => void): Promise<void> {
+  private async process(plan: UploadSelection, publish: () => void, saved: (parent: string) => void,
+    slots: UploadSlots): Promise<void> {
     const guard = (): void => this.check()
     this.phase = this.folder ? '检查文件夹' : '检查文件'
     publish()
@@ -497,50 +663,49 @@ export class UploadTask {
       }
       await verifier.verifyCompleted(node.name, node.stat.size, node.identity)
     }
-    for (const node of plan.files) {
-      if (node.identity) continue
-      node.identity = await this.transfer(node, cookie, publish)
-      if (this.session) this.session.submitted = false
-      this.completed++
-      this.verified += node.stat.size
-      this.done = this.verified
-      saved(node.parent?.remote ?? this.parent)
-      publish()
-    }
+    const pending = plan.files.filter((node: UploadNode) => !node.identity)
+    if (this.folder) await this.folderFiles(pending, cookie, slots, publish, saved, plan)
+    else if (pending.length) await this.localFile(pending[0], cookie, publish, saved)
     this.check()
   }
 
-  async run(publish: () => void, saved: (parent: string) => void): Promise<void> {
+  async run(publish: () => void, saved: (parent: string) => void, slots: UploadSlots): Promise<void> {
     const plan = this.selection
     const source = this.source
     if ((!plan && !source) || !this.queued || this.running || this.removed) return
     this.queued = false
     this.running = true
+    this.cancelWaiting = slots.cancel
+    this.interruptBatch = (reason: string): void => {
+      if (!this.stopped || this.stopped === 'background') this.stop(reason)
+      if (GROUP_FAILURES.includes(reason)) slots.stopGroup(reason)
+    }
+    let acquired = false
     try {
-      if (plan) await this.process(plan, publish, saved)
-      else if (source && this.folder) await this.tree(source, publish, saved)
+      if (!this.folder) {
+        acquired = await slots.acquire()
+        this.check()
+        if (!acquired) throw new Error('stopped')
+      }
+      if (plan) await this.process(plan, publish, saved, slots)
+      else if (source && this.folder) await this.tree(source, publish, saved, slots)
       else if (source) await this.relay(source, publish, saved)
       this.finished = true
       this.phase = !this.folder && this.reuseId ? '已秒传' : this.skipped && this.copying && !this.completed ?
         '全部已跳过' : '已完成'
       this.forget()
     } catch (err) {
-      const failure = (err as Error)?.message ?? ''
+      const failure = uploadFailure((err as Error)?.message ?? '')
       // Never resume a paused relay if the previous attempt's temporary
       // handle or cache could not be released.
-      const reason = !this.owner() ? 'account' : failure === 'copy-cleanup' ? failure : this.stopped || failure
-      // Drive v1 can expose a pending node before the first part is sent.
-      // Do not store its upload grant or assume it is safe to overwrite.
-      if (this.session?.reservation) {
-        this.reservationTarget = this.activeTarget
-        this.reservation = this.session.reservation
+      const reason = !this.owner() ? 'account' : failure === 'copy-cleanup' || GROUP_FAILURES.includes(failure) ?
+        failure : this.stopped || failure
+      if (GROUP_FAILURES.includes(reason)) {
+        this.stopped = reason
+        slots.stopGroup(reason)
       }
-      this.uncertain = this.session?.submitted === true || reason === 'pending'
+      this.rememberWrite(this, failure)
       if (this.uncertain) {
-        // Keep the specific child target blocked even after removing the row.
-        // A folder retry and a new direct pick must not replay the same create.
-        this.blocked.add(this.target)
-        if (this.activeTarget) this.blocked.add(this.activeTarget)
         this.phase = '结果未确认'
         this.error = (reason === 'login' ? '登录已过期。' : '') + uploadError('pending', true)
         this.forget()
@@ -553,12 +718,16 @@ export class UploadTask {
         this.phase = this.copying ? '复制失败' : '上传失败'
         this.done = this.verified
         this.error = uploadError(reason, false)
-        if (!['network', 'list', 'checksum', 'refused', 'quota', 'flow', 'reply', 'conflict', 'reserved',
-          'copy-network', 'copy-space', 'copy-wifi'].includes(reason)) this.forget()
+        if (!FILE_FAILURES.includes(reason) && !['quota', 'flow', 'rate-limit', 'copy-space', 'copy-wifi'].includes(reason)) {
+          this.forget()
+        }
       }
     } finally {
       this.session?.close()
       this.session = undefined
+      this.cancelWaiting = undefined
+      this.interruptBatch = undefined
+      if (acquired) slots.release()
       this.running = false
     }
   }

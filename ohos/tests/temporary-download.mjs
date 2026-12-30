@@ -220,6 +220,24 @@ test('a missing or incomplete queue on any cold start cannot release an active c
   }
 })
 
+test('a matched GCID or original MD5 never grants permission to remove a file without its destination ID',async()=>{
+  for(const p of ['pikpak','guangya']){
+    const f=setup(p)
+    const identity=p==='pikpak'?{contentRevision:'gcid:'+'ab'.repeat(20)}:{md5:'cd'.repeat(16)}
+    Object.assign(f.request.items[0],identity)
+    const restore=f.drive.restore
+    f.drive.restore=async(...args)=>{
+      await restore(...args)
+      Object.assign(f.state.copy,identity)
+      return []
+    }
+    await f.start()
+    assert.equal(f.record.copy,'')
+    await assert.rejects(f.cleanup)
+    assert.deepEqual(f.state.removed,[])
+  }
+})
+
 test('a file in an empty temporary folder is not a deletion receipt for providers with missing destination IDs', async () => {
   for(const p of ['guangya','pikpak','pan123','aliyun','baidu']){
     const f = setup(p)

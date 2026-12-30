@@ -208,6 +208,8 @@ export class TemporaryDirectory {
       if (rows.length !== 1 || !writable(file, dir.id, row.platform) ||
         parent.path.some((p: DriveFile) => p.id === file.id) ||
         !completeRestore(row.platform, request.items, ids, rows) ||
+        (row.platform === 'pikpak' && selected.contentRevision && file.contentRevision &&
+          selected.contentRevision !== file.contentRevision) ||
         (selected.md5 && file.md5 && selected.md5 !== file.md5)) throw new Error(ambiguous)
       await this.verify(dir)
       // A successful task may omit destination IDs. A same-name entry in
