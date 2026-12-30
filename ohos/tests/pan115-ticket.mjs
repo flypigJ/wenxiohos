@@ -198,7 +198,7 @@ test('two admitted segments keep a third read queued until the actual fetch sett
   job.ticket = Pan115Ticket.from(url)
   job.retry = new Retry()
   const running = []
-  job.pool = { get: () => new Promise(resolve => running.push(resolve)) }
+  job.pool = { limit: () => job.ticket.limit, get: () => new Promise(resolve => running.push(resolve)) }
   const segments = [0, 1].map(index => job.fetch(0, index, { first: index, last: index }))
   const reader = new OnlineReader(url, headers, true)
   const read = reader.read(1, 1, 0)

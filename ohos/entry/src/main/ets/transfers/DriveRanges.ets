@@ -1,4 +1,4 @@
-import { RangePool, RangeReply, RangeRetries } from './RangePool'
+import { MAX_STREAM_SPAN, RangePool, RangeReply, RangeRetries } from './RangePool'
 import { Pan115Ticket } from './Pan115Ticket'
 import { AccountStore } from '../cloud/AccountStore'
 import { RestoredRanges, VerifiedRanges, PROBE_SIZE, BLOCK_SIZE, CHECKPOINT_LIMIT, encodeRanges, decodeRanges } from './RangeCheckpoint'
@@ -283,6 +283,12 @@ export class DriveRanges {
     sample(this.item, Math.min(this.done < this.item.total ? this.item.total - 1 : this.item.total, received), now)
   }
 
+  private committed(index: number, size: number): void {
+    const count = Math.ceil(size / this.block)
+    for (let n = index; n < index + count; n++) this.complete.add(n)
+    this.done += size
+  }
+
   private async pooled(fd: number, index: number, piece: ByteSlice, pool: RangePool): Promise<void> {
     const key = String(index)
     try {
@@ -300,8 +306,7 @@ export class DriveRanges {
           throw new Error('storage')
         }
         this.progress.delete(key)
-        this.complete.add(index)
-        this.done += reply.bytes.byteLength
+        this.committed(index, reply.bytes.byteLength)
       }, this.item.total)
     } finally {
       this.progress.delete(key)
@@ -402,13 +407,28 @@ export class DriveRanges {
     if (!this.retry) throw new Error('cancelled')
     try {
       let repeated = false
+      let retryBlocks = false
       const previous = this.item.rangeReason
       await this.retry.request<void>(index, async (): Promise<void> => {
         if (ticket) await ticket.take(this)
         try {
           if (ticket && (this.failed || this.stopped || (this.item.owner &&
             !AccountStore.ownerAvailable(this.item.platform, this.item.owner)))) throw new Error('cancelled')
-          if (pool) return await this.pooled(fd, index, piece, pool)
+          if (pool) {
+            if (!retryBlocks) {
+              retryBlocks = index >= 0 && piece.last - piece.first + 1 > this.block
+              return await this.pooled(fd, index, piece, pool)
+            }
+            // RangeRetries authorizes re-entry only for a transient read.
+            // A slow route may not sustain the larger request. Commit its
+            // original blocks independently and keep the same retry budget.
+            for (let start = piece.first, n = index; start <= piece.last; start += this.block, n++) {
+              if (this.failed || this.stopped) throw new Error('cancelled')
+              if (this.complete.has(n)) continue
+              await this.pooled(fd, n, new ByteSlice(start, Math.min(piece.last, start + this.block - 1)), pool)
+            }
+            return
+          }
           await this.scheduledRange(fd, index, piece)
         } catch (err) {
           if (pool || (err as Error).message !== 'wrong-interval') throw err as Error
@@ -416,7 +436,7 @@ export class DriveRanges {
           repeated = true
           throw new Error('wrong-interval')
         } finally { ticket?.release() }
-      }, this.systemLanes)
+      }, pool ? pool.limit() : this.systemLanes)
       if (repeated && !this.failed && !this.changed && this.item.rangeReason === 'range-mismatch') {
         this.item.rangeReason = previous === 'range-mismatch' ? '' : previous
       }
@@ -451,9 +471,20 @@ export class DriveRanges {
   private systemSpan(remaining: number): number {
     if (this.systemLanes <= 8) return BLOCK_SIZE
     const budget = Math.floor(SystemRangeBudget.scratch / this.systemLanes)
-    const wave = Math.floor(remaining / (2 * this.systemLanes))
-    const blocks = Math.floor(Math.min(budget, wave) / this.block)
-    return Math.max(1, blocks) * this.block
+    const wave = Math.ceil(remaining / (2 * this.systemLanes * this.block))
+    return Math.min(Math.floor(budget / this.block), Math.max(1, wave)) * this.block
+  }
+
+  // Keep the first request on every lane small. Subsequent requests grow
+  // by at most 2x and aim for <=18s, well inside the 60s transfer timeout.
+  // Count queueing, storage and backpressure as part of that sample.
+  private streamSpan(remaining: number, previous: number, elapsed: number): number {
+    if (!previous || elapsed < 0 || this.playing || this.lanes > 64 || this.profile() !== 'quark_fast' ||
+      this.item.total < 64 * 1024 * 1024) return this.block
+    const pace = previous * 18000 / Math.max(1, elapsed)
+    const available = Math.floor(Math.min(MAX_STREAM_SPAN, previous * 2, pace) / this.block)
+    const wave = Math.round(remaining / (2 * this.lanes * this.block))
+    return Math.max(1, Math.min(available, wave)) * this.block
   }
 
   private async systemRange(fd: number, index: number, piece: ByteSlice): Promise<void> {
@@ -487,9 +518,7 @@ export class DriveRanges {
           }
         }
       } finally { await fs.close(file.fd) }
-      const blocks = Math.ceil(size / this.block)
-      for (let n = index; n < index + blocks; n++) this.complete.add(n)
-      this.done += size
+      this.committed(index, size)
     } finally {
       if (task) {
         this.abort.delete(task.tid)
@@ -502,6 +531,8 @@ export class DriveRanges {
   }
 
   private async worker(fd: number): Promise<void> {
+    let previous = 0
+    let elapsed = 0
     try {
       while (!this.stopped && !this.failed) {
         const priority = this.pool ? this.playing?.priority(this.cursor, this.reserved) : undefined
@@ -515,14 +546,21 @@ export class DriveRanges {
         if (start >= this.item.total) return
         // Reserve the entire missing run before awaiting so a second worker
         // cannot request the same bytes.
-        if (!this.pool) {
-          const end = Math.min(this.item.total, start + this.systemSpan(this.item.total - start))
-          while (this.probe + this.cursor * this.block < end && !this.complete.has(this.cursor)) this.cursor++
+        if (priority === undefined) {
+          const remaining = this.item.total - start
+          const span = this.pool ? this.streamSpan(remaining, previous, elapsed) : this.systemSpan(remaining)
+          const limit = Math.min(this.item.total, start + span)
+          while (this.probe + this.cursor * this.block < limit && !this.complete.has(this.cursor) &&
+            !this.reserved.has(this.cursor)) this.cursor++
         }
         const next = priority === undefined ? this.cursor : index + 1
         const end = Math.min(this.item.total, this.probe + next * this.block)
         try {
+          const before = Date.now()
+          const retries = this.item.retries
           await this.fetch(fd, index, new ByteSlice(start, end - 1))
+          previous = retries === this.item.retries && priority === undefined ? end - start : 0
+          elapsed = Date.now() - before
         } finally {
           if (priority !== undefined) this.reserved.delete(index)
         }
@@ -725,7 +763,12 @@ export class DriveRanges {
       else if (reason === 'storage') this.item.detail = '写入失败，请检查存储空间'
       return false
     } finally {
-      if (pool) await pool.close()
+      if (pool) {
+        await pool.close()
+        // A slower throttled lane may have reported its headers while a
+        // concurrent refusal was cancelling the rest. Do not renew on it.
+        if (this.item.rangeReason === 'denied' && pool.limited()) this.failure('limited')
+      }
       this.retry = undefined
       this.pool = undefined
       this.ticket = undefined
@@ -806,7 +849,8 @@ export class DriveRanges {
       const url = source?.url() ?? this.config.url
       const blocked = RangePool.cooling(url)
       const complete = !blocked && await this.run(path)
-      if (blocked || (!complete && !this.retained && RangePool.cooling(url))) {
+      const mayRetry = !this.retained || this.item.rangeReason === 'denied'
+      if (blocked || this.item.rangeReason === 'limited' || (!complete && mayRetry && RangePool.cooling(url))) {
         // Another job may have received the refusal during the probe.
         // Never retry it as a whole-file download on the same busy host.
         this.retained = true

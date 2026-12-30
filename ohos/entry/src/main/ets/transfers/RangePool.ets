@@ -22,10 +22,11 @@ export interface RangeObservation {
   timing: (handshake: boolean) => void
 }
 
-// A transport failure can affect the entire host, so network retries share
-// one lane. Isolated interval repairs still need system range admission.
+// One transient retry tests a failed route before allowing the rest of that
+// burst to share the existing repair lanes. All requests still take slots.
 export class RangeRetries {
   private readonly recovery: Promise<void>[] = []
+  private recovering?: Promise<boolean>
   private cursor: number = 0
   private stopped: boolean = false
   private readonly timers: Set<() => void> = new Set()
@@ -58,25 +59,35 @@ export class RangeRetries {
 
   async request<T>(index: number, send: () => Promise<T>, lanes: number = 1): Promise<T> {
     if (this.stopped) throw new Error('cancelled')
-    let slot = 0
     try {
       return await send()
     } catch (err) {
       const reason = (err as Error).message
       if (this.stopped || !this.item.retryLimit) throw err as Error
+      const available = Math.max(1, Math.min(4, Math.floor(lanes / 16)))
       if (reason === 'wrong-interval') {
         // A matching validator, total and a well-formed but wrong span
         // permit one new request. Never accept that response's bytes.
-        const available = Math.max(1, Math.min(4, Math.floor(lanes / 16)))
-        slot = this.cursor++ % available
-      } else if (reason !== 'transient') throw err as Error
+        return this.enqueue<T>(this.cursor++ % available, index, send)
+      }
+      if (reason !== 'transient') throw err as Error
+      if (available === 1) return this.enqueue<T>(0, index, send)
+      const failedAt = Date.now()
+      if (this.recovering) {
+        const ready = await this.recovering
+        if (this.stopped) throw new Error('cancelled')
+        const slot = ready ? this.cursor++ % available : 0
+        return this.enqueue<T>(slot, index, send, 0, 0, failedAt)
+      }
+      const before = this.verified()
+      const first = this.enqueue<T>(0, index, send)
+      this.recovering = first.then(() => this.verified() > before, () => false)
+      try { return await first } finally { this.recovering = undefined }
     }
-    return this.enqueue<T>(slot, index, send)
   }
 
   private enqueue<T>(slot: number, index: number, send: () => Promise<T>, attempt: number = 0,
-    stalled: number = 0): Promise<T> {
-    const failedAt = Date.now()
+    stalled: number = 0, failedAt: number = Date.now()): Promise<T> {
     const previous = this.recovery[slot] ?? Promise.resolve()
     const work = previous.then(() => this.recover<T>(slot, index, failedAt, send, attempt, stalled))
     this.recovery[slot] = work.then(() => {}, () => this.cancel())
@@ -113,6 +124,9 @@ export class RangeRetries {
   }
 }
 
+// A fast, checked interval can cover several checkpoint slots.
+export const MAX_STREAM_SPAN: number = 1024 * 1024
+
 // Bound memory and live connections globally, including concurrent folder jobs.
 // Waiters from other files take turns as connections are released.
 interface WaitingRange {
@@ -130,7 +144,7 @@ class Slots {
   private static queue: WaitingRange[] = []
 
   static async take(owner: RangePool, size: number, offset: number): Promise<void> {
-    if (!Number.isSafeInteger(size) || size < 1 || size > 256 * 1024) throw new Error('invalid')
+    if (!Number.isSafeInteger(size) || size < 1 || size > MAX_STREAM_SPAN) throw new Error('invalid')
     await new Promise<void>((resolve, reject) => {
       Slots.queue.push({ owner, size, offset, ready: resolve, cancel: () => reject(new Error('cancelled')) })
       Slots.admit()
@@ -146,6 +160,10 @@ class Slots {
     Slots.admit()
   }
 
+  private static wanted(range: WaitingRange, offsets: number[]): boolean {
+    return offsets.some((byte: number) => byte >= range.offset && byte < range.offset + range.size)
+  }
+
   static admit(): void {
     // Skip owners at their own cap, but let free bytes accumulate for the
     // first eligible request. Otherwise a busy 128 KiB stream can claim
@@ -158,9 +176,9 @@ class Slots {
       const first = Slots.queue[index]
       const needed = first.owner.needed?.()
       let choice = index
-      if (needed?.length && !needed.includes(first.offset)) {
+      if (needed?.length && !Slots.wanted(first, needed)) {
         const preferred = Slots.queue.findIndex((w: WaitingRange) => w.owner === first.owner &&
-          needed.includes(w.offset))
+          Slots.wanted(w, needed))
         if (preferred >= 0) choice = preferred
       }
       // Only swap this owner's slots once the chosen offset can start.
@@ -401,21 +419,35 @@ export class RangePool {
       this.rateLimited = true
       throw new Error('limited')
     }
-    if (expiredStatus(code)) throw new Error('denied')
+    if (expiredStatus(code)) throw new Error(this.limited() ? 'limited' : 'denied')
     if (code === 408 || code >= 500) throw new Error('transient')
     if (code === 200) throw new Error('range-ignored')
     if (code !== 206) throw new Error('invalid')
   }
 
-  // Distinguish requests actually receiving the requested representation
-  // from queued fetches and error pages. This never authorizes a write.
+  // An interrupted body is retryable only when the headers already received
+  // do not contradict the requested object and interval. Never commit here.
+  private checkInterval(headers: rcp.ResponseHeaders, piece: ByteSlice, total: number, validator: string): void {
+    const range = readField(headers, 'content-range')
+    const size = piece.last - piece.first + 1
+    const length = /\/(\d+)$/.exec(range)
+    if (total && length && Number(length[1]) !== total) throw new Error('version-changed')
+    if (validator) {
+      const tag = readField(headers, 'etag')
+      const identity = this.observation?.version(tag, readField(headers, 'last-modified'), readField(headers, 'date')) ?? tag
+      if (identity !== validator) throw new Error('version-changed')
+    }
+    const coding = readField(headers, 'content-encoding')
+    const declared = readField(headers, 'content-length')
+    if ((coding && coding.toLowerCase() !== 'identity') || (total && !validResponse(range, size, piece, total)) ||
+      (declared && (!/^\d+$/.test(declared) || Number(declared) !== size))) throw new Error('invalid')
+  }
+
   private matches(headers: rcp.ResponseHeaders, piece: ByteSlice, total: number, validator: string): boolean {
+    if (!validator) return false
     try {
-      const coding = readField(headers, 'content-encoding')
-      const identity = this.observation?.version(readField(headers, 'etag'), readField(headers, 'last-modified'),
-        readField(headers, 'date'))
-      return !!validator && identity === validator && (!coding || coding.toLowerCase() === 'identity') &&
-        validResponse(readField(headers, 'content-range'), piece.last - piece.first + 1, piece, total)
+      this.checkInterval(headers, piece, total, validator)
+      return true
     } catch { return false }
   }
 
@@ -486,6 +518,7 @@ export class RangePool {
         // An error page may be larger than the probe. Preserve a known
         // refusal even when we cancelled the response to bound its size.
         if (status) this.checkStatus(status)
+        if (status === 206 && incoming) this.checkInterval(incoming, piece, expectedSize, validator)
         if (overflow) throw new Error('invalid')
         throw new Error('transient')
       } finally {
@@ -500,9 +533,12 @@ export class RangePool {
       const range = readField(response.headers, 'content-range')
       const total = /\/(\d+)$/.exec(range)
       if (expectedSize && total && Number(total[1]) !== expectedSize) throw new Error('version-changed')
-      if (overflow) throw new Error('invalid')
-      if (length !== size) throw new Error('transient')
       const h = response.headers
+      if (overflow || length !== size) {
+        if (status === 206 && incoming && incoming !== h) this.checkInterval(incoming, piece, expectedSize, validator)
+        this.checkInterval(h, piece, expectedSize, validator)
+        throw new Error(overflow ? 'invalid' : 'transient')
+      }
       let type = ''
       if (this.authorizeCopy) {
         this.authorizeCopy()

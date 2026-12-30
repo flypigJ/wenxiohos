@@ -11,7 +11,7 @@ const source = ['TransferModel.ts', 'Parallel.ets', 'WifiAccess.ets', 'DownloadS
 const factory = new Function('AccountStore', 'request', 'fs', 'util', 'rcp', 'connection',
   'deviceInfo', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'Date', 'hash',
   stripTypeScriptTypes(source, {mode:'transform'}) +
-    '\nreturn { Queue, Phase, Download, WifiAccess, RangePool, DriveRanges, DownloadSource, lanesFor, sample, displaySize }')
+    '\nreturn { Queue, Phase, Download, WifiAccess, RangePool, RangeRetries, DriveRanges, DownloadSource, lanesFor, sample, displaySize }')
 
 const bytes = 315 * 1024 * 1024, ctx = {filesDir:'/app', cacheDir:'/cache'}
 const cdn = 'https://file.test/file?auth=private'
@@ -144,7 +144,8 @@ function simulate(mode='ok') {
           if (first) assert.equal(req.headers['If-Range'],mode==='strong-date'?'Wed, 10 Jun 2026 12:34:56 GMT':'"version"')
           await new Promise(resolve=>setImmediate(resolve))
           trace.outstanding--
-          const status=mode==='ignored'?200:mode==='denied'?403:mode==='limited'?429:206
+          if(first && trace.reply) return trace.reply(req,first,last)
+        const status=mode==='ignored'?200:mode==='denied'?403:mode==='limited'?429:206
           req.configuration?.tracing?.httpEventsHandler?.onStatusCodeReceive?.(status)
           if (status!==206) {
             req.destination(new ArrayBuffer(65536))
@@ -800,5 +801,250 @@ test('after a cold renewal the range reader requests exactly the missing bytes, 
       assert.equal(trace.starts.includes(job.probe+job.block),true)
       assert.equal(new Set(trace.starts).size,trace.starts.length)
     }
+  }
+})
+
+// Exercise the actual reservation loop with interval metadata only. One logical
+// block remains the unit of resumption even if a request covers more than one.
+function fastFixture(lanes=64,transport={}) {
+  let now=0
+  const model=fixture({},undefined,transport, { now:()=>now })
+  const total=330543057
+  const item=Object.assign(new model.Download(),{total,expectedSize:total,rangeMode:'auto',platform:'quark',
+    fast:true,rangeLanes:lanes,retryLimit:3})
+  const job=new model.DriveRanges(ctx,{url:cdn},item,lanes)
+  job.pool={limit:()=>lanes}
+  job.chooseBlock()
+  job.validator='"same"'
+  job.complete.add(-1)
+  job.done=job.probe
+  job.save=async()=>{}
+  return {...model,item,job,total,advance:ms=>{now+=ms}}
+}
+
+test('healthy fast transfers use fewer requests without changing coverage or extending a slow or playback lane',async()=>{
+  for(const mode of ['healthy','slow','ordinary','playing','many','restored','retry','agent']){
+    const lanes=mode==='many'?256:64
+    const {item,job,total,advance}=fastFixture(lanes)
+    if(mode==='ordinary')item.fast=false
+    if(mode==='playing')job.playing={priority:()=>undefined}
+    if(mode==='restored')job.block=128*1024
+    if(mode==='agent'){job.pool=undefined;job.systemLanes=64}
+    const {probe,block}=job, count=Math.ceil((total-probe)/block)
+    const done=new Set(),calls=[]
+    let seen=probe,inFlight=0,peak=0
+    if(mode==='restored') for(const index of [0,7,8,99,251,252,503,940,1250,2200]){
+      job.complete.add(index);done.add(index);seen+=block
+    }
+    job.fetch=async(fd,index,{first,last})=>{
+      const length=last-first+1
+      assert.equal(first,probe+index*block)
+      assert.ok(length>0&&length<=1024*1024&&last<total)
+      assert.ok(last+1===total || length%block===0)
+      calls.push(length)
+      for(let i=index;probe+i*block<=last;i++){
+        assert.equal(done.has(i),false)
+        done.add(i)
+      }
+      seen+=length
+      peak=Math.max(peak,inFlight+=length)
+      await Promise.resolve()
+      if(mode==='retry')item.retries++
+      advance(mode==='slow'?25000:2)
+      inFlight-=length
+    }
+    await Promise.all(Array.from({length:lanes},()=>job.worker(1)))
+    assert.equal(job.failed,false)
+    assert.equal(seen,total)
+    assert.equal(done.size,count)
+    assert.ok(peak<=64*1024*1024)
+    assert.equal(calls.at(-1),(total-probe)%block)
+    if(mode==='agent') assert.ok(calls.length<500)
+    else if(mode==='healthy'||mode==='restored'){
+      assert.ok(calls.length<count*0.6,mode+': '+calls.length)
+      assert.ok(calls.slice(0,lanes).every(n=>n===block))
+      assert.equal(Math.max(...calls),1024*1024)
+    } else assert.equal(calls.length,count)
+  }
+})
+
+test('coalescing adapts to the last completed interval, contracts near the tail and stays off during a seek',()=>{
+  const {job}=fastFixture()
+  const b=job.block
+  assert.equal(job.streamSpan(1000*b,0,0),b)
+  assert.equal(job.streamSpan(1000*b,b,21000),b)
+  assert.equal(job.streamSpan(1000*b,b,4000),2*b)
+  assert.equal(job.streamSpan(1000*b,2*b,7000),4*b)
+  assert.equal(job.streamSpan(1000*b,4*b,39000),b)
+  assert.equal(job.streamSpan(63*b,4*b,3000),b)
+  job.playing={priority:()=>undefined}
+  assert.equal(job.streamSpan(1000*b,4*b,1),b)
+})
+
+test('one verified positional write commits all covered slots, never the slots of a short write or wrong entity',async()=>{
+  for(const mode of ['ok','short','wrong','tail']){
+    const {fs,job,total}=fastFixture()
+    const {probe,block}=job
+    const index=mode==='tail'?Math.floor((total-probe)/block)-1:4
+    const piece={first:probe+index*block,last:Math.min(total,probe+(index+4)*block)-1}
+    const size=piece.last-piece.first+1
+    const writes=[]
+    fs.write=async(fd,data,{offset})=>{writes.push([offset,data.byteLength]);return size-(mode==='short'?1:0)}
+    const pool={get:async(p,tag,progress,consume)=>consume({range:'bytes '+p.first+'-'+p.last+'/'+total,
+      status:206,tag:mode==='wrong'?'"changed"':tag,bytes:{byteLength:size}})}
+    const work=job.pooled(1,index,piece,pool)
+    const ok=mode==='ok'||mode==='tail'
+    if(ok)await work
+    else await assert.rejects(work,mode==='short'?/storage/:/invalid/)
+    assert.equal(job.done,probe+(ok?size:0))
+    assert.deepEqual(writes,mode==='wrong'?[]:[[piece.first,size]])
+    for(let i=-1;i<5;i++) assert.equal(job.complete.has(index+i),ok&&i>=0&&i*block<size)
+  }
+})
+
+test('a transient merged read retries by block and skips already verified subranges without retrying refusals',async()=>{
+  for(const mode of ['transient','version-changed','denied','limited','storage','invalid','cancelled']){
+    const {job,item,RangeRetries}=fastFixture()
+    const {block,probe}=job
+    job.retry=new RangeRetries(item,()=>job.done)
+    const seen=[],writes=[]
+    let failOnce=true
+    job.pooled=async(fd,index,piece)=>{
+      const size=piece.last-piece.first+1
+      assert.equal(piece.first,probe+index*block)
+      seen.push([index,size])
+      if(size>block)throw Error(mode)
+      if(index===2&&failOnce){failOnce=false;throw Error('transient')}
+      assert.equal(job.complete.has(index),false)
+      writes.push(index)
+      job.committed(index,size)
+    }
+    const work=job.fetch(1,0,{first:probe,last:probe+4*block-1})
+    if(mode==='transient'){
+      await work
+      assert.deepEqual(seen,[[0,4*block],[0,block],[1,block],[2,block],[2,block],[3,block]])
+      assert.deepEqual(writes,[0,1,2,3])
+      assert.equal(item.retries,2)
+      assert.equal(job.done,probe+4*block)
+    } else {
+      await assert.rejects(work,new RegExp(mode))
+      assert.deepEqual(seen,[[0,4*block]])
+      assert.deepEqual(writes,[])
+      assert.equal(item.retries,0)
+    }
+  }
+})
+
+test('a transient wave waits for one verified recovery before sharing up to four existing retry lanes',async()=>{
+  for (const [mode,limit] of [['down',64],['busy',64],['cancel',64],['no-progress',64],['healthy',16],['healthy',32],['healthy',64]]){
+    const {RangeRetries,Download}=fixture()
+    const item=Object.assign(new Download(),{retryLimit:5})
+    let verified=0, active=0, peak=0, first=0
+    const retry=new RangeRetries(item,()=>verified)
+    const starts=[]
+    const claims=Array.from({length:64},(_,index)=>{
+      let tries=0
+      return retry.request(index,async()=>{
+        if(tries++===0)throw Error('transient')
+        if(!verified)first++
+        starts.push(index)
+        peak=Math.max(peak,++active)
+        await new Promise(done=>setImmediate(done))
+        active--
+        if(mode==='down')throw Error('transient')
+        if(mode==='busy')throw Error('limited')
+        if(mode==='cancel')retry.cancel()
+        if(mode!=='no-progress')verified++
+        return index
+      },limit)
+    })
+    const settled=await Promise.allSettled(claims)
+    if(['down','busy','cancel'].includes(mode)){
+      assert.equal(peak,1)
+      assert.equal(item.retries,mode==='down'?2:1)
+      assert.equal(starts.length,item.retries)
+      assert.ok(settled.slice(1).every(result=>result.status==='rejected'))
+    } else {
+      assert.deepEqual(settled.map(x=>x.value),Array.from({length:64},(_,i)=>i))
+      assert.equal(item.retries,64)
+      assert.equal(first,mode==='no-progress'?64:1)
+      assert.equal(peak,mode==='no-progress'?1:limit/16)
+    }
+  }
+})
+
+test('a short or interrupted merged 206 only splits if its response still describes the original bytes',async()=>{
+  for(const abort of [true,false]) for(const [field,value,reason] of [
+    ['ETag','"new"','version-changed'],['Content-Range','bytes 8192-1056767/330543058','version-changed'],
+    ['Content-Range','bytes 8193-1056768/330543057','invalid'],['Content-Encoding','gzip','invalid'],
+    ['Content-Length','1','invalid'],['ETag','"same"',null]
+  ]){
+    const ranges=[],writes=[]
+    const api={Request:class { constructor(url,method,headers){ this.range=headers.Range } },
+      createSession:()=>({cancel(){},close(){},async fetch(req){
+        const events=req.configuration.tracing.httpEventsHandler
+        const [first,last]=req.range.slice(6).split('-').map(Number)
+        const headers={ETag:'"same"','Content-Range':'bytes '+first+'-'+last+'/'+total}
+        ranges.push(req.range)
+        if(ranges.length===1)headers[field]=value
+        events.onStatusCodeReceive(206)
+        events.onHeaderReceive(headers)
+        req.destination(new ArrayBuffer(ranges.length===1?2:last-first+1))
+        if(abort&&ranges.length===1)throw Error('interrupted')
+        return {statusCode:206,headers}
+      }})}
+    const {job,item,total,fs,RangePool,RangeRetries}=fastFixture(64,api)
+    fs.write=async(fd,buffer,{offset})=>{writes.push(offset);return buffer.byteLength}
+    const pool=job.pool=new RangePool(cdn,{},false,64)
+    pool.observation={version:tag=>tag,probe(){},payload(){},timing(){}}
+    job.retry=new RangeRetries(item,()=>job.done)
+    assert.ok(await pool.open())
+    try {
+      const {probe,block}=job
+      const work=job.fetch(1,0,{first:probe,last:probe+4*block-1})
+      if(reason){
+        await assert.rejects(work,new RegExp(reason),field)
+        assert.deepEqual(ranges,['bytes=8192-1056767'])
+        assert.deepEqual(writes,[])
+        assert.equal(item.retries,0)
+      }else{
+        await work
+        assert.equal(item.retries,1)
+        assert.equal(ranges.length,5)
+        assert.deepEqual(writes,[0,1,2,3].map(i=>probe+i*block))
+      }
+    } finally { await pool.close() }
+  }
+})
+
+test('a slow throttling response takes precedence over an overlapping 403 before any URL renewal',async()=>{
+  for(const code of [429,503]){
+    const {trace,prepare,Queue,DownloadSource,RangePool,files}=simulate()
+    const {item,job}=await prepare()
+    let renewals=0,seen=0
+    job.source=new DownloadSource(cdn,{},trace.total,async()=>{
+      renewals++
+      throw Error('unexpected renewal')
+    },()=>true)
+    trace.reply=async(req)=>{
+      if(++seen===1){
+        const events=req.configuration.tracing.httpEventsHandler
+        const headers={'Retry-After':'120'}
+        events.onStatusCodeReceive(code)
+        events.onHeaderReceive(headers)
+        await new Promise(resolve=>setImmediate(resolve))
+        return {statusCode:code,headers}
+      }
+      return {statusCode:403,headers:{}}
+    }
+    const part=Queue.path(item)+'.part'
+    assert.equal(await job.start(part),false)
+    assert.ok(seen>=2)
+    assert.equal(RangePool.cooling(cdn),true)
+    assert.equal(renewals,0)
+    assert.equal(item.rangeReason,'limited')
+    assert.equal(item.sourceExpired,false)
+    assert.ok(job.preserve())
+    assert.deepEqual(JSON.parse(files.get(part+'.ranges')).pieces,[-1])
   }
 })

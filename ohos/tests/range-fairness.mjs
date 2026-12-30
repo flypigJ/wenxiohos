@@ -85,3 +85,45 @@ test('tiny requests still share the global 512 connection limit', async () => {
   await pending
   assert.equal(admitted, true)
 })
+
+test('a larger stream reserves its full byte budget until the positional write settles', async()=>{
+  const slots=load()
+  const owner={limit:()=>64}
+  const next={limit:()=>512}
+  const mib=1024*1024
+  await Promise.all(Array.from({length:64},(_,n)=>slots.take(owner,mib,n*mib)))
+  assert.equal(slots.bytes,64*mib)
+  await assert.rejects(slots.take(next,mib+1,0),/invalid/)
+  let admitted=0
+  const pending=Array.from({length:9},(_,n)=>slots.take(next,small,n*small).then(()=>admitted++))
+  await tick()
+  assert.equal(admitted,0)
+  slots.release(owner,mib)
+  await tick()
+  assert.equal(admitted,8)
+  assert.equal(slots.bytes,64*mib)
+  slots.release(owner,mib)
+  await Promise.all(pending)
+  for(let i=0;i<62;i++)slots.release(owner,mib)
+  for(let i=0;i<9;i++)slots.release(next,small)
+  assert.equal(slots.bytes,0)
+  assert.equal(slots.used,0)
+})
+
+test('a late playback seek promotes the queued range containing the byte, excluding its upper bound', async()=>{
+  for (const block of [403,404,405,407,408]) {
+    const slots=load()
+    const active={limit:()=>64}, video={limit:()=>1}, starts=[]
+    const size=large*4, offset=i=>8192+i*large
+    await Promise.all(Array.from({length:64},(_,i)=>slots.take(active,size,i*size)))
+    const waiting=[400,404].map(i=>slots.take(video,size,offset(i)).then(()=>starts.push(i)))
+    video.needed=()=>[offset(block)]
+    slots.release(active,size)
+    await tick()
+    assert.deepEqual(starts,[block>=404&&block<408?404:400])
+    slots.release(video,size)
+    await Promise.all(waiting)
+    assert.equal(starts.length,2)
+    slots.release(video,size)
+  }
+})
