@@ -19,7 +19,8 @@ class ExportPlan {
     for (const item of batch.items) {
       const separator = item.file.indexOf('_')
       const path = Queue.path(item)
-      if (item.phase !== Phase.Done || item.platform !== first.platform || item.owner !== first.owner ||
+      if (item.phase !== Phase.Done || item.verifiedFile && !Queue.verify(item) ||
+        item.platform !== first.platform || item.owner !== first.owner ||
         item.batchTitle !== first.batchTitle || local.has(path) || path !== root + '/' + item.file ||
         separator < 1 || !UUID.test(item.file.slice(0, separator)) || item.file.slice(separator + 1) !== item.name ||
         !item.name || /[/\\\x00-\x1f\x7f]/.test(item.name) || !Number.isSafeInteger(item.received) ||

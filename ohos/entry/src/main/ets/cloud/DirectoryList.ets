@@ -6,6 +6,7 @@ import { DirectoryRows } from './DirectoryRows'
 import { FileGlyph } from './FileIcons'
 import { ThumbnailSession } from './ThumbnailSession'
 import { ActionTile, fileCommandIcon, fileMenuOptions, fileSummary } from './FileControls'
+import { canSelectFolder } from '../transfers/FolderWriter'
 import { kind } from '../core/Links'
 import { EmptyList } from '../core/Controls'
 import { ucVideo } from './UcContent'
@@ -118,7 +119,7 @@ export struct DirectoryList {
         if (this.copyShortcut(item) && this.direct(item)) {
           this.command('下载', $r('sys.symbol.arrow_down_circle'), item)
         }
-        if (this.direct(item)) {
+        if (this.direct(item) && canSelectFolder()) {
           this.command('下载到…', $r('sys.symbol.folder'), item)
         }
         if (this.direct(item) && canCopyDownload(this.platform, this.drive, item)) {

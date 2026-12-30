@@ -1,11 +1,14 @@
 // AGPL-3.0-only. No remote name, URL, grant or account identifier is a path.
 import { fileIo as fs, statfs } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
+import { sameStat } from '../uploads/UploadFile'
 
 const CACHE_PREFIX = 'wenxi-drive-copy-v1-'
 const CACHE_NAME = /^wenxi-drive-copy-v1-[a-f0-9]{32}-[A-Za-z0-9]{6}$/
 const PAYLOAD = 'original'
 const RESERVE = 32 * 1024 * 1024
+const RETRY_BYTES = 512 * 1024 * 1024
+const RETRY_MS = 5 * 60 * 1000
 
 function cacheRoot(path: string): boolean {
   return path.startsWith('/') && path.length > 1 && path.length < 3800 &&
@@ -25,14 +28,43 @@ export class CopyCache {
   private static live: Set<string> = new Set()
   private static reserved: number = 0
   private static written: number = 0
+  private static held: Map<CopyCache, number> = new Map()
   private root: string
   private rootIno?: bigint
   private dir: string = ''
   private dirIno?: bigint
   private fileIno?: bigint
+  private initial?: fs.Stat
+  private since: number = 0
+  private expiry: number = -1
   private reserved: number = 0
 
   constructor(root: string) { this.root = root }
+
+  static fitsRetry(bytes: number): boolean {
+    return Number.isSafeInteger(bytes) && bytes > 0 && bytes <= RETRY_BYTES
+  }
+
+  // Retain only complete, already-opened originals. Active writes continue
+  // to use statfs and reservations; these bytes are already on disk.
+  hold(bytes: number, expired: () => void): boolean {
+    if (!this.initial || this.initial.size !== bytes || !CopyCache.fitsRetry(bytes) ||
+      CopyCache.held.size >= 2 || CopyCache.held.has(this)) return false
+    let total = bytes
+    for (const size of CopyCache.held.values()) total += size
+    if (total > RETRY_BYTES) return false
+    this.since = Date.now()
+    this.expiry = setTimeout(expired, RETRY_MS)
+    CopyCache.held.set(this, bytes)
+    return true
+  }
+
+  take(): boolean {
+    if (!CopyCache.held.delete(this)) return false
+    clearTimeout(this.expiry)
+    const elapsed = Date.now() - this.since
+    return elapsed >= 0 && elapsed < RETRY_MS
+  }
 
   // rmdir is recursive on HarmonyOS. Never pass it an unverified or nonempty
   // directory, including a directory containing a symlink or an unknown file.
@@ -143,6 +175,10 @@ export class CopyCache {
     this.reserved = 0
   }
 
+  matches(stat: fs.Stat): boolean {
+    return !!this.initial && sameStat(this.initial, stat)
+  }
+
   async readOnly(length: number): Promise<fs.File> {
     await this.checkDir()
     const path = this.dir + '/' + PAYLOAD
@@ -153,6 +189,8 @@ export class CopyCache {
     try {
       const stat = await fs.stat(file.fd)
       if (!regular(stat) || stat.ino !== this.fileIno || stat.size !== length) throw new Error('copy-space')
+      if (this.initial && !this.matches(stat)) throw new Error('copy-space')
+      this.initial = stat
       await this.checkDir()
       return file
     } catch {
@@ -162,6 +200,8 @@ export class CopyCache {
   }
 
   async dispose(): Promise<void> {
+    this.take()
+    this.initial = undefined
     this.release()
     if (!this.dir) return
     try {

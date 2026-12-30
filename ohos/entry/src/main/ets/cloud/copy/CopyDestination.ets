@@ -191,7 +191,7 @@ export struct CopyDestination {
     if (!this.family) return this.selection
     if (!this.validFamily()) return []
     return this.selection.map((file: DriveFile): DriveFile =>
-      ({ id: '', name: file.name, bytes: file.bytes, folder: false, download: '' }))
+      ({ id: '', name: file.name, bytes: file.bytes, folder: file.folder, download: '' }))
   }
 
   private async submit(destination: string, directory?: DriveFile, trail?: DriveFile[]): Promise<void> {
@@ -220,7 +220,8 @@ export struct CopyDestination {
         if (share) return createShareCopy(context, share, path ?? this.sharePath, file, Queue.options(), this.source, binding)
         const parent = path ? (path.length ? path[path.length - 1].id : '0') : this.parent
         if (this.family) {
-          return new DriveCopy(context, this.platform, parent, file, wifi, this.source, binding, undefined, path)
+          return file.folder ? new CopyTree(context, this.platform, parent, file, wifi, this.source, binding, undefined, path) :
+            new DriveCopy(context, this.platform, parent, file, wifi, this.source, binding, undefined, path)
         }
         return file.folder ? new CopyTree(context, this.platform, parent, file, wifi, this.source, binding) :
           new DriveCopy(context, this.platform, parent, file, wifi, this.source, binding)

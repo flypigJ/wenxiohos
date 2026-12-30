@@ -192,21 +192,27 @@ export function fileDate(ms?: number): string {
     ' ' + two(date.getHours()) + ':' + two(date.getMinutes())
 }
 
+// Search hits carry their own parent and account scope. Compare the files
+// in place so equal IDs from different folders never have to be joined.
+export function compareFiles(a: DriveFile, b: DriveFile, order: FileOrder, reverse: boolean,
+  romanize?: Romanize): number {
+  if (a.folder !== b.folder) return a.folder ? -1 : 1
+  let diff = 0
+  if (order === '时间') {
+    if (!!a.modified !== !!b.modified) return a.modified ? -1 : 1
+    diff = a.modified && b.modified ? a.modified - b.modified : compareName(a, b, romanize)
+  } else if (order === '大小') diff = a.bytes - b.bytes
+  else if (order === '类型' && !a.folder) diff = fileType(a.name).localeCompare(fileType(b.name))
+  else if (order === '名称') diff = compareName(a, b, romanize)
+  if (order === '类型' && !diff) return compareName(a, b, romanize)
+  return reverse ? -diff : diff
+}
+
 export function filterFiles(files: DriveFile[], query: string, order: FileOrder, reverse: boolean,
   romanize?: Romanize): DriveFile[] {
   const word = query.toLowerCase().trim()
-  return files.filter((f: DriveFile) => f.name.toLowerCase().includes(word)).sort((a: DriveFile, b: DriveFile) => {
-    if (a.folder !== b.folder) return a.folder ? -1 : 1
-    let diff = 0
-    if (order === '时间') {
-      if (!!a.modified !== !!b.modified) return a.modified ? -1 : 1
-      diff = a.modified && b.modified ? a.modified - b.modified : compareName(a, b, romanize)
-    } else if (order === '大小') diff = a.bytes - b.bytes
-    else if (order === '类型' && !a.folder) diff = fileType(a.name).localeCompare(fileType(b.name))
-    else if (order === '名称') diff = compareName(a, b, romanize)
-    if (order === '类型' && !diff) return compareName(a, b, romanize)
-    return reverse ? -diff : diff
-  })
+  return files.filter((f: DriveFile) => f.name.toLowerCase().includes(word))
+    .sort((a: DriveFile, b: DriveFile) => compareFiles(a, b, order, reverse, romanize))
 }
 
 export function changeDirection(before: number, after: number): number {

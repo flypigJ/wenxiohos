@@ -7,10 +7,13 @@ import { test } from 'node:test'
 const read = name => readFileSync(new URL('../entry/src/main/ets/transfers/' + name, import.meta.url), 'utf8')
   .replace(/^import .+$/gm, '').replace(/^export /gm, '')
 const panel = read('TransferPanel.ets')
-const methods = panel.slice(panel.indexOf('  private async operate('), panel.indexOf('  private group():'))
-const source = [read('TransferModel.ts'),read('Queue.ets'),'class Panel {',methods,'}'].join('\n')
+const methods = (from,to) => panel.slice(panel.indexOf('  private '+from),panel.indexOf('  private '+to))
+const source = [read('TransferModel.ts'),read('Folder.ts'),read('Queue.ets'),'class Panel {',
+  methods('groupDownloads()', 'toast('), methods('async operate(', 'update('),
+  methods('exportable(', 'expand('),'}'].join('\n')
 const load = new Function('request','AccountStore','touchFeedback','fs','$r',
-  stripTypeScriptTypes(source,{mode:'transform'}) + '\nreturn {Queue,Phase,Download,Panel,active}')
+  stripTypeScriptTypes(source,{mode:'transform'}) +
+  '\nreturn {Queue,Phase,Download,Panel,active,DownloadFilter,Delivery,downloadFilters,matchesDownload}')
 const turn = () => new Promise(resolve => setImmediate(resolve))
 
 function fixture(){
@@ -43,7 +46,8 @@ function fixture(){
   Queue.initialized=true
   Queue.save=()=>true
   Queue.schedule=()=>{}
-  const view=Object.assign(new Panel(),{messages:[],selected:[],refresh(){},toast(s){this.messages.push(s)}})
+  const view=Object.assign(new Panel(),{messages:[],selected:[],tab:0,statusFilter:types.DownloadFilter.All,
+    refresh(){this.rows=Queue.all();this.groupDownloads()},toast(s){this.messages.push(s)}})
   function add(id,phase=Phase.Running,kind='system'){
     const item=Object.assign(new Download(),{tid:id,phase})
     Queue.index.items.push(item)
@@ -216,6 +220,110 @@ test('overlapping automatic pause, user pause and removal settle once, without a
   await Promise.all([tick,...overlap])
   assert.deepEqual(log,['pause second','remove second'])
   assert.deepEqual(Queue.all().map(x=>x.tid),['first'])
+})
+
+test('primary tabs and their secondary statuses partition the live queue without mixing file and export failures',()=>{
+  const {view,add,Phase,Delivery,DownloadFilter:F,downloadFilters,matchesDownload}=fixture()
+  for (const phase of Object.values(Phase)) add(phase,phase)
+  add('export',Phase.Done).delivery=Delivery.Failed
+  add('review',Phase.Done).delivery=Delivery.Review
+  add('absent',Phase.Invalid).delivery=Delivery.Failed
+  view.refresh()
+  for (const row of view.rows) {
+    assert.equal([1,2].filter(tab=>matchesDownload(row,tab)).length,1)
+    for (const tab of [0,1,2]) {
+      const choices=downloadFilters(tab).slice(1)
+      const accepted=choices.filter(status=>matchesDownload(row,tab,status))
+      assert.equal(accepted.length,matchesDownload(row,tab)?1:0)
+    }
+  }
+  const picked=(tab,status)=>{
+    view.chooseTab(tab)
+    view.chooseStatus(downloadFilters(tab).indexOf(status))
+    view.groupDownloads()
+    return view.matching().map(item=>item.tid).sort()
+  }
+  assert.deepEqual(picked(1,F.Active),[Phase.Ready,Phase.Running,Phase.Waiting].sort())
+  assert.deepEqual(picked(1,F.Paused),[Phase.Paused])
+  assert.deepEqual(picked(1,F.Failed),[Phase.Failed])
+  assert.deepEqual(picked(1,F.Lost),[Phase.Lost])
+  view.chooseTab(2)
+  assert.equal(view.statusFilter,F.All)
+  assert.deepEqual(picked(2,F.Invalid),[Phase.Invalid,'absent'].sort())
+  assert.deepEqual(picked(2,F.Delivery),['export','review'])
+  assert.deepEqual(picked(2,F.Normal),[Phase.Done])
+  view.chooseTab(0)
+  assert.equal(view.statusFilter,F.All)
+  assert.equal(view.matching().length,view.rows.length)
+})
+
+test('filtered groups preserve whole-folder progress but only select and delete visible rows',async()=>{
+  const {Queue,view,add,Phase,DownloadFilter:F,log}=fixture()
+  const rows=[add('failed',Phase.Failed),add('ready',Phase.Paused),add('saved',Phase.Done)]
+  for(const item of rows) Object.assign(item,{batchId:'tree',batchTitle:'Folder',safePath:['Folder',item.tid]})
+  add('other',Phase.Failed)
+  view.statusFilter=F.Failed
+  view.refresh()
+  const group=view.buckets.find(g=>g.id==='tree')
+  assert.equal(group.count,3)
+  assert.equal(group.done,1)
+  assert.equal(view.visibleCount,2)
+  assert.equal(view.exportable(group),false)
+  view.selectGroup(group)
+  assert.deepEqual(view.selected,['failed'])
+  view.selectVisible()
+  assert.deepEqual(view.group().map(row=>row.tid),['other','failed'])
+  view.selectVisible()
+  assert.deepEqual(view.selected,[])
+  view.selectGroup(group)
+  let confirm
+  view.getUIContext=()=>({showAlertDialog:options=>{confirm=options}})
+  view.askRemove(view.group())
+  assert.match(confirm.message,/1 个任务/)
+  confirm.secondaryButton.action()
+  await turn()
+  assert.deepEqual(log,['remove failed'])
+  assert.deepEqual(Queue.all().map(row=>row.tid),['other','saved','ready'])
+  assert.equal(view.visibleCount,1)
+})
+
+test('status changes, new reservations and filter switches invalidate an open delete confirmation',async()=>{
+  for(const edit of ['phase','replacement','tab','add']){
+    const {view,add,Phase,DownloadFilter:F,log}=fixture()
+    const first=add('first',Phase.Failed)
+    add('second',Phase.Failed)
+    view.statusFilter=F.Failed
+    view.refresh()
+    view.selectVisible()
+    let confirm
+    view.getUIContext=()=>({showAlertDialog:options=>{confirm=options}})
+    view.askRemove(view.group())
+    if(edit==='phase')first.phase=Phase.Done
+    if(edit==='replacement')first.file='new'
+    if(edit==='tab')view.chooseTab(2)
+    if(edit==='add')add('new',Phase.Failed)
+    view.refresh()
+    confirm.secondaryButton.action()
+    await turn()
+    if(edit==='add')assert.deepEqual(log,['remove first','remove second'])
+    else {
+      assert.deepEqual(log,[])
+      assert.match(view.messages[0],/重新选择/)
+    }
+  }
+})
+
+test('a stale group action never resumes an item outside the visible filter',async()=>{
+  const {view,add,Phase,DownloadFilter:F,log}=fixture()
+  const first=add('first',Phase.Failed),second=add('second',Phase.Failed)
+  view.statusFilter=F.Failed
+  view.refresh()
+  second.phase=Phase.Paused
+  await view.operate([first,second],'resume')
+  assert.deepEqual(log,[])
+  assert.equal(view.visibleCount,1)
+  assert.equal(first.phase,Phase.Failed)
+  assert.equal(second.phase,Phase.Paused)
 })
 
 test('a stale delete selection cannot apply to a reused system task ID',async()=>{

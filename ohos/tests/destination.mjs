@@ -19,6 +19,132 @@ const requestDismiss = new Function('event', stripTypeScriptTypes('(' + dismiss 
 const folder = id => ({id, name:id, folder:true})
 const tick = () => new Promise(resolve => setImmediate(resolve))
 
+function picker(mode, conflict=false){
+  const reads=[],writes=[],messages=[]
+  const same=(id,modified,bytes)=>({...folder(id),name:'照片',modified,bytes})
+  const selected={id:'original',name:'目标.txt',folder:false,bytes:19}
+  const tree={
+    '0':[folder('alpha'),folder('beta')],
+    alpha:[same('first',1,40),same('second',2,20),folder('other')],
+    beta:[same('third',3,30)],
+    second:[folder('unrelated'),...(conflict?[{...selected,id:'existing'}]:[])]
+  }
+  const owner={connect:async()=>{},list:async id=>{reads.push(id);return tree[id]??[]}}
+  const view=Object.assign(new Destination(),{
+    platform:'quark',source:mode==='move'?'original-parent':'',copying:mode==='copy',
+    owner,selection:[selected],
+    commit:async(parent,directory,path)=>writes.push([parent,directory?.id,path.map(f=>f.id)]),
+    getUIContext:()=>({getPromptAction:()=>({showToast:o=>messages.push(o.message)})}),
+    onBackReady:fn=>{view.back=fn},onError:error=>assert.fail(error)
+  })
+  view.aboutToAppear()
+  return {view,reads,writes,messages,tree}
+}
+
+test('move, save and cross-drive filtering leave the exact selected parent visible and never select by name',async()=>{
+  for(const mode of ['move','save','copy']){
+    const {view,reads,writes}=picker(mode)
+    await tick()
+    const old=view.rows[1]
+    view.search(' ALP ')
+    assert.deepEqual(view.rows.map(r=>r.item.id),['alpha'])
+    view.choose(old)
+    assert.equal(view.parent(),'0')
+    view.choose(view.rows[0])
+    await tick()
+    assert.equal(view.query,'')
+    view.search('照片')
+    assert.deepEqual(view.rows.map(r=>r.item.id),['alpha','first','second'])
+    const before=view.rows[1]
+    const label=view.rows[2].label
+    assert.notEqual(before.label,label)
+    view.sortBy('时间')
+    assert.deepEqual(view.rows.map(r=>r.item.id),['alpha','second','first'])
+    assert.equal(view.rows[1].label,label)
+    view.choose(before)
+    assert.deepEqual(reads,['0','alpha'])
+    view.choose(view.rows[1])
+    await tick()
+    assert.equal(view.parent(),'second')
+    assert.ok(view.location.includes('alpha') && view.location.includes(label))
+    view.search('no result')
+    assert.deepEqual(view.rows.map(r=>r.item.id),['alpha','second'])
+    assert.equal(view.matchCount,0)
+    assert.ok(view.rows.at(-1).selected)
+    await view.accept()
+    assert.deepEqual(writes,[])
+    assert.equal(view.back(),true)
+    assert.equal(view.query,'')
+    assert.equal(view.parent(),'second')
+    await view.accept()
+    assert.deepEqual(writes,[['second','second',['alpha','second']]])
+    assert.deepEqual(reads,['0','alpha','second'])
+  }
+})
+
+test('the full unfiltered directory remains authoritative for conflicts, including non-folder entries',async()=>{
+  for (const mode of ['move','save','copy']){
+    const {view,writes,reads,messages}=picker(mode,true)
+    await tick()
+    view.choose(view.rows[0])
+    await tick()
+    view.search('照片')
+    view.sortBy('大小')
+    assert.deepEqual(view.rows.map(r=>r.item.id),['alpha','first','second'])
+    view.sortBy('大小')
+    assert.deepEqual(view.rows.map(r=>r.item.id),['alpha','second','first'])
+    view.choose(view.rows[1])
+    await tick()
+    view.search('unrelated')
+    view.sortBy('名称')
+    assert.match(view.issue,/同名/)
+    view.search('')
+    await view.accept()
+    assert.match(messages.at(-1),/同名/)
+    assert.deepEqual(writes,[])
+    assert.deepEqual(reads,['0','alpha','second'])
+  }
+})
+
+test('ambiguous same-ID rows stay disabled and replacing the visible path cannot redirect a submit',async()=>{
+  const {view,writes,reads,messages,tree}=picker('move')
+  tree['0'].push(folder('duplicate'),{...folder('duplicate'),name:'other'})
+  await tick()
+  view.search('duplicate')
+  assert.equal(view.rows.length,1)
+  assert.equal(view.rows[0].disabled,true)
+  view.choose(view.rows[0])
+  assert.deepEqual(reads,['0'])
+  view.search('alpha')
+  view.choose(view.rows[0])
+  await tick()
+  view.path=[folder('beta')]
+  await view.accept()
+  assert.match(messages.at(-1),/变化/)
+  assert.deepEqual(writes,[])
+})
+
+test('switching a save destination clears the filter and invalidates previous rows with matching names',async()=>{
+  const writes=[]
+  const owner=id=>({connect:async()=>{},list:async parent=>parent==='0'?[{...folder(id),name:'相同目录'}]:[]})
+  const manual={owner:owner('a'),choices:()=>[{id:'a'},{id:'b'}],current:entry=>entry===manual.owner,
+    verify:async()=>{},select:async id=>{manual.owner=owner(id)},recall:async(_owner,rows)=>({path:[],levels:[],rows})}
+  const view=Object.assign(new Destination(),{owner:manual.owner,manual,selection:[folder('source')],
+    commit:async parent=>writes.push(parent),onError:error=>assert.fail(error)})
+  view.aboutToAppear()
+  await tick()
+  view.search('相同')
+  const old=view.rows[0]
+  await view.switchOwner(1)
+  assert.equal(view.query,'')
+  view.choose(old)
+  assert.equal(view.parent(),'0')
+  view.choose(view.rows[0])
+  await tick()
+  await view.accept()
+  assert.deepEqual(writes,['b'])
+})
+
 function sheet() {
   const reads = [], writes = [], errors = []
   const write = (kind, parent) => new Promise(resolve => writes.push({kind, parent, resolve}))

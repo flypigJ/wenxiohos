@@ -72,13 +72,35 @@ export function familyCopyPath(platform: string, path: DriveFile[]): boolean {
   return true
 }
 
-// Only callers supplying the complete, selected personal path may opt in.
-// Shares, directory walks and recovery deliberately use the two-argument form.
+// A family locator only lives as long as its original listing and account.
+export function familySnapshot(path: DriveFile[]): DriveFile[] {
+  return path.map((dir: DriveFile): DriveFile => ({
+    id: dir.id, name: dir.name, folder: true, space: dir.space, spaceId: dir.spaceId,
+    bytes: 0, modified: dir.modified, readOnly: true, download: ''
+  }))
+}
+
+export async function recheckFamilyPath(platform: string, path: DriveFile[],
+  list: (parent: string) => Promise<DriveFile[]>): Promise<void> {
+  if (!familyCopyPath(platform, path)) throw new Error('copy-denied')
+  let parent = '@spaces'
+  for (const dir of path) {
+    const rows = await list(parent)
+    const found = rows.filter((row: DriveFile) => row.id === dir.id)
+    if (found.length !== 1 || found[0].name !== dir.name || found[0].modified !== dir.modified) throw new Error('copy-changed')
+    if (!familyNode(platform, path[0].id, found[0], parent === '@spaces', true)) throw new Error('copy-denied')
+    parent = dir.id
+  }
+}
+
+// Shares and cold-start recovery deliberately use the two-argument form.
 export function copySelection(file: DriveFile, platform: string = '', familyPath?: DriveFile[]): boolean {
   if (familyPath?.length && (familyPath[0].id.startsWith('@') || familyPath[0].spaceId?.startsWith('@'))) {
-    if (!familyCopyPath(platform, familyPath) || !familyNode(platform, familyPath[0].id, file, false, false) ||
-      !validName(file.name) || /\.(?:m3u8|mpd)$/i.test(file.name) || file.exactBytes === false ||
-      !Number.isSafeInteger(file.bytes) || file.bytes <= 0) return false
+    if (!familyCopyPath(platform, familyPath) || typeof file.folder !== 'boolean' ||
+      !familyNode(platform, familyPath[0].id, file, false, file.folder) || !validName(file.name) ||
+      !Number.isSafeInteger(file.bytes) || file.bytes < 0) return false
+    if (file.folder) return familyPath.length < 64 && !familyPath.some((dir: DriveFile) => dir.id === file.id)
+    if (/\.(?:m3u8|mpd)$/i.test(file.name) || file.exactBytes === false || !file.bytes) return false
     if (platform === 'wopan') return !!file.grant && /^[0-9a-f]{64}$/.test(file.contentRevision ?? '')
     return Number.isSafeInteger(file.modified) && (file.modified ?? 0) > 0
   }

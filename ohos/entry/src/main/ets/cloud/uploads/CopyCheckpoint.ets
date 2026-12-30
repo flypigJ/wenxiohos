@@ -1,7 +1,7 @@
 // AGPL-3.0-only. Keep requests, login material, share routes and source
 // listings out of the database. Only the root needs a human-readable name.
 import { relationalStore } from '@kit.ArkData'
-import { DriveFile } from '../Files'
+import { DriveFile, contentMd5 } from '../Files'
 import { CopyJournal, CopyNode, CopyPlan } from '../copy/CopySource'
 import { validName, validParent } from './UploadFile'
 import { uploadKey } from './UploadTask'
@@ -30,6 +30,7 @@ interface CopyReceipt {
   target: string
   identity: string
   bytes: number // -1 in flight, 0 directory, positive verified file size
+  proof?: string
 }
 
 const COPY_HASH = /^[a-f0-9]{64}$/i
@@ -102,6 +103,8 @@ export class CopyCheckpoint implements CopyJournal {
     const item = JSON.parse(text) as CopyReceipt
     if (!COPY_HASH.test(slot) || typeof item.target !== 'string' || typeof item.identity !== 'string' ||
       !COPY_HASH.test(item.target) || !Number.isSafeInteger(item.bytes) ||
+      (item.proof !== undefined && (this.entry.folder || item.bytes !== -1 ||
+        typeof item.proof !== 'string' || !COPY_HASH.test(item.proof))) ||
       item.bytes < -1 || (item.bytes === -1 ? item.identity !== '' : !/^[a-zA-Z0-9_:-]{1,320}$/.test(item.identity)) ||
       (this.entry.folder ? !this.entry.shape || this.receipts.size >= 13000 :
         slot !== this.entry.origin || item.target !== this.entry.target || item.bytes === 0) ||
@@ -120,6 +123,27 @@ export class CopyCheckpoint implements CopyJournal {
       }
     }
     return this.writing > 0
+  }
+
+  // Store only a commitment bound to this job, never a raw checksum or a
+  // download URL. Older records may have only the original fingerprint.
+  private proof(digest: string): string {
+    const md5 = contentMd5(digest)
+    const e = this.entry
+    if (!md5 || /^0+$/.test(md5) || e.folder || !e.total) return ''
+    return uploadKey([e.id, e.origin, e.target, String(e.total), md5].join('\n'))
+  }
+
+  hasProof(): boolean {
+    return !!this.receipts.get(this.entry.origin)?.proof
+  }
+
+  matchesContent(source: string, target: string): boolean {
+    const pending = this.receipts.get(this.entry.origin)
+    const value = this.proof(target)
+    if (!pending || pending.bytes !== -1 || pending.target !== this.entry.target || !value) return false
+    if (source && this.proof(source) !== value) return false
+    return pending.proof ? pending.proof === value : !!source
   }
 
   // Rebuild the entire source manifest, including empty folders and measured
@@ -185,14 +209,17 @@ export class CopyCheckpoint implements CopyJournal {
 
   // This runs synchronously before the adapter may submit a remote write.
   // A crash between this commit and the response leaves a locked destination.
-  submitting(node: CopyNode | undefined, target: string): void {
+  submitting(node: CopyNode | undefined, target: string, digest: string = ''): void {
     const slot = this.key(node)
     const prior = this.receipts.get(slot)
     if (prior) {
       if (prior.bytes !== -1 || prior.target !== target) throw new Error('replaced')
       return
     }
-    this.save(slot, { target, identity: '', bytes: -1 })
+    const receipt: CopyReceipt = { target, identity: '', bytes: -1 }
+    const proof = this.proof(digest)
+    if (proof) receipt.proof = proof
+    this.save(slot, receipt)
   }
 
   confirmed(node: CopyNode | undefined, target: string, identity: string, bytes: number): void {

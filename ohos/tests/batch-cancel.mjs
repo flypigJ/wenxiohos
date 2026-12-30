@@ -68,6 +68,7 @@ function fixture(platform = 'xunlei', share = false, transport = {}) {
     options: () => ({ quarkGuest: true, temporaryShares: true, quarkFast: false }),
     async pickFolder(valid) { state.picks = (state.picks ?? 0) + 1; return state.pick?.(valid) },
     async closeFolder(id) { (state.closedFolders ??= []).push(id) },
+    async addOriginalBatch(...args) { return state.plan ? state.plan(...args) : false },
     async add(url, name, headers, batch, bytes, platform, owner, current, ...tail) {
       if (tail[5]) (state.destinations ??= []).push(tail[5])
       if (state.create) await state.create()
@@ -75,7 +76,11 @@ function fixture(platform = 'xunlei', share = false, transport = {}) {
       state.tasks.push({ name, batch, owner, bytes, headers })
       if (state.tick) await state.tick()
     },
-    finishBatch(id, result) { state.summaries.push({ id, ...result }) }
+    finishBatch(id, result) {
+      const saved = state.persist?.(result)
+      if (result.added || saved === false) state.summaries.push({ id, ...result })
+      return saved !== false
+    }
   }
   const { Panel, Personal, FileFavorites } = factory(store, adapter, ShareSession,
     { expired: error => /登录已过期/.test(error.message) }, queue,
@@ -474,4 +479,81 @@ test('one-time folder selection covers the entire batch and is released on failu
     assert.equal(model.scanning,false)
     if(mode==='login')assert.equal(retry?.chooseFolder,true)
   }
+})
+
+test('personal batch carries source ancestors and the chosen destination until dispatch, only unresolved entries request URLs', async () => {
+  const { model, state } = fixture()
+  const second = { ...file, name: 'b.bin', id: 'two' }
+  const requested = [], plans = []
+  model.stack = [{ ...dir, id: 'parent' }]
+  state.list = async () => [file, second]
+  state.pick = async () => 'choice'
+  state.direct = async (_, row) => { requested.push(row.id); return 'https://invalid.test/item' }
+  state.plan = (platform, owner, hint, batch, valid, destination) => {
+    plans.push([platform, owner, hint.path.map(item => item.id), hint.file.id, batch.id, valid(), destination])
+    return hint.file.id === file.id
+  }
+  assert.equal(await model.downloadBatch([dir], false, [], true), true)
+  assert.deepEqual(requested, ['two'])
+  assert.equal(state.summaries[0].added, 2)
+  assert.deepEqual(plans, [file, second].map(row =>
+    ['xunlei', 'owner', ['parent', 'dir'], row.id, state.summaries[0].id, true, 'choice']))
+  assert.deepEqual(state.closedFolders, ['choice'])
+  assert.deepEqual(state.destinations, ['choice'])
+  assert.equal(await model.downloadBatch([file]), true)
+  assert.deepEqual(requested, ['two', 'item'])
+  assert.equal(plans.length, 2)
+})
+
+test('personal batch never falls through after a rejected plan or reports rolled-back drafts as accepted', async () => {
+  for (const mode of ['rejected', 'session changed', 'storage full']) {
+    const { model, state } = fixture()
+    let requested = 0
+    state.direct = async () => { requested++; return 'https://invalid.test/item' }
+    state.plan = () => {
+      if (mode === 'rejected') throw new Error('已在下载列表')
+      if (mode === 'session changed') { state.version++; return false }
+      return true
+    }
+    state.persist = r => {
+      if (mode !== 'storage full') return true
+      r.failed += r.added
+      r.added = 0
+      return false
+    }
+    assert.equal(await model.downloadBatch([dir]), false, mode)
+    assert.equal(requested, 0, mode)
+    if (mode === 'storage full') assert.match(model.batchMessage, /已加入 0 个文件.*未能保存/)
+  }
+})
+
+test('selection shows no address banner and acknowledges single and batch downloads once, only after acceptance', async () => {
+  for (const selected of [[file], [file, { ...file, id:'other', name:'other.bin' }]]) {
+    const {model, state} = fixture()
+    const wait = gate()
+    state.direct = async () => { await wait.wait; return 'https://invalid.test/item' }
+    const job = model.downloadBatch(selected)
+    await new Promise(done => setImmediate(done))
+    assert.equal(model.batchMessage, '')
+    assert.deepEqual(state.effects, [])
+    wait.open()
+    assert.equal(await job, true)
+    assert.deepEqual(state.effects, ['haptic','已加入下载列表'])
+    assert.equal(model.batchMessage, '')
+    assert.equal(model.picking, false)
+    assert.deepEqual(model.chosen, [])
+  }
+})
+
+test('failed reservations never toast success and partial results keep a reason', async () => {
+  const {model, state} = fixture()
+  state.direct = async (_kind, row) => {
+    if (row.id === file.id) throw new Error('文件不存在')
+    return 'https://invalid.test/item'
+  }
+  assert.equal(await model.downloadBatch([file]), false)
+  assert.ok(model.batchMessage)
+  assert.equal(await model.downloadBatch([file, {...file,id:'other',name:'other.bin'}]), true)
+  assert.match(model.batchMessage, /1 项未加入/)
+  assert.ok(!state.effects.includes('已加入下载列表'))
 })

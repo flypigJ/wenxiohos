@@ -8,7 +8,7 @@ import { mobileCommand, ThunderCommand } from '../cloud/Commands'
 import { localCloudCommand } from '../cloud/QuarkCommand'
 import { CommandHistory, CommandRecord, ParsedCommand } from '../core/CommandHistory'
 import { CommandHistoryPanel } from '../core/CommandHistoryPanel'
-import { SharedFavorite } from '../cloud/FileFavorites'
+import { FavoriteEntry, FileFavorite } from '../cloud/FileFavorites'
 import { SharedFavoritesPanel } from '../cloud/SharedFavoritesPanel'
 import { arrangedDrives, DriveLayout, readLayout } from '../cloud/DriveLayout'
 import { DriveLayoutEditor } from '../cloud/DriveLayoutEditor'
@@ -18,8 +18,9 @@ import { SymbolGlyphModifier } from '@kit.ArkUI'
 import { HdsTabs, hdsMaterial } from '@kit.UIDesignKit'
 import { driveIcon } from '../core/DriveIcons'
 import { touchFeedback } from '../core/Feedback'
-import { AccountStore } from '../cloud/AccountStore'
+import { AccountRow, AccountStore } from '../cloud/AccountStore'
 import { AccountPicker } from '../cloud/AccountPicker'
+import { DriveOverview, profileCaption } from '../cloud/DriveOverview'
 import { Capacity } from '../cloud/drives/Protocol'
 import { DriveLogin } from '../cloud/DriveLogin'
 import { DriveGroup, DriveStatus, Presence } from '../cloud/AccountGroups'
@@ -78,7 +79,12 @@ struct Index {
   private temporaryId: string = ''
   private uploadId: string = ''
   private sharedTarget: string = ''
-  private sharedSelection?: SharedFavorite
+  private personalTarget: string = ''
+  private favoriteValid?: () => boolean
+  private favoriteMatches?: (row: FileFavorite) => boolean
+  private sharedSelection?: FavoriteEntry
+  private sharedRound: number = 0
+  private sharedBack?: () => boolean
   @State private sharedSheet: boolean = false
   @State private web: boolean = false
   @State private mediaUrl: string = ''
@@ -113,9 +119,12 @@ struct Index {
   @State private layoutSheet: boolean = false
   private layout: DriveLayout = readLayout(providers, '')
   @State private accountSheet: boolean = false
-  private accountRound: number = 0
+  @State private accountRound: number = 0
   @State private accountProvider: Provider = providers[0]
   @State private quotas: Map<string, Capacity> = new Map()
+  @State private profiles: Map<string, AccountRow[]> = new Map()
+  @State private quotaStates: Map<string, string> = new Map()
+  private overview?: DriveOverview
   @State private adding: boolean = false
   @State private reloginId: string = ''
   private afterSheet?: () => void
@@ -141,6 +150,13 @@ struct Index {
 
   aboutToDisappear(): void {
     this.openRevision++
+    this.sharedSelection = undefined
+    this.sharedBack = undefined
+    this.sharedSheet = false
+    this.favoriteValid = undefined
+    this.favoriteMatches = undefined
+    this.overview?.reset()
+    this.overview = undefined
     this.stopCommand()
     this.openingCommand = undefined
     this.parsedCommand = undefined
@@ -249,6 +265,9 @@ struct Index {
   }
 
   aboutToAppear(): void {
+    this.overview = new DriveOverview(
+      (id: string, rows: AccountRow[]) => { this.profiles.set(id, rows) },
+      (id: string, state: string) => { this.quotaStates.set(id, state) })
     this.start()
     this.receive()
   }
@@ -383,6 +402,7 @@ struct Index {
   private go(name: string): void {
     const names = this.routes.getAllPathName()
     if (names.includes(name)) return
+    if (name === 'cloud') this.cloudBack = undefined
     this.openRevision++
     if (name !== 'media') this.page = name
     this.routes.pushPathByName(name, undefined)
@@ -390,12 +410,40 @@ struct Index {
 
   private routeBack(name: string): void {
     const names = this.routes.getAllPathName()
-    if (names[names.length - 1] === name) { this.openRevision++; this.routes.pop() }
+    if (names[names.length - 1] !== name) return
+    if (name === 'cloud') this.cloudBack = undefined
+    this.openRevision++
+    this.routes.pop()
+  }
+
+  private bindCloudBack(handler: () => boolean): () => void {
+    this.cloudBack = handler
+    return (): void => {
+      // The previous destination may finish its exit after a new one mounts.
+      if (this.cloudBack === handler) this.cloudBack = undefined
+    }
+  }
+
+  private systemCloudBack(): boolean {
+    const names = this.routes.getAllPathName()
+    if (names[names.length - 1] !== 'cloud') return false
+    // During a transition, a missing handler is not proof of the root folder.
+    // Pop exactly one route only when this panel reports it has no inner level.
+    const handler = this.cloudBack
+    if (handler && !handler() && this.cloudBack === handler) this.routeBack('cloud')
+    return true
   }
 
   private syncRoute(): void {
     const names = this.routes.getAllPathName()
-    if (!names.includes('cloud')) this.openingCommand = undefined
+    if (!names.includes('cloud')) {
+      this.cloudBack = undefined
+      this.openingCommand = undefined
+      this.favoriteValid = undefined
+      this.favoriteMatches = undefined
+      this.personalTarget = ''
+      this.sharedTarget = ''
+    }
     if (!names.includes('media')) {
       this.releaseMedia?.()
       this.releaseMedia = undefined
@@ -419,8 +467,13 @@ struct Index {
   }
 
   onBackPress(): boolean {
-    if (this.routes.size()) return false
-    if (this.sharedSheet) { this.sharedSelection = undefined; this.sharedSheet = false; return true }
+    if (this.routes.size()) return this.systemCloudBack()
+    if (this.sharedSheet) {
+      if (this.sharedBack?.()) return true
+      this.sharedSelection = undefined
+      this.sharedSheet = false
+      return true
+    }
     if (this.commandSheet) { this.commandSheet = false; return true }
     if (this.accountSheet) { this.accountSheet = false; return true }
     if (this.layoutSheet) { this.layoutSheet = false; return true }
@@ -449,6 +502,8 @@ struct Index {
 
   private fill(text: string, typing: boolean = false): void {
     this.openRevision++
+    this.sharedSelection = undefined
+    this.sharedSheet = false
     this.stopCommand()
     this.commandSheet = false
     this.reusedPlatform = ''
@@ -655,15 +710,34 @@ struct Index {
     })
   }
 
+  private showFiles(): void {
+    if (this.page || this.mediaUrl || this.sharedSheet || this.tab !== 0 && this.tab !== 3) return
+    this.sharedRound = ++this.openRevision
+    this.sharedSelection = undefined
+    this.sharedBack = undefined
+    this.sharedSheet = true
+  }
+
   private async openShared(): Promise<void> {
+    if (this.sharedSheet) return
     const item = this.sharedSelection
     this.sharedSelection = undefined
-    if (!item || this.page || this.mediaUrl || this.tab !== 3 || this.sharedSheet) return
+    this.sharedBack = undefined
+    if (!item || this.sharedRound !== this.openRevision || this.page || this.mediaUrl ||
+      this.tab !== 0 && this.tab !== 3) return
+    const tab = this.tab
     const revision = ++this.openRevision
     try {
       const link = await item.open()
-      if (!item.valid() || this.openRevision !== revision || this.tab !== 3 || this.mediaUrl || this.page || this.sharedSheet) return
-      await this.open(link, item.id)
+      if (this.openRevision !== revision || this.tab !== tab || this.mediaUrl || this.page || this.sharedSheet) return
+      if (!item.valid()) throw new Error('收藏已变化')
+      if (item.personal) {
+        const provider = providers.find((entry: Provider) => entry.id === item.platform)
+        if (!provider || link || !nativeManagement(provider.id)) throw new Error('网盘不可用')
+        this.drive(provider, true, false, '', '', '', item)
+      } else if (link && link.platform === item.platform) {
+        await this.open(link, item.id)
+      } else throw new Error('原分享已变化')
     } catch {
       if (this.openRevision === revision) this.toast('收藏或账号已变化，请重新选择')
     }
@@ -685,7 +759,7 @@ struct Index {
     }
     const entry = libraryLink(link)
     const stored = link.code || link.manualCode ? undefined : this.saved(link)
-    const parsed = this.tab === 0 && !this.page && this.parsedCommand?.matches(link) ? this.parsedCommand : undefined
+    const parsed = !sharedTarget && this.tab === 0 && !this.page && this.parsedCommand?.matches(link) ? this.parsedCommand : undefined
     let target = stored ?? link
     if (stored && !stored.code && this.library) {
       const previous = this.tab
@@ -709,6 +783,9 @@ struct Index {
     this.openingCommand = parsed
     this.selected = target
     this.sharedTarget = sharedTarget
+    this.personalTarget = ''
+    this.favoriteValid = undefined
+    this.favoriteMatches = undefined
     this.temporaryId = ''
     this.uploadId = ''
     this.personal = false
@@ -759,15 +836,19 @@ struct Index {
       onAdd: (round: number) => this.chooseAccount(round, true),
       onRelogin: (round: number, id: string) => this.chooseAccount(round, true, id),
       onSelect: (round: number) => this.chooseAccount(round, false),
+      onProfilesChanged: (id: string) => { this.overview?.read(id) },
       onChanged: (id: string, state: Presence) => this.noteLogin(id, state),
       onClose: (round: number) => { if (this.accountRound === round) this.accountSheet = false } })
   }
 
   private drive(provider: Provider, manage: boolean = false, adding: boolean = false, reloginId: string = '',
-    temporaryId: string = '', uploadId: string = ''): void {
+    temporaryId: string = '', uploadId: string = '', favorite?: FavoriteEntry): void {
     this.temporaryId = temporaryId
     this.uploadId = uploadId
     this.sharedTarget = ''
+    this.personalTarget = favorite?.id ?? ''
+    this.favoriteValid = favorite?.valid
+    this.favoriteMatches = favorite?.matches
     this.adding = adding
     this.reloginId = reloginId
     const link: Link = { url: provider.home, name: provider.label, label: provider.label, platform: provider.id, code: '' }
@@ -796,7 +877,7 @@ struct Index {
 
   private clearAccounts(): void {
     this.getUIContext().showAlertDialog({
-      title: '退出所有网盘账号？', message: '将清除本机网盘账号、网页登录数据、口令历史、播放与复制进度，以及所有账号和游客的文件收藏。收藏的分享链接和已下载文件会保留。',
+      title: '退出所有网盘账号？', message: '将清除本机网盘账号、网页登录数据、口令历史、播放、复制与上传进度，以及所有账号和游客的文件收藏。收藏的分享链接和已下载文件会保留。',
       primaryButton: { value: '取消', action: () => {} },
       secondaryButton: { value: '全部退出', fontColor: $r('app.color.danger'), action: async () => {
         const erased = this.eraseCommands()
@@ -805,6 +886,11 @@ struct Index {
           let copyCleared = true
           try { UploadQueue.forgetCopies() } catch { copyCleared = false }
           this.quotas.clear()
+          if (this.overview) {
+            this.overview.reset()
+            this.profiles.clear()
+            this.quotaStates.clear()
+          }
           this.loginState.reset()
           this.makeGroups()
           for (const p of providers) this.library?.setOption('signedIn.' + p.id, false)
@@ -814,7 +900,7 @@ struct Index {
           webview.WebStorage.deleteAllData(true)
           const commandsCleared = await erased
           this.toast(!commandsCleared ? '已退出账号，部分本机历史未能清除' :
-            copyCleared ? '已退出所有网盘账号' : '已退出账号，部分复制记录未能清除')
+            copyCleared ? '已退出所有网盘账号' : '已退出账号，部分复制或上传记录未能清除')
         } catch { this.toast(await erased ? '未能清除全部网页登录数据' : '未能清除全部网页登录数据和口令历史') }
       } }
     })
@@ -827,7 +913,10 @@ struct Index {
       if (text === '网盘') {
         if (this.managing) { this.action('完成', () => { this.managing = false }) }
         else {
-          this.action('账号管理', () => { this.managing = true })
+          this.action('账号管理', () => {
+            this.managing = true
+            for (const p of providers) this.overview?.read(p.id)
+          })
           IconAction({ glyph: $r('sys.symbol.slider_horizontal_2'), label: '网盘排序与隐藏',
             action: () => { this.layoutSheet = true } }).margin({ left: 8 })
             .bindSheet($$this.layoutSheet, this.layoutEditor(), {
@@ -851,8 +940,11 @@ struct Index {
   @Builder
   private sharedFavorites() {
     SharedFavoritesPanel({ close: () => { this.sharedSelection = undefined; this.sharedSheet = false },
-      use: (item: SharedFavorite) => {
-        if (!this.sharedSheet || this.tab !== 3 || this.page || this.sharedSelection || !item.valid()) return
+      onBackReady: (back: () => boolean) => { this.sharedBack = back },
+      copyName: (name: string) => { this.copy(name, true) },
+      use: (item: FavoriteEntry) => {
+        if (!this.sharedSheet || this.sharedRound !== this.openRevision || this.tab !== 0 && this.tab !== 3 ||
+          this.page || this.mediaUrl || this.sharedSelection || !item.valid()) return
         this.sharedSelection = item
         this.sharedSheet = false
       } })
@@ -1007,6 +1099,7 @@ struct Index {
     } else {
       Row() {
         this.shortcut($r('sys.symbol.magnifyingglass'), '资源搜索', () => this.go('search'))
+        this.shortcut($r('sys.symbol.star'), '文件收藏', () => this.showFiles())
         this.shortcut($r('sys.symbol.folder'), '本地文件', () => { this.openLocal() })
       }.width('100%').backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted())).borderRadius(20)
       if (this.history.length > 0) {
@@ -1068,27 +1161,59 @@ struct Index {
     this.driveGroups = this.loginState.groups(arrangedDrives(providers, this.layout, this.managing), this.filter)
   }
 
-  private async refreshAccounts(force: boolean = false): Promise<void> {
-    TemporaryCopies.schedule()
+  private async refreshAccounts(force: boolean = false, single?: Provider): Promise<void> {
+    if (!single) TemporaryCopies.schedule()
     if ((!force && this.loginState.refreshing) || this.page || this.tab !== 1) return
     this.makeGroups()
+    const overview = this.overview
     const quotas = new Map<string, Capacity>()
-    await this.loginState.refresh(arrangedDrives(providers, this.layout, this.managing), (p: Provider, last: Presence) =>
-      DriveLogin.presence(p.id, last, (id: string, used: number, total: number) => {
-        if (id === p.id) quotas.set(id, { used, total })
-      }, force), (id: string, previous: Presence, next: Presence) => {
-        const quota = quotas.get(id)
-        if (next !== Presence.Active) this.quotas.delete(id)
-        else if (quota) this.setCapacity(id, quota.used, quota.total)
-        if (next !== previous) this.makeGroups()
-      })
+    const owners = new Map<string, () => boolean>()
+    const publish = (id: string, previous: Presence, next: Presence): void => {
+      // The full-list scheduler can resume one microtask after the probe.
+      // Never bind that delayed result to a replacement account.
+      if (next === Presence.Active && owners.get(id)?.() === false) {
+        this.quotas.delete(id)
+        this.loginState.update(id, Presence.Check)
+        this.makeGroups()
+        return
+      }
+      const quota = quotas.get(id)
+      if (next !== Presence.Active) this.quotas.delete(id)
+      else if (quota) this.setCapacity(id, quota.used, quota.total)
+      if (next !== previous) this.makeGroups()
+    }
+    const probe = async (p: Provider, last: Presence): Promise<Presence | undefined> => {
+      const check = overview?.begin(p.id, last, force, !!single)
+      if (overview && !check) return undefined
+      if (check) owners.set(p.id, check.current)
+      if (!single) overview?.read(p.id)
+      let next: Presence | undefined
+      try {
+        next = await DriveLogin.presence(p.id, last, (id: string, used: number, total: number) => {
+          if (id === p.id) quotas.set(id, { used, total })
+        }, force, () => { if (check) check.failed = true })
+      } catch {
+        if (check) check.failed = true
+        next = last === Presence.Active ? undefined : Presence.Check
+      }
+      if (overview && check && !overview.finish(p.id, check, next, quotas.has(p.id))) return undefined
+      if (single && next !== undefined) {
+        // Commit in the same turn as validation and leave other drives' scans alone.
+        this.loginState.update(p.id, next)
+        publish(p.id, last, next)
+      }
+      return next
+    }
+    if (single) await probe(single, this.loginState.state(single.id))
+    else await this.loginState.refresh(arrangedDrives(providers, this.layout, this.managing), probe, publish)
   }
 
   private noteLogin(id: string, status: Presence): void {
     TemporaryCopies.schedule()
     UploadQueue.refreshCopies()
     if (!nativeManagement(id)) return
-    if (status !== Presence.Active) this.quotas.delete(id)
+    if (status !== Presence.Active || this.overview?.owns(id) === false) this.quotas.delete(id)
+    this.overview?.changed(id)
     this.loginState.update(id, status)
     if (status !== Presence.Check) {
       try { this.library?.setOption('signedIn.' + id, status === Presence.Active) } catch {}
@@ -1108,12 +1233,13 @@ struct Index {
       this.quotas.delete(id)
       return
     }
+    this.overview?.pin(id)
     this.quotas.set(id, { used, total })
   }
 
   private usageText(id: string): string {
     const q = this.quotas.get(id)
-    if (!q || this.loginState.state(id) !== Presence.Active) return ''
+    if (!q || this.loginState.state(id) !== Presence.Active || this.overview?.owns(id) === false) return ''
     return displaySize(q.used) + ' / ' + displaySize(q.total)
   }
 
@@ -1122,34 +1248,116 @@ struct Index {
     return q ? Math.min(100, q.used * 100 / q.total) : 0
   }
 
+  private profileText(id: string): string {
+    return this.managing ? '' : profileCaption(this.profiles.get(id) ?? [])
+  }
+
+  private quotaText(id: string): string {
+    const value = this.usageText(id)
+    const state = this.quotaStates.get(id)
+    if (state === 'loading') return value || '正在刷新容量'
+    if (state === 'failed') return value ? value + '（刷新失败）' : '容量读取失败'
+    if (state === 'unavailable') return value ? value + '（上次）' : '暂未获取容量'
+    return value
+  }
+
+  private canRetryQuota(id: string): boolean {
+    if (AccountStore.expired(id)) return false
+    return this.loginState.state(id) === Presence.Active || this.quotaStates.get(id) === 'failed' ||
+      !!this.profiles.get(id)?.some((row: AccountRow) => row.selected && !row.expired)
+  }
+
+  private manageOpen(round: number): boolean {
+    return round === this.accountRound && this.managing && this.tab === 1 && !this.accountSheet && !this.page && !this.mediaUrl
+  }
+
+  private manageLogin(p: Provider, round: number, id: string = ''): void {
+    if (!this.manageOpen(round)) return
+    this.managing = false
+    this.drive(p, true, true, id)
+  }
+
   @Builder
-  private driveRow(p: Provider, first: boolean, last: boolean) {
-    ListItem() {
+  private driveProfiles(p: Provider) {
+    AccountPicker({ platform: p.id, label: p.label, round: this.accountRound, embedded: true,
+      profiles: this.profiles.get(p.id) ?? [],
+      isOpen: (round: number) => this.manageOpen(round),
+      onRelogin: (round: number, id: string) => this.manageLogin(p, round, id),
+      onAdd: (round: number) => this.manageLogin(p, round),
+      onSelect: (round: number) => {
+        if (this.manageOpen(round)) {
+          this.managing = false
+          this.chooseDrive(p)
+        }
+      },
+      onProfilesChanged: (id: string) => { this.overview?.read(id) },
+      onChanged: (id: string, state: Presence) => {
+        this.noteLogin(id, state)
+        if (state === Presence.Check && this.managing) this.refreshAccounts(true, p)
+      } })
+  }
+
+  @Builder
+  private driveSummary(p: Provider) {
+    Row({ space: 8 }) {
       Row({ space: 14 }) {
         Image(driveIcon(p.id)).width(this.compact ? 32 : 38).height(this.compact ? 32 : 38).borderRadius(9)
           .objectFit(ImageFit.Contain).draggable(false).accessibilityLevel('no')
-        Column({ space: 5 }) {
-          Text(p.label).fontSize(16).fontColor(ink).maxLines(2)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          if (this.usageText(p.id)) {
-            Text(this.usageText(p.id)).fontColor(sub).fontSize(12).maxLines(1)
+        Column({ space: 3 }) {
+          Text(p.label).fontSize(16).fontColor(ink).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (this.profileText(p.id)) {
+            Text(this.profileText(p.id)).fontColor(sub).fontSize(13).maxLines(2)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          if (this.quotaText(p.id)) {
+            Text(this.quotaText(p.id)).fontColor(this.quotaStates.get(p.id) === 'failed' ? $r('app.color.warning') : sub)
+              .fontSize(12).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          if (this.usageText(p.id)) {
             Progress({ value: this.percent(p.id), total: 100, type: ProgressType.Linear }).width('100%')
               .color(this.percent(p.id) >= 95 ? $r('app.color.warning') : $r('app.color.link'))
               .backgroundColor($r('app.color.segment_track')).style({ strokeWidth: 4 })
           }
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(16).fontColor([$r('app.color.files_chevron')])
-          .accessibilityLevel('no')
-      }.width('100%').constraintSize({ minHeight: this.compact ? 54 : 66 })
-        .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+        if (!this.managing && !this.canRetryQuota(p.id)) {
+          SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(16).fontColor([$r('app.color.files_chevron')])
+            .margin({ right: 8 }).accessibilityLevel('no')
+        }
+      }.layoutWeight(1).constraintSize({ minHeight: this.compact ? 54 : 66 })
+        .padding({ top: 8, bottom: 8 }).attributeModifier(pressLight)
+        .accessibilityGroup(true).accessibilityText(p.label + ' ' + this.profileText(p.id) + ' ' + this.quotaText(p.id))
+        .accessibilityDescription('长按管理账号').onClick(() => this.chooseDrive(p))
+        .gesture(LongPressGesture().onAction(() => {
+          if (nativeManagement(p.id)) { touchFeedback(); this.accounts(p) }
+        }))
+      if (this.quotaStates.get(p.id) === 'loading') {
+        LoadingProgress().width(22).height(22).margin({ left: 9, right: 9 }).accessibilityText('正在刷新容量')
+      } else if (this.canRetryQuota(p.id)) {
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize(19)
+            .fontColor([this.quotaStates.get(p.id) === 'failed' ? $r('app.color.link') : sub])
+        }.width(40).height(40).attributeModifier(pressLight).backgroundColor(Color.Transparent)
+          .accessibilityText('刷新' + p.label + '当前账号容量').onClick(() => {
+            if (!this.accountSheet && this.canRetryQuota(p.id)) this.refreshAccounts(true, p)
+          })
+      }
+      if (this.managing) {
+        IconAction({ glyph: $r('sys.symbol.plus'), label: '添加' + p.label + '账号',
+          action: () => this.manageLogin(p, this.accountRound) })
+      }
+    }.width('100%').padding({ left: 16, right: 8 })
+  }
+
+  @Builder
+  private driveRow(p: Provider, first: boolean, last: boolean) {
+    ListItem() {
+      Column() {
+        this.driveSummary(p)
+        if (this.managing && this.profiles.get(p.id)?.length) { this.driveProfiles(p) }
+      }.width('100%')
     }.backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted())).borderRadius({
       topLeft: first ? 20 : 0, topRight: first ? 20 : 0, bottomLeft: last ? 20 : 0, bottomRight: last ? 20 : 0
-    }).attributeModifier(pressLight).accessibilityGroup(true).accessibilityText(p.label + ' ' + this.usageText(p.id))
-      .onClick(() => this.chooseDrive(p))
-      .gesture(LongPressGesture().onAction(() => {
-        if (nativeManagement(p.id)) { touchFeedback(); this.accounts(p) }
-      }))
+    })
   }
 
   @Builder
@@ -1252,16 +1460,9 @@ struct Index {
         }.width('100%').backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted())).padding({ left: 16, right: 16 }).borderRadius(20)
         this.groupTitle('我的收藏')
         Column() {
-          this.option('分享文件收藏', () => {
-            this.openRevision++
-            this.sharedSelection = undefined
-            this.sharedSheet = true
-          })
+          this.option('文件收藏', () => this.showFiles())
         }.width('100%').backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted()))
         .padding({ left: 16, right: 16 }).borderRadius(20)
-        .bindSheet($$this.sharedSheet, this.sharedFavorites(), {
-          height: SheetSize.LARGE, showClose: false, dragBar: false, onDisappear: () => { this.openShared() }
-        })
         this.groupTitle('收藏链接  ' + this.favorites.length)
         if (this.favorites.length === 0) {
           EmptyList({ glyph: $r('sys.symbol.star'), label: '暂无收藏' })
@@ -1291,6 +1492,8 @@ struct Index {
   private switchTab(index: number): void {
     if (index === this.tab) return
     this.openRevision++
+    this.sharedSelection = undefined
+    this.sharedSheet = false
     this.stopCommand()
     this.commandSheet = false
     this.tab = index
@@ -1370,13 +1573,15 @@ struct Index {
         if (name === 'cloud') {
           CloudPanel({ link: this.selected, web: this.web, personal: this.personal, adding: this.adding,
             reloginId: this.reloginId, temporaryId: this.temporaryId, uploadId: this.uploadId,
-            sharedTarget: this.sharedTarget, onClose: () => this.routeBack('cloud'),
+            sharedTarget: this.sharedTarget, personalTarget: this.personalTarget, favoriteValid: this.favoriteValid,
+            favoriteMatches: this.favoriteMatches,
+            onClose: () => this.routeBack('cloud'),
             shareStored: !!this.saved(this.selected), storedCode: this.saved(this.selected)?.code ?? '',
             onStarShare: (link: Link) => { this.star(link) },
             onShareOpened: (link: Link, count: number) => this.shareOpened(link, count),
             onCapacity: (id: string, used: number, total: number) => this.setCapacity(id, used, total),
             onPresence: (id: string, state: Presence) => this.noteLogin(id, state),
-            onBackReady: (handler: (() => boolean) | undefined) => { this.cloudBack = handler },
+            onBackReady: (handler: () => boolean) => this.bindCloudBack(handler),
             onCopy: (value: string, local?: boolean) =>
               this.copy(value, local === true || this.parsedCommand?.matches(this.selected) === true),
             onDownload: (url: string, title: string) => { this.add(url, title) },
@@ -1403,8 +1608,12 @@ struct Index {
         .padding({ top: this.edgeTop, bottom: this.edgeBottom, left: this.edgeLeft, right: this.edgeRight })
         .backgroundColor(this.destinationColor(name))
     }.hideTitleBar(true).backgroundColor(this.destinationColor(name))
-      .onBackPressed(() => name === 'cloud' ? this.cloudBack?.() ?? false :
-        name === 'search' ? this.searchBack?.() ?? false : name === 'media' ? this.mediaBack?.() ?? false : false)
+      .onBackPressed(() => {
+        if (name === 'cloud') { this.systemCloudBack(); return true }
+        if (name === 'search') return this.searchBack?.() ?? false
+        if (name === 'media') return this.mediaBack?.() ?? false
+        return false
+      })
       .onShown(() => this.syncRoute())
       .onWillDisappear(() => this.syncRoute())
   }
@@ -1423,6 +1632,11 @@ struct Index {
           .padding({ top: this.edgeTop, bottom: this.floating() ? 0 : this.edgeBottom,
             left: this.edgeLeft, right: this.edgeRight })
       }.width('100%').height('100%').backgroundColor(paper)
+      .bindSheet($$this.sharedSheet, this.sharedFavorites(), {
+        height: SheetSize.LARGE, showClose: false, dragBar: false,
+        onWillDismiss: (event: DismissSheetAction) => { if (!this.sharedBack?.()) event.dismiss() },
+        onDisappear: () => { this.openShared() }
+      })
     }.mode(NavigationMode.Stack).hideTitleBar(true).hideToolBar(true).navDestination(this.destination)
       .backgroundColor(paper).width('100%').height('100%')
       .onAreaChange((_old: Area, area: Area) => {

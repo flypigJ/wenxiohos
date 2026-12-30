@@ -45,8 +45,13 @@ export function tianyiTokenExpired(data: Json): boolean {
   return skyError(data, ['InvalidAccessToken', 'AccessTokenHasExpired', 'AccessTokenHasExired'])
 }
 
+function skyDownloadAllowed(row: Json): boolean {
+  return publicAllowed(row) && (row['downloadBlocked'] === undefined ||
+    ['false', '0'].includes(String(row['downloadBlocked']).toLowerCase()))
+}
+
 function skyIdentity(data: Json, file: DriveFile, id: string, share: string = '', family: string = ''): void {
-  if (!publicAllowed(data) || (data['fileId'] !== undefined && field(data, ['fileId']) !== id) ||
+  if (!skyDownloadAllowed(data) || (data['fileId'] !== undefined && field(data, ['fileId']) !== id) ||
     (data['fileName'] !== undefined && data['fileName'] !== file.name) ||
     (data['shareId'] !== undefined && field(data, ['shareId']) !== (share || '0')) ||
     (data['familyId'] !== undefined && field(data, ['familyId']) !== (family || '0')) ||
@@ -142,11 +147,14 @@ export class Tianyi extends Adapter {
       const roots = dataRows(info['familyInfoResp']).map((row: Json): FamilyRoot => {
         const id = field(row, ['familyId'])
         if (!/^[1-9]\d{0,31}$/.test(id)) throw new Error('天翼家庭云编号无效')
-        return { id, name: field(row, ['remarkName', 'familyName']) || '家庭云' }
+        return { id, name: field(row, ['remarkName', 'familyName']) || '家庭云',
+          downloadBlocked: !skyDownloadAllowed(info) || !skyDownloadAllowed(row) }
       })
       return this.spaces.publish(version, roots)
     }
     const scope = this.spaces.locate(parent, true)
+    const reading = this.spaces.beginListing(scope)
+    let denied = false
     const listing = new Listing()
     for (let i = 1; i <= 200; i++) {
       const params: Fields = {
@@ -156,6 +164,8 @@ export class Tianyi extends Adapter {
       if (scope) params['familyId'] = scope.family
       const result = scope ? await this.family('file/listFiles', params) : await this.api('file/listFiles', params)
       const data = record(result['fileListAO'])
+      const restricted = !skyDownloadAllowed(result) || !skyDownloadAllowed(data)
+      if (scope && restricted) denied = true
       const before = listing.files.length
       const total = data['count'] === undefined ? undefined : Number(data['count'])
       if (total !== undefined && (!Number.isInteger(total) || total < 0)) throw new Error('天翼目录数量无效')
@@ -169,8 +179,7 @@ export class Tianyi extends Adapter {
           // The API's md5 is for the original. Never use an ETag, thumbnail
           // digest, shared folder or family-cloud record as a copy source.
           const file = listing.files[listing.files.length - 1]
-          if (!file.folder && (!publicAllowed(result) || !publicAllowed(data) || !publicAllowed(row) ||
-            row['downloadBlocked'] === true)) file.downloadBlocked = true
+          if ((scope || !file.folder) && (restricted || !skyDownloadAllowed(row))) file.downloadBlocked = true
           const md5 = row['md5']
           if (!scope && !file.folder && !file.downloadBlocked && file.bytes > 0 && typeof md5 === 'string' &&
             !row['readOnly'] && !row['downloadBlocked'] && (!row['familyId'] || String(row['familyId']) === '0') &&
@@ -188,7 +197,9 @@ export class Tianyi extends Adapter {
       const count = listing.files.length - before
       if (!count && total !== listing.files.length) throw new Error('天翼文件列表不完整')
       if (total !== undefined && listing.files.length > total) throw new Error('天翼云盘目录数量不一致')
-      if (total === undefined ? count < 60 : listing.files.length >= total) return this.spaces.children(listing.files, scope)
+      if (total === undefined ? count < 60 : listing.files.length >= total) {
+        return this.spaces.children(listing.files, scope, '', denied, reading)
+      }
     }
     throw new Error('目录过大，请分目录打开')
   }

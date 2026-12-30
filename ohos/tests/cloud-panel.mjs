@@ -35,7 +35,7 @@ test('multi-select download follows the selected rows, independent of unselected
 })
 function panel() {
   const names = ['showWeb','beginAccounts','changeAccount','finishAccounts','chooseAccount','mutate','expired','loadDrive','loginContext','parent','presentSheet','closeSheet','finishSheet','clearSelection','clearFavorites','continueExpiry','restorePath',
-    'load','nextPage','previous','setDirection','folderFrame','refreshFolder','folderAction','liveFile','reloadHit','openHit','searchBatch',
+    'load','nextPage','previous','setDirection','folderFrame','refreshFolder','folderAction','liveFile','reloadHit','canShare','canManageHit','openHit','searchBatch',
     'action','favoriteLocation','hitFavorite','showFavorites','updateFavorite','showFavoriteRows',
     'destination','beginSelection','submitDestination','chooseSpace','switchWorkspace','spaceId','readOnly','remove','movable','webEdit']
   const owner = { close() {}, async list() { throw new Error('expired') } }
@@ -52,7 +52,8 @@ function panel() {
   const key = read('Files.ts').match(/function fileKey\([^]*?\n\}/)[0]
   const searchModel=read('DirectorySearchModel.ts').replace(/^import .+$/gm,'').replace(/^export /gm,'')
   const restore=read('Restore.ts').replace(/^import .+$/gm,'').replace(/^export /gm,'')
-  const source = [trail,direction,key,searchModel,restore,'class Panel {',...names.map(method),'}'].join('\n')
+  const shares=read('ShareCapabilities.ts').replace(/^import .+$/gm,'').replace(/^export /gm,'')
+  const source = [trail,direction,key,searchModel,restore,shares,'class Panel {',...names.map(method),'}'].join('\n')
   const {Panel, DirectoryTrail} = new Function('AccountStore','DriveLogin','touchFeedback','Presence','webview','$r',
     stripTypeScriptTypes(source, {mode:'transform'})+'; return {Panel,DirectoryTrail}')(store,
       {expired: e => e.message === 'expired'},()=>{},{Check:'check',Off:'off'}, { WebviewController:class{} },key=>key)
@@ -648,6 +649,11 @@ test('family copy is a read-only source action pinned to its original path and l
       s.action('复制到',[bad])
       assert.equal(s.mode,'')
     }
+    const sub={...child,id:prefix+':d:4',name:'nested'}
+    s.action('复制到',[sub])
+    assert.equal(s.mode,'复制到')
+    assert.deepEqual(s.copyPaths,[[root,child]])
+    s.mode=''
     s.action('复制到',[row])
     assert.equal(s.mode,'复制到')
     assert.deepEqual(s.copyPaths,[[root,child]])
@@ -828,4 +834,125 @@ test('a mixed-directory save uses one destination and retains each source path a
   assert.deepEqual(events,[[[a,b],false,groups]])
   model.searchBatch('转存',[{path:[],files:[a,b]}])
   assert.deepEqual(events.slice(1),[['转存',[],a,[b]]])
+})
+
+test('personal search management uses the hit folder, a fresh row and the normal confirmation flow', async () => {
+  for (const action of ['移动','重命名','分享','删除']) {
+    const {model,there,row,current,events,reads,owner} = favoriteHit()
+    model.stack[0].readOnly = true
+    row.downloadBlocked = current.downloadBlocked = true
+    const captured = []
+    if (action === '删除') {
+      model.webEdit = () => undefined
+      let sent = false
+      owner.remove = async items => {captured.push(items[0]);sent=true}
+      model.mutate = work => work()
+      let dialog
+      model.getUIContext = () => ({showAlertDialog: options => {dialog=options}})
+      await model.openHit(action, [there], row)
+      assert.equal(sent, false)
+      assert.match(dialog.title,/删除/)
+      dialog.secondaryButton.action()
+    } else {
+      model.action = (command, items) => { assert.equal(command, action); captured.push(...items) }
+      await model.openHit(action, [there], row)
+    }
+    assert.deepEqual(reads,['0',there.id])
+    assert.deepEqual(model.stack,[there])
+    assert.deepEqual(captured,[current])
+    assert.equal(captured[0].grant,'right')
+    assert.deepEqual(events,[])
+  }
+})
+
+test('search never hands off personal management for a share, a read-only space, a stale result or a mismatched account',async()=>{
+  for(const mode of ['share','space','read-only','blocked ancestor','changed','account','extra','ctfile']) {
+    const {model,there,row,current,events,reads,switchAccount,owner}=favoriteHit()
+    const failures=[]
+    model.failure = error => failures.push(error.message)
+    model.action = name => events.push(name)
+    if(mode==='share') {model.drive=false; model.session={}}
+    if(mode==='space') there.space=true
+    if(mode==='read-only') row.readOnly=true
+    if(mode==='blocked ancestor') there.readOnly=true
+    if(mode==='changed') current.modified=5
+    if(mode==='account') switchAccount()
+    if(mode==='ctfile') {
+      model.link.platform='ctfile'
+      there.spaceId=row.spaceId='1'
+      owner.readWorkspace=owner.uploadSpace=()=>'2'
+    }
+    await model.openHit('删除',[there],row,mode==='extra'?[row]:[])
+    assert.deepEqual(events,[],mode)
+    if(mode==='changed') assert.match(failures[0],/变化/)
+    else assert.deepEqual(reads,[],mode)
+  }
+})
+
+test('management uses the provider restrictions and a second parent and workspace check before opening an action',async()=>{
+  const {model,there,row,owner,events} = favoriteHit()
+  model.link.platform='lanzou'
+  assert.equal(model.canManageHit('移动',[],there),false)
+  assert.equal(model.canManageHit('重命名',[],there),true)
+  model.link.platform='weiyun'
+  assert.equal(model.canManageHit('分享',[there],row),false)
+  model.link.platform='baidu'
+  assert.equal(model.canManageHit('重命名',[there],row),false)
+  model.link.platform='ctfile'
+  there.spaceId=row.spaceId='1'
+  let space='1'
+  owner.uploadSpace=owner.readWorkspace=()=>space
+  assert.equal(model.canManageHit('移动',[there],row),true)
+  model.action=command=>events.push(command)
+  model.reloadHit = async path => {space='2';model.stack=path;model.items=[row];return true}
+  await model.openHit('移动',[there],row)
+  assert.deepEqual(events,[])
+})
+
+test('the personal root in a family-capable provider remains writable, while actual household roots stay read only',()=>{
+  const {model,row}=favoriteHit()
+  const root={id:'0',space:true,spaceId:'0',folder:true,name:'个人空间'}
+  for(const id of ['c139','tianyi','wopan']){
+    model.link.platform=id
+    assert.equal(model.canManageHit('移动',[root],{...row,spaceId:'0'}),true)
+    assert.equal(model.canManageHit('移动',[{...root,id:'@'+id+':2',readOnly:true}],row),false)
+  }
+})
+
+test('a home favorite reopens only the original personal shelf and matching space, never a late account or another share',async()=>{
+  for(const change of ['ok','ctfile','expired','replaced','typing','switched','revoked','missing','moved space']){
+    let current=change!=='expired'
+    const trips=[], opened=[],reveal=[]
+    const entry={id:'saved',path:[],file:{id:'doc',name:'report.pdf',bytes:9,spaceId:'2'}}
+    const methods=['bindFavorites','clearFavorites','showFavoriteRows','locateFavorite','favoriteOpened'].map(method)
+    const shelf={valid:()=>true,folders:()=>[],sort:()=>'name',async list(){
+      if(change==='replaced') view.driveRead++
+      if(change==='typing')view.searching=true
+      if(change==='switched')current=false
+      return change==='missing'?[]:[entry]
+    },async opened(id){opened.push(id);return [entry]},async open(item,read,valid){
+      assert.equal(item,entry)
+      assert.equal(valid(),true)
+      const files=await read('0',[])
+      if(change==='revoked') current=false
+      return {path:[],files,focus:files[0]}
+    }}
+    const Panel=new Function('FileFavorites','changeDirection',
+      stripTypeScriptTypes('class Panel {\n'+methods.join('\n')+'\n}',{mode:'transform'})+'\nreturn Panel')(
+        {bind:()=>shelf,bindShare:()=>assert.fail('personal shortcut must not use share login')},()=>0)
+    let space='1'
+    const view=Object.assign(new Panel(),{drive:true,stack:[],items:[],driveRead:1,folderStamp:1,personalTarget:entry.id,
+      sharedTarget:'wrong',link:{platform:change==='ctfile'||change==='moved space'?'ctfile':'quark'},
+      favoriteValid:()=>current,account:{readWorkspace:()=>space,list:async id=>{trips.push(id);return [entry.file]}},
+      switchWorkspace:async id=>{space=id;if(change==='moved space')current=false;return true},
+      history:{clear(){}},setDirection(){},clearSelection(){},toast(){},reveal:file=>reveal.push(file.id),
+      failure:error=>assert.fail(error.message)})
+    await view.bindFavorites()
+    const success=['ok','ctfile'].includes(change)
+    assert.deepEqual(trips,success||change==='revoked'?['0']:[],change)
+    assert.deepEqual(opened,success?['saved']:[],change)
+    assert.deepEqual(reveal,success?['doc']:[],change)
+    assert.equal(view.personalTarget,'',change)
+    if(change==='ctfile')assert.equal(space,'2')
+  }
 })

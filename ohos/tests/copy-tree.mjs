@@ -7,16 +7,16 @@ import assert from 'node:assert/strict'
 const code = path => readFileSync(new URL('../entry/src/main/ets/cloud/' + path, import.meta.url), 'utf8')
 const names = code('uploads/UploadFile.ets').split('export function validName')[1].split('// MD5')[0]
 const source = ['function validName' + names, ...['Files.ts', 'Capabilities.ts', 'ContentLinks.ts',
-  'copy/CopyPolicy.ets', 'copy/CopySource.ets', 'copy/DriveCopy.ets', 'copy/CopyTree.ets'].map(code)]
+  'drives/FamilySpaces.ts', 'copy/CopyPolicy.ets', 'copy/CopySource.ets', 'copy/DriveCopy.ets', 'copy/CopyTree.ets'].map(code)]
   .join('\n').replace(/^import .+$/gm, '').replace(/^export /gm, '')
 const build = new Function('AccountStore', 'DriveLogin', 'WifiAccess',
-  stripTypeScriptTypes(source, { mode: 'transform' }) + '\nreturn {CopyTree,DriveCopy}')
+  stripTypeScriptTypes(source, { mode: 'transform' }) + '\nreturn {CopyTree,DriveCopy,FamilySpaces}')
 const noop = () => {}
 const flush = () => new Promise(resolve => setImmediate(resolve))
 const folder = (id, name = id) => ({ name, id, folder: true, bytes: 0, download: '' })
 const file = (id, name = id, bytes = 5) => ({ name, id, folder: false, bytes, download: '', modified: 7 })
 
-function fixture(platform = 'quark', selected = folder('selected'), parent = '0', wifi = true, target) {
+function fixture(platform = 'quark', selected = folder('selected'), parent = '0', wifi = true, target, family) {
   const rows = new Map([[parent, [selected]], [selected.id, []]])
   const state = {
     book: {}, owner: 'one', current: true, opens: 0, closes: 0, pins: 0, releases: 0,
@@ -25,6 +25,8 @@ function fixture(platform = 'quark', selected = folder('selected'), parent = '0'
   const account = {
     verifyCopy: (binding, id, source) => binding===target && id==='first' && source===true,
     ownerId: () => state.owner,
+    active: () => ({subject:'first'}),
+    canRelogin: () => state.verified !== false,
     watching() { const initial = state.book; return () => initial === state.book }
   }
   const login = {
@@ -34,10 +36,15 @@ function fixture(platform = 'quark', selected = folder('selected'), parent = '0'
       if (state.start) await state.start()
       return {
         async connect() { if (state.failure) throw new Error(state.failure) },
-        async identify() { return state.identity },
+        async identify() { state.identifies=(state.identifies??0)+1;return state.identity },
         async list(id) {
           state.list.push(id)
           if (state.enter) await state.enter(id)
+          if (state.deniedEmpty === id) {
+            const spaces = new FamilySpaces(platform)
+            const home = spaces.publish(spaces.begin(), [{id:'11',name:'家庭云'}])[1]
+            return spaces.children([], spaces.locate(home.id, true), '', true)
+          }
           return rows.get(id)?.map(item => ({ ...item })) ?? []
         },
         async direct() { state.requests++; throw new Error('must not read content') },
@@ -50,8 +57,8 @@ function fixture(platform = 'quark', selected = folder('selected'), parent = '0'
     async acquire() { if (state.pin) await state.pin(); if (state.wifi) state.pins++; return state.wifi },
     async release() { state.releases++ }
   }
-  const { CopyTree, DriveCopy } = build(account, login, access)
-  const tree = new CopyTree({ cacheDir: '/synthetic' }, platform, parent, selected, wifi, () => state.current, target)
+  const { CopyTree, DriveCopy, FamilySpaces } = build(account, login, access)
+  const tree = new CopyTree({ cacheDir: '/synthetic' }, platform, parent, selected, wifi, () => state.current, target, undefined, family)
   return { rows, state, tree, DriveCopy }
 }
 
@@ -285,4 +292,92 @@ test('same-provider trees check the current account before planning even an empt
   const plan=await tree.scan(noop)
   assert.equal(plan.directories.length,1)
   await tree.dispose()
+})
+
+function householdTree(platform='tianyi', destination='uc') {
+  const scope = '@'+platform+':11'
+  const home = {...folder(scope,'家庭云'), space:true, spaceId:scope, readOnly:true}
+  const dir = n => ({...folder(scope+':d:'+n,'dir'+n), spaceId:scope, readOnly:true})
+  const path = [home,dir(1)]
+  const selected = dir(2)
+  const sub = dir(3)
+  const empty = dir(4)
+  const leaf = {...file(scope+':f:5','notice.txt'),readOnly:true,spaceId:scope}
+  if (platform==='wopan') Object.assign(leaf,{grant:'ephemeral',contentRevision:'e'.repeat(64)})
+  const target = {ownerId:'B',platform:destination,valid:()=>true}
+  const f = fixture(platform,selected,path[1].id,true,target,path)
+  f.state.identity='first'
+  f.rows.set('@spaces',[home])
+  f.rows.set(home.id,[path[1]])
+  f.rows.set(selected.id,[empty,sub])
+  f.rows.set(sub.id,[leaf])
+  return {...f,home,path,selected,sub,empty,leaf}
+}
+
+test('family folders re-open the household before empty-directory and leaf writes on all three providers', async () => {
+  for (const platform of ['c139','tianyi','wopan']) {
+    const {tree,state,home,path,selected,sub,empty,rows} = householdTree(platform)
+    const plan = await tree.scan(noop)
+    assert.equal(tree.manualResume,true)
+    assert.equal(tree.origin(),undefined)
+    assert.equal(plan.total,5)
+    assert.deepEqual(plan.directories.map(row=>row.name),['dir2','dir4','dir3'])
+    assert.deepEqual(state.list,['@spaces',home.id,path[1].id,selected.id,empty.id,sub.id])
+    const leaf = plan.files[0]
+    assert.equal(leaf.source.manualResume,true)
+    assert.equal(leaf.source.origin(),undefined)
+    assert.doesNotMatch(JSON.stringify(leaf.source),/ephemeral/)
+    state.list=[]
+    await leaf.verify(noop)
+    assert.deepEqual(state.list,['@spaces',home.id,path[1].id,selected.id])
+    state.list=[]
+    await plan.directories[1].verify(noop)
+    assert.deepEqual(state.list,['@spaces',home.id,path[1].id,selected.id,empty.id])
+    assert.equal(state.identifies??0,platform==='c139'?0:3)
+    rows.set('@spaces',[])
+    await assert.rejects(plan.directories[1].verify(noop),/copy-changed/)
+    assert.equal(state.requests,0)
+    await tree.dispose()
+    assert.equal(state.pins,state.releases)
+  }
+})
+
+test('family scans fail closed on ambiguous paths, weak revisions, cycles, revoked access and substituted owners', async () => {
+  assert.throws(()=>householdTree('tianyi','tianyi'),/copy-denied/)
+  for (const mode of ['space','parent','cycle','copy','weak','account','identity','blocked','grant','changed']) {
+    const {tree,rows,path,home,sub,leaf,state,selected} = householdTree(mode==='grant'||mode==='changed'?'wopan':'tianyi')
+    if(mode==='space') rows.set('@spaces',[home,{...home}])
+    if(mode==='parent') rows.set(home.id,[{...path[1],name:'renamed'}])
+    if(mode==='cycle') rows.set(sub.id,[selected])
+    if(mode==='copy') rows.set(selected.id,[sub,leaf])
+    if(mode==='weak') leaf.modified=undefined
+    if(mode==='account') state.verified=false
+    if(mode==='identity') state.identity='other'
+    if(mode==='blocked') leaf.downloadBlocked=true
+    if(mode==='grant') leaf.grant=undefined
+    if(mode==='changed') {
+      await tree.scan(noop)
+      await tree.dispose()
+      leaf.contentRevision='d'.repeat(64)
+    }
+    await assert.rejects(tree.scan(noop), /copy-denied|copy-changed|tree|account/,mode)
+    assert.equal(state.requests,0)
+    assert.equal(state.pins,state.releases)
+  }
+})
+
+test('a family empty-page refusal remains browsable but cannot create a destination on scan, verification or retry', async () => {
+  const {tree,state,empty} = householdTree()
+  state.deniedEmpty = empty.id
+  await assert.rejects(tree.scan(noop), /copy-denied/)
+  state.deniedEmpty = ''
+  const plan = await tree.scan(noop)
+  const dir = plan.directories.find(node=>node.name === empty.name)
+  await dir.verify(noop)
+  state.deniedEmpty = empty.id
+  await assert.rejects(dir.verify(noop), /copy-denied/)
+  await tree.dispose()
+  await assert.rejects(tree.scan(noop), /copy-denied/)
+  assert.equal(state.requests, 0)
+  assert.equal(state.pins, state.releases)
 })

@@ -1,7 +1,7 @@
 import { pressLight } from '../core/TouchLight'
 import { driveIcon } from '../core/DriveIcons'
 import { touchFeedback } from '../core/Feedback'
-import { DriveFile, destinationIssue, fileDate, filterFiles, sameFile } from './Files'
+import { DriveFile, FileOrder, destinationIssue, fileDate, filterFiles, sameFile } from './Files'
 import { namePinyin } from './NameTransliterator'
 import { FileAction, NameDialog, fileMaterial, selectionSize } from './FileControls'
 import { FileGlyph } from './FileIcons'
@@ -11,10 +11,18 @@ import { ManualDestination } from './ManualDestination'
 
 interface Line {
   item: DriveFile
+  label: string
   stamp: number
   depth: number
   expanded: boolean
+  selected: boolean
   disabled: boolean
+}
+
+interface Level {
+  folders: DriveFile[]
+  labels: Map<string, string>
+  ambiguous: Set<string>
 }
 
 @Component
@@ -42,11 +50,19 @@ export struct Destination {
   @State private accounts: AccountRow[] = []
   @State private choice: number = 0
   @State private notice: string = ''
+  @State private query: string = ''
+  @State private typing: boolean = false
+  @State private location: string = ''
+  @State private matchCount: number = 0
+  @State private order: FileOrder = '名称'
+  @State private reverse: boolean = false
+  private orders: FileOrder[] = ['名称', '时间', '大小']
   private failedSwitch: boolean = false
-  private levels: DriveFile[][] = []
+  private levels: Level[] = []
   private current: DriveFile[] = []
   private disposed: boolean = false
   private readStamp: number = 0
+  private viewStamp: number = 0
   private moveCurrent: () => boolean = () => true
   private scroller: ListScroller = new ListScroller()
   private nameDialog: CustomDialogController = new CustomDialogController({
@@ -60,6 +76,10 @@ export struct Destination {
     this.onBackReady((): boolean => {
       if (this.saving) return true
       if (this.disposed) return false
+      if (this.query && !this.busy && !this.error) {
+        this.search('')
+        return true
+      }
       if (!this.path.length) {
         this.disposed = true
         return false
@@ -97,6 +117,10 @@ export struct Destination {
     this.busy = true
     this.choice = index
     this.readStamp++
+    this.viewStamp++
+    this.query = ''
+    this.location = ''
+    this.matchCount = 0
     this.path = []
     this.current = []
     this.rows = []
@@ -116,21 +140,95 @@ export struct Destination {
     await this.open([], true)
   }
 
-  private flatten(level: number, result: Line[]): void {
+  // Assign a stable suffix to equal names in the original listing, before
+  // sorting. Equal folder IDs in one parent cannot identify a destination.
+  private level(folders: DriveFile[]): Level {
+    const names = new Map<string, number>()
+    const labels = new Map<string, string>()
+    const ambiguous = new Set<string>()
+    const counts = new Map<string, number>()
+    for (const item of folders) {
+      const name = item.name.normalize('NFC').toLowerCase()
+      counts.set(name, (counts.get(name) ?? 0) + 1)
+    }
+    for (const item of folders) {
+      if (labels.has(item.id)) ambiguous.add(item.id)
+      const name = item.name.normalize('NFC').toLowerCase()
+      const total = counts.get(name) ?? 1
+      const position = (names.get(name) ?? 0) + 1
+      names.set(name, position)
+      labels.set(item.id, total > 1 ? item.name + '（同名 ' + position + '）' : item.name)
+    }
+    return { folders: filterFiles(folders, '', this.order, this.reverse, namePinyin), labels, ambiguous }
+  }
+
+  private sameDirectory(a: DriveFile, b: DriveFile): boolean {
+    return sameFile(a, b) && a.spaceId === b.spaceId && a.space === b.space && a.name === b.name && a.grant === b.grant
+  }
+
+  private flatten(level: number, result: Line[], query: string): void {
+    const group = this.levels[level]
+    if (!group) return
     const selected = this.path[level]
-    for (const item of this.levels[level] ?? []) {
-      const expanded = !!selected && sameFile(item, selected)
-      const disabled = item.readOnly === true || (!!this.source && this.selection.some((f: DriveFile) =>
+    for (const item of group.folders) {
+      const expanded = !!selected && this.sameDirectory(item, selected) && !group.ambiguous.has(item.id)
+      if (query && (selected ? !expanded : !item.name.toLowerCase().includes(query))) continue
+      const disabled = !item.id || group.ambiguous.has(item.id) || item.readOnly === true || (!!this.source && this.selection.some((f: DriveFile) =>
         sameFile(f, item) && (!this.movingAcrossSpaces() || f.spaceId === item.spaceId)))
-      result.push({ item, stamp: this.readStamp, depth: level + 1, expanded, disabled })
-      if (expanded) this.flatten(level + 1, result)
+      result.push({ item, label: group.labels.get(item.id) ?? item.name, stamp: this.viewStamp,
+        depth: level + 1, expanded, selected: expanded && level + 1 === this.path.length, disabled })
+      if (expanded) this.flatten(level + 1, result, query)
     }
   }
 
   private showTree(): void {
+    this.viewStamp++
     const result: Line[] = []
-    this.flatten(0, result)
+    this.flatten(0, result, this.query.trim().toLowerCase())
     this.rows = result
+    this.matchCount = result.filter((line: Line) => line.depth === this.path.length + 1).length
+    const trail = result.filter((line: Line) => line.expanded).map((line: Line) => line.label)
+    this.location = ['全部文件'].concat(trail).join(' / ')
+  }
+
+  private scrollToTarget(animate: boolean): void {
+    const index = this.path.length ? this.rows.findIndex((line: Line) => line.selected) : -1
+    if (index >= 0) this.scroller.scrollToIndex(index, animate, ScrollAlign.START)
+    else this.scroller.scrollEdge(Edge.Top)
+  }
+
+  private search(value: string): void {
+    if (this.busy || this.saving || this.error || this.disposed || this.query === value) return
+    this.query = value
+    this.showTree()
+    this.scrollToTarget(false)
+  }
+
+  private sortBy(field: FileOrder): void {
+    if (this.busy || this.saving || this.error || this.disposed || !this.orders.includes(field)) return
+    this.reverse = this.order === field ? !this.reverse : field === '时间' || field === '大小'
+    this.order = field
+    for (const level of this.levels) {
+      level.folders = filterFiles(level.folders, '', field, this.reverse, namePinyin)
+    }
+    this.showTree()
+    this.scrollToTarget(false)
+  }
+
+  private targetIssue(): string {
+    const scoped = this.movingAcrossSpaces()
+    if (scoped && !this.path.length) return '请选择要存放的网盘空间'
+    const origin = scoped && this.path[0]?.spaceId !== this.selection[0]?.spaceId ? '' : this.source
+    // Conflict checks always use the complete listing, including hidden files.
+    return destinationIssue(this.selection, origin, scoped ? this.path.slice(1) : this.path,
+      this.current, this.wholePackage, this.copying)
+  }
+
+  private targetVisible(): boolean {
+    return this.levels.length === this.path.length + 1 &&
+      this.path.every((folder: DriveFile, index: number) => this.rows.some((line: Line) =>
+        line.stamp === this.viewStamp && line.depth === index + 1 && line.expanded && !line.disabled &&
+        !folder.readOnly && this.sameDirectory(line.item, folder)))
   }
 
   private async open(path: DriveFile[], recall: boolean = false): Promise<void> {
@@ -139,6 +237,9 @@ export struct Destination {
     if ((this.busy && !returning) || this.saving || this.disposed || !owner || !this.commit || this.failedSwitch) return
     // Collapse cached levels immediately, but never commit against an unverified parent.
     const stamp = ++this.readStamp
+    this.query = ''
+    this.location = ''
+    this.matchCount = 0
     const active = (): boolean => !this.disposed && this.readStamp === stamp
     this.busy = true
     this.error = ''
@@ -161,7 +262,7 @@ export struct Destination {
         if (recall) {
           const saved = await this.manual.recall(owner, entries, active)
           if (!active()) return
-          this.levels = saved.levels.map((folders: DriveFile[]) => filterFiles(folders, '', '名称', false, namePinyin))
+          this.levels = saved.levels.map((folders: DriveFile[]) => this.level(folders))
           this.path = saved.path
           path = saved.path
           entries = saved.rows
@@ -173,17 +274,11 @@ export struct Destination {
       this.current = entries
       this.spaces = (scoped && !path.length) || path.some((f: DriveFile) => f.readOnly) ||
         entries.some((f: DriveFile) => f.space)
-      // The first level selects a workspace, not a folder. IDs are local to that workspace.
-      const origin = scoped && path[0]?.spaceId !== this.selection[0]?.spaceId ? '' : this.source
-      this.issue = scoped && !path.length ? '请选择要存放的网盘空间' :
-        destinationIssue(this.selection, origin, scoped ? path.slice(1) : path, entries, this.wholePackage, this.copying)
+      this.issue = this.targetIssue()
       const children = entries.filter((f: DriveFile) => f.folder)
-      this.levels = this.levels.slice(0, path.length).concat([filterFiles(children, '', '名称', false, namePinyin)])
+      this.levels = this.levels.slice(0, path.length).concat([this.level(children)])
       this.showTree()
-      if (path.length) {
-        const index = this.rows.findIndex((line: Line) => line.item.id === path[path.length - 1].id)
-        if (index >= 0) this.scroller.scrollToIndex(index, true, ScrollAlign.AUTO)
-      } else this.scroller.scrollEdge(Edge.Top)
+      this.scrollToTarget(true)
     } catch (err) {
       if (active()) {
         this.error = '无法读取目标目录，请检查网络和网盘登录状态'
@@ -195,6 +290,11 @@ export struct Destination {
   private async createFolder(name: string): Promise<void> {
     const owner = this.manual?.owner ?? this.owner
     if (this.busy || this.saving || this.error || this.disposed || !owner || !this.commit || this.spaces) return
+    if (!this.targetVisible()) return
+    if (this.current.some((item: DriveFile) => item.name === name)) {
+      this.getUIContext().getPromptAction().showToast({ message: '目标目录已有同名项目' })
+      return
+    }
     this.saving = true
     try {
       touchFeedback()
@@ -217,19 +317,69 @@ export struct Destination {
 
   private async accept(): Promise<void> {
     if (this.busy || this.saving || this.error || this.disposed || !this.owner || !this.commit) return
+    this.issue = this.targetVisible() ? this.targetIssue() : '目标目录已变化，请重新选择'
     if (this.issue) {
       this.getUIContext().getPromptAction().showToast({ message: this.issue })
       return
     }
+    if (this.query.trim()) return
     this.saving = true
     try { await this.commit(this.parent(), this.path[this.path.length - 1], this.path.slice()) }
     finally { this.saving = false }
   }
 
   private choose(line: Line): void {
-    if (line.stamp !== this.readStamp || line.disabled || this.busy || this.saving || line.depth > 64) return
+    if (line.stamp !== this.viewStamp || line.disabled || this.busy || this.saving || this.error || this.disposed || line.depth > 64) return
+    const visible = this.rows.find((row: Line) => row.depth === line.depth && row.stamp === line.stamp &&
+      row.expanded === line.expanded && !row.disabled && this.sameDirectory(row.item, line.item))
+    if (!visible) return
     const base = this.path.slice(0, line.depth - 1)
-    this.open(line.expanded ? base : base.concat([line.item]))
+    this.open(visible.expanded ? base : base.concat([visible.item]))
+  }
+
+  @Builder
+  private sortLine(field: FileOrder) {
+    Row({ space: 8 }) {
+      Text(field).fontSize(16).fontColor($r('app.color.ink')).fontWeight(FontWeight.Medium)
+      if (this.order === field) {
+        SymbolGlyph($r('sys.symbol.sort')).fontSize(22).fontColor([$r('app.color.ink')])
+          .rotate({ angle: this.reverse ? 0 : 180 })
+        Blank()
+        SymbolGlyph($r('sys.symbol.checkmark')).fontSize(22).fontColor([$r('app.color.ink')])
+      }
+    }.width('100%').height(48).padding({ left: 12, right: 12 })
+  }
+
+  @Builder
+  private orderMenu() {
+    Menu() {
+      ForEach(this.orders, (field: FileOrder) => {
+        MenuItem(this.sortLine(field)).accessibilityText(field + (this.order === field ? this.reverse ? '降序' : '升序' : ''))
+          .onClick(() => this.sortBy(field))
+      })
+    }.width(224)
+  }
+
+  @Builder
+  private searchBar() {
+    Row({ space: 8 }) {
+      Search({ placeholder: this.spaces && !this.path.length ? '搜索网盘空间' : '搜索当前文件夹', value: this.query })
+        .height(40).layoutWeight(1).maxLength(120).backgroundColor($r('app.color.files_glass'))
+        .onChange((value: string) => this.search(value))
+        .onFocus(() => { this.typing = true }).onBlur(() => { this.typing = false })
+        .onSubmit(() => { this.getUIContext().getFocusController().clearFocus() })
+      Button() {
+        Row({ space: 4 }) {
+          Text('按' + this.order + '排序').fontSize(14).maxFontScale(1.2).fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.ink')).maxLines(1)
+          SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(12).fontColor([$r('app.color.ink')])
+        }
+      }.attributeModifier(pressLight).height(40).padding({ left: 14, right: 14 })
+        .backgroundColor($r('app.color.files_glass')).backgroundEffect(fileMaterial())
+        .border({ width: 0.5, radius: 20, color: $r('app.color.files_edge') })
+        .accessibilityText('按' + this.order + (this.reverse ? '降序' : '升序') + '排序')
+        .bindMenu(this.orderMenu(), { placement: Placement.Bottom })
+    }.width('100%').height(52).enabled(!this.busy && !this.saving && !this.error)
   }
 
   @Builder
@@ -237,8 +387,8 @@ export struct Destination {
     Row({ space: 12 }) {
       FileGlyph({ name: line.item.name, folder: true, extent: 24 })
       Column({ space: 3 }) {
-        Text(line.item.name).fontSize(14).fontWeight(FontWeight.Medium).maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.ink'))
+        Text(line.label).fontSize(14).fontWeight(FontWeight.Medium).maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis }).ellipsisMode(EllipsisMode.CENTER).fontColor($r('app.color.ink'))
         if (this.movingAcrossSpaces() && line.item.space) {
           Text(line.item.spaceId === this.selection[0]?.spaceId ? '当前空间' : '空间编号 ' + line.item.spaceId)
             .fontSize(12).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.muted'))
@@ -246,13 +396,17 @@ export struct Destination {
           Text(fileDate(line.item.modified)).fontSize(12).maxLines(1).fontColor($r('app.color.muted'))
         }
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-      SymbolGlyph(line.expanded ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_right'))
-        .fontColor([$r('app.color.files_chevron')]).fontSize(16)
+      SymbolGlyph(line.selected ? $r('sys.symbol.checkmark') :
+        line.expanded ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_right'))
+        .fontColor([line.selected ? $r('app.color.link') : $r('app.color.files_chevron')]).fontSize(16)
     }.padding({ left: 12 + Math.min(line.depth, 6) * 12, right: 12 }).height(56).width('100%')
-      .borderRadius(16).backgroundColor(line.item.id === this.path[this.path.length - 1]?.id ?
-        $r('app.color.files_target') : Color.Transparent)
+      .borderRadius(16).backgroundColor(line.selected ? $r('app.color.files_target') : Color.Transparent)
       .attributeModifier(pressLight).opacity(line.disabled ? 0.38 : 1).enabled(!line.disabled).accessibilityGroup(true)
-      .onClick(() => this.choose(line))
+      .accessibilityDescription(line.selected ? '当前目标目录' : line.expanded ? '折叠目录' : '进入目录')
+      .onClick(() => {
+        if (this.typing) this.getUIContext().getFocusController().clearFocus()
+        this.choose(line)
+      })
   }
 
   build() {
@@ -267,10 +421,11 @@ export struct Destination {
           active: !this.busy && !this.saving && !this.error && !this.spaces, action: () => { this.nameDialog.open() } })
         if (this.copying) {
           Button('复制到此处').fontSize(14).height(40).attributeModifier(pressLight)
-            .enabled(!this.busy && !this.saving && !this.error && !this.spaces).onClick(() => this.accept())
+            .enabled(!this.busy && !this.saving && !this.error && !this.spaces && !this.query.trim())
+            .onClick(() => this.accept())
         } else {
           FileAction({ title: this.source ? '确认移动' : this.wholePackage ? '确认整包转存' : '确认转存', icon: $r('sys.symbol.checkmark'),
-            active: !this.busy && !this.saving && !this.error, action: () => { this.accept() } })
+            active: !this.busy && !this.saving && !this.error && !this.query.trim(), action: () => { this.accept() } })
         }
       }.width('100%').height(68)
       if (this.accounts.length > 1) {
@@ -285,18 +440,26 @@ export struct Destination {
       if (this.notice) {
         Text(this.notice).fontSize(14).fontColor($r('app.color.muted')).width('100%').padding(12)
       }
+      this.searchBar()
       Row({ space: 12 }) {
         Image(driveIcon(this.platform)).width(24).height(24).objectFit(ImageFit.Contain).borderRadius(6)
           .accessibilityLevel('no')
-        Text(this.title).fontSize(16).fontWeight(FontWeight.Medium).maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.ink')).layoutWeight(1)
+        Column({ space: 2 }) {
+          Text(this.title).fontSize(16).fontWeight(FontWeight.Medium).maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.ink'))
+          if (this.location && !this.error && !this.busy) {
+            Text(this.location).fontSize(13).maxLines(1).fontColor($r('app.color.muted'))
+              .textOverflow({ overflow: TextOverflow.Ellipsis }).ellipsisMode(EllipsisMode.START)
+          }
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         if (this.busy || this.saving) {
           LoadingProgress().width(20).height(20)
         } else {
           SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(16).fontColor([$r('app.color.files_chevron')])
         }
-      }.padding({ left: 12, right: 12 }).width('100%').height(56).borderRadius(16)
+      }.padding({ left: 12, right: 12, top: 6, bottom: 6 }).width('100%').constraintSize({ minHeight: 56 }).borderRadius(16)
         .backgroundColor(!this.path.length ? $r('app.color.files_target') : Color.Transparent)
+        .accessibilityGroup(true).accessibilityDescription('返回全部文件')
         .attributeModifier(pressLight).onClick(() => { this.open([]) })
       if (this.error) {
         Text(this.error).fontSize(14).fontColor($r('app.color.muted')).margin(16)
@@ -309,11 +472,17 @@ export struct Destination {
         List({ scroller: this.scroller }) {
           ForEach(this.rows, (line: Line) => {
             ListItem() { this.folder(line) }
-          }, (line: Line) => line.stamp + ':' + line.depth + ':' + line.item.id + ':' + line.item.name + ':' + line.expanded)
+          }, (line: Line, index: number) => line.stamp + ':' + index)
+          if (this.query.trim() && !this.matchCount) {
+            ListItem() {
+              Text(this.spaces ? '没有匹配的空间' : '没有匹配的文件夹').fontSize(14).fontColor($r('app.color.muted'))
+                .textAlign(TextAlign.Center).width('100%').padding(16)
+            }
+          }
         }.width('100%').layoutWeight(1).enabled(!this.saving && !this.busy)
           .divider({ strokeWidth: 0.5, color: $r('app.color.files_divider'), startMargin: 60, endMargin: 12 })
       }
-      if (this.selection.length) {
+      if (this.selection.length && !this.typing) {
         Row({ space: 14 }) {
           if (this.wholePackage) {
             Image(driveIcon(this.platform)).width(36).height(36).borderRadius(9).accessibilityLevel('no')

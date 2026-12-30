@@ -17,6 +17,15 @@ export interface UploadSlots {
   stopGroup: (reason: string) => void
 }
 
+export interface LocalJournal {
+  begin(): void
+  checked(digest: string): void
+  submitting(): void
+  declined(): void
+  confirmed(): void
+  uncertain(): boolean
+}
+
 // These failures affect only one file and have no outstanding write.
 // A retry is always explicit. Authorization, quota, throttling, identity
 // and uncertain receipts instead stop dispatching the whole directory.
@@ -48,8 +57,100 @@ export interface UploadRow {
   finished: boolean
   retryable: boolean
   uncertain: boolean
+  checkable?: boolean
+  reselect?: boolean
+  detailCount?: number
   uploadRate?: number
   downloadRate?: number
+}
+
+export interface UploadDetail {
+  index: number
+  path: string
+  status: string
+  phase: string
+  done: number
+  total: number
+  error: string
+}
+
+export interface UploadDetails {
+  total: number
+  items: UploadDetail[]
+  rapid: number
+  uploaded: number
+  skipped: number
+  failed: number
+  uncertain: number
+}
+
+interface FileOutcome {
+  directory: string
+  name: string
+  status: string
+  phase: string
+  method: string
+  done: number
+  total: number
+  error: string
+}
+
+// Retain only relative names and scalar results. Never keep a CopyNode
+// alive through this report: a node owns reader closures and share grants.
+export class FolderReport {
+  private rows: FileOutcome[] = []
+  private nodes: WeakMap<CopyNode, FileOutcome> = new WeakMap()
+  private current: () => boolean
+
+  constructor(plan: CopyPlan, current: () => boolean, prior?: FolderReport) {
+    this.current = current
+    const parents = new Map<CopyNode, string>()
+    for (const dir of plan.directories) {
+      parents.set(dir, dir.parent ? (parents.get(dir.parent) ?? '') + dir.name + '/' : '')
+    }
+    for (const file of plan.files) {
+      const total = file.source?.bytes ?? 0
+      const previous = prior?.nodes.get(file)
+      const completed = !!file.identity
+      // A cold receipt says nothing about whether a remote reuse hit.
+      const method = completed ? previous?.method ?? '' : ''
+      const item: FileOutcome = { directory: file.parent ? parents.get(file.parent) ?? '' : '', name: file.name,
+        status: completed ? 'success' : file.skipped ? 'skipped' : 'waiting',
+        phase: completed ? method ? previous?.phase ?? '已完成' : '已完成' : file.skipped ? '同名跳过' : '等待传输',
+        method, done: completed ? total : 0, total, error: '' }
+      this.rows.push(item)
+      this.nodes.set(file, item)
+    }
+  }
+
+  valid(): boolean {
+    try { return this.current() } catch { return false }
+  }
+
+  get count(): number { return this.rows.length }
+
+  item(file: CopyNode): FileOutcome | undefined { return this.nodes.get(file) }
+
+  page(offset: number, limit: number, status: string): UploadDetails | undefined {
+    if (!this.valid() || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 ||
+      !['', 'waiting', 'running', 'success', 'skipped', 'failed', 'uncertain'].includes(status)) return undefined
+    const result: UploadDetails = { total: 0, items: [], rapid: 0, uploaded: 0, skipped: 0, failed: 0, uncertain: 0 }
+    const max = Math.min(limit, 100)
+    for (let i = 0; i < this.rows.length; i++) {
+      const row = this.rows[i]
+      if (row.method === 'rapid') result.rapid++
+      else if (row.method === 'relay') result.uploaded++
+      else if (row.status === 'skipped') result.skipped++
+      else if (row.status === 'failed') result.failed++
+      else if (row.status === 'uncertain') result.uncertain++
+      if (status && status !== row.status) continue
+      result.total++
+      if (result.total <= offset || result.items.length >= max) continue
+      result.items.push({ index: i, path: row.directory + row.name, status: row.status, phase: row.phase,
+        done: row.done, total: row.total, error: row.error })
+    }
+    return result
+  }
 }
 
 // A counter belongs to one RCP request or one verified source read.
@@ -99,6 +200,14 @@ export function uploadKey(value: string): string {
   return hashValue.digest()
 }
 
+export function uploadTarget(scope: string, platform: string, workspace: string, parent: string, name: string): string {
+  // Baidu parents are absolute paths. A child reached through a folder
+  // selection must share its reservation with a direct pick at that path.
+  const dir = platform === 'baidu' && parent === '/' ? '0' : parent
+  const space = platform === 'baidu' ? '' : workspace
+  return uploadKey(scope + '\n' + space + '\n' + dir + '\n' + name.normalize('NFC').toLowerCase())
+}
+
 export class UploadTask {
   readonly id: string
   readonly platform: string
@@ -109,6 +218,7 @@ export class UploadTask {
   readonly target: string
   readonly ownerId: string
   journal?: CopyJournal
+  local?: LocalJournal
   private account?: CopyBinding
   running: boolean = false
   queued: boolean = true
@@ -133,6 +243,8 @@ export class UploadTask {
   private activeTarget: string = ''
   private reservations: Map<string, string> = new Map()
   private workers: Set<UploadTask> = new Set()
+  private report?: FolderReport
+  private retainReport: boolean = false
   private uploads: Set<StreamRate> = new Set()
   private incoming?: StreamRate
   private cancelWaiting?: () => void
@@ -142,6 +254,7 @@ export class UploadTask {
   private source?: CopySource
   private sourceCancelled: boolean = false
   private reuseId: string = ''
+  private submittingMd5?: () => string
   private leaf?: CopySource
   private session?: UploadSession
 
@@ -182,11 +295,7 @@ export class UploadTask {
   }
 
   private targetKey(parent: string, name: string): string {
-    const dir = this.platform === 'baidu' && parent === '/' ? '0' : parent
-    // Baidu parents are absolute paths. A child reached through a folder
-    // selection must share its reservation with a direct pick at that path.
-    const space = this.platform === 'baidu' ? '' : this.workspace
-    return uploadKey(this.scope + '\n' + space + '\n' + dir + '\n' + name.normalize('NFC').toLowerCase())
+    return uploadTarget(this.scope, this.platform, this.workspace, parent, name)
   }
 
   conflictsWith(other: UploadTask): boolean {
@@ -216,12 +325,19 @@ export class UploadTask {
       phase: this.phase, error: this.error, done: progress, total: this.total, files: this.files,
       completed: this.completed, skipped: this.skipped, active: this.running || this.queued, finished: this.finished,
       retryable: this.pending() && !this.queued && !this.running && !this.uncertain, uncertain: this.uncertain }
+    const report = this.folderReport()
+    if (report) row.detailCount = report.count
     if (this.running && !this.stopped && !this.removed) {
       const now = Date.now()
       this.addRates(row, now)
       for (const worker of this.workers) worker.addRates(row, now)
     }
     return row
+  }
+
+  folderReport(): FolderReport | undefined {
+    if (this.report && (this.removed || !this.report.valid() || this.source && !this.owner())) this.report = undefined
+    return this.report
   }
 
   pending(): boolean { return !!this.selection || !!this.source }
@@ -258,7 +374,17 @@ export class UploadTask {
     try { this.source.cancel() } catch {}
   }
 
+  dropCached(): void {
+    // A queued retry may be waiting for its slot when the app backgrounds.
+    // Discard its idle bytes without marking the next running source cancelled.
+    if (this.source?.cached) this.source.cancel()
+  }
+
   private forget(): void {
+    this.dropCached()
+    if (!this.retainReport || this.removed || ['login', 'copy-login', 'account', 'copy-changed'].includes(this.stopped)) {
+      this.report = undefined
+    }
     this.reservations.clear()
     this.binding = ''
     this.workspace = ''
@@ -339,13 +465,19 @@ export class UploadTask {
     this.activeTarget = this.targetKey(parent, name)
     if (this.blocked.has(this.activeTarget)) throw new Error('pending')
     this.session?.close()
+    const local = this.local
+    local?.begin()
     const session = new UploadSession(this.platform, parent, cookie, this.owner, workspace,
       this.source ? (): boolean => !this.networkInterrupted() : undefined, this.account)
     const journal = this.journal
     const address = this.activeTarget
     if (journal) {
-      session.beforeSubmit = (): void => journal.submitting(node, address)
+      session.beforeSubmit = (): void => journal.submitting(node, address, node ? undefined : this.submittingMd5?.())
       session.afterDecline = (): void => journal.declined(node, address)
+    }
+    if (local) {
+      session.beforeSubmit = (): void => local.submitting()
+      session.afterDecline = (): void => local.declined()
     }
     session.reservation = this.reservations.get(this.activeTarget) ?? ''
     this.session = session
@@ -395,16 +527,24 @@ export class UploadTask {
         close: (): void => { this.uploads.delete(meter) }
       }
     }
-    try { return await sendFile(session, file, cookie) }
+    this.submittingMd5 = (): string => file.originalMd5
+    try {
+      const local = this.local
+      if (local) await file.verifyLocal(this.platform, (digest: string): void => local.checked(digest))
+      this.check()
+      return await sendFile(session, file, cookie)
+    }
     finally {
       sending = false
+      this.submittingMd5 = undefined
       session.openMeter = undefined
       this.uploads.clear()
     }
   }
 
-  private async download(source: CopySource, session: UploadSession, publish: () => void): Promise<fs.File | undefined> {
-    this.phase = source.pendingLength ? '核对文件大小' : '正在下载'
+  private async download(source: CopySource, session: UploadSession, publish: () => void,
+    retry?: CopyBinding, cached: boolean = false): Promise<fs.File | undefined> {
+    this.phase = source.pendingLength ? '核对文件大小' : source.cached ? '检查文件' : '正在下载'
     this.reuseId = ''
     this.done = this.verified
     publish()
@@ -419,6 +559,7 @@ export class UploadTask {
       this.phase = '正在秒传'
       publish()
       try {
+        this.submittingMd5 = (): string => md5
         this.reuseId = await reuseOriginal(session, { name: source.name, size: source.bytes, md5 })
         this.check()
         if (!this.reuseId) {
@@ -429,7 +570,7 @@ export class UploadTask {
       } catch (err) {
         targetError = (err as Error)?.message || 'reply'
         throw new Error(targetError)
-      }
+      } finally { this.submittingMd5 = undefined }
     }
     const meter = new StreamRate()
     this.incoming = meter
@@ -443,7 +584,7 @@ export class UploadTask {
         last = now
         this.done = this.verified + received
         publish()
-      }, supportsRapid(this.platform) ? reuse : undefined, (size: number): void => {
+      }, !cached && supportsRapid(this.platform) ? reuse : undefined, (size: number): void => {
         this.check()
         if (this.folder || this.total || this.session !== session || !source.pendingLength ||
           !Number.isSafeInteger(size) || size <= 0) throw new Error('copy-reply')
@@ -453,7 +594,7 @@ export class UploadTask {
         }
         this.total = size
         this.phase = '正在下载'
-      })
+      }, retry)
     } catch (err) {
       this.check()
       if (targetError) throw new Error(targetError)
@@ -473,6 +614,11 @@ export class UploadTask {
     node?: CopyNode): Promise<void> {
     this.leaf = source
     let handle: fs.File | undefined
+    // The journal only exists for personal copies with two verified owners.
+    const retry = !node && !this.folder && source === this.source && this.journal ? this.account : undefined
+    const cached = source.cached === true
+    let sending = false
+    let retain = false
     try {
       this.phase = '检查目标目录'
       publish()
@@ -486,7 +632,11 @@ export class UploadTask {
         return
       }
       await session.checkAccount()
-      handle = await this.download(source, session, publish)
+      if (cached) {
+        if (!retry) throw new Error('account')
+        await session.assertBoundAccount()
+      }
+      handle = await this.download(source, session, publish, retry, cached)
       session.check()
       if (source.pendingLength || source.bytes <= 0) throw new Error('copy-reply')
       let identity = this.reuseId
@@ -494,10 +644,14 @@ export class UploadTask {
         const stat = await fs.stat(handle.fd)
         this.check()
         if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== source.bytes) throw new Error('copy-changed')
+        if (cached && !source.matchesCache?.(stat)) throw new Error('copy-changed')
         session.check()
         // A miss returns to the verified relay. Recheck both accounts and
         // the original target name before sending any local bytes.
-        identity = await this.send(session, handle, stat, await this.credentials(), publish)
+        const access = await this.credentials()
+        sending = true
+        identity = await this.send(session, handle, stat, access, publish)
+        sending = false
       } else if (!identity || handle || !session.submitted) throw new Error('copy-reply')
       if (!identity) throw new Error('receipt')
       this.journal?.confirmed(node, this.activeTarget, identity, source.bytes)
@@ -508,6 +662,7 @@ export class UploadTask {
       this.done = this.verified
       saved(session.parent)
     } catch (err) {
+      retain = sending && (err as Error)?.message === 'network'
       this.beforeCleanup(err as Error)
       throw err as Error
     } finally {
@@ -516,7 +671,10 @@ export class UploadTask {
       if (handle) {
         try { await fs.close(handle) } catch { failed = true }
       }
-      try { await source.dispose() } catch { failed = true }
+      const session = this.session
+      const safe = retain && !failed && !this.stopped && !this.removed && !this.uncertain &&
+        !this.sourceCancelled && !!session && !session.submitted && !session.reservation && this.owner()
+      try { await source.dispose(safe ? retry : undefined) } catch { failed = true }
       this.leaf = undefined
       if (failed) throw new Error('copy-cleanup')
     }
@@ -588,7 +746,7 @@ export class UploadTask {
     if (worker.session?.reservation && worker.activeTarget) {
       this.reservations.set(worker.activeTarget, worker.session.reservation)
     }
-    if (!worker.session?.submitted && reason !== 'pending') return
+    if (!worker.session?.submitted && !worker.local?.uncertain() && reason !== 'pending') return
     this.uncertain = true
     this.blocked.add(this.target)
     if (worker.activeTarget) this.blocked.add(worker.activeTarget)
@@ -598,6 +756,7 @@ export class UploadTask {
     saved: (parent: string) => void): Promise<void> {
     node.identity = await this.transfer(node, cookie, publish)
     if (!node.identity) throw new Error('receipt')
+    this.local?.confirmed()
     if (this.session) this.session.submitted = false
     this.completed++
     this.verified += node.stat.size
@@ -621,6 +780,8 @@ export class UploadTask {
         if (!await slots.acquire()) return
         let worker: UploadTask | undefined
         let confirmed = ''
+        const detail = selection ? undefined : this.report?.item(node as CopyNode)
+        let failure = ''
         try {
           this.check()
           const item = selection ?? (node as CopyNode).source
@@ -634,9 +795,17 @@ export class UploadTask {
           child.reservations = this.reservations
           child.interruptBatch = this.interruptBatch
           this.workers.add(child)
+          if (detail) {
+            detail.status = 'running'
+            detail.phase = '核对源文件'
+          }
           const changed = (): void => {
             if (this.stopped) return
             this.phase = child.phase
+            if (detail) {
+              detail.phase = child.phase
+              detail.done = child.done
+            }
             publish()
           }
           const received = (parent: string): void => { confirmed = parent }
@@ -657,6 +826,7 @@ export class UploadTask {
           }
         } catch (err) {
           const reason = uploadFailure((err as Error)?.message || 'stopped')
+          failure = reason
           if (worker) this.rememberWrite(worker, reason)
           if (reason === 'copy-cleanup' || !this.stopped || this.stopped === 'background' && GROUP_FAILURES.includes(reason)) {
             if (!this.uncertain && (FILE_FAILURES.includes(reason) || reason === 'copy-denied')) {
@@ -667,6 +837,7 @@ export class UploadTask {
             }
           }
         } finally {
+          if (detail) this.recordOutcome(detail, worker, failure)
           if (worker) {
             worker.session?.close()
             this.workers.delete(worker)
@@ -694,9 +865,36 @@ export class UploadTask {
     if (firstFailure) throw new Error(firstFailure)
   }
 
+  private recordOutcome(item: FileOutcome, worker: UploadTask | undefined, reason: string): void {
+    if (worker?.completed) {
+      item.status = 'success'
+      item.method = worker.reuseId ? 'rapid' : 'relay'
+      item.phase = worker.reuseId ? '已秒传' : '中转完成'
+      item.done = item.total
+    } else if (worker?.skipped) {
+      item.status = 'skipped'
+      item.phase = '同名跳过'
+      item.done = 0
+    } else if (worker?.session?.submitted || reason === 'pending') {
+      item.status = 'uncertain'
+      item.phase = '结果未确认'
+      item.error = uploadError('pending', true)
+    } else if (['pause', 'background', 'cancel', 'stopped', 'remove'].includes(reason)) {
+      item.status = 'waiting'
+      item.phase = '已暂停'
+      item.done = 0
+    } else {
+      item.status = 'failed'
+      item.phase = '复制失败'
+      item.error = uploadError(reason, false)
+    }
+  }
+
   private async tree(source: CopySource, publish: () => void, saved: (parent: string) => void,
     slots: UploadSlots): Promise<void> {
     if (!source.scan) throw new Error('copy-reply')
+    let previous = this.report
+    this.report = undefined
     const guard = (): void => this.check()
     try {
       this.phase = '检查文件夹'
@@ -734,6 +932,15 @@ export class UploadTask {
         if (dir.identity) continue
         await dir.verify(guard)
         await this.bindDirectory(dir, cookie, saved, destinations)
+      }
+      this.check()
+      if (this.account && plan.files.length) {
+        this.report = new FolderReport(plan, this.account.valid, previous)
+        // Share and family rights belong to the live reader, not a durable
+        // file list. Drop their relative names when that reader is released.
+        this.retainReport = !!source.origin?.()
+        previous = undefined
+        publish()
       }
       const pending = plan.files.filter((node: CopyNode) => !node.identity && !node.skipped)
       await this.folderFiles(pending, cookie, slots, publish, saved)
@@ -830,7 +1037,8 @@ export class UploadTask {
       } else {
         this.phase = this.copying ? '复制失败' : '上传失败'
         this.done = this.verified
-        this.error = reason === 'copy-history' ? '无法保存复制进度，请检查设备存储空间' : uploadError(reason, false)
+        this.error = reason === 'copy-history' ? '无法保存复制进度，请检查设备存储空间' :
+          reason === 'local-history' ? '无法保存上传进度，请检查设备存储空间' : uploadError(reason, false)
         if (!FILE_FAILURES.includes(reason) && !['quota', 'flow', 'rate-limit', 'copy-space', 'copy-wifi'].includes(reason)) {
           this.forget()
         }

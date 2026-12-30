@@ -1,12 +1,13 @@
 import { AccountStore } from '../cloud/AccountStore'
 import { OriginalHint, OriginalRecovery } from '../cloud/OriginalRecovery'
 import { Batch, BatchResult } from './Folder'
-import { configureRanges, DownloadSource } from './DownloadSource'
+import { configureRanges, DownloadSource, SourceRequest } from './DownloadSource'
 import { DownloadDestination } from './DownloadDestination'
 import { DownloadPlayback, MediaRefresh } from '../media/MediaFormat'
 import { Hls } from './Hls'
 import { DriveRanges } from './DriveRanges'
 import { Pan115Ticket } from './Pan115Ticket'
+import { OriginalFileCheck } from './OriginalFileCheck'
 import { Parallel } from './Parallel'
 import { WifiAccess } from './WifiAccess'
 import { common } from '@kit.AbilityKit'
@@ -34,6 +35,11 @@ interface FolderSelection {
   current: () => boolean
 }
 
+interface OriginalBatch {
+  items: Download[]
+  current: () => boolean
+}
+
 // request.agent holds the URL, cookies and range-resume state. The app-owned index
 // only contains local paths and display metadata, never Task.config or error URLs.
 export class Queue {
@@ -53,6 +59,12 @@ export class Queue {
   private static systemTickets: Map<string, Pan115Ticket | undefined> = new Map()
   private static renewing: Map<string, boolean> = new Map()
   private static originals?: OriginalRecovery
+  private static drafts: Map<string, OriginalBatch> = new Map()
+  private static draftKeys: Set<string> = new Set()
+  private static preparing: Map<Download, SourceRequest> = new Map()
+  private static foreground: boolean = false
+  private static checking: boolean = false
+  private static checks: Map<Download, OriginalFileCheck> = new Map()
   private static initialized: boolean = false
   private static changingFolder: boolean = false
   private static selections: Map<string, FolderSelection> = new Map()
@@ -128,7 +140,8 @@ export class Queue {
           item.retryLimit = Queue.retries(item.retryLimit)
           item.fast = item.fast === true && item.platform === 'quark' && !!item.owner
           item.temporary = typeof item.temporary === 'string' && !!item.owner ? item.temporary : ''
-          if (item.original !== undefined && item.original !== '' && !Queue.originals?.valid(item)) {
+          if (Queue.planned(item) ? !Queue.validPlan(item) : (item.requireOwner || item.integrity) && !item.original ||
+            item.original !== undefined && item.original !== '' && !Queue.originals?.valid(item)) {
             item.original = ''
             sanitized = true
           }
@@ -152,6 +165,17 @@ export class Queue {
         Queue.isolate(clean.items)
         for (const item of clean.items) {
           if (item.original === '') Queue.hold(item)
+          else if (item.integrity?.file) {
+            if (!/^[a-f0-9]{64}$/.test(item.integrity.file) || item.publishing || item.rangeLanes ||
+              Queue.planned(item) || item.phase === Phase.Done) Queue.hold(item)
+            else if (item.integrity.mismatch) item.phase = Phase.Failed
+            else if (active(item.phase)) Queue.enqueueCheck(item)
+          }
+          else if (Queue.planned(item)) {
+            // Never contact a provider at startup on behalf of an unissued
+            // task, even if we were preparing it when the app stopped.
+            if (item.phase !== Phase.Failed) item.phase = Phase.Paused
+          } else if (item.requireOwner && item.phase === Phase.Ready) item.phase = Phase.Paused
           else if (item.phase === Phase.Done) Queue.checkFile(item)
           recoverDelivery(item, clean.folders)
         }
@@ -163,7 +187,7 @@ export class Queue {
         Queue.warning = '传输记录损坏，已保留原文件和下载内容'
       }
       for (const item of Queue.index.items) {
-        if (item.original === '') continue
+        if (item.original === '' || item.integrity?.file || Queue.planned(item)) continue
         const temp = Queue.path(item) + '.part'
         if (item.publishing === true) {
           await Queue.publish(item)
@@ -201,13 +225,32 @@ export class Queue {
       }
     }
     Queue.initialized = true
+    Queue.processChecks()
     await Queue.tick(true)
     Queue.checkFolder()
     Queue.scheduleDelivery()
   }
 
   private static allowed(item: Download): boolean {
+    if (Queue.planned(item) || item.requireOwner) return Queue.selectedOwner(item.platform, item.owner)
     return !item.owner || AccountStore.ownerAvailable(item.platform, item.owner)
+  }
+
+  private static selectedOwner(platform: string, owner: string): boolean {
+    return !!owner && AccountStore.ownerId(platform) === owner && AccountStore.downloadId(platform) === owner &&
+      !AccountStore.expired(platform) && AccountStore.ownerAvailable(platform, owner)
+  }
+
+  // Treat even a damaged plan as local. Its id must never reach request.agent.
+  private static planned(item: Download): boolean {
+    return item.tid.startsWith('plan-') || item.plannedLanes !== undefined ||
+      typeof item.original === 'string' && item.original.includes('#planned#')
+  }
+
+  private static validPlan(item: Download): boolean {
+    return item.plannedLanes !== undefined && item.plannedLanes >= 0 &&
+      limitsFor(item.platform).includes(item.plannedLanes) &&
+      (canPause(item.phase) || canResume(item.phase)) && Queue.originals?.valid(item) === true
   }
 
   // Do not rebind an existing ticket to a newly selected account. A switch
@@ -264,6 +307,7 @@ export class Queue {
   }
 
   private static hold(item: Download): void {
+    Queue.checks.delete(item)
     Queue.releaseTicket(item)
     item.phase = Phase.Paused
     item.rangeReason = 'reservation-mismatch'
@@ -272,6 +316,8 @@ export class Queue {
   }
 
   private static bound(item: Download): boolean {
+    if (Queue.planned(item)) return Queue.validPlan(item) && Queue.unique(item)
+    if ((item.requireOwner || item.integrity) && !item.original) return false
     return item.original === undefined || !!item.original && !!Queue.originals?.valid(item) && Queue.unique(item)
   }
 
@@ -413,7 +459,14 @@ export class Queue {
 
   private static checkFolder(): void {
     const folder = Queue.currentFolder()
-    if (folder && !Queue.changingFolder) DownloadDestination.check(Queue.ctx, folder)
+    if (Queue.changingFolder) return
+    if (folder) DownloadDestination.check(Queue.ctx, folder)
+    // Ask the foreground UIAbility for the silent grant before suspending.
+    // A missing or revoked custom grant must never fall back to this folder.
+    if (Queue.foreground && (!Queue.options().downloadFolder ||
+      Queue.index.items.some((row: Download) => row.systemFolder && row.delivery === Delivery.Pending))) {
+      DownloadDestination.prepareSystem(Queue.ctx).then(() => Queue.scheduleDelivery()).catch(() => {})
+    }
   }
 
   static folderLabel(): string {
@@ -501,13 +554,19 @@ export class Queue {
       const items = Queue.unfinished().filter((item: Download) => selected.has(item))
       const previous = Queue.options().downloadFolder
       const oldIds = items.map((item: Download) => item.folderId)
+      const oldSystem = items.map((item: Download) => item.systemFolder)
+      const oldDelivery = items.map((item: Download) => item.delivery)
       if (choice) Queue.index.folders.push(choice)
       Queue.options().downloadFolder = choice?.id
       for (const item of items) assignFolder(item, choice?.id)
       if (!Queue.save()) {
         Queue.options().downloadFolder = previous
         if (choice) Queue.index.folders.pop()
-        for (let i = 0; i < items.length; i++) assignFolder(items[i], oldIds[i])
+        for (let i = 0; i < items.length; i++) {
+          items[i].folderId = oldIds[i]
+          items[i].systemFolder = oldSystem[i]
+          items[i].delivery = oldDelivery[i]
+        }
         throw new Error('index')
       }
       return true
@@ -551,6 +610,9 @@ export class Queue {
     const previous = Queue.index.folders
     const used = new Set<string>()
     Queue.selections.forEach((selection: FolderSelection) => used.add(selection.folder.id))
+    Queue.drafts.forEach((batch: OriginalBatch) => {
+      for (const row of batch.items) if (row.folderId) used.add(row.folderId)
+    })
     const id = Queue.options().downloadFolder
     if (id) used.add(id)
     for (const row of Queue.index.items) {
@@ -582,7 +644,8 @@ export class Queue {
   }
 
   private static scheduleDelivery(): void {
-    if (!Queue.initialized || !Queue.index.folders?.length) return
+    if (!Queue.initialized || !Queue.index.folders?.length && !Queue.index.items.some((row: Download) =>
+      row.phase === Phase.Done && row.delivery === Delivery.Pending && !row.busy)) return
     if (Queue.copying) { Queue.copyRequested = true; return }
     Queue.copyRequested = false
     Queue.copying = true
@@ -590,13 +653,17 @@ export class Queue {
     Promise.resolve().then(async (): Promise<void> => {
       for (;;) {
         const item = Queue.index.items.find((row: Download) => row.phase === Phase.Done &&
-          row.delivery === Delivery.Pending && !row.busy)
+          row.delivery === Delivery.Pending && !row.busy &&
+          (!row.systemFolder || Queue.foreground || DownloadDestination.systemReady))
         if (!item) break
-        const folder = Queue.index.folders.find((row: SaveFolder) => row.id === item.folderId)
+        const system = item.systemFolder === true && item.folderId === undefined
+        const folder = system ? undefined : Queue.index.folders.find((row: SaveFolder) => row.id === item.folderId)
         const current = (): boolean => item.phase === Phase.Done && !item.busy && Queue.allowed(item) &&
+          (item.systemFolder === true) === system &&
+          (!item.verifiedFile || OriginalFileCheck.same(item, Queue.path(item), item.verifiedFile)) &&
           Queue.index.items.includes(item) && item.folderId === folder?.id
         try {
-          if (!folder || !current()) throw new Error('folder')
+          if ((!system && !folder) || !current()) throw new Error('folder')
           await DownloadDestination.save(Queue.ctx, folder, item, current, (name: string): void => {
             // Persist intent BEFORE the non-overwriting move. After a crash
             // a possibly committed copy is never exported a second time.
@@ -700,6 +767,62 @@ export class Queue {
     }
   }
 
+  // FolderJob calls finishBatch once after enumeration. Stage only rows
+  // with a reproducible personal-file fingerprint. No path objects, headers,
+  // provider session, or view callback are retained in the batch.
+  static async addOriginalBatch(platform: string, owner: string, hint: OriginalHint, batch: Batch,
+    valid: () => boolean, destination?: string): Promise<boolean> {
+    if (!Queue.initialized) throw new Error('下载服务尚未就绪')
+    const recovery = Queue.originals
+    const row = hint.file
+    if (!valid()) throw new Error('已停止')
+    if (row.folder || row.downloadBlocked) throw new Error('网盘不允许下载此项目')
+    if (!recovery || !owner || !batch.id || !batch.safePath?.length || row.exactBytes === false ||
+      !Number.isSafeInteger(row.bytes) || row.bytes <= 0) return false
+    const draft = Queue.drafts.get(batch.id)
+    if (draft && draft.items.length % 64 === 0) await new Promise<void>((done) => setTimeout(done, 0))
+    if (!valid() || AccountStore.downloadId(platform) !== owner || draft && (!draft.current() ||
+      draft.items[0].platform !== platform || draft.items[0].owner !== owner || Queue.drafts.get(batch.id) !== draft)) {
+      throw new Error('账号已变更或下载已停止')
+    }
+    // The legacy web login cannot reopen a stable personal original. A
+    // Quark self-transfer must stay on the existing user-initiated path:
+    // a queued retry or cold resume must never create a new message.
+    if (!AccountStore.ownerId(platform)) return false
+    if (!Queue.selectedOwner(platform, owner)) throw new Error('账号已变更或下载已停止')
+    if (platform === 'quark' && Queue.options().quarkFast) return false
+    const selection = destination === undefined ? undefined : Queue.selections.get(destination)
+    if (destination !== undefined && (!selection || !selection.current() ||
+      !Queue.index.folders.includes(selection.folder))) throw new Error('目录选择已失效，请重新选择')
+
+    const item = new Download()
+    item.platform = platform
+    item.owner = owner
+    item.name = safeName(row.name, '')
+    item.file = util.generateRandomUUID(true) + '_' + item.name
+    item.tid = 'plan-' + util.generateRandomUUID(true)
+    item.batchId = batch.id
+    item.batchTitle = batch.title
+    item.relativePath = batch.path
+    item.safePath = batch.safePath.slice()
+    item.expectedSize = row.bytes
+    item.total = row.bytes
+    item.limit = Queue.options().limit
+    item.wifi = Queue.options().wifi
+    item.retryLimit = Queue.retries(Queue.options().retryLimit)
+    item.plannedLanes = Queue.configuredLanes(platform)
+    item.original = recovery.capture(item, hint)
+    if (!item.original || !Queue.validPlan(item)) return false
+    const key = item.original.split('#')[0] + '#'
+    if (Queue.draftKeys.has(key) || Queue.index.items.some((other: Download) =>
+      !terminal(other.phase) && !!other.original?.startsWith(key))) throw new Error('文件已在下载列表')
+    assignFolder(item, selection ? selection.folder.id : Queue.options().downloadFolder)
+    if (draft) draft.items.push(item)
+    else Queue.drafts.set(batch.id, { items: [item], current: AccountStore.watching(platform) })
+    Queue.draftKeys.add(key)
+    return true
+  }
+
   static async add(url: string, name: string, headers: Record<string, string> = {}, batch?: Batch,
     expectedSize: number = 0, platform: string = '', owner: string = '',
     valid: () => boolean = () => true, refresh?: MediaRefresh, fast: boolean = false,
@@ -779,7 +902,7 @@ export class Queue {
     }
     if (platform) configureRanges(item, source, configured)
     if (refresh && owner && original && item.expectedSize > 0 && source.startsWith('https://')) {
-      item.original = Queue.originals?.capture(item, original) || undefined
+      item.original = Queue.originals?.capture(item, original, ordinary) || undefined
     }
     assignFolder(item, selection ? selection.folder.id : Queue.options().downloadFolder)
     Queue.index.items.push(item)
@@ -803,14 +926,42 @@ export class Queue {
     await Queue.tick()
   }
 
-  static finishBatch(id: string, result: BatchResult): void {
+  static finishBatch(id: string, result: BatchResult): boolean {
+    const batch = Queue.drafts.get(id)
+    const count = Queue.index.items.length
+    if (batch) {
+      Queue.drafts.delete(id)
+      const paused = result.stopped || !batch.current() || !Queue.allowed(batch.items[0])
+      for (const item of batch.items) {
+        Queue.draftKeys.delete(item.original!.split('#')[0] + '#')
+        if (paused) item.phase = Phase.Paused
+        Queue.index.items.push(item)
+      }
+    }
     const first = Queue.index.items.find((row: Download) => row.batchId === id)
-    if (!first) return
+    if (!first) return true
     first.batchAdded = result.added
     first.batchFailed = result.failed
     first.batchStopped = result.stopped
     first.batchEmptyPaths = result.emptyPaths
-    Queue.save()
+    if (!Queue.save()) {
+      if (batch) {
+        Queue.index.items.splice(count)
+        result.added = Math.max(0, result.added - batch.items.length)
+        result.failed += batch.items.length
+        first.batchAdded = result.added
+        first.batchFailed = result.failed
+        Queue.scheduleDelivery()
+      }
+      return false
+    }
+    if (batch) {
+      for (const folder of Queue.index.folders) {
+        if (batch.items.some((row: Download) => row.folderId === folder.id)) Queue.unassigned.delete(folder)
+      }
+      Queue.schedule(0)
+    }
+    return true
   }
 
   private static moveSummary(item: Download): void {
@@ -876,21 +1027,98 @@ export class Queue {
     return true
   }
 
+  static setForeground(active: boolean): void {
+    Queue.foreground = active
+    if (active) {
+      Queue.processChecks()
+      Queue.scheduleDelivery()
+    }
+  }
+
+  private static enqueueCheck(item: Download): void {
+    item.phase = Phase.Waiting
+    item.detail = '正在校验文件'
+    Queue.checks.set(item, new OriginalFileCheck())
+    Queue.processChecks()
+  }
+
+  // Local verification is independent of network admission. Serialize the
+  // reads and close the fd when hidden. Retain only a live stream and offset
+  // so that a foreground return does not reread a large, unchanged prefix.
+  private static processChecks(): void {
+    if (!Queue.initialized || !Queue.foreground || Queue.checking || !Queue.checks.size) return
+    Queue.checking = true
+    Promise.resolve().then(async (): Promise<void> => {
+      while (Queue.foreground && Queue.checks.size) {
+        const item = Queue.index.items.find((row: Download) => Queue.checks.has(row))
+        if (!item) { Queue.checks.clear(); break }
+        const check = Queue.checks.get(item)
+        const identity = item.integrity?.file
+        if (!check || !identity) { Queue.hold(item); continue }
+        const path = Queue.path(item)
+        const current = (): boolean => Queue.checks.get(item) === check && item.integrity?.file === identity
+        const activeRead = (): boolean => Queue.foreground && current() && Queue.allowed(item)
+        try {
+          if (!Queue.bound(item)) { Queue.hold(item); continue }
+          const md5 = await check.read(item, path, identity, activeRead)
+          if (!current()) continue
+          if (!Queue.allowed(item)) {
+            item.phase = Phase.Paused
+            item.detail = '请先登录下载时使用的账号'
+          } else if (!md5) continue
+          else if (!Queue.bound(item) || !OriginalFileCheck.same(item, path, identity)) {
+            throw new Error('changed')
+          } else if (Queue.originals?.matchesContent(item, md5)) {
+            item.integrity = undefined
+            item.original = undefined
+            item.verifiedFile = identity
+            item.phase = Phase.Done
+            item.detail = ''
+          } else {
+            item.integrity!.mismatch = true
+            item.phase = Phase.Failed
+            item.detail = '文件校验失败，点开始重新下载'
+          }
+        } catch (error) {
+          if (!current()) continue
+          const changed = (error as Error).message === 'changed'
+          item.phase = changed ? Phase.Invalid : Phase.Failed
+          item.detail = changed ? '本地文件已变化，请重新下载' : '无法读取文件，点开始重新校验'
+        }
+        Queue.checks.delete(item)
+        Queue.save()
+        Queue.schedule(0)
+      }
+    }).finally(() => {
+      Queue.checking = false
+      Queue.processChecks()
+    })
+  }
+
   private static checkFile(item: Download): void {
     Queue.releaseTicket(item)
     Queue.clearSource(item.tid)
     item.sourceExpired = false
-    item.original = undefined
+    item.requireOwner = undefined
     try {
-      const size = fs.statSync(Queue.path(item)).size
-      if ((item.total > 0 && size !== item.total) || (item.expectedSize > 0 && size !== item.expectedSize)) {
+      const stat = fs.statSync(Queue.path(item))
+      const size = stat.size
+      if ((item.total > 0 && size !== item.total) || (item.expectedSize > 0 && size !== item.expectedSize) ||
+        item.verifiedFile && OriginalFileCheck.identity(item, stat) !== item.verifiedFile) {
         item.phase = Phase.Invalid
         return
       }
       item.received = size
       item.total = size
-      item.phase = Phase.Done
       resetRate(item)
+      if (item.integrity) {
+        if (!Queue.bound(item) || item.integrity.file || item.phase === Phase.Done) throw new Error('changed')
+        item.integrity.file = OriginalFileCheck.identity(item, stat)
+        Queue.enqueueCheck(item)
+        return
+      }
+      item.original = undefined
+      item.phase = Phase.Done
     } catch (_) {
       item.phase = Phase.Invalid
     }
@@ -904,7 +1132,7 @@ export class Queue {
       if (item.phase !== Phase.Running || age < 0) resetRate(item)
       else if (age >= 2000) item.rate = 0
     }
-    if (item.original === '' || item.busy || item.publishing || terminal(item.phase) ||
+    if (item.original === '' || item.integrity?.file || Queue.planned(item) || item.busy || item.publishing || terminal(item.phase) ||
       item.rangeLanes || Queue.hls.has(item.tid) || Queue.fast.has(item.tid)) return
     // Polling must never lock out a pause/delete gesture. If the user changed
     // state before show() returned, its snapshot no longer applies.
@@ -1046,8 +1274,8 @@ export class Queue {
       // A restart between the rename and the final index update lands here.
       if (!fs.accessSync(path) || fs.statSync(path).size !== expected) throw new Error('size')
       Queue.checkFile(item)
-      if (item.phase !== Phase.Done) throw new Error('size')
-      item.detail = ''
+      if (item.phase !== Phase.Done && !item.integrity?.file) throw new Error('size')
+      if (!item.integrity?.file) item.detail = ''
       item.publishing = false
       item.rangeLanes = 0
       Queue.fast.delete(item.tid)
@@ -1196,7 +1424,96 @@ export class Queue {
     }
   }
 
+  // A local plan owns one scheduling slot but no system task or file. It
+  // becomes an ordinary download only after persisting the real binding.
+  private static async prepareOriginal(item: Download): Promise<void> {
+    const tid = item.tid
+    const file = item.file
+    const original = item.original
+    const configured = item.plannedLanes
+    const watching = AccountStore.watching(item.platform)
+    const pending = new SourceRequest()
+    const owns = (): boolean => Queue.preparing.get(item) === pending
+    const current = (): boolean => owns() && watching() && item.tid === tid && item.file === file &&
+      item.original === original && !Queue.controls.has(item) && Queue.allowed(item)
+    let reservation = ''
+    item.phase = Phase.Waiting
+    item.busy = true
+    Queue.preparing.set(item, pending)
+    try {
+      const recovery = Queue.originals
+      const refresh = recovery?.refresh(item, () => Queue.unique(item))
+      if (!recovery || !refresh || configured === undefined || !current()) throw new Error('original')
+      const source = await pending.resolve(item, current, refresh)
+      if (!current() || !Queue.bound(item)) throw new Error('original')
+      const next = util.generateRandomUUID(true) + '_' + item.name
+      if (Queue.index.items.some((row: Download) => row.file === next)) throw new Error('reservation')
+      const config = Queue.config(item, source.url, source.headers, Queue.dir + '/' + next)
+      const task = await request.agent.create(Queue.ctx, config)
+      if (!task.tid || task.tid.startsWith('plan-') || task.tid.startsWith('hls-') ||
+        Queue.index.items.some((row: Download) => row.tid === task.tid)) throw new Error('reservation')
+      reservation = task.tid
+      if (!current() || !Queue.bound(item)) throw new Error('original')
+      const renamed = recovery.renamed(item, reservation, next)
+      if (!renamed) throw new Error('reservation')
+      const resolver = new DownloadSource(source.url, source.headers, item.expectedSize, refresh,
+        () => Queue.save(), item.retryLimit, configured)
+      item.tid = reservation
+      item.file = next
+      item.original = renamed
+      item.plannedLanes = undefined
+      item.requireOwner = true
+      item.phase = Phase.Ready
+      item.detail = ''
+      configureRanges(item, source.url, configured)
+      const ranges = item.rangeLanes ? new DriveRanges(Queue.ctx, config, item, item.rangeLanes, resolver) : undefined
+      if (!Queue.save()) throw new Error('storage')
+      reservation = ''
+      Queue.sources.set(item.tid, resolver)
+      if (ranges) Queue.fast.set(item.tid, ranges)
+    } catch (error) {
+      if (!owns()) return
+      item.tid = tid
+      item.file = file
+      item.original = original
+      item.plannedLanes = configured
+      item.requireOwner = undefined
+      item.rangeLanes = 0
+      item.rangeMode = ''
+      item.rangeReason = ''
+      item.transport = ''
+      const reason = (error as Error).message
+      const changed = !watching() || !Queue.allowed(item)
+      item.phase = changed || reason === 'offline' ? Phase.Paused : Phase.Failed
+      item.detail = changed ? '请切换到下载时使用的账号' : reason === 'offline' ? '请连接非计费 Wi-Fi 后继续' :
+        reason === 'storage' ? '任务未保存，请检查剩余空间' : '未能获取原文件，请重试'
+      Queue.save()
+    } finally {
+      if (reservation) {
+        try { await request.agent.remove(reservation) } catch {}
+      }
+      if (owns()) {
+        Queue.preparing.delete(item)
+        item.busy = false
+        Queue.schedule(0)
+      }
+    }
+  }
+
   private static interrupt(item: Download): void {
+    const pending = Queue.preparing.get(item)
+    if (pending) {
+      // A late create() may return after a user has already retried. Its
+      // own continuation retires only its new, never-started reservation.
+      Queue.preparing.delete(item)
+      pending.cancel()
+      item.busy = false
+      item.phase = Phase.Paused
+      item.detail = ''
+      Queue.save()
+      Queue.schedule(0)
+      return
+    }
     const source = Queue.sources.get(item.tid)
     if (!source || !Queue.renewing.has(item.tid)) return
     Queue.renewing.set(item.tid, false)
@@ -1221,7 +1538,7 @@ export class Queue {
   }
 
   private static usingSlots(): Download[] {
-    return Queue.index.items.filter((item: Download) => active(item.phase) && !item.publishing)
+    return Queue.index.items.filter((item: Download) => active(item.phase) && !item.publishing && !item.integrity?.file)
   }
 
   // Preserve admission order, including when a previously paused older task
@@ -1245,6 +1562,10 @@ export class Queue {
 
   private static async start(item: Download): Promise<void> {
     if (!Queue.bound(item)) { Queue.hold(item); return }
+    if (Queue.planned(item)) {
+      if (!Queue.preparing.has(item) && Queue.allowed(item)) Queue.prepareOriginal(item)
+      return
+    }
     if (item.rangeLanes === 1 && !Queue.fast.has(item.tid)) {
       // A queued resume may have waited behind other files. Check this
       // particular placeholder only at admission, before asking for a URL.
@@ -1267,6 +1588,7 @@ export class Queue {
     const fast = Queue.fast.get(item.tid)
     if (fast) {
       if (item.platform === 'pan115' && fast instanceof DriveRanges && !fast.canStart()) return
+      item.requireOwner = undefined
       Queue.runParallel(item, fast)
       return
     }
@@ -1325,6 +1647,7 @@ export class Queue {
       } else Queue.claimTicket(item, task, true)
       if (state === request.agent.State.PAUSED) await task.resume()
       else if (state === request.agent.State.INITIALIZED || state === request.agent.State.FAILED) await task.start()
+      item.requireOwner = undefined
       item.phase = Phase.Waiting
       item.detail = ''
       resetRate(item)
@@ -1369,19 +1692,22 @@ export class Queue {
       // status check can wake a reader waiting on the same signed URL.
       if (restore) {
         for (const item of items) {
-          if (active(item.phase) && !item.busy && item.original !== '' && !item.publishing &&
+          if (active(item.phase) && !item.busy && item.original !== '' && !item.publishing && !item.integrity?.file && !Queue.planned(item) &&
             !item.rangeLanes && !Queue.fast.has(item.tid) && !Queue.hls.has(item.tid)) Queue.expectTicket(item)
         }
       }
       for (const item of items) {
         if (restore || active(item.phase)) {
           const before = item.phase
+          const checkingFile = item.integrity?.file
           if (restore && before === Phase.Done) Queue.checkFile(item)
           else await Queue.refresh(item)
           if (canPause(item.phase) && !Queue.allowed(item)) {
             try { await Queue.pause(item) } catch { Queue.warning = '未能暂停已退出账号的下载' }
           }
-          if (before !== item.phase) changed = true
+          // A system task can move straight from Waiting to verification,
+          // also Waiting. Persist its exact file identity even in that case.
+          if (before !== item.phase || checkingFile !== item.integrity?.file) changed = true
         }
       }
       let count = await Queue.enforceLimit()
@@ -1403,7 +1729,7 @@ export class Queue {
     } finally {
       Queue.ticking = false
       if (Queue.pending || Queue.syncAll) Queue.schedule(0)
-      else if (Queue.index.items.some((item: Download) => active(item.phase) || item.phase === Phase.Ready)) {
+      else if (Queue.index.items.some((item: Download) => !item.integrity?.file && (active(item.phase) || item.phase === Phase.Ready))) {
         Queue.schedule(950)
       }
     }
@@ -1428,12 +1754,13 @@ export class Queue {
     try {
       if (previous) await previous
       if (!Queue.index.items.includes(item)) return
-      if (!Queue.bound(item)) {
+      if (!Queue.bound(item) && !(action === 'remove' && Queue.planned(item))) {
         Queue.hold(item)
         Queue.save()
         throw new Error('未能核对原下载任务')
       }
       if (action !== 'resume') Queue.interrupt(item)
+      else if (Queue.preparing.has(item)) return
       if (item.busy) await Queue.waitUntilIdle(item)
       if (action === 'pause') await Queue.pauseOne(item)
       else if (action === 'resume') await Queue.resumeOne(item)
@@ -1500,9 +1827,10 @@ export class Queue {
     try {
       const fast = Queue.fast.get(item.tid)
       const hls = Queue.hls.get(item.tid)
-      if (hls) await hls.pause()
+      if (item.integrity?.file) Queue.checks.delete(item)
+      else if (hls) await hls.pause()
       else if (fast) await fast.pause()
-      else if (active(item.phase)) {
+      else if (active(item.phase) && !Queue.planned(item)) {
         const task = await request.agent.getTask(Queue.ctx, item.tid)
         if (!Queue.matchesTask(item, task)) { Queue.hold(item); Queue.save(); return }
         try {
@@ -1531,8 +1859,59 @@ export class Queue {
     }
   }
 
+  // Only a user retry may discard a conclusively mismatched sandbox file.
+  // Never apply an old checkpoint to it, or remove a replacement at its path.
+  private static async retryContent(item: Download): Promise<void> {
+    const proof = item.integrity
+    if (!proof?.file || !proof.mismatch || !Queue.selectedOwner(item.platform, item.owner)) {
+      throw new Error('请先切换到下载时使用的账号')
+    }
+    const next = 'plan-' + util.generateRandomUUID(true)
+    const original = Queue.originals?.redownload(item, next)
+    if (!original || Queue.index.items.some((row: Download) => row.tid === next)) throw new Error('无法核对原下载任务')
+    const path = Queue.path(item)
+    const same = (): boolean => !fs.accessSync(path) || OriginalFileCheck.same(item, path, proof.file!)
+    if (!same()) throw new Error('本地文件已变化，请重新下载')
+    item.busy = true
+    try {
+      if (item.transport === 'system' && !await Queue.retireTask(item)) return
+      if (!Queue.bound(item) || !Queue.selectedOwner(item.platform, item.owner) ||
+        original !== Queue.originals?.redownload(item, next) || !same()) throw new Error('无法核对原下载任务')
+      if (fs.accessSync(path)) fs.unlinkSync(path)
+      item.tid = next
+      item.original = original
+      item.integrity = { expected: proof.expected, lanes: proof.lanes }
+      item.plannedLanes = proof.lanes
+      item.phase = Phase.Ready
+      item.received = 0
+      item.retries = 0
+      item.detail = ''
+      item.transport = ''
+      item.rangeMode = ''
+      item.rangeReason = ''
+      item.httpStatus = 0
+      item.httpVersion = ''
+      item.peakLanes = 0
+      item.usedLanes = 0
+      item.activeLanes = 0
+      item.timedRanges = 0
+      item.tlsRanges = 0
+      resetRate(item)
+      if (!Queue.save()) {
+        item.phase = Phase.Paused
+        throw new Error('未能保存下载任务')
+      }
+    } finally { item.busy = false }
+  }
+
   private static async resumeOne(item: Download): Promise<void> {
     if (!canResume(item.phase)) return
+    if (item.integrity?.file) {
+      if (!Queue.allowed(item)) throw new Error('请先登录下载时使用的账号')
+      if (item.integrity.mismatch) await Queue.retryContent(item)
+      else { Queue.enqueueCheck(item); Queue.save() }
+      return
+    }
     if (item.publishing) { await Queue.publish(item); return }
     if (item.rangeReason === 'version-changed') {
       item.phase = Phase.Lost
@@ -1587,6 +1966,15 @@ export class Queue {
     if (item.delivery === Delivery.Saving) throw new Error('文件正在保存，请稍后再试')
     item.busy = true
     try {
+      Queue.checks.delete(item)
+      const identity = item.integrity?.file || item.verifiedFile
+      if (Queue.planned(item) || identity && !OriginalFileCheck.same(item, Queue.path(item), identity)) {
+        Queue.moveSummary(item)
+        Queue.index.items = Queue.index.items.filter((row: Download) => row !== item)
+        item.phase = Phase.Lost
+        Queue.save()
+        return
+      }
       const fast = Queue.fast.get(item.tid)
       if (fast) {
         await fast.pause()
@@ -1602,7 +1990,7 @@ export class Queue {
         throw new Error('未能核对原下载任务')
       }
       const path = Queue.path(item)
-      if (fs.accessSync(path)) await fs.unlink(path)
+      if (fs.accessSync(path) && (!identity || OriginalFileCheck.same(item, path, identity))) await fs.unlink(path)
       if (fs.accessSync(path + '.part')) await fs.unlink(path + '.part')
       Queue.clearMap(path + '.part')
       Queue.clearSource(item.tid)

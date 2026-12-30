@@ -30,9 +30,69 @@ export function configureRanges(item: Download, url: string, configured: number)
   item.transport = item.rangeLanes ? '' : 'system'
 }
 
+// The first link and every renewal use the same Wi-Fi policy, cancellation,
+// timeout and original-file checks. No synthetic or empty URL is needed.
+export class SourceRequest {
+  private stop?: () => void
+  private cancelled: boolean = false
+
+  cancel(): void {
+    this.cancelled = true
+    this.stop?.()
+  }
+
+  async resolve(item: Download, current: () => boolean, refresh: MediaRefresh,
+    fastEnabled: () => boolean = () => false): Promise<MediaSourceTicket> {
+    if (this.cancelled || this.stop || !current()) throw new Error('cancelled')
+    let active = true
+    let pin = false
+    let timer = -1
+    const valid = (): boolean => active && !this.cancelled && current() && (!item.wifi || pin && WifiAccess.valid())
+    try {
+      if (item.wifi) {
+        pin = await WifiAccess.acquire()
+        if (!pin) throw new Error('offline')
+      }
+      if (!valid()) throw new Error('cancelled')
+      const allowFast = fastEnabled()
+      const received = await new Promise<MediaSourceTicket>((resolve, reject) => {
+        let close: (() => void) | undefined
+        const interrupt = (): void => {
+          if (!active) return
+          active = false
+          // Cancel the listing before its strict Wi-Fi binding is released.
+          try { close?.() } catch {}
+          reject(new Error('cancelled'))
+        }
+        this.stop = interrupt
+        timer = setTimeout(interrupt, 60000)
+        refresh(valid, (cancel: () => void) => {
+          if (!active) cancel()
+          else close = cancel
+        }, allowFast).then(resolve, reject)
+      })
+      if (!valid()) throw new Error('cancelled')
+      const url = checkedUrl(received.url)
+      if (!url.startsWith('https://') || !Number.isSafeInteger(received.bytes) || received.bytes <= 0 ||
+        received.bytes !== item.expectedSize) throw new Error('version')
+      const ticket: MediaSourceTicket = { url, headers: received.headers, bytes: received.bytes }
+      if (received.fast === true) {
+        if (!allowFast || !fastEnabled()) throw new Error('denied')
+        ticket.fast = true
+      }
+      return ticket
+    } finally {
+      active = false
+      this.stop = undefined
+      if (timer !== -1) clearTimeout(timer)
+      if (pin) await WifiAccess.release().catch(() => {})
+    }
+  }
+}
+
 export class DownloadSource {
   private readonly refresh: MediaRefresh
-  private stop?: () => void
+  private pending?: SourceRequest
   private detach?: () => void
   private status: number = 0
   private attempts: number = 0
@@ -86,7 +146,7 @@ export class DownloadSource {
     this.detach = undefined
   }
 
-  cancel(): void { this.stop?.() }
+  cancel(): void { this.pending?.cancel() }
 
   close(): void {
     this.closed = true
@@ -110,53 +170,19 @@ export class DownloadSource {
   }
 
   async next(item: Download, current: () => boolean): Promise<MediaSourceTicket> {
-    if (!this.canRenew() || this.stop || !current()) throw new Error('denied')
+    if (!this.canRenew() || this.pending || !current()) throw new Error('denied')
     this.attempts++
     this.rejected.add(this.fingerprint(this.issued))
-    let active = true
-    let pin = false
-    let timer = -1
-    const valid = (): boolean => active && !this.closed && current() && (!item.wifi || pin && WifiAccess.valid())
+    const pending = new SourceRequest()
+    this.pending = pending
     try {
-      if (item.wifi) {
-        pin = await WifiAccess.acquire()
-        if (!pin) throw new Error('offline')
-      }
-      if (!valid()) throw new Error('cancelled')
-      const allowFast = item.platform === 'quark' && !!item.owner && item.fast && this.fastEnabled()
-      const received = await new Promise<MediaSourceTicket>((resolve, reject) => {
-        let close: (() => void) | undefined
-        const interrupt = (): void => {
-          if (!active) return
-          active = false
-          // Cancel the listing before its strict Wi-Fi binding is released.
-          try { close?.() } catch {}
-          reject(new Error('cancelled'))
-        }
-        this.stop = interrupt
-        timer = setTimeout(interrupt, 60000)
-        this.refresh(valid, (cancel: () => void) => {
-          if (!active) cancel()
-          else close = cancel
-        }, allowFast).then(resolve, reject)
-      })
-      if (!valid()) throw new Error('cancelled')
-      const url = checkedUrl(received.url)
-      if (!url.startsWith('https://') || !Number.isSafeInteger(received.bytes) || received.bytes <= 0 ||
-        received.bytes !== item.expectedSize || received.bytes !== this.issued.bytes) throw new Error('version')
-      const ticket: MediaSourceTicket = { url, headers: received.headers, bytes: received.bytes }
-      if (received.fast === true) {
-        if (!allowFast || !this.fastEnabled()) throw new Error('denied')
-        ticket.fast = true
-      }
+      const fast = (): boolean => item.platform === 'quark' && !!item.owner && item.fast && this.fastEnabled()
+      const ticket = await pending.resolve(item, () => !this.closed && current(), this.refresh, fast)
+      if (this.closed || !current()) throw new Error('cancelled')
+      if (ticket.bytes !== this.issued.bytes) throw new Error('version')
       if (this.rejected.has(this.fingerprint(ticket))) throw new Error('denied')
       return ticket
-    } finally {
-      active = false
-      this.stop = undefined
-      if (timer !== -1) clearTimeout(timer)
-      if (pin) await WifiAccess.release().catch(() => {})
-    }
+    } finally { this.pending = undefined }
   }
 
   // Once the job falls back to an ordinary grant it can never promote

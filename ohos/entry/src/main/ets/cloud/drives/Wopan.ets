@@ -23,6 +23,7 @@ interface WoTarget {
   modified?: number
   fid: string
   home?: FamilyEntry
+  entry?: FamilyEntry
   revision: string
   contentRevision?: string
 }
@@ -35,7 +36,7 @@ function woDigest(text: string): string {
 
 function woAllowed(row: Json): boolean {
   if (!publicAllowed(row)) return false
-  for (const key of ['deleted', 'isDeleted', 'forbidDownload', 'forbidden', 'restricted', 'isRestricted', 'blocked']) {
+  for (const key of ['deleted', 'isDeleted', 'forbidDownload', 'downloadBlocked', 'forbidden', 'restricted', 'isRestricted', 'blocked']) {
     if (row[key] !== undefined && !['false', '0'].includes(String(row[key]).toLowerCase())) return false
   }
   return (row['code'] === undefined || /^(?:0+|200)$/.test(String(row['code']))) &&
@@ -162,9 +163,13 @@ export class Wopan extends Adapter {
     return capacityOf(field(data, ['byteUsedSize']), field(data, ['byteTotalSize']))
   }
 
+  private familyAllowed(data: Json, home: string): boolean {
+    return woAllowed(data) && field(data, ['defaultHomeId']) === home &&
+      (data['familyId'] === undefined || field(data, ['familyId']) === home)
+  }
+
   private confirmFamilyDownload(data: Json, home: string): boolean {
-    if (woAllowed(data) && field(data, ['defaultHomeId']) === home &&
-      (data['familyId'] === undefined || field(data, ['familyId']) === home)) {
+    if (this.familyAllowed(data, home)) {
       this.downloadFamily = home
       return true
     }
@@ -185,7 +190,8 @@ export class Wopan extends Adapter {
       const home = field(data, ['defaultHomeId'])
       if (!home) throw new Error('联通云盘未返回家庭空间信息')
       const roots = spaces.publish(version, home === '0' ? [] :
-        [{ id: home, name: field(data, ['defaultHomeName', 'groupName']) || '家庭云' }])
+        [{ id: home, name: field(data, ['defaultHomeName', 'groupName']) || '家庭云',
+          downloadBlocked: !this.familyAllowed(data, home) }])
       this.family = home
       this.confirmFamilyDownload(data, home)
       return roots
@@ -196,6 +202,7 @@ export class Wopan extends Adapter {
     const generation = ++this.revision
     this.listing.set(parent, generation)
     const downloads = new Map<string, string>()
+    let denied = false
     for (let page = 0; page < 200; page++) {
       const args: Json = { 'spaceType': scope ? '1' : '0', 'parentDirectoryId': scope ? scope.id || '0' : parent,
         'pageNum': page, 'pageSize': 100, 'sortRule': 1 }
@@ -209,6 +216,7 @@ export class Wopan extends Adapter {
         throw new Error('联通云盘目录已变化，请刷新后重试')
       }
       const rows = dataRows(data['files'])
+      if (scope && !woAllowed(data)) denied = true
       for (const entry of rows) {
         const id = field(entry, ['id', 'fileId'])
         const type = field(entry, ['type'])
@@ -218,6 +226,7 @@ export class Wopan extends Adapter {
         const size = field(entry, ['size', 'fileSize'])
         listing.add(id, name, type === '0', size,
           field(entry, ['createTime']), thumbnail(this.login.platform, entry))
+        if (scope && !woAllowed(entry)) listing.files[listing.files.length - 1].downloadBlocked = true
         if (type === '1' && woAllowed(data) && woAllowed(entry) &&
           (entry['fileId'] === undefined || field(entry, ['fileId']) === id) &&
           (entry['fileName'] === undefined || field(entry, ['fileName']) === name) &&
@@ -228,14 +237,15 @@ export class Wopan extends Adapter {
         }
       }
       if (rows.length < 100) {
-        const files = spaces.children(listing.files, scope)
+        const files = spaces.children(listing.files, scope, '', denied || !!scope && scope.family !== this.downloadFamily)
         this.listing.delete(parent)
         const live = new Set<string>()
         for (const file of files) {
           if (file.folder) continue
-          const raw = spaces.locate(file.id, false, file)?.id ?? file.id
+          const entry = spaces.locate(file.id, false)
+          const raw = entry?.id ?? file.id
           const fid = downloads.get(raw)
-          if (!fid || (scope && scope.family !== this.downloadFamily)) {
+          if (!fid || file.downloadBlocked) {
             this.downloadIds.delete(file.id)
             file.downloadBlocked = true
             continue
@@ -243,7 +253,8 @@ export class Wopan extends Adapter {
           // An opaque revision distinguishes reused directory IDs without
           // publishing the provider's content identifier outside the adapter.
           const previous = this.downloadIds.get(file.id)
-          if (previous && previous.home === home && previous.parent === parent && previous.fid === fid && previous.name === file.name &&
+          if (previous && previous.home === home && previous.entry === entry && previous.parent === parent &&
+            previous.fid === fid && previous.name === file.name &&
             previous.bytes === file.bytes && previous.modified === file.modified) {
             file.grant = previous.revision
             if (previous.contentRevision) file.contentRevision = previous.contentRevision
@@ -252,7 +263,7 @@ export class Wopan extends Adapter {
             file.grant = this.namespace + ':' + String(++this.revision)
             file.contentRevision = this.contentRevision(parent, file.id, fid)
             this.downloadIds.set(file.id, { id: file.id, remoteId: raw, parent, name: file.name, bytes: file.bytes,
-              modified: file.modified, fid, home, revision: file.grant, contentRevision: file.contentRevision })
+              modified: file.modified, fid, home, entry, revision: file.grant, contentRevision: file.contentRevision })
           }
           live.add(file.id)
         }
@@ -342,7 +353,8 @@ export class Wopan extends Adapter {
     const parent = spaces.locate(target.parent, true)
     const file = spaces.locate(target.id, false)
     if (!parent && !file && !target.home) return undefined
-    if (!parent || !file || !target.home || file.space !== parent.space || file.id !== target.remoteId ||
+    if (!parent || !file || !target.home || file !== target.entry || file.blocked ||
+      file.space !== parent.space || file.id !== target.remoteId ||
       parent.family !== this.family || spaces.locate(parent.space, true) !== target.home) {
       throw new Error('联通家庭空间已变化')
     }

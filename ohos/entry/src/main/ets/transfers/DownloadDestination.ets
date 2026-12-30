@@ -2,7 +2,7 @@
 // name, provider path or download URL is ever interpreted as a local URI.
 import { common } from '@kit.AbilityKit'
 import { util } from '@kit.ArkTS'
-import { fileIo as fs, fileShare } from '@kit.CoreFileKit'
+import { fileIo as fs, fileShare, picker } from '@kit.CoreFileKit'
 import { batchName } from './Folder'
 import { checkFolderUri, checkParts, ExportDirectory, FolderWriter, openFolder, Payload, sameSource, selectFolderUri, UUID } from './FolderWriter'
 import { Download, SaveFolder } from './TransferModel'
@@ -132,6 +132,10 @@ export class DownloadDestination {
     DownloadDestination.blocked.delete(folder.id)
     if (!uri || keep.some((row: SaveFolder) => row.uri === uri)) return
     try { await DownloadDestination.activating.get(uri) } catch {}
+    // A one-off selection can point at the system's own persistent directory.
+    // Retiring that selection must not revoke the automatic DOWNLOAD grant.
+    try { await DownloadDestination.systemGrant } catch {}
+    if (decodeURIComponent(uri) === DownloadDestination.systemUri) return
     DownloadDestination.active.delete(uri)
     if (supportsPersistence() && await persisted(uri)) {
       try { await fileShare.deactivatePermission(policy(uri)) } catch {}
@@ -139,7 +143,44 @@ export class DownloadDestination {
     }
   }
 
-  static async save(context: common.UIAbilityContext, folder: SaveFolder, item: Download,
+  private static systemUri: string = ''
+  private static systemGrant?: Promise<ExportDirectory>
+  static systemReady: boolean = false
+
+  // Only the system grant may be shared between unrelated downloads. Recheck
+  // the directory before use, including after foreground/background changes.
+  static async prepareSystem(context: common.UIAbilityContext): Promise<ExportDirectory> {
+    const grant = DownloadDestination.systemGrant ?? DownloadDestination.systemDirectory(context)
+    DownloadDestination.systemGrant = grant
+    try {
+      const dir = await grant
+      await dir.check()
+      if (DownloadDestination.systemGrant !== grant) throw new Error('folder')
+      DownloadDestination.systemReady = true
+      return dir
+    } catch {
+      if (DownloadDestination.systemGrant === grant) {
+        DownloadDestination.systemGrant = undefined
+        DownloadDestination.systemReady = false
+      }
+      throw new Error('folder')
+    }
+  }
+
+  // DOWNLOAD is the phone's silent, per-application folder grant. Its physical
+  // name belongs to the system. Never append the display label as a subfolder.
+  private static async systemDirectory(context: common.UIAbilityContext): Promise<ExportDirectory> {
+    const options = new picker.DocumentSaveOptions()
+    options.pickerMode = picker.DocumentPickerMode.DOWNLOAD
+    const uris = await new picker.DocumentViewPicker(context).save(options)
+    if (uris.length !== 1) throw new Error('folder')
+    const uri = uris[0].replace(/\/+$/, '')
+    const dir = await openFolder(context, uri)
+    DownloadDestination.systemUri = decodeURIComponent(uri)
+    return dir
+  }
+
+  static async save(context: common.UIAbilityContext, folder: SaveFolder | undefined, item: Download,
     current: () => boolean, commit: (name: string) => void): Promise<void> {
     const guard = (): void => { if (!current()) throw new Error('cancelled') }
     const separator = item.file.indexOf('_')
@@ -159,7 +200,12 @@ export class DownloadDestination {
     if (!sameSource(entry, stat)) throw new Error('export-source')
     entry.stat = stat
     guard()
-    const root = await DownloadDestination.open(context, folder)
+    if (folder ? item.systemFolder || item.folderId !== folder.id : item.systemFolder !== true || item.folderId !== undefined) {
+      throw new Error('folder')
+    }
+    const root = folder ? await DownloadDestination.open(context, folder) :
+      await DownloadDestination.prepareSystem(context)
+    guard()
     let parent = root
     for (const part of parts.slice(0, -1)) {
       guard()
@@ -168,8 +214,11 @@ export class DownloadDestination {
     const writer = new FolderWriter(parent, cache, downloads, guard)
     await writer.copy(entry, async (name: string): Promise<void> => {
       // The system grant can be revoked while staging a large file.
-      const now = await DownloadDestination.open(context, folder)
-      if (now.path !== root.path) throw new Error('folder')
+      if (folder) {
+        const now = await DownloadDestination.open(context, folder)
+        if (now.path !== root.path) throw new Error('folder')
+      }
+      await root.check()
       guard()
       commit(name)
     })

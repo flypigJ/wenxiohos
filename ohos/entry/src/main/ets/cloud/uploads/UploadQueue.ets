@@ -10,12 +10,14 @@ import { CopySource } from '../copy/CopySource'
 import { copyByteLimit, MAX_COPY_SELECTION, uploadSupported, validName, validParent } from './UploadFile'
 import { UploadSelection } from './UploadSelection'
 import { uploadError } from './PersonalUpload'
-import { UploadRow, UploadSlots, UploadTask, uploadKey, copyCurrent } from './UploadTask'
+import { UploadRow, UploadSlots, UploadTask, uploadKey, copyCurrent, FolderReport, UploadDetail as TaskDetail, UploadDetails as TaskDetails } from './UploadTask'
 import { CopyRecovery } from './CopyRecovery'
 import { DriveFile } from '../Files'
 import { UploadLocation, uploadLocation } from './UploadLocation'
 
 export { UploadRow }
+export type UploadDetail = TaskDetail
+export type UploadDetails = TaskDetails
 
 type Changed = (rows: UploadRow[]) => void
 type Saved = (platform: string, parent: string, ownerId: string) => void
@@ -28,6 +30,7 @@ interface FileWaiter {
 
 export class UploadQueue {
   private static jobs: UploadTask[] = []
+  private static interrupted: Map<string, FolderReport> = new Map()
   private static locations: WeakMap<UploadTask, UploadLocation> = new WeakMap()
   private static ratesVisible: boolean = false
   private static resuming: boolean = false
@@ -55,8 +58,10 @@ export class UploadQueue {
     onApplicationBackground: () => {
       UploadQueue.foreground = false
       UploadQueue.recovery?.pause()
+      UploadQueue.recovery?.local?.background()
       for (const task of UploadQueue.jobs) {
         if (task.running) task.stop('background')
+        else task.dropCached()
       }
     },
     onApplicationForeground: () => {
@@ -87,8 +92,13 @@ export class UploadQueue {
   }
 
   static refreshCopies(): void {
+    UploadQueue.recovery?.local?.refresh()
+    UploadQueue.interrupted.forEach((report: FolderReport, id: string) => {
+      if (!report.valid()) UploadQueue.interrupted.delete(id)
+    })
     for (const task of UploadQueue.jobs) {
-      if (task.journal && task.revoked()) {
+      task.folderReport()
+      if ((task.journal || task.local) && task.revoked()) {
         task.stop('account')
         UploadQueue.stopGroup(task, 'account')
       }
@@ -98,9 +108,10 @@ export class UploadQueue {
   }
 
   static forgetCopies(): void {
-    for (const task of UploadQueue.jobs) {
-      if (task.copying) task.stop('remove')
-    }
+    UploadQueue.interrupted.clear()
+    // This is the all-accounts sign-out. A completed local upload can
+    // still reveal a filename even after its recovery journal was removed.
+    for (const task of UploadQueue.jobs) task.stop('remove')
     // A sign-out can race the asynchronous database open during startup.
     if (UploadQueue.recovery) UploadQueue.recovery.forget()
     else UploadQueue.clearPending = true
@@ -123,8 +134,24 @@ export class UploadQueue {
   }
 
   static rows(): UploadRow[] {
-    return UploadQueue.jobs.filter((task: UploadTask) => !task.removed && UploadQueue.recovery?.shows(task) !== false)
-      .map((task: UploadTask) => task.snapshot()).reverse().concat(UploadQueue.recovery?.rows() ?? [])
+    const recovery = UploadQueue.recovery
+    const copies = recovery?.rows() ?? []
+    if (UploadQueue.interrupted.size) {
+      for (const row of copies) {
+        const report = UploadQueue.interrupted.get(row.id)
+        if (report?.valid()) row.detailCount = report.count
+      }
+    }
+    return UploadQueue.jobs.filter((task: UploadTask) => !task.removed && recovery?.shows(task) !== false &&
+      recovery?.local?.shows(task) !== false).map((task: UploadTask) => task.snapshot()).reverse()
+      .concat(copies, recovery?.local?.rows() ?? [])
+  }
+
+  static details(id: string, offset: number = 0, limit: number = 50, status: string = ''): UploadDetails | undefined {
+    const task = UploadQueue.jobs.find((item: UploadTask) => item.id === id)
+    if (task && (task.removed || UploadQueue.recovery?.shows(task) === false)) return undefined
+    const report = task ? task.folderReport() : UploadQueue.interrupted.get(id)
+    return report?.page(offset, limit, status)
   }
 
   static location(id: string): UploadLocation | undefined {
@@ -170,8 +197,20 @@ export class UploadQueue {
 
   private static collect(): void {
     UploadQueue.jobs = UploadQueue.jobs.filter((item: UploadTask) => {
+      if (item.local && !item.running && !item.pending()) {
+        try { if (UploadQueue.recovery?.local?.retire(item)) return false }
+        catch { return true }
+      }
       if (item.journal && !item.running && !item.pending()) {
-        try { if (UploadQueue.recovery?.retire(item)) return false }
+        try {
+          const recovery = UploadQueue.recovery
+          const report = item.folderReport()
+          const id = report ? recovery?.detailId(item) : ''
+          if (recovery?.retire(item)) {
+            if (report && id && !item.removed) UploadQueue.interrupted.set(id, report)
+            return false
+          }
+        }
         catch { return true } // Keep the receipt until the database is available again.
       }
       return !item.removed || item.running
@@ -283,8 +322,12 @@ export class UploadQueue {
           scope, workspace, target, group, ownerId)
         if (location) UploadQueue.locations.set(task, location)
         if (UploadQueue.unconfirmed.has(task.target)) throw new Error('pending')
-        if (targets.has(task.target) || UploadQueue.recovery?.hasTarget(task.target) || UploadQueue.jobs.some((item: UploadTask) =>
+        if (targets.has(task.target) || UploadQueue.recovery?.hasTarget(task.target) ||
+          UploadQueue.recovery?.local?.hasTarget(task.target) || UploadQueue.jobs.some((item: UploadTask) =>
           item.target === task.target && (item.pending() || item.running))) throw new Error('repeat')
+        if (!sources && !folder && location && selection instanceof UploadSelection) {
+          UploadQueue.recovery?.local?.track(task, selection.root.stat, workspace, location)
+        }
         targets.add(task.target)
         pending.push(task)
       }
@@ -327,7 +370,11 @@ export class UploadQueue {
 
   static pause(id: string): void {
     const task = UploadQueue.jobs.find((item: UploadTask) => item.id === id)
-    if (!task) { UploadQueue.recovery?.pause(id); return }
+    if (!task) {
+      UploadQueue.recovery?.local?.pause(id)
+      UploadQueue.recovery?.pause(id)
+      return
+    }
     if (!task.running && !task.queued) return
     task.stop('pause')
     UploadQueue.publish()
@@ -342,7 +389,7 @@ export class UploadQueue {
     try {
       const selected = new Set<string>(ids)
       const rows = UploadQueue.rows().filter((row: UploadRow) =>
-        selected.has(row.id) && row.retryable && !row.active && !row.finished && !row.uncertain)
+        selected.has(row.id) && row.retryable && !row.reselect && !row.active && !row.finished && !row.uncertain)
       const live = new Map<string, UploadTask>()
       for (const task of UploadQueue.jobs) live.set(task.id, task)
       const recovery = UploadQueue.recovery
@@ -366,13 +413,31 @@ export class UploadQueue {
     } finally { UploadQueue.resuming = false }
   }
 
+  static async checkReceipt(id: string): Promise<void> {
+    const context = UploadQueue.context
+    const recovery = UploadQueue.recovery
+    if (!UploadQueue.foreground || !recovery || !context) return
+    UploadQueue.observe(context)
+    try {
+      const check = recovery.reopen(id, context, UploadQueue.unconfirmed, 0)
+      UploadQueue.publish()
+      await check
+    } finally {
+      UploadQueue.collect()
+      UploadQueue.publish()
+    }
+  }
+
   static start(id: string): void {
     const task = UploadQueue.jobs.find((item: UploadTask) => item.id === id)
     if (!UploadQueue.foreground) return
     if (!task) {
       const recovery = UploadQueue.recovery
       const context = UploadQueue.context
-      if (recovery && context) UploadQueue.reopen(id, context, recovery)
+      if (recovery && context) {
+        if (recovery.local?.has(id)) UploadQueue.reselect(id, context, recovery)
+        else UploadQueue.reopen(id, context, recovery)
+      }
       return
     }
     task.start()
@@ -381,13 +446,37 @@ export class UploadQueue {
     UploadQueue.pump()
   }
 
+  private static async reselect(id: string, context: common.UIAbilityContext, recovery: CopyRecovery): Promise<void> {
+    const local = recovery.local
+    if (!local || UploadQueue.picking || !UploadQueue.foreground) return
+    UploadQueue.picking = true
+    try {
+      UploadQueue.observe(context)
+      const foreground = (): boolean => UploadQueue.foreground && recovery === UploadQueue.recovery
+      const choosing = local.reselect(id, context, ++UploadQueue.serial, foreground, () => UploadQueue.publish(),
+        (task: UploadTask, location: UploadLocation): void => {
+          if (!foreground() || recovery.hasTarget(task.target) || UploadQueue.jobs.some((item: UploadTask) =>
+            item.target === task.target && (item.pending() || item.running))) throw new Error('repeat')
+          UploadQueue.locations.set(task, location)
+          UploadQueue.jobs.push(task)
+        })
+      UploadQueue.publish()
+      await choosing
+    } finally {
+      UploadQueue.picking = false
+      UploadQueue.refreshCopies()
+      UploadQueue.pump()
+    }
+  }
+
   private static async reopen(id: string, context: common.UIAbilityContext, recovery: CopyRecovery): Promise<void> {
     UploadQueue.observe(context)
     try {
       const opening = recovery.reopen(id, context, UploadQueue.unconfirmed, ++UploadQueue.serial, (task: UploadTask) => {
         if (!UploadQueue.foreground) throw new Error('background')
-        if (UploadQueue.jobs.some((item: UploadTask) => item.target === task.target &&
+        if (recovery.local?.hasTarget(task.target) || UploadQueue.jobs.some((item: UploadTask) => item.target === task.target &&
           (item.pending() || item.running))) throw new Error('repeat')
+        UploadQueue.interrupted.delete(id)
         UploadQueue.jobs.push(task)
       })
       UploadQueue.publish()
@@ -399,9 +488,13 @@ export class UploadQueue {
   }
 
   static remove(id: string): void {
+    UploadQueue.interrupted.delete(id)
     const task = UploadQueue.jobs.find((item: UploadTask) => item.id === id)
     if (!task) {
-      try { UploadQueue.recovery?.remove(id) } catch {}
+      try {
+        if (UploadQueue.recovery?.local?.has(id)) UploadQueue.recovery.local.remove(id)
+        else UploadQueue.recovery?.remove(id)
+      } catch {}
       UploadQueue.refreshCopies()
       return
     }

@@ -413,17 +413,25 @@ export class UploadSession implements UploadState {
     // An inactive destination is never allowed to fall back to the account
     // selected in the browser. Verify it after list initializes the adapter.
     const target = this.binding
-    if (!this.identified && target && AccountStore.ownerId(this.platform) !== target.ownerId) {
-      let subject = ''
-      try { subject = await this.drive.identify() } catch { throw new Error('account') }
-      this.check()
-      if (!AccountStore.verifyCopy(target, subject)) throw new Error('account')
-      this.identified = true
-    }
+    if (target && AccountStore.ownerId(this.platform) !== target.ownerId) await this.assertBoundAccount()
     await this.verifyDestination()
     if (entries.some((row: DriveFile) => !row.id || !row.name || row.space || row.readOnly ||
       (this.platform === 'aliyun' && !row.id.startsWith(this.parent.split(':')[0] + ':')))) throw new Error('list')
     return entries
+  }
+
+  // A retained local original requires a live provider identity even when
+  // the destination is the currently selected account.
+  async assertBoundAccount(): Promise<void> {
+    this.check()
+    const target = this.binding
+    if (!target) throw new Error('account')
+    if (this.identified) return
+    let subject = ''
+    try { subject = await this.drive.identify() } catch { throw new Error('account') }
+    this.check()
+    if (!AccountStore.verifyCopy(target, subject)) throw new Error('account')
+    this.identified = true
   }
 
   private async matches(target: string): Promise<DriveFile[]> {

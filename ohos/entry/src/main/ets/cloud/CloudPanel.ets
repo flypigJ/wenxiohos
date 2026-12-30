@@ -13,6 +13,7 @@ import { ShareRestore, restoreFiles } from './Restore'
 import { personalDownload, shareDownload, shareRestore, nativeManagement, temporaryDownload } from './Capabilities'
 import { ShareDownload, ShareTicket } from './ShareDownload'
 import { ActionTile, FileAction, NameDialog, fileCommandIcon, fileMaterial, fileSummary, selectionSize } from './FileControls'
+import { canSelectFolder } from '../transfers/FolderWriter'
 import { EmptyList, IconAction, Sections } from '../core/Controls'
 import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { canCreateShare, generatedShareCode, remoteShareTitle, serverShareCode, shareChoice, shareCodeValid, shareLimit, shareName, sharePeriods, shareText } from './ShareCapabilities'
@@ -92,6 +93,11 @@ export struct CloudPanel {
   temporaryId: string = ''
   uploadId: string = ''
   sharedTarget: string = ''
+  personalTarget: string = ''
+  favoriteValid?: () => boolean
+  favoriteMatches?: (row: FileFavorite) => boolean
+  private favoriteLogin?: () => boolean
+  private revisitingFavorite: boolean = false
   @Prop shareStored: boolean = false
   @Prop storedCode: string = ''
   onStarShare: (link: Link) => void = () => {}
@@ -206,7 +212,8 @@ export struct CloudPanel {
   private account?: Personal
   private session?: ShareSession
   private controller: webview.WebviewController = new webview.WebviewController()
-  onBackReady: (handler: (() => boolean) | undefined) => void = () => {}
+  onBackReady: (handler: () => boolean) => () => void = () => () => {}
+  private releaseBack?: () => void
 
   private saveDisplay(): void {
     try {
@@ -225,7 +232,7 @@ export struct CloudPanel {
     } catch (_) {}
     this.domain = hostOf(this.link.url)
     this.terms.bind(AccountStore.watching(this.link.platform))
-    this.onBackReady(() => this.previous(false))
+    this.releaseBack = this.onBackReady(() => this.disposed || this.previous(false))
     this.accountPage = this.personal
     if (UploadQueue.supports(this.link.platform)) {
       this.stopUploads = UploadQueue.onSaved((platform: string, parent: string, ownerId: string) => {
@@ -242,6 +249,8 @@ export struct CloudPanel {
 
   aboutToDisappear(): void {
     this.disposed = true
+    this.releaseBack?.()
+    this.releaseBack = undefined
     this.terms.clear()
     if (this.highlightTimer >= 0) clearTimeout(this.highlightTimer)
     this.driveRead++
@@ -257,7 +266,6 @@ export struct CloudPanel {
     this.stopUploads?.()
     if (this.uploadRefresh >= 0) clearTimeout(this.uploadRefresh)
     this.account?.close()
-    this.onBackReady(undefined)
     this.session?.cancel()
   }
 
@@ -524,15 +532,14 @@ export struct CloudPanel {
 
   private nativeDrive(): boolean { return nativeManagement(this.link.platform) }
 
-  private readOnly(): boolean {
-    return this.drive && (this.stack.some((f: DriveFile) => f.readOnly === true) ||
+  private readOnly(path: DriveFile[] = this.stack): boolean {
+    return this.drive && (path.some((f: DriveFile) => f.readOnly === true) ||
       (this.link.platform === 'ctfile' && !this.account?.uploadSpace()))
   }
 
-  private canShare(): boolean {
+  private canShare(path: DriveFile[] = this.stack): boolean {
     if (!this.drive) return shareRestore(this.link.platform)
-    return !this.readOnly() && canCreateShare(this.link.platform) &&
-      (this.link.platform !== 'ctfile' || !!this.account?.uploadSpace())
+    return !this.readOnly(path) && canCreateShare(this.link.platform)
   }
 
   private initialCode(): string {
@@ -663,6 +670,11 @@ export struct CloudPanel {
   private async bindFavorites(afterLogin: boolean = false, bookmark: string = ''): Promise<void> {
     if (this.disposed || this.drive && !this.account) return
     const session = this.session
+    const personal = this.drive ? this.personalTarget : ''
+    if (personal && !this.favoriteValid?.()) {
+      this.personalTarget = ''
+      this.toast('账号或收藏已变化，请重新选择')
+    }
     if (this.shelf?.valid() && (this.drive || session && this.shelf.forShare(this.link, session.shareId))) return
     this.clearFavorites()
     if (!this.drive && (!session || !this.canSaveShare() || this.fastShare() ||
@@ -671,18 +683,30 @@ export struct CloudPanel {
     const shelf = this.drive ? FileFavorites.bind(this.link.platform) :
       FileFavorites.bindShare(this.link, session!.shareId)
     if (!shelf) return
+    const revisit = this.drive && this.revisitingFavorite ? this.favoriteValid : undefined
     this.shelf = shelf
     try {
       const rows = await shelf.list()
       if (!this.showFavoriteRows(shelf, rows)) return
       this.favoritesReady = true
-      const target = bookmark || this.sharedTarget
-      if (target && !this.drive && session === this.session && read === this.driveRead) {
-        this.sharedTarget = ''
-        await this.locateFavorite(target, true, afterLogin)
+      // A delayed lookup must not redirect a user who already entered a
+      // different directory, account or share during the database read.
+      const target = this.drive ? this.personalTarget : bookmark || this.sharedTarget
+      if (this.drive) this.personalTarget = ''
+      else this.sharedTarget = ''
+      if (target && session === this.session && read === this.driveRead && !this.web &&
+        !this.searching && !this.picking && !this.scanning) {
+        await this.locateFavorite(target, true, afterLogin || !!revisit)
       }
     } catch {
       if (!this.disposed && this.shelf === shelf) this.clearFavorites()
+    } finally {
+      if (revisit && this.favoriteValid === revisit) {
+        this.revisitingFavorite = false
+        this.personalTarget = ''
+        this.favoriteValid = undefined
+        this.favoriteMatches = undefined
+      }
     }
   }
 
@@ -751,10 +775,21 @@ export struct CloudPanel {
 
   private async locateFavorite(id: string, fromHome: boolean = false, afterLogin: boolean = false): Promise<void> {
     const shelf = this.shelf
+    const allowed = (): boolean => !fromHome || !this.drive || this.favoriteValid?.() === true
     if (!shelf?.valid() || this.disposed || this.web || this.busy || this.pending ||
-      (fromHome ? this.drive || this.sheetVisible : !this.sheetVisible || this.mode !== '收藏')) return
+      (fromHome ? this.sheetVisible || this.picking || this.scanning || this.searching :
+        !this.sheetVisible || this.mode !== '收藏')) return
+    if (!allowed()) { this.toast('账号或收藏已变化，请重新选择'); return }
     const saved = this.savedFiles.find((row: FileFavorite) => row.id === id)
-    if (!saved) { this.toast('收藏已变化，请重新选择'); return }
+    if (!saved || fromHome && this.drive && this.favoriteMatches && !this.favoriteMatches(saved)) {
+      this.toast('收藏已变化，请重新选择')
+      return
+    }
+    const revisit = fromHome && this.drive && afterLogin
+    if (revisit && (!this.favoriteMatches || this.link.platform === 'baidu' && !saved.identities)) {
+      this.toast('请重新选择收藏')
+      return
+    }
     if (!fromHome) this.closeSheet()
     if (this.drive && this.link.platform === 'ctfile') {
       const id = saved.file.spaceId
@@ -763,14 +798,14 @@ export struct CloudPanel {
         return
       }
       if (id !== this.account?.readWorkspace() && !await this.switchWorkspace(id)) return
-      if (this.shelf !== shelf || !shelf.valid() || this.account?.readWorkspace() !== id) return
+      if (this.shelf !== shelf || !shelf.valid() || this.account?.readWorkspace() !== id || !allowed()) return
     }
     const account = this.account
     const previous = this.session
     if (this.drive ? !account : !previous || account || !shelf.forShare(this.link, previous.shareId)) return
     const read = ++this.driveRead
     const active = (): boolean => !this.disposed && !this.web && read === this.driveRead &&
-      this.shelf === shelf && this.account === account && this.session === previous && shelf.valid()
+      this.shelf === shelf && this.account === account && this.session === previous && shelf.valid() && allowed()
     let fresh: ShareSession | undefined
     this.busy = true
     try {
@@ -783,6 +818,11 @@ export struct CloudPanel {
         if (!shelf.forShare(this.link, session.shareId)) throw new Error('原分享已变化，请重新收藏')
         return rows
       }, active)
+      if (!active()) return
+      if (revisit && !await shelf.unchanged(saved)) {
+        if (active()) this.toast('收藏已变化，请重新选择')
+        return
+      }
       if (!active()) return
       if (fresh) {
         previous?.cancel()
@@ -801,10 +841,15 @@ export struct CloudPanel {
       this.stack = landing.path
       this.items = landing.files
       if (landing.focus) this.reveal(landing.focus)
-      this.favoriteOpened(shelf, id)
+      if (!revisit) this.favoriteOpened(shelf, id)
     } catch (err) {
       if (active() && !afterLogin && fresh?.loginRequired && this.nativeDrive()) {
         this.requestLogin([], undefined, DriveLogin.expired(err as Error), [], [], { bookmark: id })
+      } else if (active() && !afterLogin && fromHome && account && this.favoriteMatches &&
+        DriveLogin.expired(err as Error)) {
+        // bindFavorites has already consumed the target. Only this failed
+        // read, while still current, may hand it to the login page.
+        await this.expired(account, id)
       } else if (active()) this.failure(err as Error)
     } finally {
       fresh?.cancel()
@@ -896,6 +941,26 @@ export struct CloudPanel {
     return this.shelf.find(this.savedFiles, path, file) ? '取消收藏' : '收藏'
   }
 
+  // All-files search may start from a read-only space. Use the hit's own
+  // breadcrumb for both the menu and the revalidated action.
+  private canManageHit(name: string, path: DriveFile[], file: DriveFile): boolean {
+    if (!this.drive || !this.account || !this.listingCurrent?.() || this.disposed || this.scanning || this.web ||
+      !file.id || file.space || file.readOnly || this.readOnly(path) ||
+      path.some((dir: DriveFile, index: number) => !dir.id || !dir.folder || !!dir.space &&
+        (index !== 0 || dir.id !== dir.spaceId || dir.id.startsWith('@')))) return false
+    if (path[0]?.space && (path[0].id !== file.spaceId ||
+      path.some((dir: DriveFile) => dir.spaceId !== file.spaceId))) return false
+    if (this.link.platform === 'ctfile') {
+      const space = this.account.uploadSpace()
+      if (!space || space !== file.spaceId || space !== this.account.readWorkspace() ||
+        path.some((dir: DriveFile) => dir.spaceId !== space)) return false
+    }
+    if (this.link.platform === 'baidu' && (!file.grant || path.some((dir: DriveFile) => !dir.grant))) return false
+    if (name === '移动') return this.movable([file], path)
+    if (name === '分享') return this.canShare(path)
+    return name === '重命名' || name === '删除'
+  }
+
   private async openHit(name: string, path: DriveFile[], hit: DriveFile, extra: DriveFile[] = []): Promise<void> {
     if (!this.searching || this.disposed || this.busy || this.pending) return
     if (name === '复制名称') { this.onCopy(hit.name); return }
@@ -909,7 +974,12 @@ export struct CloudPanel {
       this.toast('所选项目不允许转存')
       return
     }
-    const inspect = restore || favorite || name === '定位' || name === '详情' || (name === '打开' && hit.folder)
+    const manage = ['移动', '重命名', '分享', '删除'].includes(name)
+    if (manage && (extra.length || !this.canManageHit(name, path, hit))) {
+      this.toast('所选项目不支持此操作')
+      return
+    }
+    const inspect = manage || restore || favorite || name === '定位' || name === '详情' || (name === '打开' && hit.folder)
     if (!inspect && path.concat([hit]).some((file: DriveFile) =>
       !!file.downloadBlocked || (name === '复制到' && !!file.restoreBlocked))) {
       this.toast('所选项目不支持此操作')
@@ -922,6 +992,10 @@ export struct CloudPanel {
     const current = this.liveFile(hit)
     if (!current) {
       this.toast('文件已变化，请重新搜索')
+      return
+    }
+    if (manage && !this.canManageHit(name, this.stack, current)) {
+      this.toast('目录权限已变化，请重新搜索')
       return
     }
     if (favorite && (this.shelf !== shelf || this.hitFavorite(this.stack, current) !== name ||
@@ -1017,6 +1091,12 @@ export struct CloudPanel {
 
   private async enterDrive(adding: boolean = false): Promise<void> {
     if (this.busy || this.scanning || this.pending || this.disposed) return
+    if (this.personalTarget && !this.favoriteValid?.()) {
+      this.personalTarget = ''
+      this.toast('账号或收藏已变化，请重新选择')
+      this.onClose()
+      return
+    }
     const current = AccountStore.watching(this.link.platform)
     this.busy = true
     let account: Personal | undefined
@@ -1114,13 +1194,17 @@ export struct CloudPanel {
     this.expired(account)
   }
 
-  private async expired(account: Personal): Promise<void> {
+  private async expired(account: Personal, bookmark: string = this.personalTarget): Promise<void> {
     if (this.disposed || this.account !== account || this.web || this.preparing) return
     if (this.pending || this.scanning) {
       this.deferredExpiry = account
       return
     }
     const id = this.link.platform
+    const revisit = bookmark && this.drive && this.personal && !this.revisitingFavorite && !this.adding &&
+      !this.reloginId && !this.loginPage && this.favoriteMatches && this.listingCurrent?.() && this.favoriteValid?.()
+    this.favoriteLogin = undefined
+    this.personalTarget = ''
     this.history.clear()
     this.resumeOwner = AccountStore.ownerId(id)
     this.resumeStack = this.resumeOwner ? this.stack.slice() : []
@@ -1135,10 +1219,18 @@ export struct CloudPanel {
     this.items = []
     this.info = ''
     this.busy = true
-    try { await AccountStore.expire(id) } catch {}
+    let retry: (() => boolean) | undefined
+    try {
+      if (revisit) retry = await AccountStore.expireForFavorite(id, this.resumeOwner)
+      else await AccountStore.expire(id)
+    } catch {}
     if (this.disposed) return
     this.busy = false
     await this.showWeb(true)
+    if (retry && !this.disposed && !this.leavingLogin && this.web && this.isolated && this.accountPage) {
+      this.favoriteLogin = retry
+      this.personalTarget = bookmark
+    }
   }
 
   private stopLogin(): void {
@@ -1176,6 +1268,19 @@ export struct CloudPanel {
       this.terms.bind(AccountStore.watching(this.link.platform))
       this.folderStamp++
       this.onCapacity(this.link.platform, account.used, account.total)
+      if (this.favoriteLogin) {
+        const retry = this.favoriteLogin
+        this.favoriteLogin = undefined
+        if (this.personalTarget && this.isolated && !this.loginPage && !this.leavingLogin && !this.reloginId &&
+          this.resumeOwner === AccountStore.ownerId(this.link.platform) && retry()) {
+          // Never revive the original entry or its edit/remove callbacks.
+          this.favoriteValid = AccountStore.watching(this.link.platform)
+          this.revisitingFavorite = true
+        } else {
+          this.personalTarget = ''
+          this.toast('账号或收藏已变化，请重新选择')
+        }
+      }
       if (this.isolated) AccountStore.finishLogin()
       this.reloginId = ''
       if (this.loginPage) {
@@ -1200,6 +1305,15 @@ export struct CloudPanel {
       this.busy = false
       this.drive = true
       this.web = false
+      if (this.personalTarget) {
+        this.resumeOwner = ''
+        this.resumeStack = []
+        this.resumeWorkspace = ''
+        // Login probes may return only the first page. Load a complete
+        // directory and rebind the shelf before following a home shortcut.
+        this.loadDrive([])
+        return
+      }
       this.bindFavorites()
       const previous = this.resumeStack
       this.resumeStack = []
@@ -1476,7 +1590,8 @@ export struct CloudPanel {
       this.toast('所选项目中有文件不允许下载')
       return false
     }
-    const single = roots.length === 1 && !roots[0].folder
+    const listing = roots.some((row: DriveFile) => row.folder)
+    const single = roots.length === 1 && !listing
     const job = new FolderJob()
     const parent = this.session
     let session = parent?.fork() ?? new ShareSession(this.link)
@@ -1489,7 +1604,7 @@ export struct CloudPanel {
     this.job = job
     this.scanSession = session
     this.scanning = true
-    this.batchMessage = single ? '正在获取下载地址…' : '正在读取目录…'
+    this.batchMessage = listing ? '正在读取目录…' : ''
     const batchId = util.generateRandomUUID(true)
     const result = job.summary()
     let submitted = false
@@ -1503,7 +1618,7 @@ export struct CloudPanel {
         this.batchMessage = ''
         destination = await Queue.pickFolder(valid)
         if (!destination || !valid()) return false
-        this.batchMessage = single ? '正在获取下载地址…' : '正在读取目录…'
+        this.batchMessage = listing ? '正在读取目录…' : ''
       }
       const drive = account?.forkReader()
       this.scanDrive = drive
@@ -1555,12 +1670,22 @@ export struct CloudPanel {
           async (row: DriveFile, batch: Batch) => {
             if (!valid()) { job.cancel(); throw new Error('已停止') }
             const path = ancestors.concat(batch.parents ?? [])
+            let owner = ''
+            if (!single && drive) {
+              owner = await AccountStore.downloadOwner(platform)
+              if (!valid()) { job.cancel(); throw new Error('已停止') }
+              // Bind eligible originals before the queue fills. Quark's
+              // opt-in self-transfer stays on the explicit user action path.
+              if (await Queue.addOriginalBatch(platform, owner, { file: row, path }, batch, valid, destination)) return
+              if (!valid()) { job.cancel(); throw new Error('已停止') }
+            }
             const issued = route ? await route.ticket(row, path) : undefined
             try {
               const source = issued ? issued.source : drive && platform === 'quark' ?
                 await drive.download(row, Queue.options().quarkFast, valid) : await originalFile(platform, row, session, drive)
               if (!valid()) { job.cancel(); throw new Error('已停止') }
-              const owner = issued ? issued.owner : drive || session.usesAccount() ? await AccountStore.downloadOwner(platform) : ''
+              if (issued) owner = issued.owner
+              else if (!owner && (drive || session.usesAccount())) owner = await AccountStore.downloadOwner(platform)
               if (!valid()) { job.cancel(); throw new Error('已停止') }
               let measured: MeasuredFile | undefined = undefined
               if (!issued && row.exactBytes === false && source.bytes === undefined &&
@@ -1580,7 +1705,7 @@ export struct CloudPanel {
                 source.bytes ?? measured?.bytes ?? (row.exactBytes === false ? 0 : row.bytes), platform, owner, valid, refresh,
                 source.fast === true, issued?.lease?.id ?? '', source.fastReason ?? '', original, destination)
             } finally { issued?.lease?.release() }
-          }, (n: number) => { if (valid()) this.batchMessage = '已加入 ' + n + ' 个文件' }, valid,
+          }, (n: number) => { if (listing && valid()) this.batchMessage = '已加入 ' + n + ' 个文件' }, valid,
           (error: Error) => {
             if (DriveLogin.expired(error)) expired = true
             return expired || session.loginRequired || /过于频繁|请求受限|限流/.test(error.message)
@@ -1593,15 +1718,14 @@ export struct CloudPanel {
       }
       if (!valid()) return false
       expired = expired || (!!result.reason && DriveLogin.expired(new Error(result.reason)))
-      if (single) {
-        this.batchMessage = result.added ? '' :
-          result.reason || '未能加入下载，请检查网络或打开原网页'
+      if (result.added && !result.failed && !result.stopped) {
+        this.batchMessage = ''
+      } else if (single) {
+        this.batchMessage = result.reason || '未能加入下载，请检查网络或打开原网页'
       } else {
         this.batchMessage = (result.stopped ? '已停止，' : '') + '加入 ' + result.added + ' 个文件，' +
           result.empty + ' 个空目录，' + result.failed + ' 项未加入' + (result.reason ? '。' + result.reason : '')
       }
-      if (result.added) touchFeedback()
-      if (single && result.added) this.toast('已加入下载')
       promptLogin = !drive && session.loginRequired && !afterLogin && !result.added
       this.picking = false
       this.chosen = []
@@ -1624,8 +1748,14 @@ export struct CloudPanel {
       if (!active && this.job === job) this.batchMessage = ''
       const sent = submitted || this.scanShare?.hasSubmitted() === true
       // Some earlier groups may already have committed tasks on cancellation.
-      if (!single && result.added) Queue.finishBatch(batchId, job.summary())
+      if (!single && Queue.finishBatch(batchId, job.summary()) === false && active) {
+        this.batchMessage = '已加入 ' + result.added + ' 个文件，部分任务未能保存，请检查剩余空间'
+      }
       this.finishScan(job)
+      if (active && signed() && result.added) {
+        touchFeedback()
+        if (!this.batchMessage && !result.failed && !result.stopped) this.toast('已加入下载列表')
+      }
       if (active && signed() && expired && account) this.expired(account)
       else if (active && signed() && promptLogin && !result.added) {
         if (sent) this.toast('已提交转存，请在登录后核对网盘目录')
@@ -1669,8 +1799,8 @@ export struct CloudPanel {
     this.chosen = this.chosen.length === this.visible.length ? [] : this.visible.map((item: DriveFile) => fileKey(item))
   }
 
-  private movable(items: DriveFile[]): boolean {
-    return this.drive && !!items.length && !this.readOnly() && !items.some((item: DriveFile) =>
+  private movable(items: DriveFile[], path: DriveFile[] = this.stack): boolean {
+    return this.drive && !!items.length && !this.readOnly(path) && !items.some((item: DriveFile) =>
       item.readOnly || item.space || (this.link.platform === 'lanzou' && item.folder))
   }
 
@@ -1714,6 +1844,11 @@ export struct CloudPanel {
     this.terms.clear()
     this.history.clear()
     this.sharedTarget = ''
+    this.personalTarget = ''
+    this.favoriteValid = undefined
+    this.favoriteMatches = undefined
+    this.favoriteLogin = undefined
+    this.revisitingFavorite = false
     this.temporaryId = ''
     this.uploadId = ''
     this.stack = []
@@ -2255,7 +2390,7 @@ export struct CloudPanel {
         valid: (): boolean => !this.disposed && !this.web && active() && this.session === listing &&
           this.account === drive && this.visible === entries && this.stack === path,
         download: (row: DriveFile): Promise<boolean> => this.downloadBatch([row]),
-        added: (): void => { touchFeedback(); this.toast('已加入下载') }
+        added: (): void => { touchFeedback(); this.toast('已加入下载列表') }
       })
       this.onMedia(source.url, file.name, kind(file.name) === 'preview', source.headers,
         source.bytes ?? (current.exactBytes === false ? 0 : current.bytes), active, renew, playable,
@@ -2378,7 +2513,7 @@ export struct CloudPanel {
       if (!valid()) return
       touchFeedback()
       this.clearSelection()
-      this.toast('已加入下载')
+      this.toast('已加入下载列表')
     } catch (err) {
       if (!valid()) return
       const error = err as Error
@@ -2965,9 +3100,9 @@ export struct CloudPanel {
         this.moreCommand('移动', $r('sys.symbol.arrow_right_folder_circle'))
       }
       if (this.selectedCopyable() && this.selectedDownloadable()) {
-        this.moreCommand('下载', $r('sys.symbol.arrow_down_circle'))
+        this.moreCommand('复制到', $r('sys.symbol.plus_square_on_square'))
       }
-      if (this.selectedDownloadable()) {
+      if (canSelectFolder() && this.selectedDownloadable()) {
         this.moreCommand('下载到…', $r('sys.symbol.folder'))
       }
       if (this.link.platform === 'uc' && this.chosen.length === 1 && this.selected().length === 1 &&
@@ -2996,10 +3131,10 @@ export struct CloudPanel {
         !this.selected().some((file: DriveFile) => file.restoreBlocked))) {
         this.multiButton(this.drive ? '分享' : '转存', this.drive ? $r('sys.symbol.share') : $r('sys.symbol.folder_badge_plus'))
       }
-      if (this.selectedCopyable()) {
-        this.multiButton('复制到', $r('sys.symbol.plus_square_on_square'))
-      } else if (this.selectedDownloadable()) {
+      if (this.selectedDownloadable()) {
         this.multiButton('下载', $r('sys.symbol.arrow_down_circle'))
+      } else if (this.selectedCopyable()) {
+        this.multiButton('复制到', $r('sys.symbol.plus_square_on_square'))
       }
       if (this.drive && !this.readOnly()) {
         this.multiButton('删除', $r('sys.symbol.trash'))
@@ -3102,7 +3237,7 @@ export struct CloudPanel {
     if (!this.fastShare()) {
       Row() { this.pathBar() }.padding({ left: 16, right: 16, top: 8, bottom: 8 }).width('100%')
     }
-    if (this.scanning || this.batchMessage) {
+    if (this.batchMessage) {
       Row({ space: 8 }) {
         if (this.scanning || this.reader || this.editingWeb) { LoadingProgress().width(20).height(20) }
         Text(this.batchMessage).fontColor($r('app.color.muted')).fontSize(13).layoutWeight(1)
@@ -3144,10 +3279,11 @@ export struct CloudPanel {
     Column() {
       if (!this.searching || this.web) { this.header() }
       if (this.searching && !this.web) {
-        DirectoryFinder({ platform: this.link.platform, rows: this.visible, path: this.stack, recent: this.terms,
-          partial: !!this.pageState, canRestore: !this.drive && this.canShare(),
+        DirectoryFinder({ platform: this.link.platform, order: this.order, reverse: this.reverse, rows: this.visible, path: this.stack, recent: this.terms,
+          partial: !!this.pageState, canRestore: !this.drive && this.canShare(), canUcShare: this.canUcShare(),
           owner: this.account, session: this.session, downloadable: this.downloadable(), canCopy: this.canCopy(),
           favoriteAction: (path: DriveFile[], file: DriveFile) => this.hitFavorite(path, file),
+          manageAction: (name: string, path: DriveFile[], file: DriveFile) => this.canManageHit(name, path, file),
           close: () => this.stopSearch(), onBackReady: (handler: () => boolean) => { this.searchBack = handler },
           batch: (action: string, groups: DirectoryGroup[]) => this.searchBatch(action, groups),
           choose: (name: string, path: DriveFile[], file: DriveFile) => { this.openHit(name, path, file) },

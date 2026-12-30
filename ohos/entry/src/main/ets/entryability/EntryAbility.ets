@@ -2,6 +2,7 @@ import { UIAbility, Want, Configuration, ConfigurationConstant } from '@kit.Abil
 import { window, display } from '@kit.ArkUI'
 import { systemShare } from '@kit.ShareKit'
 import { windowAppearance } from '../core/WindowAppearance'
+import { Queue } from '../transfers/Queue'
 
 export default class EntryAbility extends UIAbility {
   private sequence: number = 0
@@ -32,7 +33,12 @@ export default class EntryAbility extends UIAbility {
 
   onConfigurationUpdate(config: Configuration): void { this.updateBars(config) }
 
+  onForeground(): void { Queue.setForeground(true) }
+
+  onBackground(): void { Queue.setForeground(false) }
+
   onWindowStageDestroy(): void {
+    Queue.setForeground(false)
     try { this.main?.off('avoidAreaChange', this.insets) } catch {}
     windowAppearance.detach(this.main)
     this.full = false

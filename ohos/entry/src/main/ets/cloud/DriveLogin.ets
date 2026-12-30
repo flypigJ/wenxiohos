@@ -63,7 +63,8 @@ export class DriveLogin {
   // Do not navigate a browser or list files for the account switcher. For
   // Lanzou inspect only the dashboard identity. Quota errors do not expire a login.
   static async presence(platform: string, last: Presence,
-    onCapacity?: (id: string, used: number, total: number) => void, force: boolean = false): Promise<Presence | undefined> {
+    onCapacity?: (id: string, used: number, total: number) => void, force: boolean = false,
+    onFailure?: () => void): Promise<Presence | undefined> {
     const current = AccountStore.watching(platform)
     if (AccountStore.expired(platform)) return Presence.Check
     const check = checkFor(platform)
@@ -72,6 +73,7 @@ export class DriveLogin {
     const unchanged = last === Presence.Active ? undefined : Presence.Check
     let account: Personal | undefined
     let expired = false
+    let failed = false
     try {
       if (!check && legacy) {
         const signal = await cookieSignal(platform)
@@ -92,8 +94,8 @@ export class DriveLogin {
         if (!current()) return undefined
         if (!check) await account.capacity()
       } catch (error) {
-        if (!DriveLogin.expired(error as Error)) return current() ? unchanged : undefined
-        expired = true
+        expired = DriveLogin.expired(error as Error)
+        failed = !expired
       }
       if (!current()) return undefined
       if (check && pinned && pinned !== await accountCookie(check.origin)) {
@@ -104,10 +106,15 @@ export class DriveLogin {
         await AccountStore.expire(platform)
         return AccountStore.expired(platform) ? Presence.Check : undefined
       }
+      if (failed) {
+        onFailure?.()
+        return unchanged
+      }
       if (account.total > 0) onCapacity?.(platform, account.used, account.total)
       return check || account.total > 0 ? Presence.Active : unchanged
     } catch {
       if (!current()) return undefined
+      if (!expired) onFailure?.()
       return expired ? Presence.Check : unchanged
     } finally { account?.close() }
   }

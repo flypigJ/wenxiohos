@@ -17,10 +17,23 @@ import { DriveCopy } from '../copy/DriveCopy'
 import { CopyCheckpoint, CopyRecord, itemFingerprint } from './CopyCheckpoint'
 import { copyByteLimit } from './UploadFile'
 import { uploadAccess, uploadParent } from './UploadSession'
-import { UploadRow, UploadTask, uploadKey } from './UploadTask'
+import { UploadRow, UploadTask, uploadKey, uploadTarget } from './UploadTask'
 import { uploadError } from './PersonalUpload'
+import { LocalRecovery } from './LocalRecovery'
+
+// Only providers exposing a complete original digest can settle a lost
+// receipt. Ordinary Baidu listings have to be followed by a metadata read.
+const DIGEST_LISTS: string[] = ['uc', 'aliyun', 'xunlei', 'pan123', 'guangya', 'tianyi']
+
+function canCheckReceipt(checkpoint: CopyCheckpoint): boolean {
+  const entry = checkpoint.entry
+  return !entry.folder && entry.files === 1 && entry.total > 0 && checkpoint.uncertain() &&
+    (entry.platform === 'baidu' || DIGEST_LISTS.includes(entry.platform)) &&
+    (checkpoint.hasProof() || DIGEST_LISTS.includes(entry.from))
+}
 
 class Recheck {
+  targetDigest: string = ''
   drive?: Personal
   cancelled: boolean = false
 
@@ -29,7 +42,8 @@ class Recheck {
     this.drive?.close()
   }
 
-  async list(entry: CopyRecord, target: CopyBinding, source: boolean, guard: () => void): Promise<DriveFile[]> {
+  async list(entry: CopyRecord, target: CopyBinding, source: boolean, guard: () => void,
+    receipt: boolean = false): Promise<DriveFile[]> {
     const id = source ? entry.from : entry.platform
     const parent = source ? entry.sourceParent : entry.parent
     const workspace = source ? entry.sourceSpace : entry.workspace
@@ -55,6 +69,16 @@ class Recheck {
         await account.verifyDestination(parent, workspace)
         guard()
       }
+      if (receipt && !source) {
+        const folded = entry.name.normalize('NFC').toLowerCase()
+        const hits = rows.filter((item: DriveFile) => item.name.normalize('NFC').toLowerCase() === folded)
+        const file = hits[0]
+        if (hits.length !== 1 || file.name !== entry.name || file.folder || !copySelection(file, id) ||
+          file.exactBytes === false || file.bytes !== entry.total || file.id === parent || file.id === '0' ||
+          rows.some((other: DriveFile) => other !== file && other.id === file.id)) throw new Error('no-match')
+        this.targetDigest = id === 'baidu' ? await account.transferMd5(file) : file.md5 ?? ''
+        guard()
+      }
       return rows
     } finally {
       account.close()
@@ -72,12 +96,14 @@ function verifiedOwners(entry: CopyRecord): boolean {
 }
 
 export class CopyRecovery {
+  local?: LocalRecovery
   private db: relationalStore.RdbStore
   private dormant: Map<string, CopyCheckpoint> = new Map()
   private live: Map<UploadTask, CopyCheckpoint> = new Map()
   private owners: WeakMap<UploadTask, CopyRecord> = new WeakMap()
   private checking: Map<string, Recheck> = new Map()
   private errors: Map<string, string> = new Map()
+  private checked: Map<string, CopyRecord> = new Map()
 
   private constructor(db: relationalStore.RdbStore) { this.db = db }
 
@@ -110,6 +136,7 @@ export class CopyRecovery {
       if (!checkpoint.entry.folder && checkpoint.completed === 1) recovery.erase(checkpoint)
       else checkpoint.uncertain(blocked)
     }
+    recovery.local = await LocalRecovery.open(db, blocked)
     return recovery
   }
 
@@ -159,6 +186,10 @@ export class CopyRecovery {
     this.live.set(task, checkpoint)
   }
 
+  detailId(task: UploadTask): string {
+    return this.owners.get(task)?.id ?? ''
+  }
+
   shows(task: UploadTask): boolean {
     const entry = this.owners.get(task)
     return !entry || visible(entry)
@@ -173,17 +204,26 @@ export class CopyRecovery {
 
   rows(): UploadRow[] {
     const rows: UploadRow[] = []
+    for (const item of this.checked.values()) {
+      if (!visible(item)) continue
+      rows.push({ id: item.id, name: item.name, folder: false, platform: item.platform,
+        parent: item.parent, ownerId: item.ownerId, copying: true, done: item.total,
+        total: item.total, files: 1, completed: 1, skipped: 0, phase: '已核对原件', error: '',
+        active: false, finished: true, retryable: false, uncertain: false })
+    }
     for (const checkpoint of this.dormant.values()) {
       const entry = checkpoint.entry
       if (!visible(entry)) continue
       const active = this.checking.has(entry.id)
       const uncertain = checkpoint.uncertain()
+      const checkable = !active && uncertain && canCheckReceipt(checkpoint) && verifiedOwners(entry)
+      const fallback = uncertain && !checkable ? uploadError('pending', true) : ''
       rows.push({ id: entry.id, name: entry.name, folder: entry.folder, platform: entry.platform,
         parent: entry.parent, ownerId: entry.ownerId, copying: true, done: checkpoint.done,
         total: entry.total, files: entry.files, completed: checkpoint.completed, skipped: 0,
         phase: active ? '核对网盘和目录' : uncertain ? '结果未确认' : '复制已中断',
-        error: uncertain ? uploadError('pending', true) : this.errors.get(entry.id) ?? '',
-        active, finished: false, retryable: !active && !uncertain, uncertain })
+        error: active ? '' : this.errors.get(entry.id) || fallback,
+        active, finished: false, retryable: !active && !uncertain, uncertain, checkable })
     }
     return rows.reverse()
   }
@@ -196,16 +236,20 @@ export class CopyRecovery {
   }
 
   async reopen(id: string, context: common.UIAbilityContext, blocked: Set<string>, group: number,
-    accept: (task: UploadTask) => void): Promise<void> {
+    accept?: (task: UploadTask) => void): Promise<void> {
     const checkpoint = this.dormant.get(id)
-    if (!checkpoint || checkpoint.uncertain() || this.checking.has(id) || !visible(checkpoint.entry)) return
+    if (!checkpoint || this.checking.has(id) || !visible(checkpoint.entry)) return
+    // No accept callback means a read-only comparison. A normal resume
+    // never enters this path, even when called with an old list snapshot.
+    if (accept ? checkpoint.uncertain() : !canCheckReceipt(checkpoint)) return
     const entry = checkpoint.entry
     const attempt = new Recheck()
     this.checking.set(id, attempt)
     this.errors.delete(id)
     let pinned = false
     try {
-      if (blocked.has(entry.target)) throw new Error('pending')
+      const locked = blocked.has(entry.target)
+      if (accept ? locked : !locked) throw new Error('pending')
       if (!verifiedOwners(entry)) throw new Error('account')
       const binding = AccountStore.bindCopy(entry.platform, entry.ownerId, entry.from)
       const current = AccountStore.watchCopy(binding, entry.platform)
@@ -227,6 +271,22 @@ export class CopyRecovery {
         new DriveCopy(context, entry.from, entry.sourceParent, found[0], wifi, current, binding)
       const origin = source.origin?.()
       if (!origin || itemFingerprint(origin.item) !== entry.origin) throw new Error('copy-changed')
+      const scope = uploadKey(entry.platform + '\n' + entry.ownerId)
+      if (!accept) {
+        if (source.bytes !== entry.total || found[0].exactBytes === false ||
+          uploadTarget(scope, entry.platform, entry.workspace, entry.parent, entry.name) !== entry.target) {
+          throw new Error('copy-changed')
+        }
+        await attempt.list(entry, binding, false, guard, true)
+        guard()
+        if (!checkpoint.matchesContent(origin.item.md5 ?? '', attempt.targetDigest)) throw new Error('no-match')
+        this.erase(checkpoint)
+        this.checked.set(entry.id, entry)
+        // A nested directory job can also hold a reservation on this name.
+        blocked.delete(entry.target)
+        for (const pending of this.dormant.values()) pending.uncertain(blocked)
+        return
+      }
       if (source.bytes > copyByteLimit(entry.platform, deviceInfo.sdkApiVersion)) throw new Error('large')
       await attempt.list(entry, binding, false, guard)
       guard()
@@ -236,7 +296,6 @@ export class CopyRecovery {
         throw new Error('replaced')
       }
       guard()
-      const scope = uploadKey(entry.platform + '\n' + entry.ownerId)
       const task = new UploadTask(id, entry.platform, entry.parent, source, uploadKey(entry.platform + '\n' + secret),
         current, blocked, scope, entry.workspace, binding, group)
       if (task.target !== entry.target) throw new Error('replaced')
@@ -247,7 +306,9 @@ export class CopyRecovery {
     } catch (err) {
       if (!attempt.cancelled && this.dormant.get(id) === checkpoint) {
         const reason = (err as Error).message
-        this.errors.set(id, ['account', 'pending', 'copy-wifi', 'space', 'copy-changed', 'replaced', 'repeat', 'large'].includes(reason) ?
+        if (reason === 'no-match') this.errors.set(id, '未找到可核实的相同文件，请检查目标目录')
+        else if (reason === 'copy-history') this.errors.set(id, '无法保存核对结果，请检查设备存储空间')
+        else this.errors.set(id, ['account', 'pending', 'copy-wifi', 'space', 'copy-changed', 'replaced', 'repeat', 'large'].includes(reason) ?
           uploadError(reason, false) : '无法核对原网盘和目录，请检查登录状态和网络')
       }
     } finally {
@@ -268,6 +329,8 @@ export class CopyRecovery {
   }
 
   remove(id: string): void {
+    const checked = this.checked.get(id)
+    if (checked && visible(checked)) this.checked.delete(id)
     const checkpoint = this.dormant.get(id)
     if (!checkpoint || !visible(checkpoint.entry)) return
     this.pause(id)
@@ -286,7 +349,7 @@ export class CopyRecovery {
     else {
       const id = checkpoint.entry.id
       this.dormant.set(id, checkpoint)
-      this.errors.set(id, task.snapshot().error)
+      if (!checkpoint.uncertain()) this.errors.set(id, task.snapshot().error)
     }
     this.live.delete(task)
     task.journal = undefined
@@ -303,5 +366,7 @@ export class CopyRecovery {
     this.dormant.clear()
     this.live.clear()
     this.errors.clear()
+    this.checked.clear()
+    this.local?.forget()
   }
 }

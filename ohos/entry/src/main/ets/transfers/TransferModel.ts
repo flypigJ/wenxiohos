@@ -9,8 +9,9 @@ export enum Phase {
   Invalid = '本地文件缺失或不完整'
 }
 
-// A sandbox download can succeed independently of the user-selected copy.
-// Only an explicit assignment can create a pending copy, never a migration.
+// Assign new jobs only. A missing grant in an old queue is never permission
+// to publish a previously private download to the system Downloads folder.
+export const SYSTEM_DOWNLOAD_LABEL = '下载 / 文析助手'
 export enum Delivery {
   Pending = 'pending',
   Saving = 'saving',
@@ -26,9 +27,18 @@ export interface SaveFolder {
   uri: string
 }
 
+export interface OriginalCheck {
+  // Scoped comparison value, not the provider's raw checksum.
+  expected: string
+  lanes: number
+  file?: string
+  mismatch?: boolean
+}
+
 export class Download {
   tid: string = ''
   folderId?: string
+  systemFolder?: boolean
   delivery?: Delivery
   savedName?: string
   platform: string = ''
@@ -38,6 +48,11 @@ export class Download {
   rangeReason: string = ''
   sourceExpired: boolean = false
   original?: string
+  // Only a local, unissued original has this field. Zero selects automatic lanes.
+  plannedLanes?: number
+  requireOwner?: boolean
+  integrity?: OriginalCheck
+  verifiedFile?: string
   activeLanes: number = 0
   publishing: boolean = false
   peakLanes: number = 0
@@ -136,7 +151,8 @@ export function terminal(p: Phase): boolean {
 export function assignFolder(item: Download, id?: string): void {
   if (terminal(item.phase)) return
   item.folderId = id || undefined
-  item.delivery = id ? Delivery.Pending : undefined
+  item.systemFolder = id ? undefined : true
+  item.delivery = Delivery.Pending
 }
 
 export function recoverDelivery(item: Download, folders: SaveFolder[]): void {
@@ -145,7 +161,8 @@ export function recoverDelivery(item: Download, folders: SaveFolder[]): void {
   if (item.delivery === Delivery.Saving) item.delivery = Delivery.Review
   if (item.delivery !== Delivery.Pending) {
     item.folderId = undefined
-  } else if (!item.folderId || !folders.some((folder: SaveFolder) => folder.id === item.folderId) ||
+  } else if ((item.systemFolder === true ? !!item.folderId :
+    !item.folderId || !folders.some((folder: SaveFolder) => folder.id === item.folderId)) ||
     item.phase === Phase.Lost || item.phase === Phase.Invalid) {
     item.folderId = undefined
     item.delivery = Delivery.Failed
@@ -168,6 +185,41 @@ export function canPause(p: Phase): boolean {
 
 export function canResume(p: Phase): boolean {
   return p === Phase.Paused || p === Phase.Failed
+}
+
+export enum DownloadFilter {
+  All = '全部状态',
+  Active = '进行中',
+  Paused = '已暂停',
+  Failed = '下载失败',
+  Lost = '任务失效',
+  Normal = '正常完成',
+  Invalid = '文件异常',
+  Delivery = '另存异常'
+}
+
+export function downloadFilters(tab: number): DownloadFilter[] {
+  const choices: DownloadFilter[] = [DownloadFilter.All]
+  if (tab !== 2) choices.push(DownloadFilter.Active, DownloadFilter.Paused, DownloadFilter.Failed, DownloadFilter.Lost)
+  if (tab !== 1) choices.push(DownloadFilter.Normal, DownloadFilter.Invalid, DownloadFilter.Delivery)
+  return choices
+}
+
+// Local availability is checked after transfer. A failed export still
+// has a usable sandbox original; it is distinct from a missing original.
+export function matchesDownload(item: Download, tab: number = 0, filter: DownloadFilter = DownloadFilter.All): boolean {
+  const finished = item.phase === Phase.Done || item.phase === Phase.Invalid
+  if (tab === 1 && finished || tab === 2 && !finished) return false
+  if (filter === DownloadFilter.All) return true
+  if (item.phase === Phase.Invalid) return filter === DownloadFilter.Invalid
+  if (item.phase === Phase.Done) {
+    const delivery = item.delivery === Delivery.Failed || item.delivery === Delivery.Review
+    return filter === (delivery ? DownloadFilter.Delivery : DownloadFilter.Normal)
+  }
+  if (item.phase === Phase.Paused) return filter === DownloadFilter.Paused
+  if (item.phase === Phase.Failed) return filter === DownloadFilter.Failed
+  if (item.phase === Phase.Lost) return filter === DownloadFilter.Lost
+  return filter === DownloadFilter.Active && canPause(item.phase)
 }
 
 export function displaySize(bytes: number): string {

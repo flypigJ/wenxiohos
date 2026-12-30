@@ -3,11 +3,16 @@ import { shareCopySelection } from './copy/ShareCopy'
 import { touchFeedback } from '../core/Feedback'
 import { pressLight } from '../core/TouchLight'
 import { EmptyList } from '../core/Controls'
-import { DirectoryGroup, DirectoryHistory, DirectoryHit, DirectoryProgress, directorySelection, directoryTypes, matchesDirectory, restorableHit } from './DirectorySearchModel'
+import { DirectoryGroup, DirectoryHistory, DirectoryHit, DirectoryIssue, DirectoryProgress, directorySelection, directoryTypes, matchesDirectory, restorableHit } from './DirectorySearchModel'
 import { DirectoryCache, DirectorySearch } from './DirectorySearch'
 import { DirectoryRows } from './DirectoryRows'
-import { DriveFile } from './Files'
-import { FileAction, fileCommandIcon, fileMaterial, fileMenuOptions, fileSummary } from './FileControls'
+import { DriveFile, FileOrder, compareFiles } from './Files'
+import { namePinyin } from './NameTransliterator'
+import { kind } from '../core/Links'
+import { ucVideo } from './UcContent'
+import { canCopyDownload } from './DownloadLink'
+import { ActionTile, FileAction, fileCommandIcon, fileMaterial, fileMenuOptions, fileSummary } from './FileControls'
+import { canSelectFolder } from '../transfers/FolderWriter'
 import { FileGlyph } from './FileIcons'
 import { ThumbnailSession } from './ThumbnailSession'
 import { Personal } from './Personal'
@@ -25,12 +30,21 @@ export struct DirectoryFinder {
   downloadable: boolean = false
   canCopy: boolean = false
   canRestore: boolean = false
+  canUcShare: boolean = false
+  manageAction: (name: string, path: DriveFile[], file: DriveFile) => boolean = () => false
   favoriteAction: (path: DriveFile[], file: DriveFile) => string = () => ''
   close: () => void = () => {}
   choose: (action: string, path: DriveFile[], file: DriveFile) => void = () => {}
   batch: (action: string, groups: DirectoryGroup[]) => void = () => {}
   onBackReady: (handler: () => boolean) => void = () => {}
   onError: (error: Error) => void = () => {}
+  @State order: FileOrder = '名称'
+  @State reverse: boolean = false
+  @State private issues: DirectoryIssue[] = []
+  @State private issueCount: number = 0
+  @State private issuesOpen: boolean = false
+  private orders: FileOrder[] = ['名称', '时间', '大小', '类型']
+  private localResult: boolean = false
   @State private everywhere: boolean = true
   @State private picking: boolean = false
   @State private chosen: number[] = []
@@ -62,7 +76,10 @@ export struct DirectoryFinder {
     if (this.platform === 'quark' || this.platform === 'uc') {
       this.previews = new ThumbnailSession(this.platform, !!this.session && !this.owner)
     }
-    this.onBackReady(() => this.endSelection())
+    this.onBackReady(() => {
+      if (this.issuesOpen) { this.issuesOpen = false; return true }
+      return this.endSelection()
+    })
     this.remember = this.recent.isEnabled()
     this.terms = this.recent.list()
     this.filter()
@@ -70,6 +87,8 @@ export struct DirectoryFinder {
 
   aboutToDisappear(): void {
     this.closed = true
+    this.issuesOpen = false
+    this.issues = []
     this.previews?.close()
     this.stop()
     this.cache?.clear()
@@ -87,6 +106,10 @@ export struct DirectoryFinder {
     this.stop()
     this.endSelection()
     this.status = ''
+    this.issuesOpen = false
+    this.issues = []
+    this.issueCount = 0
+    this.localResult = true
     const rows: DirectoryHit[] = []
     const parent = this.path.length ? this.path[this.path.length - 1].id : '0'
     const local = this.cache?.read(parent) ?? (this.cache?.useViewport() ? this.rows : undefined)
@@ -94,17 +117,37 @@ export struct DirectoryFinder {
     for (const file of local ?? []) {
       if (matchesDirectory(file, this.word, this.type)) rows.push({ file, path: this.path, location: '' })
     }
-    this.data.replace(rows)
+    this.showRows(rows)
     this.total = rows.length
     if (readCurrent && this.refreshLocal) this.submit(false, true)
   }
 
-  private display(progress: DirectoryProgress, localOnly: boolean = false): void {
+  private showRows(rows: DirectoryHit[]): void {
+    rows.sort((a: DirectoryHit, b: DirectoryHit) => compareFiles(a.file, b.file, this.order, this.reverse, namePinyin))
+    this.data.replace(rows)
+  }
+
+  private sortBy(order: FileOrder): void {
+    if (this.running || this.picking || this.closed || !this.cache?.valid() || this.task && !this.task.valid()) return
+    this.reverse = this.order === order ? !this.reverse : order === '时间' || order === '大小'
+    this.order = order
+    const rows: DirectoryHit[] = []
+    for (let i = 0; i < this.data.totalCount(); i++) rows.push(this.data.getData(i))
+    this.showRows(rows)
+    this.scroller.scrollToIndex(0, false)
+  }
+
+  private display(progress: DirectoryProgress, localOnly: boolean = false, finished: boolean = false): void {
     const rows: DirectoryHit[] = []
     for (const group of progress.groups) {
       for (const file of group.files) rows.push({ file, path: group.path, location: localOnly ? '' : group.relative })
     }
-    this.data.replace(rows, true)
+    // Keep the streaming snapshot append-only. Re-sort once on completion
+    // and renew list keys, so a bound action cannot refer to the old index.
+    if (finished) this.showRows(rows)
+    else this.data.replace(rows, true)
+    this.issues = progress.issues
+    this.issueCount = progress.issueCount
     this.total = rows.length
     this.status = localOnly && !progress.partial ? '' :
       (progress.partial ? '部分结果 · ' : '') + rows.length + ' 项 · ' + progress.directories + ' 个目录'
@@ -122,6 +165,10 @@ export struct DirectoryFinder {
     const task = new DirectorySearch(this.platform, this.owner, this.session, this.cache)
     this.task = task
     this.running = true
+    this.localResult = localOnly
+    this.issuesOpen = false
+    this.issues = []
+    this.issueCount = 0
     this.data.replace([])
     this.total = 0
     this.status = '正在搜索'
@@ -130,7 +177,7 @@ export struct DirectoryFinder {
       const result = await task.start(this.path, this.rows, this.word, this.type, (progress: DirectoryProgress) => {
         if (!localOnly && this.task === task && task.valid()) this.display(progress)
       }, this.everywhere, localOnly)
-      if (this.task === task && task.valid()) this.display(result, localOnly)
+      if (this.task === task && task.valid()) this.display(result, localOnly, true)
     } catch (err) {
       if (this.closed || this.task !== task) return
       this.filter()
@@ -187,14 +234,21 @@ export struct DirectoryFinder {
     return true
   }
 
-  private begin(index: number = -1): void {
+  private begin(index: number = -1, selected?: DirectoryHit): void {
     if (this.picking || this.closed || !this.cache?.valid() || (this.task && !this.task.valid())) return
     const available: number[] = []
     const downloads: number[] = []
     const restores: number[] = []
     const copies: number[] = []
+    // A context menu may outlive the streaming order. A result belongs
+    // to the exact row and breadcrumb used by that search, never its index.
+    let chosen = selected ? -1 : index
     for (let i = 0; i < this.data.totalCount(); i++) {
       const hit = this.data.getData(i)
+      if (selected && hit.file === selected.file && hit.path === selected.path) {
+        if (chosen !== -1) { this.onError(new Error('搜索结果已变化，请重新选择')); return }
+        chosen = i
+      }
       const download = this.eligible(hit)
       const restore = this.restorable(hit)
       if (download || restore) available.push(i)
@@ -202,7 +256,8 @@ export struct DirectoryFinder {
       if (restore) restores.push(i)
       if (download && this.copyable(hit)) copies.push(i)
     }
-    if (!available.length || index >= 0 && !available.includes(index)) {
+    if (selected && chosen < 0) { this.onError(new Error('搜索结果已变化，请重新选择')); return }
+    if (!available.length || chosen >= 0 && !available.includes(chosen)) {
       this.onError(new Error('没有可操作的文件'))
       return
     }
@@ -215,12 +270,12 @@ export struct DirectoryFinder {
     this.downloads = downloads
     this.restores = restores
     this.copies = copies
-    this.chosen = index >= 0 ? [index] : []
+    this.chosen = chosen >= 0 ? [chosen] : []
     this.picking = true
   }
 
-  private toggle(index: number): void {
-    if (!this.picking || !this.selectable.includes(index)) return
+  private toggle(index: number, hit: DirectoryHit): void {
+    if (!this.picking || !this.selectable.includes(index) || this.data.getData(index) !== hit) return
     this.chosen = this.chosen.includes(index) ?
       this.chosen.filter((value: number) => value !== index) : this.chosen.concat([index])
   }
@@ -243,6 +298,10 @@ export struct DirectoryFinder {
   private open(name: string, hit: DirectoryHit): void {
     if (this.closed || this.picking || !this.cache?.valid() || (this.task && !this.task.valid())) return
     if (['下载', '下载到…', '转存', '复制到'].includes(name) && !this.allowed(name, hit)) return
+    if (['移动', '分享', '重命名', '删除'].includes(name) &&
+      (!this.owner || !this.manageAction(name, hit.path, hit.file))) return
+    if (['播放', '预览', '下载可播放版本', '复制下载链接'].includes(name) &&
+      (hit.file.folder || !this.eligible(hit))) return
     if (name === '复制名称') { this.choose(name, hit.path, hit.file); return }
     this.stop()
     this.choose(name, hit.path, hit.file)
@@ -289,29 +348,63 @@ export struct DirectoryFinder {
   }
 
   @Builder
+  private command(name: string, icon: Resource, hit: DirectoryHit) {
+    MenuItem({ content: name, symbolEndIcon: fileCommandIcon(name, icon) })
+      .contentFontColor(name === '删除' ? $r('app.color.danger') : $r('app.color.ink'))
+      .onClick(() => this.open(name, hit))
+  }
+
+  @Builder
+  private shortcut(name: string, icon: Resource, hit: DirectoryHit) {
+    ActionTile({ title: name, icon, menu: true, action: () => this.open(name, hit) }).layoutWeight(1)
+  }
+
+  @Builder
+  private shortcuts(hit: DirectoryHit) {
+    Row() {
+      if (this.manageAction('分享', hit.path, hit.file)) { this.shortcut('分享', $r('sys.symbol.share'), hit) }
+      if (this.copyable(hit)) { this.shortcut('复制到', $r('sys.symbol.plus_square_on_square'), hit) }
+      else if (this.eligible(hit)) { this.shortcut('下载', $r('sys.symbol.arrow_down_circle'), hit) }
+      if (this.restorable(hit)) { this.shortcut('转存', $r('sys.symbol.folder_badge_plus'), hit) }
+      if (this.manageAction('移动', hit.path, hit.file)) { this.shortcut('移动', $r('sys.symbol.arrow_right_folder_circle'), hit) }
+      this.shortcut('定位', $r('sys.symbol.folder'), hit)
+    }.width('100%').height(54)
+  }
+
+  @Builder
   private menu(hit: DirectoryHit, index: number) {
     Menu() {
-      MenuItem({ content: '打开所在目录' }).onClick(() => this.open('定位', hit))
-      if (this.favoriteAction(hit.path, hit.file) === '收藏') {
-        MenuItem({ content: '收藏' }).onClick(() => this.open('收藏', hit))
-      } else if (this.favoriteAction(hit.path, hit.file) === '取消收藏') {
-        MenuItem({ content: '取消收藏' }).onClick(() => this.open('取消收藏', hit))
-      }
-      if (this.eligible(hit)) {
-        MenuItem({ content: '下载' }).onClick(() => this.open('下载', hit))
-        MenuItem({ content: '下载到…' }).onClick(() => this.open('下载到…', hit))
-        if (this.copyable(hit)) {
-          MenuItem({ content: '复制到' }).onClick(() => this.open('复制到', hit))
+      MenuItem(this.shortcuts(hit))
+      MenuItemGroup() {
+        if (this.eligible(hit)) {
+          if (this.copyable(hit)) { this.command('下载', $r('sys.symbol.arrow_down_circle'), hit) }
+          if (canSelectFolder()) { this.command('下载到…', $r('sys.symbol.folder'), hit) }
+          if (canCopyDownload(this.platform, !!this.owner, hit.file)) {
+            this.command('复制下载链接', $r('sys.symbol.link'), hit)
+          }
+          if (this.platform === 'uc' && (this.owner || (this.canUcShare && !hit.file.restoreBlocked)) && ucVideo(hit.file)) {
+            this.command('下载可播放版本', $r('sys.symbol.film'), hit)
+          }
+          if (!hit.file.folder && kind(hit.file.name) !== 'file') {
+            this.command(kind(hit.file.name) === 'media' ? '播放' : '预览', $r('sys.symbol.eye'), hit)
+          }
         }
+        if (this.favoriteAction(hit.path, hit.file) === '收藏') {
+          this.command('收藏', $r('sys.symbol.star'), hit)
+        } else if (this.favoriteAction(hit.path, hit.file) === '取消收藏') {
+          this.command('取消收藏', $r('sys.symbol.star_fill'), hit)
+        }
+        if (this.eligible(hit) || this.restorable(hit)) {
+          MenuItem({ content: '多选', symbolEndIcon: fileCommandIcon('多选', $r('sys.symbol.checkmark_circle')) })
+            .onClick(() => this.begin(index, hit))
+        }
+        this.command('复制名称', $r('sys.symbol.doc_text_on_doc_text'), hit)
+        if (this.manageAction('重命名', hit.path, hit.file)) { this.command('重命名', $r('sys.symbol.rename'), hit) }
       }
-      if (this.restorable(hit)) {
-        MenuItem({ content: '转存' }).onClick(() => this.open('转存', hit))
+      MenuItemGroup() {
+        this.command('详情', $r('sys.symbol.doc_text'), hit)
+        if (this.manageAction('删除', hit.path, hit.file)) { this.command('删除', $r('sys.symbol.trash'), hit) }
       }
-      if (this.eligible(hit) || this.restorable(hit)) {
-        MenuItem({ content: '多选' }).onClick(() => this.begin(index))
-      }
-      MenuItem({ content: '复制名称' }).onClick(() => this.open('复制名称', hit))
-      MenuItem({ content: '详情' }).onClick(() => this.open('详情', hit))
     }
   }
 
@@ -335,7 +428,7 @@ export struct DirectoryFinder {
         if (hit.location) {
           Text(hit.location).fontSize(12).fontColor($r('app.color.link')).maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .onClick(() => this.picking ? this.toggle(index) : this.open('定位', hit))
+            .onClick(() => this.picking ? this.toggle(index, hit) : this.open('定位', hit))
         }
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       if (this.picking) {
@@ -346,7 +439,7 @@ export struct DirectoryFinder {
       }
     }.padding({ top: 9, bottom: 9, left: 16, right: 16 }).width('100%').constraintSize({ minHeight: 60 })
       .attributeModifier(pressLight).accessibilityChecked(this.picking ? this.chosen.includes(index) : undefined)
-      .onClick(() => this.picking ? this.toggle(index) : this.open('打开', hit))
+      .onClick(() => this.picking ? this.toggle(index, hit) : this.open('打开', hit))
   }
 
   @Builder
@@ -407,12 +500,70 @@ export struct DirectoryFinder {
   }
 
   @Builder
+  private sortLine(field: FileOrder) {
+    Row({ space: 8 }) {
+      Text(field).fontSize(16).fontColor($r('app.color.ink')).fontWeight(FontWeight.Medium)
+      if (this.order === field) {
+        SymbolGlyph($r('sys.symbol.sort')).fontSize(22).fontColor([$r('app.color.ink')])
+          .rotate({ angle: this.reverse ? 0 : 180 })
+        Blank()
+        SymbolGlyph($r('sys.symbol.checkmark')).fontSize(22).fontColor([$r('app.color.ink')])
+      }
+    }.width('100%').height(48).padding({ left: 12, right: 12 })
+  }
+
+  @Builder
+  private orderMenu() {
+    Menu() {
+      ForEach(this.orders, (field: FileOrder) => {
+        MenuItem(this.sortLine(field)).accessibilityText(field + (this.order === field ? this.reverse ? '降序' : '升序' : ''))
+          .onClick(() => this.sortBy(field))
+      })
+    }.width(224)
+  }
+
+  @Builder
+  private issueList() {
+    Column({ space: 12 }) {
+      List({ space: 8 }) {
+        ForEach(this.issues, (issue: DirectoryIssue) => {
+          ListItem() {
+            Column({ space: 6 }) {
+              Text(issue.location).fontSize(16).fontColor($r('app.color.ink'))
+              Text(issue.reason).fontSize(14).fontColor($r('app.color.muted'))
+            }.alignItems(HorizontalAlign.Start).padding(16).width('100%').borderRadius(16)
+              .backgroundColor($r('app.color.surface'))
+          }
+        }, (issue: DirectoryIssue, index: number) => index + ':' + issue.location + issue.reason)
+        if (this.issueCount > this.issues.length) {
+          ListItem() {
+            Text('共 ' + this.issueCount + ' 个问题，仅显示前 ' + this.issues.length + ' 个')
+              .fontSize(13).fontColor($r('app.color.muted')).width('100%').textAlign(TextAlign.Center)
+          }
+        }
+      }.layoutWeight(1).width('100%')
+      Button('重新搜索').attributeModifier(pressLight).width('100%').height(44).enabled(!this.running)
+        .onClick(() => {
+          this.issuesOpen = false
+          if (this.cache?.valid()) this.submit(true, this.localResult)
+        })
+    }.padding({ top: 8, left: 16, right: 16, bottom: 24 }).width('100%').height('100%')
+  }
+
+  @Builder
   private searchHeader() {
     Row({ space: 8 }) {
       FileAction({ title: '取消', icon: $r('sys.symbol.xmark'), action: () => this.close() })
       Search({ placeholder: this.everywhere ? '搜索全部文件' : '搜索当前文件夹', value: this.word }).height(40).layoutWeight(1).defaultFocus(true)
         .maxLength(120).backgroundColor($r('app.color.files_glass'))
         .onChange((v: string) => { this.word = v; this.filter() }).onSubmit(() => { this.submit() })
+      if (!this.running && this.total > 1) {
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.sort')).fontSize(22).fontColor([$r('app.color.ink')])
+            .rotate({ angle: this.reverse ? 0 : 180 })
+        }.attributeModifier(pressLight).width(40).height(40).backgroundColor($r('app.color.files_glass'))
+          .accessibilityText('排序，' + this.order + (this.reverse ? '降序' : '升序')).bindMenu(this.orderMenu())
+      }
       Button({ type: ButtonType.Circle }) {
         SymbolGlyph($r('sys.symbol.clock')).fontSize(22).fontColor([$r('app.color.ink')])
       }.attributeModifier(pressLight).width(40).height(40).backgroundColor($r('app.color.files_glass'))
@@ -453,12 +604,25 @@ export struct DirectoryFinder {
     if (this.word.trim() || this.type !== '全部' || this.refreshLocal || this.running) {
       Row({ space: 8 }) {
         if (this.running) { LoadingProgress().width(20).height(20) }
-        Text(this.status || (this.refreshLocal ? (this.partial ? '搜索将读取完整目录' : '当前目录需刷新') : '本目录 ' + this.total + ' 项')).fontColor($r('app.color.muted')).fontSize(13)
-          .layoutWeight(1).maxLines(2)
+        if (!this.running && this.issueCount) {
+          Button() {
+            Row({ space: 4 }) {
+              Text(this.total + ' 项 · ' + this.issueCount + ' 个问题').fontSize(13).fontColor($r('app.color.link'))
+                .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+              SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(13).fontColor([$r('app.color.link')])
+            }
+          }.layoutWeight(1).height(40).padding(0).backgroundColor(Color.Transparent).attributeModifier(pressLight)
+            .accessibilityText('查看搜索问题，共 ' + this.issueCount + ' 个').onClick(() => {
+              if (this.cache?.valid() && (!this.task || this.task.valid())) this.issuesOpen = true
+            })
+        } else {
+          Text(this.status || (this.refreshLocal ? (this.partial ? '搜索将读取完整目录' : '当前目录需刷新') : '本目录 ' + this.total + ' 项'))
+            .fontColor($r('app.color.muted')).fontSize(13).layoutWeight(1).maxLines(2)
+        }
         if (this.refreshLocal) {
           FileAction({ title: '刷新本目录', icon: $r('sys.symbol.arrow_clockwise'), action: () => this.filter(true) })
-        } else if (this.cache?.storesPages && !this.running && this.status) {
-          FileAction({ title: '刷新搜索结果', icon: $r('sys.symbol.arrow_clockwise'), action: () => this.submit(true) })
+        } else if (!this.running && this.status) {
+          FileAction({ title: '刷新搜索结果', icon: $r('sys.symbol.arrow_clockwise'), action: () => this.submit(true, this.localResult) })
         }
         if (this.total) {
           FileAction({ title: '多选', icon: $r('sys.symbol.checkmark_circle'), action: () => this.begin() })
@@ -498,11 +662,16 @@ export struct DirectoryFinder {
         startMargin: 66, endMargin: 16 }).contentEndOffset(16)
       if (this.picking) {
         Row({ space: 32 }) {
-          FileAction({ title: '下载', icon: $r('sys.symbol.arrow_down_circle'), active: !!this.chosen.length && !!this.downloads.length,
-            action: () => this.apply('下载') })
-            .accessibilityDescription('长按选择下载位置')
-            .bindContextMenu(this.downloadMenu(), ResponseType.LongPress,
-              { placement: Placement.Top, preview: MenuPreviewMode.IMAGE, hapticFeedbackMode: HapticFeedbackMode.AUTO })
+          if (canSelectFolder()) {
+            FileAction({ title: '下载', icon: $r('sys.symbol.arrow_down_circle'), active: !!this.chosen.length && !!this.downloads.length,
+              action: () => this.apply('下载') })
+              .accessibilityDescription('长按选择下载位置')
+              .bindContextMenu(this.downloadMenu(), ResponseType.LongPress,
+                { placement: Placement.Top, preview: MenuPreviewMode.IMAGE, hapticFeedbackMode: HapticFeedbackMode.AUTO })
+          } else {
+            FileAction({ title: '下载', icon: $r('sys.symbol.arrow_down_circle'), active: !!this.chosen.length && !!this.downloads.length,
+              action: () => this.apply('下载') })
+          }
           if (this.canRestore) {
             FileAction({ title: '转存', icon: $r('sys.symbol.folder_badge_plus'), active: !!this.chosen.length && !!this.restores.length,
               action: () => this.apply('转存') })
@@ -514,5 +683,7 @@ export struct DirectoryFinder {
         }.width('100%').height(64).justifyContent(FlexAlign.Center)
       }
     }.width('100%').height('100%')
+      .bindSheet($$this.issuesOpen, this.issueList(), { height: '65%', detents: ['65%', SheetSize.LARGE],
+        title: { title: '搜索问题' }, showClose: true })
   }
 }

@@ -16,29 +16,32 @@ const build=new Function('request','AccountStore','hash','util','fs','WifiAccess
   stripTypeScriptTypes(code,{mode:'transform'})+'\nreturn {Queue,Download,OriginalRecovery,Phase,DriveRanges}')
 const bytes=184544
 const unchanged='o1r'+('.'+'a'.repeat(64)).repeat(3)
+const sibling='o1r'+('.'+'b'.repeat(64)).repeat(3)
 const owner='local-owner'
 const root='/app/transfers'
 const tick=()=>new Promise(done=>setImmediate(done))
 async function scenario({copy=false,original=true,range=false,expired=true,fast=false}={}){
   const bytes=fast ? 32*1024*1024 : 184544
   const s={active:owner,receipt:'c'.repeat(64),requests:0,configs:new Map(),started:[],removed:[],pin:0,partial:0,
+    cancelled:0,shown:[],writes:0,revision:0,
     paused:[],watched:0,handles:0,observed:[],grants:[]}
   const data=new Map([[root,'']])
   const fs={OpenMode:{},accessSync:key=>data.has(key),openSync:fd=>({fd}),fsyncSync(){},closeSync(){},
-    writeSync(fd,b){if(s.fail)throw Error('storage');data.set(fd,Buffer.from(b).toString());return b.byteLength},
+    writeSync(fd,b){if(s.fail)throw Error('storage');s.writes++;data.set(fd,Buffer.from(b).toString());return b.byteLength},
     readTextSync:key=>data.get(key),statSync:key=>({size:data.get(key).length}),
     renameSync(a,b){data.set(b,data.get(a));data.delete(a)},unlinkSync:p=>{throw Error('must not erase a partial')}}
-  const store={onRevoked(){},ownerId:()=>s.active,downloadId:()=>s.active,expired:()=>false,
-    watching(){const before=s.active;return ()=>before===s.active},ownerAvailable:()=>true}
+  const store={onRevoked(){},ownerId:()=>s.legacy?'':s.active,downloadId:()=>s.active,expired:()=>false,
+    watching(){const before=s.active,revision=s.revision;return ()=>before===s.active&&revision===s.revision},ownerAvailable:()=>true}
   const State={INITIALIZED:1,PAUSED:2,FAILED:3,COMPLETED:4,STOPPED:5,REMOVED:6,WAITING:7,RUNNING:8,RETRYING:9}
   s.states=State
   const agent={State,Mode:{BACKGROUND:0},Action:{DOWNLOAD:0},Network:{WIFI:1,ANY:2},
     async create(_,config){
       const tid=s.collision || 'job'+s.configs.size
       if(!s.configs.has(tid))s.configs.set(tid,config)
+      await s.creating?.(tid)
       return {tid}
     },
-    async show(tid){return {tid:s.reportId??tid,action:0,saveas:s.reportPath,
+    async show(tid){s.shown.push(tid);return {tid:s.reportId??tid,action:0,saveas:s.reportPath,
       progress:{state:s.state,processed:s.partial,sizes:[bytes]}}},
     async getTask(_,tid){
       s.handles++
@@ -52,14 +55,16 @@ async function scenario({copy=false,original=true,range=false,expired=true,fast=
   const hash={createHash(name){const h=createHash(name);return {update:b=>h.update(Buffer.from(b)),digest:()=>h.digest('hex')}}}
   const util={generateRandomUUID:()=>randomUUID(),TextEncoder:class{encodeInto(v){return new TextEncoder().encode(v)}}}
   const wifi={valid:()=>s.pin===1,unmetered:()=>false,async acquire(){if(s.offline)return false;s.pin++;return true},async release(){s.pin--}}
-  function fresh(){return build({agent},store,hash,util,fs,wifi,{originalReceipt:()=>s.receipt},()=>unchanged,k=>k===unchanged,
+  function fresh(){return build({agent},store,hash,util,fs,wifi,{originalReceipt:()=>s.receipt},
+    (_p,_o,_dirs,row)=>row.id==='second'?sibling:row.id==='unknown'?'':unchanged,k=>k===unchanged||k===sibling,
     (platform,oid,stamp,size,temp)=>async (current,register,reuse)=>{
-      assert.equal(platform,'quark');assert.equal(oid,owner);assert.equal(stamp,unchanged)
+      assert.equal(platform,'quark');assert.equal(oid,owner);assert.ok(stamp===unchanged||stamp===sibling)
       assert.equal(temp,s.temp);assert.equal(size,bytes);assert.ok(current());assert.equal(s.pin,1)
+      register?.(()=>s.cancelled++)
       s.requests++
       s.grants.push(reuse)
       await s.during?.()
-      return {url:'https://cdn.quark.cn/new',headers:{'X-Test':'fresh-header'},bytes:s.size??bytes}
+      return {url:s.url??'https://cdn.quark.cn/new',headers:{'X-Test':'fresh-header'},bytes:s.size??bytes,fast:s.forceFast}
     },{cooling:()=>false})}
   const ctx={filesDir:'/app'}
   const first=fresh(),q=first.Queue
@@ -99,6 +104,257 @@ async function scenario({copy=false,original=true,range=false,expired=true,fast=
   s.addCheckpoint=()=>data.set(root+'/'+s.initial.items[0].file+'.part.ranges','verified')
   return s
 }
+
+async function personalBatch() {
+  const s=await scenario({fast:true})
+  s.initial.items=[]
+  s.configs.clear()
+  await s.restart()
+  const q=s.Queue
+  q.options().concurrency=1
+  q.options().quarkFast=false
+  q.options().byDrive.quark=4
+  q.options().retryLimit=0
+  s.add=(id='first',destination,extra={})=>{
+    const name=id+'.pdf'
+    return q.addOriginalBatch('quark',owner,
+      {file:{id,bytes:32*1024*1024,name,grant:'private-item',...extra},path:[{id:'private-folder'}]},
+      {id:'group',title:'Folder',path:'Folder/'+name,safePath:['Folder',name]},()=>true,destination)
+  }
+  s.finish=(added=1,stopped=false)=>q.finishBatch('group',{added,failed:0,stopped,emptyPaths:[]})
+  s.snapshot=()=>{s.initial=JSON.parse(s.read())}
+  return s
+}
+
+test('Quark self-transfer preference and legacy owners keep the original route; plans never promote to fast',async()=>{
+  const s=await personalBatch()
+  const q=s.Queue
+  q.options().quarkFast=true
+  assert.equal(await s.add(),false)
+  q.options().quarkFast=false
+  s.legacy=true
+  assert.equal(await s.add(),false)
+  s.legacy=false
+  assert.equal(s.requests+s.configs.size+q.drafts.size,0)
+  assert.equal(await s.add(),true)
+  q.options().quarkFast=true
+  s.finish()
+  s.snapshot()
+  await s.restart()
+  assert.equal(s.requests,0)
+  await s.Queue.resume(s.item)
+  await tick()
+  assert.deepEqual(s.grants,[false])
+  assert.equal(s.item.fast,false)
+})
+
+test('personal folders commit together, preserve the selected folder and prepare only the next available slot',async()=>{
+  const s=await personalBatch()
+  const q=s.Queue
+  const folder={id:'chosen',uri:'selected'}
+  q.index.folders.push(folder)
+  q.selections.set('selection',{folder,current:()=>true})
+  const before=s.writes
+  assert.equal(await s.add('unknown'),false)
+  assert.equal(await s.add('first',undefined,{exactBytes:false}),false)
+  await assert.rejects(s.add('first','gone'),/目录/)
+  assert.equal(await s.add('first','selection'),true)
+  await assert.rejects(s.add('first'),/下载列表/)
+  assert.equal(await s.add('second','selection'),true)
+  await q.closeFolder('selection')
+  assert.equal(s.writes,before)
+  assert.equal(s.requests+s.configs.size+q.all().length,0)
+  assert.equal(s.finish(2),true)
+  assert.equal(s.writes,before+1)
+  assert.equal(s.requests,0)
+  assert.deepEqual(q.index.items.map(item=>item.folderId),['chosen','chosen'])
+  const [first,second]=q.index.items
+  assert.equal(first.batchAdded,2)
+  assert.equal(first.plannedLanes,4)
+  assert.equal(first.retryLimit,0)
+  assert.ok(!/private-item|private-folder|https:|fresh-header/.test(s.read()))
+  q.options().byDrive.quark=1
+  await q.tick()
+  await tick()
+  assert.deepEqual(s.grants,[false])
+  assert.deepEqual([...s.configs.keys()],['job0'])
+  assert.equal(first.tid,'job0')
+  assert.equal(first.rangeLanes,4)
+  assert.equal(first.folderId,'chosen')
+  assert.equal(second.phase,s.Phase.Ready)
+  assert.equal(q.fast.has(first.tid),true)
+  assert.equal(q.originals.valid(first),true)
+  assert.equal(s.pin,0)
+  await assert.rejects(s.add('first'),/下载列表/)
+  assert.ok(!/private-item|private-folder|https:|fresh-header/.test(s.read()))
+  await q.tick()
+  await tick()
+  assert.deepEqual(s.observed,[[4,'https://cdn.quark.cn/new']])
+  assert.equal(s.started.length,0)
+})
+
+test('completed enumeration and interrupted preparation both restore locally and wait for an explicit resume',async()=>{
+  const s=await personalBatch()
+  await s.add()
+  assert.equal(s.finish(),true)
+  s.snapshot()
+  for(const phase of [s.Phase.Ready,s.Phase.Waiting]){
+    s.initial.items[0].phase=phase
+    await s.restart()
+    assert.equal(s.item.phase,s.Phase.Paused)
+  }
+  assert.deepEqual(s.shown,[])
+  assert.equal(s.requests+s.configs.size,0)
+  s.active='different'
+  await assert.rejects(s.Queue.resume(s.item),/账号/)
+  assert.equal(s.requests+s.configs.size,0)
+  s.active=owner
+  await s.Queue.resume(s.item)
+  await tick()
+  assert.equal(s.item.tid,'job0')
+  assert.equal(s.item.rangeLanes,4)
+  assert.deepEqual(s.grants,[false])
+})
+
+test('stopping the batch or switching owners before commit leaves no active request', async()=>{
+  for (const stop of [true,false]) {
+    const s=await personalBatch()
+    await s.add()
+    if (!stop) s.revision++
+    s.finish(1,stop)
+    await s.Queue.tick()
+    assert.equal(s.Queue.all()[0].phase,s.Phase.Paused)
+    assert.equal(s.requests+s.configs.size+s.shown.length,0)
+    await s.Queue.remove(s.Queue.all()[0])
+    assert.equal(s.removed.length,0)
+  }
+})
+
+test('a first system reservation stays bound through account change, restart and explicit resume',async()=>{
+  const s=await personalBatch()
+  s.Queue.options().byDrive.quark=1
+  await s.add()
+  s.finish()
+  const row=s.Queue.all()[0]
+  s.creating=()=>{s.active='different'}
+  await s.Queue.tick()
+  await tick()
+  assert.equal(row.phase,s.Phase.Paused)
+  assert.deepEqual(s.removed,['job0'])
+  s.active=owner
+  s.creating=undefined
+  await s.Queue.resume(row)
+  await tick()
+  assert.equal(row.tid,'job1')
+  assert.equal(row.rangeLanes,0)
+  assert.equal(row.rangeReason,'manual-single')
+  s.snapshot()
+  await s.restart()
+  assert.equal(s.item.phase,s.Phase.Paused)
+  assert.deepEqual(s.started,[])
+  s.active='different'
+  await assert.rejects(s.Queue.resume(s.item),/账号/)
+  s.active=owner
+  await s.Queue.resume(s.item)
+  assert.deepEqual(s.started,['job1'])
+  assert.equal(s.requests,2)
+  assert.equal(s.item.requireOwner,undefined)
+})
+
+test('an offline, changed or unconfirmed original remains retryable without creating a download',async()=>{
+  for(const fault of ['offline','owner','revision','size','url','fast','unavailable']){
+    const s=await personalBatch()
+    await s.add()
+    s.finish()
+    const row=s.Queue.all()[0], id=row.tid
+    if(fault==='offline')s.offline=true
+    if(fault==='size')s.size=555
+    if(fault==='url')s.url=''
+    if(fault==='fast')s.forceFast=true
+    if(fault==='owner')s.during=()=>{s.active='different'}
+    if(fault==='revision')s.during=()=>{s.revision++}
+    if(fault==='unavailable')s.during=()=>{throw Error('private-provider-message')}
+    await s.Queue.tick()
+    await tick()
+    assert.equal(row.phase,['offline','owner','revision'].includes(fault)?s.Phase.Paused:s.Phase.Failed,fault)
+    assert.equal(row.tid,id)
+    assert.equal(s.pin+s.configs.size+s.started.length,0)
+    assert.ok(!s.read().includes('private-provider-message'))
+    Object.assign(s,{offline:false,size:undefined,url:undefined,forceFast:false,active:owner,during:undefined})
+    await s.Queue.resume(row)
+    await tick()
+    assert.equal(row.tid,'job0',fault)
+    assert.equal(s.pin,0)
+    assert.ok(s.grants.every(fast=>fast===false))
+  }
+})
+
+test('pause and removal interrupt lookups and cannot publish handles returned after a retry',async()=>{
+  for(const waiting of ['during','creating']){
+    for(const action of ['pause','remove']){
+      const s=await personalBatch()
+      await s.add()
+      s.finish()
+      const row=s.Queue.all()[0]
+      let complete
+      s[waiting]=()=>new Promise(resolve=>{complete=resolve})
+      await s.Queue.tick()
+      await tick()
+      assert.ok(complete)
+      await s.Queue[action](row)
+      await tick()
+      if(waiting==='during')assert.equal(s.cancelled,1)
+      assert.equal(s.pin,0)
+      assert.equal(s.shown.length+s.started.length,0)
+      if(action==='pause'){
+        assert.equal(row.phase,s.Phase.Paused)
+        s[waiting]=undefined
+        await s.Queue.resume(row)
+        await tick()
+      }
+      complete()
+      await tick()
+      assert.deepEqual(s.removed,waiting==='creating'?['job0']:[])
+      assert.deepEqual(s.Queue.all().map(item=>item.tid),action==='pause'?[waiting==='creating'?'job1':'job0']:[])
+      assert.equal(s.pin,0)
+    }
+  }
+})
+
+test('batch storage rollback, rejected reservations and altered plans never launch or remove an unrelated task',async()=>{
+  const s=await personalBatch()
+  await s.add()
+  s.fail=true
+  assert.equal(s.finish(),false)
+  assert.equal(s.Queue.all().length,0)
+  s.fail=false
+  await s.add()
+  s.finish()
+  const row=s.Queue.all()[0], local=row.tid
+  s.snapshot()
+  s.creating=()=>{s.fail=true}
+  await s.Queue.tick()
+  await tick()
+  assert.equal(row.phase,s.Phase.Failed)
+  assert.equal(row.tid,local)
+  assert.deepEqual(s.removed,['job0'])
+  assert.equal(s.Queue.originals.valid(row),true)
+  s.fail=false
+  s.creating=undefined
+  s.collision=local
+  await s.Queue.resume(row)
+  await tick()
+  assert.equal(row.tid,local)
+  assert.deepEqual(s.removed,['job0'])
+  s.initial.items[0].plannedLanes=8
+  await s.restart()
+  assert.equal(s.item.phase,s.Phase.Paused)
+  await assert.rejects(s.Queue.resume(s.item),/核对/)
+  await s.Queue.remove(s.item)
+  assert.equal(s.Queue.all().length,0)
+  assert.deepEqual(s.removed,['job0'])
+  assert.deepEqual(s.shown,[])
+})
 
 test('cold restart renews an empty expired original on explicit resume without replaying a save',async()=>{
   for(const copy of [false,true]){

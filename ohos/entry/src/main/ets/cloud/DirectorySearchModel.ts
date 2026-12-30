@@ -128,7 +128,14 @@ export async function refreshSearchGroup(platform: string, group: DirectoryGroup
   return { path, files, parent, relative: group.relative }
 }
 
+export interface DirectoryIssue {
+  location: string
+  reason: string
+}
+
 export interface DirectoryProgress {
+  issues: DirectoryIssue[]
+  issueCount: number
   groups: DirectoryGroup[]
   scanned: number
   directories: number

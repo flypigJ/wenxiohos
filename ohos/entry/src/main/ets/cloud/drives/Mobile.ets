@@ -218,7 +218,8 @@ export class Mobile extends Adapter {
     if (quota && action === 'quota/detail' && code === '04000013' && Object.keys(reply).length === 1) return {}
     if (reply['success'] === false || !['', '0', '0000', '200'].includes(code)) throw new Error('移动云盘拒绝操作')
     const data = record(reply['data'])
-    if ((action === 'file/list' || action === 'content/v1.2/queryContentList') && !mobileDownloadAllowed(reply)) {
+    if ((action === 'file/list' || action === 'content/v1.2/queryContentList' ||
+      action === 'cloudManage/v1.0/queryFamilyCloud') && !mobileDownloadAllowed(reply)) {
       data['CanDownload'] = false
     }
     if ((action === 'file/getDownloadUrl' || action === 'content/v1.0/getFileDownLoadURL') &&
@@ -323,7 +324,8 @@ export class Mobile extends Adapter {
       const total = this.total(data)
       const groups = dataRows(data['familyCloudList'] ?? (total === 0 ? [] : undefined))
       for (const group of groups) {
-        roots.push({ id: field(group, ['cloudID']), name: field(group, ['cloudName']) || '家庭云' })
+        roots.push({ id: field(group, ['cloudID']), name: field(group, ['cloudName']) || '家庭云',
+          downloadBlocked: !mobileDownloadAllowed(data) || !mobileDownloadAllowed(group) })
       }
       if (total !== undefined && roots.length > total) throw new Error('移动家庭云列表已变化')
       if (total === undefined ? groups.length < 100 : roots.length === total) return this.spaces.publish(version, roots)
@@ -344,6 +346,7 @@ export class Mobile extends Adapter {
   }
 
   private async familyFiles(scope: FamilyEntry): Promise<DriveFile[]> {
+    const reading = this.spaces.beginListing(scope)
     const listing = new Listing()
     let restricted = false
     let current = ''
@@ -376,8 +379,7 @@ export class Mobile extends Adapter {
       const count = listing.files.length - start
       if (total !== undefined && listing.files.length > total) throw new Error('移动家庭云文件数量不一致')
       if (total === undefined ? count < 100 : listing.files.length === total) {
-        if (restricted) listing.files.forEach((file: DriveFile) => { file.downloadBlocked = true })
-        return this.spaces.children(listing.files, scope, path)
+        return this.spaces.children(listing.files, scope, path, restricted, reading)
       }
       if (!count) throw new Error('移动家庭云目录不完整')
     }
@@ -476,6 +478,7 @@ export class Mobile extends Adapter {
     const data = scope ? await this.familyApi('content/v1.0/getFileDownLoadURL', { 'catalogType': 3,
       'cloudID': scope.family, 'cloudType': 1, 'contentID': scope.id, 'path': scope.path }) :
       await this.api('file/getDownloadUrl', { 'fileId': item.id })
+    if (scope && this.spaces.locate(item.id, false, item) !== scope) throw new Error('移动家庭空间已变化')
     const id = scope ? 'contentID' : 'fileId'
     const size = scope ? 'contentSize' : 'size'
     if ((data[id] !== undefined && field(data, [id]) !== (scope?.id ?? item.id)) ||

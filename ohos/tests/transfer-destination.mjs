@@ -19,12 +19,13 @@ function state() {
     save: async (_context, token, _item, current, commit) => {
       assert.equal(current(), true)
       commit('')
-      events.push('commit ' + token.id)
+      events.push('commit ' + (token?.id ?? 'system'))
     }
   }
   const app = load(boundary)
   const {Queue, Download, assignFolder} = app
   Queue.initialized = true
+  Queue.foreground = true
   Queue.options().downloadFolder = 'first'
   Queue.index.folders = [{id: 'first'}]
   Queue.save = () => true
@@ -80,8 +81,9 @@ test('scope applies to the announced incomplete set and skips intervening comple
   assert.equal(retry.phase, Phase.Failed)
   assert.ok(await Queue.changeFolder(true, Queue.unfinished(), () => true))
   await drain()
-  assert.equal(retry.delivery, undefined)
-  assert.equal(later.delivery, undefined)
+  assert.equal(retry.delivery, 'pending')
+  assert.equal(later.delivery, 'pending')
+  assert.ok(retry.systemFolder && later.systemFolder)
   assert.equal(Queue.options().downloadFolder, undefined)
   assert.equal(Queue.index.folders.length, 0)
   assert.deepEqual(events, ['commit first', 'release first', 'release next'])
@@ -202,4 +204,158 @@ test('upgrading or selecting a new default does not export completed history', a
   assert.equal(legacy.delivery, undefined)
   assert.equal(missing.delivery, Delivery.Failed)
   assert.deepEqual(events, ['release first'])
+})
+
+test('new ordinary downloads publish once to the system folder without a custom grant', async () => {
+  const {Queue, Delivery, Phase, task, drain, events, recoverDelivery} = state()
+  Queue.index.folders = []
+  Queue.options().downloadFolder = undefined
+  const first = task(Phase.Done)
+  const later = task(Phase.Running)
+  assert.equal(first.systemFolder, true)
+  recoverDelivery(first, [])
+  assert.equal(first.delivery, Delivery.Pending)
+  await drain()
+  assert.equal(first.delivery, Delivery.Saved)
+  assert.ok(await Queue.changeFolder(false, [], () => true))
+  later.phase = Phase.Done
+  await drain()
+  const custom = task(Phase.Done)
+  assert.ok(!custom.systemFolder)
+  await drain()
+  assert.deepEqual(events, ['commit system','commit system','commit next'])
+  recoverDelivery(first, [])
+  await drain()
+  assert.equal(first.delivery, Delivery.Saved)
+  assert.equal(events.length, 3)
+})
+
+test('an invalid custom grant never publishes to the system folder and failing reset restores prior intent', async () => {
+  const {Queue, Download, Delivery, Phase, task, drain, events, recoverDelivery} = state()
+  const legacy = Object.assign(new Download(), {phase: Phase.Paused})
+  const custom = task(Phase.Paused)
+  Queue.index.items.push(legacy)
+  Queue.save = () => false
+  await assert.rejects(Queue.changeFolder(true, [legacy, custom], () => true), /index/)
+  assert.equal(legacy.delivery, undefined)
+  assert.ok(!legacy.systemFolder)
+  assert.equal(custom.folderId, 'first')
+  assert.ok(!custom.systemFolder)
+  custom.systemFolder = true
+  custom.phase = Phase.Done
+  recoverDelivery(custom, [])
+  assert.equal(custom.delivery, Delivery.Failed)
+  await drain()
+  assert.deepEqual(events, [])
+})
+
+test('restoring the remaining custom assignments does not publish a legacy sandbox job', async () => {
+  const {Queue, Download, Phase, task, drain, events} = state()
+  const custom = task(Phase.Paused)
+  const legacy = Object.assign(new Download(), {phase:Phase.Paused})
+  Queue.index.items.push(legacy)
+  await Queue.changeFolder(true, [], () => true)
+  const source = read('TransferPanel.ets')
+  const method = source.match(/^  private async changeFolder\([^]*?\n  }/m)[0]
+  const Panel = new Function('Queue','touchFeedback','$r',
+    stripTypeScriptTypes('class Panel {\n'+method+'\n}',{mode:'transform'})+'\nreturn Panel')(Queue,()=>{},x=>x)
+  const dialogs = []
+  const panel = Object.assign(new Panel(), {
+    settings:true, activeTab:true, folderRevision:1, folderLabel:'', refresh(){},
+    getUIContext() { return {getPromptAction:()=>({showDialog:async d=>{dialogs.push(d); return {index:1}}})} }
+  })
+  await panel.changeFolder(true)
+  assert.match(dialogs[0].message, /1 个任务/)
+  assert.ok(custom.systemFolder)
+  assert.equal(legacy.delivery, undefined)
+  legacy.phase = custom.phase = Phase.Done
+  await drain()
+  assert.deepEqual(events.slice().sort(), ['commit system','release first'])
+})
+
+test('first system download waits for the UI grant in background but never blocks selected folders', async () => {
+  const {Queue, Phase, Delivery, task, events, drain, boundary} = state()
+  Queue.foreground = false
+  const picked = task(Phase.Done)
+  Queue.options().downloadFolder = undefined
+  const fresh = task(Phase.Done)
+  Queue.index.items = [fresh, picked]
+  await drain()
+  assert.deepEqual(events, ['commit first','release first'])
+  assert.equal(fresh.delivery, Delivery.Pending)
+  Queue.setForeground(true)
+  await new Promise(done=>setImmediate(done))
+  assert.equal(fresh.delivery, Delivery.Saved)
+  assert.deepEqual(events, ['commit first','release first','commit system'])
+  boundary.systemReady = true
+  Queue.setForeground(false)
+  const follow = task(Phase.Done)
+  await drain()
+  assert.equal(follow.delivery, Delivery.Saved)
+  assert.equal(events.filter(name=>name==='commit system').length, 2)
+})
+
+function systemPicker() {
+  const events = []
+  const ctx = {}
+  const uri = 'file://docs/storage/Users/currentUser/Download/com.asterlink.app'
+  let result = [uri + '/']
+  let valid = true
+  const picker = {
+    DocumentSaveOptions: class {},
+    DocumentPickerMode: {DOWNLOAD:1},
+    DocumentViewPicker: class {
+      constructor(context) { assert.equal(context, ctx) }
+      async save(options) {
+        events.push(options.pickerMode)
+        assert.deepEqual(Object.keys(options), ['pickerMode'])
+        return result
+      }
+    }
+  }
+  const fileShare = {
+    OperationMode: {READ_MODE:1, WRITE_MODE:2},
+    async checkPersistentPermission() { return [true] },
+    async deactivatePermission() { events.push('deactivate') },
+    async revokePermission() { events.push('revoke') }
+  }
+  const open = async (context, address) => {
+    assert.equal(context, ctx)
+    assert.equal(address, uri)
+    return { async check() { if (!valid) throw new Error('changed') } }
+  }
+  const Klass = new Function('picker','fileShare','openFolder','checkFolderUri','canIUse',
+    stripTypeScriptTypes(read('DownloadDestination.ets'), {mode:'transform'}) + '\nreturn DownloadDestination')(
+      picker, fileShare, open, () => {}, () => true)
+  return {Klass, events, ctx, uri, changed: v => { valid = !v }, give: rows => { result = rows }}
+}
+
+test('system picker requests once and releasing a manual assignment cannot revoke the same system grant', async () => {
+  const {Klass, ctx, events, uri} = systemPicker()
+  const first = Klass.prepareSystem(ctx)
+  const other = Klass.prepareSystem(ctx)
+  await Klass.release({id:'explicit',uri}, [])
+  assert.equal(await first, await other)
+  assert.equal(Klass.systemReady, true)
+  await Klass.release({id:'encoded',uri:uri.replace('asterlink','%61sterlink')}, [])
+  assert.deepEqual(events, [1])
+  await Klass.release({id:'custom',uri:uri+'-manual'}, [])
+  assert.deepEqual(events, [1,'deactivate','revoke'])
+})
+
+test('ambiguous system grants and replaced destinations fail closed and allow fresh later grants', async () => {
+  const {Klass, ctx, events, uri, changed, give} = systemPicker()
+  for (const response of [[],[uri,uri]]) {
+    give(response)
+    await assert.rejects(Klass.prepareSystem(ctx), /folder/)
+    assert.equal(Klass.systemReady, false)
+  }
+  give([uri])
+  const grant = await Klass.prepareSystem(ctx)
+  changed(true)
+  await assert.rejects(Klass.prepareSystem(ctx), /folder/)
+  assert.equal(Klass.systemReady, false)
+  changed(false)
+  assert.notEqual(await Klass.prepareSystem(ctx), grant)
+  assert.deepEqual(events,[1,1,1,1])
 })

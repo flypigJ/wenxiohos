@@ -113,6 +113,104 @@ const parent={path:'root:/main',totalCount:1,cloudCatalogList:[{catalogID:'dir1'
 const child={path:'root:/main/dir1',totalCount:1,cloudContentList:[{
   contentID:'doc1',contentName:'test.jpg',contentSize:'1024',thumbnailUrls:[{url:'https://yun.139.com/thumb'}]
 }]}
+
+test('Mobile propagates household, row and page restrictions without disabling browsing or another space',async()=>{
+  for(const mode of ['envelope','family','directory','page']){
+    const roots=mode==='family'?{...household,familyCloudList:[{...household.familyCloudList[0],allowDownload:0}]}:household
+    const dirs=mode==='directory'?{...parent,cloudCatalogList:[{...parent.cloudCatalogList[0],canDownload:false}]}:
+      mode==='page'?{...parent,result:{downloadBlocked:true}}:parent
+    const {drive,calls}=mobileFixture([{...roots},dirs,child],(data,i)=>i===0&&mode==='envelope'?{...ok(data),canDownload:false}:ok(data))
+    const [own,home]=await drive.list('@spaces')
+    assert.ok(!own.downloadBlocked)
+    assert.equal(!!home.downloadBlocked,mode==='envelope'||mode==='family')
+    const [dir]=await drive.list(home.id)
+    const [file]=await drive.list(dir.id)
+    assert.equal(dir.downloadBlocked,true)
+    assert.equal(file.downloadBlocked,true)
+    await assert.rejects(drive.direct(file),/可下载/)
+    assert.equal(calls.length,3)
+  }
+})
+
+test('Mobile rechecks an in-flight ticket and requires a fresh listing after withdrawal and reapproval',async()=>{
+  let complete,requested
+  const pending=new Promise(resolve=>{complete=resolve})
+  const start=new Promise(resolve=>{requested=resolve})
+  const {drive,calls}=mobileFixture([household,parent,child,()=>{requested();return pending},
+    {...household,canDownload:false},household,parent,child],data=>typeof data==='function'?data:ok(data))
+  const list=async()=>{
+    const [,home]=await drive.list('@spaces')
+    const [dir]=await drive.list(home.id)
+    return (await drive.list(dir.id))[0]
+  }
+  const old=await list()
+  const first=drive.direct(old)
+  await start
+  await drive.list('@spaces')
+  const fresh=await list()
+  complete(ok({contentID:'doc1',downloadURL:fileUrl}))
+  await assert.rejects(first,/空间/)
+  await assert.rejects(drive.direct(old),/空间/)
+  assert.notEqual(old.grant,fresh.grant)
+  assert.equal(calls.length,8)
+})
+
+test('Tianyi respects family and directory denials, including empty pages, without locking sibling folders',async()=>{
+  const {Tianyi,familyPageDenied}=loadDrive(['drives/Tianyi.ts'],['Tianyi','familyPageDenied'])
+  const homes={familyInfoResp:[{familyId:'1',canDownload:false},{familyId:'2'}]}
+  const folders={fileListAO:{folderList:[{id:'11',name:'资料',downloadBlocked:1},{id:'12',name:'笔记'}],count:2}}
+  const files={fileListAO:{fileList:[{id:'3',name:'text.txt',size:12}],count:1}}
+  const empty={fileListAO:{count:0,canDownload:false}}
+  const {drive,calls}=driveFixture(Tianyi,'tianyi',[homes,files,folders,files,files,empty,{fileListAO:{count:0}}],
+    {cookie:true})
+  const [own,locked,home]=await drive.list('@spaces')
+  assert.ok(!own.downloadBlocked && !home.downloadBlocked && locked.downloadBlocked)
+  assert.equal((await drive.list(locked.id))[0].downloadBlocked,true)
+  const [denied,open]=await drive.list(home.id)
+  assert.equal(denied.downloadBlocked,true)
+  assert.ok(!open.downloadBlocked)
+  const [restricted]=await drive.list(denied.id)
+  assert.equal(restricted.downloadBlocked,true)
+  const [original]=await drive.list(open.id)
+  assert.ok(!original.downloadBlocked)
+  const page=await drive.list(open.id)
+  assert.equal(page.length,0)
+  assert.equal(familyPageDenied(page),true)
+  await assert.rejects(drive.direct(original),/空间/)
+  assert.equal(familyPageDenied(await drive.list(open.id)),false)
+  assert.equal(calls.length,7)
+})
+
+test('a late Tianyi response cannot restore a restricted tree; sibling grants survive reordering',async()=>{
+  const {Tianyi}=loadDrive(['drives/Tianyi.ts'],['Tianyi'])
+  const home={familyInfoResp:[{familyId:'41'}]}
+  const dirs=[{id:'42',name:'A'},{id:'43',name:'B'}]
+  const listing=folderList=>({fileListAO:{folderList,count:folderList.length}})
+  const files=id=>({fileListAO:{count:1,fileList:[{id,name:'text.txt',size:12}]}})
+  let finish
+  const pending=new Promise(resolve=>{finish=resolve})
+  const restricted=listing([dirs[1],{...dirs[0],canDownload:false}])
+  const {drive,calls}=driveFixture(Tianyi,'tianyi',[home,listing(dirs),files('51'),files('52'),()=>pending,
+    restricted,files('51'),{fileDownloadUrl:fileUrl,fileId:'52'},listing(dirs),files('51')],{cookie:true})
+  const [,root]=await drive.list('@spaces')
+  const [a,b]=await drive.list(root.id)
+  const [old]=await drive.list(a.id)
+  const [other]=await drive.list(b.id)
+  const delayed=drive.list(root.id)
+  const [allowed,locked]=await drive.list(root.id)
+  assert.equal(allowed.id,b.id)
+  assert.ok(locked.downloadBlocked)
+  finish(listing(dirs))
+  await assert.rejects(delayed,/空间/)
+  assert.equal((await drive.list(locked.id))[0].downloadBlocked,true)
+  await assert.rejects(drive.direct(old),/空间/)
+  assert.equal(await drive.direct(other),fileUrl)
+  const [again]=await drive.list(root.id)
+  const [fresh]=await drive.list(again.id)
+  assert.notEqual(fresh.grant,old.grant)
+  await assert.rejects(drive.direct(old),/空间/)
+  assert.equal(calls.length,10)
+})
 test('Mobile switches account shape only for downloads and validates the issued parent path',async()=>{
   const {drive,calls}=mobileFixture([household,parent,child,{contentID:'doc1',downloadURL:fileUrl}])
   const [,root]=await drive.list('@spaces')

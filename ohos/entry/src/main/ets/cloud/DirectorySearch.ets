@@ -2,7 +2,7 @@
 // own provider pagination. Bound the combined tree separately as in cloud_search.dart.
 import { AccountStore } from './AccountStore'
 import { DriveLogin } from './DriveLogin'
-import { directoryTypes, DirectoryGroup, DirectoryProgress, matchesDirectory } from './DirectorySearchModel'
+import { directoryTypes, DirectoryGroup, DirectoryProgress, DirectoryIssue, matchesDirectory } from './DirectorySearchModel'
 import { DriveFile, fileKey } from './Files'
 import { Personal } from './Personal'
 import { ShareSession } from './ShareSession'
@@ -141,8 +141,31 @@ export class DirectoryCache {
   }
 }
 
+// Keep only display names and fixed reasons, never server responses, IDs,
+// signed links or grants. Issues are scoped to one active search.
+function reportIssue(state: DirectoryProgress, path: DriveFile[], reason: string): void {
+  state.partial = true
+  state.issueCount++
+  if (state.issues.length >= 30) return
+  const parts = path.slice(-6).map((folder: DriveFile) => {
+    const name = folder.name.replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, '').trim()
+    if (!name || /:\/\/|(?:token|sign|pwd|code|pass|key|cookie)=/i.test(name)) return '文件夹'
+    return name.length > 80 ? name.slice(0, 79).replace(/[\ud800-\udbff]$/, '') + '…' : name
+  })
+  const location = (path.length > 6 ? '… / ' : '') + (parts.join(' / ') || '全部文件')
+  const issue: DirectoryIssue = { location, reason }
+  state.issues.push(issue)
+}
+
+function searchLimit(state: DirectoryProgress, path: DriveFile[]): boolean {
+  if (state.matches < MAX_RESULTS && state.scanned < MAX_ENTRIES) return false
+  reportIssue(state, path, state.matches >= MAX_RESULTS ? '已达到 5000 条结果上限' : '已检查 5 万个项目')
+  return true
+}
+
 function snapshot(progress: DirectoryProgress): DirectoryProgress {
-  return { groups: progress.groups.slice(), scanned: progress.scanned, directories: progress.directories,
+  return { groups: progress.groups.slice(), issues: progress.issues.slice(), issueCount: progress.issueCount,
+    scanned: progress.scanned, directories: progress.directories,
     skipped: progress.skipped, partial: progress.partial, matches: progress.matches }
 }
 
@@ -206,7 +229,7 @@ export class DirectorySearch {
     if (!directoryTypes.includes(type) || term.length > 120 || /[\x00-\x1f\x7f]/.test(term)) {
       throw new Error('请检查关键词和文件类型')
     }
-    const state: DirectoryProgress = { groups: [], directories: 0, scanned: 0, matches: 0, skipped: 0, partial: false }
+    const state: DirectoryProgress = { groups: [], issues: [], issueCount: 0, directories: 0, scanned: 0, matches: 0, skipped: 0, partial: false }
     if (!term && type === '全部' && !localOnly) return state
     const root = this.owner ? '0' : ''
     const fromRoot = !localOnly && all && stack.length > 0
@@ -221,11 +244,17 @@ export class DirectorySearch {
       throw new Error(SPACE_CHANGED)
     }
     const first: DriveFile[] = fromRoot ? stack.slice(0, scope ? 1 : 0) : stack.slice()
-    const known: Set<string> = new Set<string>(['', '0', '/'])
-    for (const folder of first) {
-      if (!usable(folder) || !folder.folder || known.has(folder.id)) throw new Error('请重新打开目录')
-      known.add(folder.id)
+    // Even a root search must validate the original breadcrumb before
+    // dropping its tail. ID 0 is a space only in the first position.
+    const selected = new Set<string>(['', '0', '/'])
+    for (let i = 0; i < stack.length; i++) {
+      const folder = stack[i]
+      const personalRoot = i === 0 && !!scope && folder.id === '0' && !folder.readOnly
+      if (!usable(folder) || !folder.folder || !personalRoot && selected.has(folder.id)) throw new Error('请重新打开目录')
+      selected.add(folder.id)
     }
+    const known = new Set<string>(['', '0', '/'])
+    for (const folder of first) known.add(folder.id)
     const queue: DriveFile[][] = [first]
     const cache = this.owner && !this.isolate && this.cache?.begin(stack, items, all) ? this.cache : undefined
     let failures = 0
@@ -237,8 +266,8 @@ export class DirectorySearch {
       this.reader = this.source?.fork()
       for (let cursor = 0; cursor < queue.length; cursor++) {
         this.check()
-        if (state.scanned >= MAX_ENTRIES || state.matches >= MAX_RESULTS) { state.partial = true; break }
         const path = queue[cursor]
+        if (searchLimit(state, path)) break
         const parent = parentId(path, root)
         state.directories++
         let rows: DriveFile[]
@@ -266,22 +295,33 @@ export class DirectorySearch {
           }
           if (!cursor) throw reason
           state.skipped++
-          state.partial = true
           failures++
-          if (failures >= 5 || /过于频繁|限流|请求受限|请稍后再试|安全验证/.test(reason.message)) break
+          const limited = /过于频繁|限流|请求受限|请稍后再试|安全验证/.test(reason.message)
+          reportIssue(state, path, limited ? '网盘限制了请求，搜索已停止' :
+            failures >= 5 ? '连续 5 个目录读取失败，搜索已停止' :
+            /无权|权限|禁止|拒绝访问/.test(reason.message) ? '无权访问此目录' :
+            /不存在|已删除|已移除|失效/.test(reason.message) ? '目录不存在或已失效' :
+            /超时/.test(reason.message) ? '读取超时' : '无法读取此目录')
+          if (failures >= 5 || limited) break
           continue
         }
         const matches: DriveFile[] = []
         const before = state.scanned
         const seen = new Set<string>()
+        let invalid = false
+        let reached = false
         for (const file of rows) {
-          if (state.scanned >= MAX_ENTRIES || state.matches >= MAX_RESULTS) { state.partial = true; break }
+          if (searchLimit(state, path)) { reached = true; break }
           state.scanned++
           if (state.scanned % 200 === 0) {
             await new Promise<void>((resolve: () => void) => { setTimeout(() => resolve(), 0) })
             this.check()
           }
-          if (!usable(file)) { state.partial = true; continue }
+          if (!usable(file)) {
+            if (!invalid) reportIssue(state, path, '已跳过信息不完整的项目')
+            invalid = true
+            continue
+          }
           if (scope && (file.space || file.spaceId !== scope.id)) {
             cache?.clear()
             throw new Error(SPACE_CHANGED)
@@ -292,7 +332,8 @@ export class DirectorySearch {
           if (file.folder && !localOnly) {
             if (known.has(file.id)) continue
             if (file.downloadBlocked || queue.length >= MAX_DIRECTORIES || path.length - first.length >= MAX_DEPTH) {
-              state.partial = true
+              reportIssue(state, path.concat([file]), file.downloadBlocked ? '无权搜索此目录' :
+                queue.length >= MAX_DIRECTORIES ? '已达到 2000 个目录上限' : '已达到 64 层目录上限')
               state.skipped++
             } else {
               known.add(file.id)
@@ -315,6 +356,7 @@ export class DirectorySearch {
           updated = Date.now()
           onProgress(snapshot(state))
         }
+        if (reached) break
       }
       this.check()
       return snapshot(state)

@@ -74,6 +74,81 @@ function setup(platform = 'quark') {
   return { ...api, state, stamp, resume, owner }
 }
 
+const turn = () => new Promise(resolve => setImmediate(resolve))
+
+function pendingSiblings(platform) {
+  const s = setup(platform)
+  const rows = [metadata('1'), metadata('2', { name: 'B' })]
+  const pending = []
+  s.state.rows.set('0', rows)
+  s.state.insideList = () => new Promise(resolve => pending.push(resolve))
+  const read = (index, group = 'batch', register) =>
+    s.reopenOriginal(platform, s.owner, s.stamp(rows[index]), 100, '', group)(live, register)
+  return { ...s, read, rows, pending }
+}
+
+test('overlapping original reads share only a live listing, never a ticket, result or file verdict', async () => {
+  for (const platform of ['quark', 'uc']) {
+    const s = pendingSiblings(platform)
+    const first = s.read(0)
+    const second = assert.rejects(s.read(1), quiet)
+    await turn()
+    assert.equal(s.pending.length, 1)
+    s.state.rows.set('0', [s.rows[0], { ...s.rows[1], modified: 22 }])
+    s.pending[0]()
+    await Promise.all([first, second])
+    assert.equal(s.state.used.id, '1')
+    const later = s.read(1)
+    await turn()
+    assert.equal(s.pending.length, 2)
+    s.state.rows.set('0', s.rows)
+    s.pending[1]()
+    await later
+    assert.equal(s.state.used.id, '2')
+    assert.equal(s.state.events.filter(e => e === 'direct').length, 2)
+  }
+})
+
+test('cancelling either coalesced reader releases its own drive and leaves the sibling list usable', async () => {
+  for (const index of [0, 1]) {
+    const s = pendingSiblings('quark')
+    const cancel = []
+    const reads = s.rows.map((_, i) => s.read(i, 'batch', stop => { cancel[i] = stop }))
+    const stopped = assert.rejects(reads[index], quiet)
+    await turn()
+    assert.equal(s.pending.length, 1)
+    cancel[index]()
+    assert.equal(s.state.events.filter(e => e === 'close').length, index)
+    s.pending[0]()
+    await Promise.all([stopped, reads[1-index]])
+    assert.equal(s.state.used, s.rows[1-index])
+    assert.equal(s.state.events.filter(e => e === 'close').length, 2)
+  }
+})
+
+test('other batch or policy, changed account generation and revoked permissions invalidate shared reads', async () => {
+  const s = pendingSiblings('quark')
+  const previous = [assert.rejects(s.read(0), quiet), assert.rejects(s.read(1), quiet),
+    assert.rejects(s.read(1, 'other'), quiet)]
+  await turn()
+  assert.equal(s.pending.length, 2)
+  s.state.generation++
+  const current = assert.rejects(s.read(0), quiet)
+  await turn()
+  assert.equal(s.pending.length, 3)
+  s.pending[0]()
+  s.pending[1]()
+  await Promise.all(previous)
+  const sibling = assert.rejects(s.read(1), quiet)
+  await turn()
+  assert.equal(s.pending.length, 3)
+  s.state.expired = true
+  s.pending[2]()
+  await Promise.all([current, sibling])
+  assert.equal(s.state.events.includes('direct'), false)
+  assert.equal(s.state.events.filter(e => e === 'close').length, 5)
+})
+
 test('self-contained proof has only digest segments, exact account/scope/byte binding and no live ticket fields', async () => {
   const s = setup()
   const row = metadata('1')

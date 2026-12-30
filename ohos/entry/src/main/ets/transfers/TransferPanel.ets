@@ -11,12 +11,13 @@ import { common } from '@kit.AbilityKit'
 import { extension, mimeOf } from '../media/MediaFormat'
 import { openOutside } from '../media/Preview'
 import { FolderExport } from './FolderExport'
+import { canSelectFolder } from './FolderWriter'
 import { sections, TransferSection } from './Folder'
 import { Queue } from './Queue'
 import { WifiAccess } from './WifiAccess'
 import { UploadList } from './UploadList'
 import { Provider, providers } from '../core/Providers'
-import { limitsFor, active, canPause, canResume, displaySize, Download, isMedia, Phase, Delivery, deliveryNote, terminal } from './TransferModel'
+import { SYSTEM_DOWNLOAD_LABEL, limitsFor, active, canPause, canResume, displaySize, Download, DownloadFilter, downloadFilters, matchesDownload, isMedia, Phase, Delivery, deliveryNote, terminal } from './TransferModel'
 
 interface TaskView { item: Download }
 interface GroupView { group: TransferSection }
@@ -109,9 +110,9 @@ function remainingTime(item: Download): string {
 function transferFacts(item: Download, route: string = ''): TransferFact[] {
   const facts: TransferFact[] = []
   if (item.delivery && item.phase === Phase.Done) {
-    const saved = item.delivery === Delivery.Saved ? '已另存到所选目录' :
+    const saved = item.delivery === Delivery.Saved ? (item.systemFolder ? SYSTEM_DOWNLOAD_LABEL : '已另存到所选目录') :
       item.delivery === Delivery.Failed ? '仅保存在应用内' :
-        item.delivery === Delivery.Review ? '请核对所选目录' : '正在保存'
+        item.delivery === Delivery.Review ? '请核对下载目录' : '正在保存'
     facts.push({ title: '下载目录', value: saved })
   }
   if (item.platform === 'quark') facts.push({ title: '下载方式', value: item.fast ? '夸克快传' : '夸克直链' })
@@ -243,6 +244,8 @@ export struct TransferPanel {
   private inspectedId: string = ''
   private inspectedRoute: string = ''
   @State @Watch('groupDownloads') private tab: number = 0
+  @State @Watch('groupDownloads') private statusFilter: DownloadFilter = DownloadFilter.All
+  @State private visibleCount: number = 0
   @State private uploads: boolean = false
   @State private uploadFilter: number = 0
   @State private concurrent: number = 3
@@ -325,15 +328,19 @@ export struct TransferPanel {
       else this.inspecting = false
     }
     this.groupDownloads()
-    let total = 0
-    for (const item of this.rows) {
-      if (item.phase === Phase.Running) total += item.rate
-    }
-    this.throughput = total
   }
 
   private groupDownloads(): void {
     const rows = this.matching()
+    this.visibleCount = rows.length
+    let running = 0
+    let total = 0
+    for (const item of rows) {
+      if (item.phase !== Phase.Running) continue
+      running++
+      total += item.rate
+    }
+    this.throughput = running > 1 ? total : 0
     this.buckets = sections(rows, this.rows)
     if (this.selected.length) {
       const visible = new Set(rows.map((item: Download) => item.tid))
@@ -342,8 +349,25 @@ export struct TransferPanel {
   }
 
   private matching(): Download[] {
-    return this.rows.filter((item: Download) => this.tab === 0 ||
-      (this.tab === 1 ? item.phase !== Phase.Done : item.phase === Phase.Done))
+    return this.rows.filter((item: Download) => matchesDownload(item, this.tab, this.statusFilter))
+  }
+
+  private chooseTab(index: number): void {
+    if (this.tab === index) return
+    this.statusFilter = DownloadFilter.All
+    this.tab = index
+  }
+
+  private chooseStatus(index: number): void {
+    const options = downloadFilters(this.tab)
+    if (index < 0 || index >= options.length || options[index] === this.statusFilter) return
+    this.statusFilter = options[index]
+  }
+
+  private selectVisible(): void {
+    const ids = this.matching().map((row: Download) => row.tid)
+    const selected = new Set(this.selected)
+    this.selected = ids.every((id: string) => selected.has(id)) ? [] : ids
   }
 
   private toggle(id: string): void {
@@ -398,6 +422,11 @@ export struct TransferPanel {
 
   private async operate(items: Download[], action: string): Promise<void> {
     if (!items.length || this.operating) return
+    if (items.some((row: Download) => !matchesDownload(row, this.tab, this.statusFilter))) {
+      this.refresh()
+      this.toast('任务列表已变化，请重新选择')
+      return
+    }
     this.operating = true
     touchFeedback()
     const selecting = this.selected.length > 0
@@ -420,6 +449,10 @@ export struct TransferPanel {
 
   private askRemove(items: Download[]): void {
     if (this.operating || !items.length) return
+    const tab = this.tab
+    const filter = this.statusFilter
+    const targets = new Map<string, string>()
+    for (const item of items) targets.set(item.tid, item.file)
     let answered = false
     this.getUIContext().showAlertDialog({
       title: '删除下载任务？',
@@ -428,13 +461,24 @@ export struct TransferPanel {
       secondaryButton: { value: '删除', fontColor: $r('app.color.danger'), action: () => {
         if (answered) return
         answered = true
-        this.operate(items, 'remove')
+        // A queued original may have obtained a new system id, or a job
+        // may have left the filtered list while confirmation was open.
+        const current = Queue.all().filter((row: Download) =>
+          targets.get(row.tid) === row.file && matchesDownload(row, tab, filter))
+        if (this.tab !== tab || this.statusFilter !== filter || targets.size !== items.length ||
+          current.length !== items.length) {
+          this.refresh()
+          this.toast('任务列表已变化，请重新选择')
+          return
+        }
+        this.operate(current, 'remove')
       } }
     })
   }
 
   private group(): Download[] {
-    return this.rows.filter((row: Download) => this.selected.includes(row.tid))
+    const selected = new Set(this.selected)
+    return this.matching().filter((row: Download) => selected.has(row.tid))
   }
 
   private update(max: number, wifi: boolean, limit: number, parallel: boolean, retries: number): void {
@@ -471,8 +515,9 @@ export struct TransferPanel {
 
   private selectGroup(group: TransferSection): void {
     const ids = new Set(this.selected)
-    const all = group.items.every((item: Download) => ids.has(item.tid))
-    for (const item of group.items) {
+    const visible = group.items.filter((item: Download) => matchesDownload(item, this.tab, this.statusFilter))
+    const all = visible.every((item: Download) => ids.has(item.tid))
+    for (const item of visible) {
       if (all) ids.delete(item.tid)
       else ids.add(item.tid)
     }
@@ -491,8 +536,10 @@ export struct TransferPanel {
   @Builder
   private groupMenu(group: TransferSection) {
     Menu() {
-      MenuItem({ content: group.removed ? '仅导出剩余文件' : '按目录导出', symbolEndIcon: this.menuIcon($r('sys.symbol.folder')) })
-        .onClick(() => { this.saveGroup(group) })
+      if (canSelectFolder()) {
+        MenuItem({ content: group.removed ? '仅导出剩余文件' : '按目录导出', symbolEndIcon: this.menuIcon($r('sys.symbol.folder')) })
+          .onClick(() => { this.saveGroup(group) })
+      }
       MenuItem({ content: '多选', symbolEndIcon: this.menuIcon($r('sys.symbol.checkmark_circle')) })
         .onClick(() => this.selectGroup(group))
     }
@@ -558,13 +605,13 @@ export struct TransferPanel {
     this.choosingFolder = true
     try {
       const pending = Queue.unfinished()
-      let include = false
+      let include: Download[] = []
       if (reset && !this.folderLabel) {
         const assigned = pending.filter((row: Download) => !!row.folderId)
         if (!assigned.length) return
         try {
           const answer = await this.getUIContext().getPromptAction().showDialog({
-            title: '仅保存在应用内？',
+            title: '恢复默认下载目录',
             message: '有 ' + assigned.length + ' 个任务仍使用之前的下载目录。',
             buttons: [
               { text: '取消', color: $r('app.color.ink') },
@@ -572,7 +619,7 @@ export struct TransferPanel {
             ]
           })
           if (!current() || answer.index !== 1) return
-          include = true
+          include = assigned
         } catch { return }
       } else if (pending.length) {
         try {
@@ -586,10 +633,10 @@ export struct TransferPanel {
             ]
           })
           if (!current() || (answer.index !== 0 && answer.index !== 1)) return
-          include = answer.index === 1
+          if (answer.index === 1) include = pending
         } catch { return }
       }
-      if (await Queue.changeFolder(reset, include ? pending : [], current) && current()) this.refresh()
+      if (await Queue.changeFolder(reset, include, current) && current()) this.refresh()
     } catch (error) {
       if (!current()) return
       const reason = (error as Error).message
@@ -606,13 +653,15 @@ export struct TransferPanel {
       Row({ space: 10 }) {
         Column({ space: 2 }) {
           Text('下载目录').fontSize(16).fontColor($r('app.color.ink'))
-          Text(this.folderLabel || '仅保存在应用内').fontSize(12).fontColor($r('app.color.muted'))
+          Text(this.folderLabel || SYSTEM_DOWNLOAD_LABEL).fontSize(12).fontColor($r('app.color.muted'))
             .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([$r('app.color.muted')])
+        if (canSelectFolder()) {
+          SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([$r('app.color.muted')])
+        }
       }.layoutWeight(1).constraintSize({ minHeight: 72 }).padding({ top: 6, bottom: 6 })
-        .enabled(!this.choosingFolder).accessibilityGroup(true)
-        .accessibilityText('更改下载目录，' + (this.folderLabel || '仅保存在应用内'))
+        .enabled(canSelectFolder() && !this.choosingFolder).accessibilityGroup(true)
+        .accessibilityText((canSelectFolder() ? '更改下载目录，' : '下载目录，') + (this.folderLabel || SYSTEM_DOWNLOAD_LABEL))
         .onClick(() => { this.changeFolder(false) }).attributeModifier(pressLight)
       if (this.folderLabel || this.rows.some((row: Download) => !!row.folderId && !terminal(row.phase))) {
         Button('恢复默认').fontSize(14).height(40).fontColor($r('app.color.link'))
@@ -754,7 +803,7 @@ export struct TransferPanel {
         }.alignItems(HorizontalAlign.Start).width('100%').padding({ left: 12, right: 12 }).borderRadius(16)
           .backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
       }
-      Text((this.folderLabel ? '下载完成后另存到所选目录，应用内保留原件。' : '') +
+      Text('下载完成后另存到下载目录，应用内保留原件。' +
         '调低同时下载数会暂停超额任务。网络、分片、限速和重试设置对新任务生效。').fontSize(12).fontColor($r('app.color.muted'))
         .padding({ left: 12, right: 12 })
     }.width('100%').alignItems(HorizontalAlign.Start).padding({ top: 8, left: 16, right: 16, bottom: 24 })
@@ -895,6 +944,9 @@ export struct TransferPanel {
         Row({ space: 6 }) {
           Text(view.group.title).fontColor($r('app.color.ink')).fontSize(16).fontWeight(FontWeight.Medium)
             .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+          if (view.group.items.length < view.group.count - view.group.notAdded) {
+            Text(view.group.items.length + ' 项').fontSize(12).fontColor($r('app.color.muted')).maxLines(1)
+          }
           SymbolGlyph(this.expanded.includes(view.group.id) ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
             .fontColor([$r('app.color.muted')]).fontSize(14)
         }
@@ -958,7 +1010,7 @@ export struct TransferPanel {
         Text(this.uploads ? '上传' : '传输').fontSize(30).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
         Blank()
         if (this.selected.length) {
-          TransferChoice({ title: '全选', tap: () => { this.selected = this.matching().map((row: Download) => row.tid) } })
+          TransferChoice({ title: this.selected.length === this.visibleCount ? '取消全选' : '全选', tap: () => this.selectVisible() })
         } else {
           Button({ type: ButtonType.Capsule }) {
             Row({ space: 4 }) {
@@ -998,7 +1050,7 @@ export struct TransferPanel {
         Sections({ labels: ['全部', '进行中', '已完成', '待处理'], selected: this.uploadFilter,
           choose: (i: number) => { this.uploadFilter = i } })
       } else {
-        Sections({ labels: ['全部', '未完成', '已完成'], selected: this.tab, choose: (i: number) => { this.tab = i } })
+        Sections({ labels: ['全部', '未完成', '已完成'], selected: this.tab, choose: (i: number) => this.chooseTab(i) })
       }
       if (this.uploads) {
         UploadList({ tint: this.tint, frosted: this.frosted, active: this.activeTab, filter: this.uploadFilter,
@@ -1014,9 +1066,22 @@ export struct TransferPanel {
 
   @Builder
   private downloads() {
-    if (this.throughput > 0 && this.rows.filter((r: Download) => r.phase === Phase.Running).length > 1) {
-      Text(displaySize(this.throughput) + '/s').fontColor($r('app.color.link')).fontSize(14)
-        .width('100%').textAlign(TextAlign.End).margin({ right: 10 })
+    if (!this.selected.length && (this.rows.length || this.statusFilter !== DownloadFilter.All)) {
+      Row({ space: 8 }) {
+        Select(downloadFilters(this.tab).map((status: DownloadFilter): SelectOption => { return { value: status } }))
+          .selected(downloadFilters(this.tab).indexOf(this.statusFilter)).value(this.statusFilter)
+          .font({ size: 14, weight: FontWeight.Medium }).fontColor(this.statusFilter === DownloadFilter.All ?
+            $r('app.color.ink') : $r('app.color.link')).selectedOptionFontColor($r('app.color.link'))
+          .backgroundColor(this.tint || $r('app.color.surface')).height(36)
+          .accessibilityText('筛选下载任务，' + this.statusFilter)
+          .onSelect((i: number) => this.chooseStatus(i))
+        Text(this.visibleCount + ' 项').fontSize(13).fontColor($r('app.color.muted')).maxLines(1)
+        Blank()
+        if (this.throughput > 0) {
+          Text(displaySize(this.throughput) + '/s').fontColor($r('app.color.link')).fontSize(14)
+            .maxLines(1).maxFontScale(1.2)
+        }
+      }.width('100%').padding({ right: 8 })
     }
     if (this.warning.length > 0) {
       Text(this.warning).fontSize(13).fontColor($r('app.color.danger'))
@@ -1025,7 +1090,8 @@ export struct TransferPanel {
       if (this.buckets.length === 0) {
         ListItem() {
           EmptyList({ glyph: $r('sys.symbol.arrow_down_circle'),
-            label: this.tab === 2 ? '还没有已完成的下载' : '暂无下载任务' })
+            label: this.statusFilter !== DownloadFilter.All ? '没有符合条件的任务' :
+              this.tab === 2 ? '还没有已完成的下载' : this.tab === 1 ? '没有未完成的下载' : '暂无下载任务' })
         }
       }
       ForEach(this.buckets, (bucket: TransferSection, i: number) => {

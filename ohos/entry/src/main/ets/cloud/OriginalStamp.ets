@@ -175,20 +175,91 @@ async function matchingEntry(rows: DriveFile[], platform: string, parent: string
   return chosen
 }
 
+interface DirectoryRead {
+  key: string
+  rows: Promise<DriveFile[]>
+  watching: () => boolean
+  readers: number
+  retire?: () => void
+}
+
+// Quark and UC issue original links by file id, independent of the listing
+// client. Only overlap a read in progress. Each caller still verifies its
+// own account, path, file and final ticket using its own Personal instance.
+class OriginalListings {
+  private static running: Map<string, DirectoryRead> = new Map()
+  private readonly drive: Personal
+  private readonly platform: string
+  private readonly scope: string
+  private joined?: DirectoryRead
+  private leading: boolean = false
+
+  constructor(drive: Personal, platform: string, owner: string, group: string) {
+    this.drive = drive
+    this.platform = platform
+    this.scope = digest([platform, owner, group])
+  }
+
+  private static forget(read: DirectoryRead): void {
+    if (OriginalListings.running.get(read.key) === read) OriginalListings.running.delete(read.key)
+  }
+
+  private leave(): void {
+    const read = this.joined
+    if (!read) return
+    this.joined = undefined
+    read.readers--
+    if (!read.readers) {
+      OriginalListings.forget(read)
+      read.retire?.()
+    }
+  }
+
+  close(): void {
+    // Cancelling the initiator cannot close the request under a sibling.
+    if (this.joined && this.leading) this.joined.retire = (): void => this.drive.close()
+    else this.drive.close()
+    this.leave()
+  }
+
+  async list(parent: string, path: DriveFile[], subject: string): Promise<DriveFile[]> {
+    const key = digest([this.scope, subject, parent, JSON.stringify(path.map((row: DriveFile) => [row.id, row.name]))])
+    let read = OriginalListings.running.get(key)
+    this.leading = false
+    if (!read || !read.watching()) {
+      const start: DirectoryRead = { key, watching: AccountStore.watching(this.platform),
+        rows: this.drive.list(parent), readers: 0 }
+      OriginalListings.running.set(key, start)
+      start.rows.then(() => OriginalListings.forget(start), () => OriginalListings.forget(start))
+      read = start
+      this.leading = true
+    }
+    this.joined = read
+    read.readers++
+    try { return await read.rows } finally { this.leave() }
+  }
+}
+
 async function reread(drive: Personal, platform: string, owner: string, parts: string[], bytes: number,
-  temporary: string, check: () => void): Promise<DriveFile> {
+  temporary: string, check: () => void, listings?: OriginalListings): Promise<DriveFile> {
   await drive.connect()
   check()
+  let verified = ''
+  if (listings) {
+    verified = await drive.identify()
+    check()
+    if (!verified || verified !== AccountStore.active(platform)?.subject) throw new Error(unavailable)
+  }
   const path: DriveFile[] = []
   let parent = parts[0] === 'o1s' ? '@spaces' : '0'
   let workspace = ''
   for (let i = 2; i < parts.length - 1; i++) {
-    const rows = await drive.list(parent)
+    const rows = listings ? await listings.list(parent, path, verified) : await drive.list(parent)
     check()
     if (workspace && drive.readWorkspace() !== workspace) throw new Error(unavailable)
     // Aliyun and Weiyun establish their verified profile when opening
     // the first listing. Check before following any descendant identifier.
-    if (i === 2) {
+    if (!listings && i === 2) {
       const subject = await drive.identify()
       check()
       if (subject !== AccountStore.active(platform)?.subject) throw new Error(unavailable)
@@ -215,10 +286,10 @@ async function reread(drive: Personal, platform: string, owner: string, parts: s
   throw new Error(unavailable)
 }
 
-// Resolve lazily on an explicit resume. Keep only the local owner and
+// Resolve lazily at admission or on resume. Keep only the local owner and
 // digest chain, never a Personal, a login or a signed download address.
 export function reopenOriginal(platform: string, owner: string, stamp: string, bytes: number,
-  temporary: string = ''): MediaRefresh | undefined {
+  temporary: string = '', batch: string = ''): MediaRefresh | undefined {
   if (!validOriginalStamp(stamp)) return undefined
   const parts = stamp.split('.')
   const matches = (): boolean =>
@@ -245,9 +316,11 @@ export function reopenOriginal(platform: string, owner: string, stamp: string, b
       if (!matches()) throw new Error(unavailable)
       const drive = await DriveLogin.open(platform)
       if (!drive) throw new Error(unavailable)
-      release = (): void => drive.close()
+      const listings = batch && !temporary && !allowFast && (platform === 'quark' || platform === 'uc') ?
+        new OriginalListings(drive, platform, owner, batch) : undefined
+      release = (): void => { if (listings) listings.close(); else drive.close() }
       check()
-      const file = await reread(drive, platform, owner, parts, bytes, temporary, check)
+      const file = await reread(drive, platform, owner, parts, bytes, temporary, check, listings)
       check()
       const reuse = allowFast === true && platform === 'quark'
       const ticket = reuse ? await drive.download(file, true, active, false) : await drive.direct(file)

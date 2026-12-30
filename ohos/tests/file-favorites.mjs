@@ -779,3 +779,343 @@ test('Tianyi and Wopan share bookmarks survive a runtime restart but cannot foll
     assert.equal(shelf.locate(saved,[{...live,bookmarkRevision:undefined}]),undefined)
   }
 })
+
+// Exercise the two real entry points, panel state and callbacks without an
+// ArkUI host or any network. The same in-memory account database backs both.
+function favoriteHome(FileFavorites,tab=0){
+  const read=path=>readFileSync(new URL('../entry/src/main/ets/'+path,import.meta.url),'utf8')
+  const source=read('pages/Index.ets')
+  const page=['showFiles','sharedFavorites','openShared','open','go','drive','switchTab','onBackPress'].map(name=>{
+    const start=source.search(new RegExp('^  (?:private )?(?:async )?'+name+'\\(','m'))
+    assert.notEqual(start,-1,name)
+    return source.slice(start,source.indexOf('\n  }',start)+4)
+  })
+  const body=[read('core/Providers.ts'),read('core/Links.ts'),read('cloud/Capabilities.ts'),read('cloud/DirectoryRows.ets'),
+    read('cloud/SharedFavoritesPanel.ets').split('  @Builder')[0]
+      .replace(/@Component\s+export struct SharedFavoritesPanel/,'class Panel').replaceAll('@State ',''),
+    '}', 'class Index {',...page,'}'].join('\n').replace(/^import .+$/gm,'').replace(/^export /gm,'')
+  const routes=[],messages=[],copies=[]
+  let bindings
+  const {Panel,Index}=new Function('FileFavorites','SharedFavoritesPanel','canList','$r',
+    stripTypeScriptTypes(body,{mode:'transform'})+'\nreturn {Panel,Index}')(
+    FileFavorites,args=>{bindings=args},()=>true,key=>key)
+  const toast=message=>messages.push(message)
+  const index=Object.assign(new Index(),{tab,page:'',mediaUrl:'',raw:'',openRevision:0,remember:true,history:[],
+    routes:{getAllPathName:()=>routes.slice(),pushPathByName:key=>routes.push(key),size:()=>routes.length},
+    stopCommand(){},toast,copy:(title,local)=>copies.push([title,local]),
+    parsedCommand:{matches:()=>true}})
+  index.showFiles()
+  index.sharedFavorites()
+  const panel=Object.assign(new Panel(),bindings,{
+    getUIContext:()=>({getPromptAction:()=>({showToast:e=>toast(e.message)}),showAlertDialog:o=>{panel.dialog=o}})
+  })
+  panel.aboutToAppear()
+  return {panel,index,routes,messages,copies}
+}
+const homeTick=()=>new Promise(done=>setImmediate(done))
+
+test('home file favorites find names, locations, providers and categories without fetching a share code',async t=>{
+  const {login,FileFavorites,database,store}=await setup()
+  t.after(()=>database.close())
+  const personal=await login('first')
+  const share=FileFavorites.bindShare(sharedLink(),'root')
+  const second=await login('second','aliyun')
+  for(const shelf of [personal,share]){
+    await shelf.organize({kind:'create',name:'课程'})
+    await shelf.save([folder()],file(),shelf===share?'分享备注':'个人备注',shelf.folders()[0].id)
+  }
+  await second.save([],{...file('one:file','other.PDF'),spaceId:'one:root'})
+  const original=store.sharedScope
+  let locations=0
+  store.sharedScope=(...args)=>{
+    const scope=original(...args)
+    const location=scope.location
+    scope.location=()=>{locations++;return location()}
+    return scope
+  }
+  const {panel,index,routes}=favoriteHome(FileFavorites)
+  await homeTick()
+  assert.equal(panel.total,3)
+  assert.equal(panel.categories.totalCount(),1)
+  assert.doesNotMatch(JSON.stringify(panel.items),/p4ss|https|secret-cookie|private-grant|signed|__pus|synthetic-|file-raw-id/)
+  for(const [term,n] of [[' STUDY ',2],['folder',2],['课程',2],['阿里云盘',1],['分享备注',1],['p4ss',0],['https',0],['',3]]){
+    panel.query=term
+    panel.filter()
+    assert.equal(panel.total,n,term)
+  }
+  panel.choosing=true
+  panel.chooseCategory('课程')
+  assert.equal(panel.total,2)
+  const old=panel.shown.find(item=>item.personal)
+  panel.chooseSource(2)
+  assert.equal(panel.total,1)
+  await panel.remove(old)
+  assert.equal((await personal.list()).length,1)
+  assert.equal(locations,0)
+  const item=panel.shown[0]
+  panel.use(item)
+  panel.aboutToDisappear()
+  await index.openShared()
+  assert.equal(locations,1)
+  assert.deepEqual(routes,['cloud'])
+  assert.equal(index.selected.code,sharedLink().code)
+  assert.equal(index.sharedTarget,item.id)
+  assert.equal(index.personalTarget,'')
+  assert.equal(index.openingCommand,undefined)
+  assert.deepEqual(index.history,[])
+})
+
+test('personal home selection survives sheet destruction but never a switch back to the same account',async t=>{
+  const {login,FileFavorites,database,store}=await setup()
+  t.after(()=>database.close())
+  const shelf=await login('first')
+  const active=store.ownerId('quark')
+  const [saved]=await shelf.save([],file())
+  const {panel,index,routes}=favoriteHome(FileFavorites,3)
+  await homeTick()
+  const item=panel.shown[0]
+  panel.use(item)
+  panel.aboutToDisappear()
+  await index.openShared()
+  assert.deepEqual(routes,['cloud'])
+  assert.equal(index.personal,true)
+  assert.equal(index.selected.platform,'quark')
+  assert.equal(index.sharedTarget,'')
+  assert.equal(index.personalTarget,saved.id)
+  assert.equal(index.favoriteValid(),true)
+  await login('second')
+  assert.equal(index.favoriteValid(),false)
+  assert.equal((await FileFavorites.all()).length,0)
+  await store.select('quark',active)
+  assert.equal(index.favoriteValid(),false)
+  await assert.rejects(item.open())
+  await assert.rejects(item.remove())
+  assert.equal((await FileFavorites.all()).length,1)
+  await store.expire('quark')
+  assert.deepEqual(await FileFavorites.all(),[])
+})
+
+test('home organizing, stale editor callbacks and confirmed removal stay confined to their original collection',async t=>{
+  const {login,FileFavorites,database}=await setup()
+  t.after(()=>database.close())
+  const personal=await login('first')
+  const share=FileFavorites.bindShare(sharedLink(),'root')
+  await personal.save([],file())
+  await share.save([],file())
+  const {panel,index,copies}=favoriteHome(FileFavorites)
+  await homeTick()
+  const old=panel.shown.find(row=>row.personal)
+  panel.organize(old)
+  const round=panel.revision
+  assert.ok(await panel.update(round,{kind:'create',name:'课程'}))
+  assert.ok(await panel.update(round,{kind:'edit',id:old.id,folderId:panel.editorFolders[0].id,name:'新备注'}))
+  panel.locate(round,old.id,true)
+  assert.deepEqual(copies,[['新备注',true]])
+  assert.equal(index.onBackPress(),true)
+  await homeTick()
+  assert.equal(panel.editing,'')
+  const other=panel.shown.find(row=>!row.personal)
+  panel.organize(other)
+  assert.equal(await panel.update(round,{kind:'remove',id:other.id}),false)
+  assert.ok(await panel.update(panel.revision,{kind:'pin',id:other.id,pinned:true}))
+  assert.equal((await share.list())[0].pinned,true)
+  assert.equal((await personal.list())[0].note,'新备注')
+  await assert.rejects(other.open())
+  panel.leaveEditor()
+  await homeTick()
+  const pinned=panel.shown[0]
+  assert.equal(pinned.personal,false)
+  assert.equal((await pinned.open()).code,sharedLink().code)
+  panel.confirmRemoval(pinned)
+  panel.dialog.primaryButton.action()
+  assert.equal((await FileFavorites.all()).length,2)
+  panel.confirmRemoval(pinned)
+  const confirm=panel.dialog.secondaryButton.action
+  confirm()
+  confirm()
+  await homeTick()
+  assert.equal(panel.total,1)
+  assert.equal(panel.shown[0].category,'课程')
+  assert.equal(database.prepare('SELECT COUNT(*) n FROM shared_favorites').get().n,0)
+})
+
+test('late reads, a changed collection and damaged local data do not redirect or erase other favorites',async t=>{
+  const {login,FileFavorites,database}=await setup()
+  t.after(()=>database.close())
+  const shelf=await login('first')
+  const [saved]=await shelf.save([],file())
+  const share=FileFavorites.bindShare(sharedLink(),'root')
+  await share.save([],file())
+  const {index,routes,panel}=favoriteHome(FileFavorites)
+  await homeTick()
+  const prior=panel.shown.find(row=>row.personal)
+  panel.use(prior)
+  const pending=index.openShared()
+  index.switchTab(3)
+  index.switchTab(0)
+  await pending
+  assert.deepEqual(routes,[])
+  await shelf.rename(saved.id,'改名')
+  await assert.rejects(prior.open())
+  await assert.rejects(prior.remove())
+  await assert.rejects(prior.organize().change({kind:'remove',id:prior.id}))
+  assert.equal((await shelf.list())[0].note,'改名')
+  database.exec("UPDATE file_favorites SET items='not-json'")
+  await panel.load()
+  assert.equal(panel.total,1)
+  assert.equal(panel.shown[0].personal,false)
+  assert.equal(panel.expired,true)
+  assert.equal(database.prepare('SELECT items FROM file_favorites').get().items,'not-json')
+  const release=panel.load()
+  panel.aboutToDisappear()
+  await release
+  assert.deepEqual(panel.items,[])
+})
+
+test('an account switch between personal and shared reads requires refresh before showing the next account',async t=>{
+  const {login,FileFavorites,database,store}=await setup()
+  t.after(()=>database.close())
+  const first=await login('first')
+  const a=store.ownerId('quark')
+  await first.save([],file())
+  const second=await login('second')
+  const b=store.ownerId('quark')
+  await second.save([],file())
+  await FileFavorites.bindShare(sharedLink(),'root').save([],file())
+  await store.select('quark',a)
+  const read=store.sharedShelves
+  store.sharedShelves=async()=>{
+    store.sharedShelves=read
+    await store.select('quark',b)
+    return read()
+  }
+  const {panel}=favoriteHome(FileFavorites)
+  await homeTick()
+  assert.equal(panel.total,0)
+  assert.ok(panel.failed || panel.expired)
+  await panel.load()
+  assert.equal(panel.total,2)
+  assert.equal(panel.failed,false)
+  assert.equal(panel.expired,false)
+})
+
+async function revisit(t,mode){
+  const {login,FileFavorites,database,store}=await setup()
+  t.after(()=>database.close())
+  if(mode==='switch')await login('other')
+  const shelf=await login('first')
+  const auth=store.active('quark')
+  const owner=store.ownerId('quark')
+  const [saved]=await shelf.save([folder()],file())
+  const {index,panel}=favoriteHome(FileFavorites)
+  await homeTick()
+  const entry=panel.shown[0]
+  panel.use(entry)
+  panel.aboutToDisappear()
+  await index.openShared()
+  const source=readFileSync(new URL('../entry/src/main/ets/cloud/CloudPanel.ets',import.meta.url),'utf8')
+  const methods=['loadDrive','bindFavorites','clearFavorites','showFavoriteRows','locateFavorite','favoriteOpened',
+    'watchLogin','loginContext','showWeb','failure','expired','clearSelection','parent','stopSearch','closeSheet'].map(name=>{
+    const start=source.search(new RegExp('^  private (?:async )?'+name+'\\(','m'))
+    assert.notEqual(start,-1,name)
+    return source.slice(start,source.indexOf('\n  }',start)+4)
+  })
+  let accept
+  class Watch {
+    static expired=error=>error.message==='expired'
+    start(_platform,action){accept=action}
+  }
+  const Panel=new Function('AccountStore','FileFavorites','DriveLogin','Presence','webview','providers','hostOf',
+    'loginUrl','needsPage','changeDirection',
+    stripTypeScriptTypes('class Panel {\n'+methods.join('\n')+'\n}',{mode:'transform'})+'\nreturn Panel')(
+    store,FileFavorites,Watch,{}, {WebviewController:class{}},[{id:'quark'}],()=>'',()=>'',()=>false,()=>1)
+  const trips=[],shown=[],messages=[]
+  const account={close(){},async list(id){
+    if(mode==='root'||id!=='0')throw Error('expired')
+    return [folder()]
+  }}
+  const view=Object.assign(new Panel(),{personal:true,drive:true,account,personalTarget:index.personalTarget,
+    favoriteValid:index.favoriteValid,favoriteMatches:index.favoriteMatches,listingCurrent:store.watching('quark'),
+    stack:[],items:[],info:'ready',link:index.selected,domain:'',driveRead:0,folderStamp:0,webRevision:0,
+    terms:{bind(){}},history:{clear(){}},onPresence(){},onCapacity(){},capacity(){},accountInfo:()=>'ready',
+    setDirection(){},nativeDrive:()=>true,toast:m=>messages.push(m),reveal:row=>shown.push(row),
+    getUIContext:()=>({postFrameCallback:({onFrame})=>queueMicrotask(onFrame)})})
+  if(mode==='root')await view.loadDrive([])
+  else await view.bindFavorites()
+  await homeTick()
+  assert.equal(view.web,true)
+  assert.equal(entry.valid(),false)
+  view.watchLogin()
+  assert.ok(accept)
+  if(mode==='switch'){
+    const other=(await store.list('quark')).find(row=>row.id!==owner)
+    await store.select('quark',other.id)
+    await store.select('quark',owner)
+  }
+  if(mode==='manual')await store.prepareLogin('quark',owner)
+  if(mode==='replaced')await store.prepareLogin('quark')
+  if(mode==='forgotten')await store.forget('quark',owner)
+  if(mode==='different')auth.subject='second'
+  if(mode==='unknown')auth.subject=''
+  if(mode==='changed'){
+    const book=JSON.parse(database.prepare('SELECT items FROM file_favorites').get().items)
+    book.rows[0].path[0].name='changed'
+    database.prepare('UPDATE file_favorites SET items=?').run(JSON.stringify(book))
+  }
+  await store.accept(store.begin(auth),auth,auth.subject,auth.subject)
+  if(mode==='closed')view.disposed=true
+  const fresh={close(){},async list(id){
+    trips.push(id)
+    if(id==='0')return [mode==='moved'?{...folder(),name:'changed'}:folder()]
+    if(mode==='changedDuringRead')await FileFavorites.bind('quark').remove(saved.id)
+    if(mode==='again')throw Error('expired')
+    return [{...file(),grant:'fresh'}]
+  }}
+  accept(fresh,[])
+  await homeTick()
+  assert.equal(entry.valid(),false)
+  assert.equal(index.favoriteValid(),false)
+  await assert.rejects(entry.remove())
+  return {trips,shown,view,messages}
+}
+
+test('a personal bookmark can reopen once after its own verified login, including expiry inside the breadcrumb',async t=>{
+  for(const mode of ['root','ancestor']){
+    const {view,shown,trips}=await revisit(t,mode)
+    assert.deepEqual(trips,['0','0','parent'],mode)
+    assert.deepEqual(view.stack.map(row=>row.id),['parent'])
+    assert.deepEqual(shown.map(row=>row.grant),['fresh'])
+    assert.equal(view.personalTarget,'')
+    assert.equal(view.favoriteValid,undefined)
+    assert.equal(view.savedFiles[0].lastOpenedAt,undefined)
+  }
+})
+
+test('manual login, replacement, account switches and changed bookmarks cannot inherit an automatic visit',async t=>{
+  for(const mode of ['manual','replaced','different','unknown','switch','forgotten','closed','changed','moved','changedDuringRead','again']){
+    const {view,shown,trips}=await revisit(t,mode)
+    assert.deepEqual(shown,[],mode)
+    if(!['changedDuringRead','again'].includes(mode))assert.ok(!trips.includes('parent'),mode)
+    if(mode!=='closed')assert.equal(view.personalTarget,'',mode)
+  }
+})
+
+test('a favorite expiry proof is issued only to the active verified owner and is consumed once',async t=>{
+  const {database,login,webLogin,store}=await setup()
+  t.after(()=>database.close())
+  await webLogin('','first')
+  const unknown=store.ownerId('quark')
+  assert.equal(await store.expireForFavorite('quark',unknown),undefined)
+  assert.ok(store.expired('quark'))
+  await login('first')
+  const owner=store.ownerId('quark')
+  const auth=store.active('quark')
+  assert.equal(await store.expireForFavorite('quark',unknown),undefined)
+  assert.equal(store.ownerId('quark'),owner)
+  const confirm=await store.expireForFavorite('quark',owner)
+  assert.ok(store.expired('quark'))
+  await store.prepareLogin('quark')
+  await store.accept(store.begin(auth),auth,auth.subject,auth.subject)
+  assert.equal(confirm(),true)
+  assert.equal(confirm(),false)
+})

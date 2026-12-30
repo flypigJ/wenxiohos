@@ -31,6 +31,7 @@ export interface AccountRow {
   id: string
   title: string
   nickname?: string
+  custom?: boolean
   selected: boolean
   expired: boolean
 }
@@ -480,6 +481,31 @@ export class AccountStore {
     return !!AccountStore.reloginSubject(platform, id)
   }
 
+  // A single automatic visit may span exactly our expiry and the subsequent
+  // isolated login. Any further login page, switch (even A -> B -> A), logout
+  // or different server-confirmed identity invalidates this one-shot proof.
+  static async expireForFavorite(platform: string, owner: string): Promise<(() => boolean) | undefined> {
+    if (!owner || owner !== AccountStore.ownerId(platform)) return undefined
+    const subject = AccountStore.reloginSubject(platform, owner)
+    const books = AccountStore.books
+    const page = AccountStore.page
+    const expiredGeneration = (AccountStore.generations.get(platform) ?? 0) + 1
+    await AccountStore.expire(platform)
+    if (!subject || AccountStore.prepared || AccountStore.page !== page || books !== AccountStore.books ||
+      books.get(platform)?.active !== owner || !AccountStore.expired(platform) ||
+      AccountStore.generations.get(platform) !== expiredGeneration) return undefined
+    let consumed = false
+    return (): boolean => {
+      if (consumed) return false
+      consumed = true
+      // prepareLogin starts one new page. Only accept can give the expired
+      // row another session, and it requires a verified subject to reclaim it.
+      return AccountStore.prepared && !AccountStore.relogin && AccountStore.page === page + 1 &&
+        AccountStore.books === books && AccountStore.generations.get(platform) === expiredGeneration + 1 &&
+        AccountStore.ownerId(platform) === owner && AccountStore.reloginSubject(platform, owner) === subject
+    }
+  }
+
   static async prepareLogin(platform: string = '', id: string = ''): Promise<void> {
     AccountStore.finishLogin()
     if (!AccountStore.db) throw new Error('请解锁设备后重试')
@@ -690,7 +716,7 @@ export class AccountStore {
       if (present) rows.push({ id: LEGACY, title: '原网页登录账号', selected: book.active === LEGACY, expired: book.webExpired })
     }
     for (const entry of book.entries) {
-      rows.push({ id: entry.id, title: entry.label, nickname: entry.custom ? entry.nickname : undefined,
+      rows.push({ id: entry.id, title: entry.label, custom: entry.custom === true, nickname: entry.custom ? entry.nickname : undefined,
         selected: entry.id === book.active, expired: !entry.login.access })
     }
     return rows

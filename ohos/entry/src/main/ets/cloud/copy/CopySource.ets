@@ -1,6 +1,7 @@
 // A queued copy owns no persistent path or share URL. The consumer closes
-// the verified read handle before disposing the temporary bytes on every try.
+// the verified read handle before disposal or a bounded foreground retry.
 import { fileIo as fs } from '@kit.CoreFileKit'
+import { CopyBinding } from '../AccountStore'
 import { DriveFile } from '../Files'
 
 // Ephemeral input to the recovery fingerprint. Never serialize this object.
@@ -39,7 +40,7 @@ export interface CopyJournal {
   readonly completed: number
   readonly done: number
   apply(plan: CopyPlan): void
-  submitting(node: CopyNode | undefined, target: string): void
+  submitting(node: CopyNode | undefined, target: string, digest?: string): void
   confirmed(node: CopyNode | undefined, target: string, identity: string, bytes: number): void
   declined(node: CopyNode | undefined, target: string): void
 }
@@ -52,10 +53,12 @@ export interface CopySource {
   scan?(check: () => void): Promise<CopyPlan>
   readonly bytes: number
   readonly pendingLength?: boolean
+  readonly cached?: boolean
+  matchesCache?(stat: fs.Stat): boolean
   valid(): boolean
   checkNetwork?(): void
   prepare(check: () => void, progress: (done: number) => void, reuse?: ReuseFile,
-    acceptLength?: (bytes: number) => void): Promise<fs.File | undefined>
+    acceptLength?: (bytes: number) => void, retry?: CopyBinding): Promise<fs.File | undefined>
   cancel(): void
-  dispose(): Promise<void>
+  dispose(retry?: CopyBinding): Promise<void>
 }

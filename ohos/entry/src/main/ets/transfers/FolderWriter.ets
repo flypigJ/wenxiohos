@@ -80,8 +80,12 @@ export async function selectedDirectory(context: common.UIAbilityContext): Promi
   return uri ? openFolder(context, uri) : undefined
 }
 
+export function canSelectFolder(): boolean {
+  return canIUse('SystemCapability.FileManagement.UserFileService.FolderSelection')
+}
+
 export async function selectFolderUri(context: common.UIAbilityContext): Promise<string | undefined> {
-  if (!canIUse('SystemCapability.FileManagement.UserFileService.FolderSelection')) throw new Error('export-unsupported')
+  if (!canSelectFolder()) throw new Error('export-unsupported')
   const options = new picker.DocumentSelectOptions()
   options.maxSelectNumber = 1
   options.selectMode = picker.DocumentSelectMode.FOLDER

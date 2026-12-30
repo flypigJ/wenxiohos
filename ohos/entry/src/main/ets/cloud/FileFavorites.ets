@@ -6,18 +6,33 @@ import { Link, libraryLink } from '../core/Links'
 import { providers, Provider } from '../core/Providers'
 import { namePinyin } from './NameTransliterator'
 
-export interface SharedFavorite {
+export interface FavoriteEntry {
   id: string
   platform: string
   label: string
+  personal: boolean
+  category: string
+  pinned: boolean
   name: string
   folder: boolean
   path: string
   note: string
   created: number
   valid: () => boolean
-  open: () => Promise<Link>
+  open: () => Promise<Link | undefined>
   remove: () => Promise<void>
+  organize: () => FavoriteCollection
+  matches?: (row: FileFavorite) => boolean
+}
+
+// Category IDs and manual order belong to exactly one account or one share.
+export interface FavoriteCollection {
+  rows: FileFavorite[]
+  folders: FavoriteFolder[]
+  order: FavoriteSort
+  items: FavoriteEntry[]
+  valid: () => boolean
+  change: (action: FavoriteChange) => Promise<FavoriteCollection>
 }
 
 function sharedKey(values: string[]): string {
@@ -328,41 +343,88 @@ export class FileFavorites {
     return shelf
   }
 
+  // Take the account bindings before the first asynchronous read. A switch
+  // during loading must not populate this view with a replacement account.
+  static async all(unreadable?: () => void): Promise<FavoriteEntry[]> {
+    const entries: FavoriteEntry[] = []
+    const current = new Map<string, () => boolean>()
+    const personal = new Map<string, FileFavorites>()
+    for (const provider of providers) {
+      current.set(provider.id, AccountStore.watching(provider.id))
+      const shelf = FileFavorites.bind(provider.id)
+      if (shelf) personal.set(provider.id, shelf)
+    }
+    for (const provider of providers) {
+      const shelf = personal.get(provider.id)
+      if (!shelf) continue
+      try {
+        const rows = await shelf.list()
+        entries.push(...shelf.collection(provider, rows).items)
+      } catch { unreadable?.() }
+    }
+    try {
+      for (const item of await FileFavorites.shared(unreadable)) entries.push(item)
+    } catch { unreadable?.() }
+    if (providers.some((provider: Provider) => !current.get(provider.id)?.())) unreadable?.()
+    return entries.filter((entry: FavoriteEntry) => current.get(entry.platform)?.() && entry.valid())
+      .sort((a: FavoriteEntry, b: FavoriteEntry) => Number(b.pinned) - Number(a.pinned) || b.created - a.created)
+  }
+
   // Browsing saved shares uses only the local index. Read the public
   // address and extraction code after a tap, never into a visible row.
-  static async shared(unreadable?: () => void): Promise<SharedFavorite[]> {
-    const entries: SharedFavorite[] = []
+  static async shared(unreadable?: () => void): Promise<FavoriteEntry[]> {
+    const entries: FavoriteEntry[] = []
     for (const group of await AccountStore.sharedShelves()) {
       const platform = group.provider
       const provider = providers.find((p: Provider) => p.id === platform)
       const scope = AccountStore.sharedScope(platform, group.source, undefined, group.owner)
       if (!scope || !provider) continue
       const shelf = new FileFavorites('share', scope)
-      let rows: FileFavorite[] = []
-      try { rows = shelf.read(group.items) } catch {
-        unreadable?.()
-        continue
-      }
-      for (const row of rows) {
-        const valid = (): boolean => scope.valid() && shelf.known.has(row.id)
-        const open = async (): Promise<Link> => {
-          if (!valid() || !scope.location || await scope.records() !== group.items) throw new Error(changed)
-          const link = await scope.location()
-          if (!valid() || sharedKey([platform, link.url]) !== group.source) throw new Error(changed)
-          link.manualCode = true
-          return link
-        }
-        const remove = async (): Promise<void> => {
-          if (!valid()) throw new Error(changed)
-          await shelf.organize({ kind: 'remove', id: row.id })
-        }
-        entries.push({ id: row.id, name: row.file.name, label: provider.label, folder: row.file.folder,
-          platform, note: row.note, path: row.path.map((folder: DriveFile) => folder.name).join(' / '),
-          created: row.createdAt, valid, open, remove })
-      }
+      try {
+        const rows = shelf.read(group.items)
+        entries.push(...shelf.collection(provider, rows, group.source).items)
+      } catch { unreadable?.() }
     }
-    return entries.filter((entry: SharedFavorite) => entry.valid())
-      .sort((a: SharedFavorite, b: SharedFavorite) => b.created - a.created)
+    return entries.filter((entry: FavoriteEntry) => entry.valid())
+      .sort((a: FavoriteEntry, b: FavoriteEntry) => b.created - a.created)
+  }
+
+  private collection(provider: Provider, rows: FileFavorite[], source: string = ''): FavoriteCollection {
+    const snapshot = this.snapshot
+    const platform = provider.id
+    const valid = (): boolean => this.valid() && this.snapshot === snapshot
+    const change = async (action: FavoriteChange): Promise<FavoriteCollection> => {
+      if (!valid() || action.kind === 'add') throw new Error(changed)
+      return this.collection(provider, await this.organize(action), source)
+    }
+    const items: FavoriteEntry[] = []
+    const folders = this.folders()
+    const group: FavoriteCollection = { rows, folders, order: this.sort(), items, valid, change }
+    const organize = (): FavoriteCollection => group
+    const open = async (): Promise<Link | undefined> => {
+      if (!valid() || await this.scope.records() !== snapshot || !valid()) throw new Error(changed)
+      if (!source) return undefined
+      if (!this.scope.location) throw new Error(changed)
+      const link = await this.scope.location()
+      if (!valid() || sharedKey([platform, link.url]) !== source) throw new Error(changed)
+      link.manualCode = true
+      return link
+    }
+    const names = new Map<string, string>()
+    for (const category of folders) names.set(category.id, category.name)
+    for (const row of rows) {
+      const original = this.known.get(row.id)
+      const matches = (saved: FileFavorite): boolean => !source && original === JSON.stringify(saved)
+      const remove = async (): Promise<void> => {
+        if (!valid()) throw new Error(changed)
+        await this.remove(row.id)
+      }
+      items.push({ id: row.id, name: row.file.name, label: provider.label, folder: row.file.folder,
+        personal: !source, category: names.get(row.folderId ?? '') ?? '', pinned: !!row.pinned,
+        platform, note: row.note, path: row.path.map((folder: DriveFile) => folder.name).join(' / '),
+        created: row.createdAt, valid, open, remove, organize, matches })
+    }
+    return group
   }
 
   private identity(row: DriveFile): DriveFile {
@@ -423,6 +485,13 @@ export class FileFavorites {
   }
 
   list(): Promise<FileFavorite[]> { return this.update() }
+
+  async unchanged(saved: FileFavorite): Promise<boolean> {
+    const snapshot = this.snapshot
+    if (!snapshot || !this.valid() || this.platform === 'share' || this.platform === 'baidu' && !saved.identities ||
+      this.known.get(saved.id) !== JSON.stringify(saved)) return false
+    return await this.scope.records() === snapshot && this.snapshot === snapshot && this.valid()
+  }
 
   async save(path: DriveFile[], file: DriveFile, note: string = '', folderId?: string): Promise<FileFavorite[]> {
     const next = bookmark(this.platform, util.generateRandomUUID(true),

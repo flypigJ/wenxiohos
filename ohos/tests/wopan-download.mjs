@@ -273,12 +273,37 @@ test('family grants are invalidated on removal even if the same home and file ID
   assert.equal(s.calls.length,5)
 })
 
+test('Wopan directory or page denials retire issued descendants but leave the folder openable',async()=>{
+  const dir={id:'parent',type:'0',name:'资料'}
+  for(const denied of [familyListing({...dir,canDownload:false}), familyListing(dir,{downloadBlocked:true}),
+    {...familyListing(dir),allowDownload:false}]){
+    const s=scenario([home(),familyListing(dir),familyListing(),denied,familyListing(),familyListing(dir),familyListing()])
+    const [,root]=await s.drive.list('@spaces')
+    const [folder]=await s.drive.list(root.id)
+    const [prior]=await s.drive.list(folder.id)
+    const [locked]=await s.drive.list(root.id)
+    assert.equal(locked.downloadBlocked,true)
+    await assert.rejects(s.drive.direct(prior),/空间|文件/)
+    const [visible]=await s.drive.list(locked.id)
+    assert.equal(visible.downloadBlocked,true)
+    assert.equal(visible.grant,undefined)
+    const [restored]=await s.drive.list(root.id)
+    const [fresh]=await s.drive.list(restored.id)
+    assert.ok(fresh.grant && fresh.grant!==prior.grant)
+    await assert.rejects(s.drive.direct(prior),/空间|文件/)
+    assert.equal(s.calls.length,7)
+    assert.equal(s.edge.length,0)
+  }
+})
+
 test('an explicit family download restriction preserves browsing and cannot be undone by a child listing',async()=>{
   for(const denied of [success({defaultHomeId:'home',canDownload:false}),{...home(),allowDownload:false},
     success({defaultHomeId:'home',familyId:'other'})]){
     const s=scenario([home(),familyListing(),denied,familyListing(),home(),familyListing()])
     const old=await familyTarget(s)
-    const visible=await familyTarget(s)
+    const [,locked]=await s.drive.list('@spaces')
+    assert.equal(locked.downloadBlocked,true)
+    const [visible]=await s.drive.list(locked.id)
     assert.equal(visible.name,old.name)
     assert.equal(visible.downloadBlocked,true)
     await assert.rejects(s.drive.direct(old))

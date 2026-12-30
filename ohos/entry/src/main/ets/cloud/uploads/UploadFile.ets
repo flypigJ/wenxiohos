@@ -1,5 +1,5 @@
 // AGPL-3.0-only. Keep the read-only picker descriptor open throughout both
-// passes. No local path, grant, content hash or retry ticket is persisted.
+// passes. A local retry can bind a digest to a job, never a picker grant.
 import { fileIo as fs, hash } from '@kit.CoreFileKit'
 import { extension, mimeOf } from '../../media/MediaFormat'
 import { gcidPartBytes, pikpakBlockSize } from '../Files'
@@ -108,6 +108,8 @@ export class UploadFile {
   private lastPhase: string = ''
   private lastDone: number = -1
   private original: string = ''
+  private observeRead?: (offset: number, bytes: ArrayBuffer) => Promise<void>
+  private observeSha?: (digest: string) => void
 
   get originalMd5(): string { return this.original }
 
@@ -158,6 +160,32 @@ export class UploadFile {
     if (!stat.isFile() || !sameStat(this.initial, stat)) throw new Error('changed')
   }
 
+  // These providers already read the complete original, in order, before
+  // their first mutation. Feed the recovery hash from that same pass. Never
+  // count retries, overlapping reads or a partial scan as a full digest.
+  async verifyLocal(platform: string, checked: (digest: string) => void): Promise<void> {
+    if (platform === 'c139') {
+      this.observeSha = checked
+      return
+    }
+    if (!['quark', 'uc', 'baidu', 'pan123', 'xunlei', 'pikpak', 'guangya', 'tianyi', 'weiyun',
+      'feijipan', 'ilanzou'].includes(platform)) {
+      checked(await this.sha256())
+      return
+    }
+    const checksum = hash.createHash('sha256')
+    let next = 0
+    this.observeRead = async (offset: number, bytes: ArrayBuffer): Promise<void> => {
+      if (offset !== next) throw new Error('changed')
+      checksum.update(bytes)
+      next += bytes.byteLength
+      if (next !== this.size) return
+      this.observeRead = undefined
+      await this.unchanged()
+      checked(checksum.digest().toLowerCase())
+    }
+  }
+
   async read(offset: number, length: number): Promise<ArrayBuffer> {
     if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 ||
       length < 1 || length > MAX_PART || offset + length > this.size) throw new Error('range')
@@ -174,6 +202,7 @@ export class UploadFile {
       done += count
       if (done < length && buffer === bytes) buffer = new ArrayBuffer(Math.min(READ_SIZE, length - done))
     }
+    if (this.observeRead) await this.observeRead(offset, bytes)
     return bytes
   }
 
@@ -213,7 +242,10 @@ export class UploadFile {
       this.report('检查文件', start + block.byteLength)
     }
     await this.unchanged()
-    return digest.digest().toLowerCase()
+    const value = digest.digest().toLowerCase()
+    this.observeSha?.(value)
+    this.observeSha = undefined
+    return value
   }
 
   async hashes(baidu: boolean, md5Only: boolean = false, partSize: number = 0): Promise<FileHashes> {

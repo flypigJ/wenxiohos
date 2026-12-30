@@ -6,11 +6,12 @@ import { AccountStore, CopyBinding } from '../AccountStore'
 import { personalDownload } from '../Capabilities'
 import { DriveLogin } from '../DriveLogin'
 import { DriveFile, contentMd5, copyEntryKey } from '../Files'
+import { familyPageDenied } from '../drives/FamilySpaces'
 import { Personal } from '../Personal'
 import { validName, validParent } from '../uploads/UploadFile'
 import { WifiAccess } from '../../transfers/WifiAccess'
 import { CopyNode, CopyOrigin, CopyPlan, CopySource } from './CopySource'
-import { copyRateLimited, copySelection } from './CopyPolicy'
+import { copyRateLimited, copySelection, familyCopyPath, familySnapshot, recheckFamilyPath } from './CopyPolicy'
 import { DriveCopy } from './DriveCopy'
 import { ShareOrigin, ShareReader, shareIdentity } from './ShareOrigin'
 
@@ -125,12 +126,24 @@ class TreeReader {
     } else await this.network(drive.connect(), check)
   }
 
+  async checkFamily(path: DriveFile[], check: () => void): Promise<void> {
+    this.guard(check)
+    if (!this.drive || this.share || this.abort) throw new Error('stopped')
+    if (this.platform !== 'c139') {
+      const subject = await this.network(this.drive.identify(), check)
+      if (!subject || subject !== AccountStore.active(this.platform)?.subject) throw new Error('account')
+    }
+    await recheckFamilyPath(this.platform, path, (id: string) => this.list(id, check))
+    this.guard(check)
+  }
+
   async list(id: string, check: () => void, relative: DriveFile[] = []): Promise<DriveFile[]> {
     this.guard(check)
     if (this.sharedReader && !this.abort) return this.network(this.sharedReader.list(relative), check)
     if (!this.drive || this.abort) throw new Error('stopped')
     const rows = await this.network(this.drive.list(id), check)
     if (!Array.isArray(rows)) throw new Error('copy-reply')
+    if (id.startsWith('@') && familyPageDenied(rows)) throw new Error('copy-denied')
     if (!this.verified && this.target && this.target.platform === this.platform) {
       const subject = await this.network(this.drive.identify(), check)
       if (!AccountStore.verifyCopy(this.target, subject, true)) throw new Error('account')
@@ -173,7 +186,7 @@ interface TreeSnapshot {
   plan: CopyPlan
 }
 
-function sharePath(folder?: SourceFolder): DriveFile[] {
+function relativePath(folder?: SourceFolder): DriveFile[] {
   const path: DriveFile[] = []
   let current = folder
   while (current) {
@@ -197,6 +210,7 @@ export class CopyTree implements CopySource {
   private readonly target?: CopyBinding
   private readonly requested: () => boolean
   private readonly share?: ShareOrigin
+  private readonly family?: DriveFile[]
   private snapshot?: TreeSnapshot
   private reader?: TreeReader
   private measuring?: DriveCopy
@@ -204,7 +218,13 @@ export class CopyTree implements CopySource {
   private cleanup?: Promise<void>
 
   constructor(context: common.UIAbilityContext, platform: string, parent: string, file: DriveFile,
-    wifi: boolean, valid: () => boolean, target?: CopyBinding, share?: ShareOrigin) {
+    wifi: boolean, valid: () => boolean, target?: CopyBinding, share?: ShareOrigin, familyPath?: DriveFile[]) {
+    if (familyPath) {
+      if (!file.folder || share || !target?.ownerId || target.platform === platform ||
+        !familyCopyPath(platform, familyPath) || familyPath[familyPath.length - 1].id !== parent ||
+        !copySelection(file, platform, familyPath)) throw new Error('copy-denied')
+      this.family = familySnapshot(familyPath)
+    }
     this.target = target
     this.share = share
     this.context = context
@@ -218,15 +238,19 @@ export class CopyTree implements CopySource {
     this.requested = valid
   }
 
+  get manualResume(): boolean { return !!this.family }
+
   valid(): boolean {
     try {
+      if (this.family && (this.target?.platform === this.platform ||
+        this.platform !== 'c139' && !AccountStore.canRelogin(this.platform, this.owner))) return false
       return (this.share ? this.share.valid() : !!this.owner) && this.current() && this.requested() && (!this.target || this.target.valid()) &&
         this.owner === AccountStore.ownerId(this.platform)
     } catch { return false }
   }
 
   origin(): CopyOrigin | undefined {
-    if (this.share || !this.target || !this.owner) return undefined
+    if (this.share || this.family || !this.target || !this.owner) return undefined
     return { platform: this.platform, ownerId: this.owner, parent: this.parent, wifi: this.wifi, item: this.root }
   }
 
@@ -258,7 +282,17 @@ export class CopyTree implements CopySource {
       contentRevision: this.platform === 'wopan' || this.platform === 'pikpak' ? row.contentRevision : undefined }
   }
 
-  private validate(row: DriveFile, parent: string): void {
+  private ancestors(parent?: SourceFolder): DriveFile[] {
+    if (this.family) return this.family.concat(relativePath(parent))
+    return this.share ? relativePath(parent) : []
+  }
+
+  private validate(row: DriveFile, parent: string, path: DriveFile[]): void {
+    if (this.family) {
+      if (!row || !path.length || path[path.length - 1].id !== parent ||
+        !copySelection(row, this.platform, path)) throw new Error('copy-denied')
+      return
+    }
     if (this.share) {
       this.share.validate(row)
       if (row.folder && this.share.path.some((step: DriveFile) => step.id === row.id)) throw new Error('tree')
@@ -285,12 +319,12 @@ export class CopyTree implements CopySource {
     }
   }
 
-  private compare(previous: DriveFile, row: DriveFile, parent: string): void {
+  private compare(previous: DriveFile, row: DriveFile, parent: string, path: DriveFile[]): void {
     if (this.share) {
       this.share.compare(previous, row)
       return
     }
-    try { this.validate(row, parent) } catch { throw new Error('copy-changed') }
+    try { this.validate(row, parent, path) } catch { throw new Error('copy-changed') }
     if (previous.id !== row.id || previous.name !== row.name || previous.folder !== row.folder ||
       previous.modified !== row.modified || previous.spaceId !== row.spaceId ||
       this.platform === 'baidu' && previous.grant !== row.grant || !row.folder &&
@@ -302,15 +336,17 @@ export class CopyTree implements CopySource {
 
   private async locate(reader: TreeReader, parentFolder: SourceFolder | undefined, row: DriveFile, check: () => void): Promise<void> {
     const parent = parentFolder?.row.id ?? this.parent
-    const items = await reader.list(parent, check, this.share ? sharePath(parentFolder) : [])
+    const path = this.ancestors(parentFolder)
+    const items = await reader.list(parent, check, path)
     const key = copyEntryKey(this.platform, row)
     const matches = items.filter((item: DriveFile) => !!item && copyEntryKey(this.platform, item) === key)
     if (matches.length !== 1) throw new Error('copy-changed')
-    this.compare(row, matches[0], parent)
+    this.compare(row, matches[0], parent, path)
   }
 
   private async members(reader: TreeReader, folder: SourceFolder, check: () => void): Promise<void> {
-    const rows = await reader.list(folder.row.id, check, this.share ? sharePath(folder) : [])
+    const path = this.ancestors(folder)
+    const rows = await reader.list(folder.row.id, check, path)
     if (rows.length !== folder.children.size) throw new Error('copy-changed')
     const seen = new Set<string>()
     for (const row of rows) {
@@ -318,7 +354,7 @@ export class CopyTree implements CopySource {
       const key = copyEntryKey(this.platform, row)
       const original = folder.children.get(key)
       if (!original || seen.has(key)) throw new Error('copy-changed')
-      this.compare(original, row, folder.row.id)
+      this.compare(original, row, folder.row.id, path)
       seen.add(key)
     }
   }
@@ -335,6 +371,9 @@ export class CopyTree implements CopySource {
         reader.guard(check)
         return
       }
+      // Even an empty directory can trigger a destination write. Reopen
+      // membership before walking from the selected root to that directory.
+      if (this.family) await reader.checkFamily(this.family, check)
       const path: SourceFolder[] = []
       let step: SourceFolder | undefined = folder
       while (step) {
@@ -353,19 +392,20 @@ export class CopyTree implements CopySource {
     const verify = (folder: SourceFolder, guard: () => void): Promise<void> => this.verify(folder, true, guard)
     const folders = [new SourceFolder(this.root, undefined, verify)]
     const visited = new Set<string>([this.parent, this.root.id])
+    for (const dir of this.family ?? []) visited.add(dir.id)
     const baiduIds = new Set<string>([this.root.grant ?? ''])
     const files: CopyNode[] = []
     const pending: DriveCopy[] = []
     let total = 0
     for (let i = 0; i < folders.length; i++) {
       const parent = folders[i]
-      const path = this.share ? sharePath(parent) : []
+      const path = this.ancestors(parent)
       const rows = await reader.list(parent.row.id, check, path)
       if (rows.length > MAX_DIRECTORIES + MAX_FILES - folders.length - files.length) throw new Error('tree')
       const names = new Set<string>()
       for (const row of rows) {
         if (parent.depth + 1 >= MAX_DEPTH) throw new Error('tree')
-        this.validate(row, parent.row.id)
+        this.validate(row, parent.row.id, path)
         if (this.platform === 'baidu' && row.grant) {
           if (baiduIds.has(row.grant)) throw new Error('copy-changed')
           baiduIds.add(row.grant)
@@ -383,10 +423,16 @@ export class CopyTree implements CopySource {
           folders.push(new SourceFolder(stable, parent, verify))
         } else {
           if (files.length >= MAX_FILES) throw new Error('tree')
+          if (this.family) {
+            if (visited.has(row.id)) throw new Error('copy-changed')
+            visited.add(row.id)
+          }
           this.share?.checkRoute(row)
           const child = this.share?.child(path, stable)
-          const source = new DriveCopy(this.context, this.platform, parent.row.id, child?.selected ?? stable,
-            this.wifi, () => this.valid(), this.target, child)
+          // Family grants are transient. Pass the fresh row to the reader
+          // only. The snapshot stores its scoped ID and content revision.
+          const source = new DriveCopy(this.context, this.platform, parent.row.id, this.family ? row : child?.selected ?? stable,
+            this.wifi, () => this.valid(), this.target, child, this.family ? path : undefined)
           if (source.pendingLength) pending.push(source)
           total += source.bytes
           if (!Number.isSafeInteger(total)) throw new Error('tree')
@@ -417,10 +463,11 @@ export class CopyTree implements CopySource {
     this.reader = reader
     try {
       reader.guard(check)
-      if ((!this.share && (!personalDownload(this.platform) || !validParent(this.platform, this.parent))) ||
+      if ((!this.share && !this.family && (!personalDownload(this.platform) || !validParent(this.platform, this.parent))) ||
         !this.root.folder || this.root.id === this.parent) throw new Error('copy-reply')
-      this.validate(this.root, this.parent)
+      this.validate(this.root, this.parent, this.family ?? [])
       await reader.start(this.wifi, check, this.root.spaceId)
+      if (this.family) await reader.checkFamily(this.family, check)
       await this.locate(reader, undefined, this.root, check)
       if (this.snapshot) {
         // Match by source identity, independent of list order. Never replace
