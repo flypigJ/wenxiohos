@@ -14,6 +14,15 @@ function bytes(text: string): Uint8Array {
   return new util.TextEncoder().encodeInto(text)
 }
 
+// Personal and family APIs can place a restriction on the envelope, a
+// nested result, or the individual row. A URL never overrides a denial.
+function mobileDownloadAllowed(data: Json): boolean {
+  const allowed = (row: Json): boolean => publicAllowed(row) && row['success'] !== false &&
+    (row['downloadBlocked'] === undefined || ['false', '0'].includes(String(row['downloadBlocked']).toLowerCase()))
+  const inner = data['result']
+  return allowed(data) && (!inner || typeof inner !== 'object' || Array.isArray(inner) || allowed(record(inner)))
+}
+
 function auth(cookie: string): string {
   const header = cookieValue(cookie, 'authorization')
   if (header) return header
@@ -209,11 +218,11 @@ export class Mobile extends Adapter {
     if (quota && action === 'quota/detail' && code === '04000013' && Object.keys(reply).length === 1) return {}
     if (reply['success'] === false || !['', '0', '0000', '200'].includes(code)) throw new Error('移动云盘拒绝操作')
     const data = record(reply['data'])
-    if ((action === 'file/list' || action === 'content/v1.2/queryContentList') && !publicAllowed(reply)) {
+    if ((action === 'file/list' || action === 'content/v1.2/queryContentList') && !mobileDownloadAllowed(reply)) {
       data['CanDownload'] = false
     }
     if ((action === 'file/getDownloadUrl' || action === 'content/v1.0/getFileDownLoadURL') &&
-      (!publicAllowed(reply) || !publicAllowed(data) || data['success'] === false || data['error'])) {
+      (!mobileDownloadAllowed(reply) || !mobileDownloadAllowed(data) || data['error'])) {
       throw new Error('移动云盘不允许下载此文件')
     }
     return data
@@ -344,7 +353,7 @@ export class Mobile extends Adapter {
         'cloudID': scope.family, 'cloudType': 1, 'catalogID': scope.id, 'pageInfo': info,
         'contentSortType': 0, 'sortDirection': 1 })
       const path = this.checkedPath(scope, field(data, ['path']))
-      if (!publicAllowed(data)) restricted = true
+      if (!mobileDownloadAllowed(data)) restricted = true
       if (current && current !== path) throw new Error('移动家庭目录已变化，请刷新列表')
       current = path
       const total = this.total(data)
@@ -361,7 +370,7 @@ export class Mobile extends Adapter {
           if (!/^\d+$/.test(size) || !Number.isSafeInteger(Number(size))) throw new Error('移动家庭云文件大小无效')
           listing.add(id, field(row, [dir ? 'catalogName' : 'contentName']), dir, size,
             field(row, ['lastUpdateTime', 'createTime']), thumbnail(this.login.platform, row))
-          if (!publicAllowed(row)) listing.files[listing.files.length - 1].downloadBlocked = true
+          if (!mobileDownloadAllowed(row)) listing.files[listing.files.length - 1].downloadBlocked = true
         }
       }
       const count = listing.files.length - start
@@ -387,11 +396,11 @@ export class Mobile extends Adapter {
       if (cursor) info['pageCursor'] = cursor
       const data = await this.api('file/list', { 'pageInfo': info, 'orderBy': 'updated_at', 'orderDirection': 'DESC',
         'parentFileId': parent === '0' ? 'root' : parent, 'imageThumbnailStyleList': ['Small', 'Large'] })
-      if (!publicAllowed(data)) restricted = true
+      if (!mobileDownloadAllowed(data)) restricted = true
       for (const row of dataRows(data['items'])) {
         listing.add(field(row, ['fileId']), field(row, ['name']), row['type'] === 'folder' ||
           row['isFolder'] === true || Number(row['isFolder']) === 1, field(row, ['size']), field(row, ['updatedAt']), thumbnail(this.login.platform, row))
-        if (!publicAllowed(row)) listing.files[listing.files.length - 1].downloadBlocked = true
+        if (!mobileDownloadAllowed(row)) listing.files[listing.files.length - 1].downloadBlocked = true
       }
       cursor = field(data, ['nextPageCursor'])
       if (cursor.toLowerCase() === 'null') cursor = ''

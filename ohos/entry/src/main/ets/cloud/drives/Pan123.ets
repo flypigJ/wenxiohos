@@ -89,9 +89,15 @@ interface PanSelection {
 
 interface PanSave {
   id: string
+  folder: boolean
   node: string
   name: string
   content: string
+  reportedId?: string
+}
+
+function panSaveKey(id: string, folder: boolean): string {
+  return (folder ? 'd:' : 'f:') + id
 }
 
 function preparePanSave(input: RestoreRequest, target: string): PanSave[] {
@@ -103,16 +109,19 @@ function preparePanSave(input: RestoreRequest, target: string): PanSave[] {
   const parent = idNumber(target)
   const grants = new Map<string, RestoreDetail>()
   for (const detail of details) {
-    if (grants.has(detail.id)) throw new Error('123 分享文件重复')
-    grants.set(detail.id, detail)
+    if (typeof detail.folder !== 'boolean') throw new Error('123 分享文件类型不明确，请刷新目录')
+    const key = panSaveKey(detail.id, detail.folder)
+    if (grants.has(key)) throw new Error('123 分享文件重复')
+    grants.set(key, detail)
   }
   // Validate and freeze the whole batch before issuing the first write.
   return input.items.map((item: DriveFile): PanSave => {
-    const data = grants.get(item.id)
+    const data = grants.get(panSaveKey(item.id, item.folder))
     const s3 = data?.s3 ?? ''
     const etag = data?.etag ?? ''
     const storage = data?.storage ?? ''
-    if (!/^[1-9]\d{0,15}$/.test(item.id) || !/^[a-zA-Z0-9]{1,63}(?:-[a-zA-Z0-9_.-]{1,380})?$/.test(s3) ||
+    if (typeof s3 !== 'string' || typeof etag !== 'string' || typeof storage !== 'string' ||
+      !/^[1-9]\d{0,15}$/.test(item.id) || !/^[a-zA-Z0-9]{1,63}(?:-[a-zA-Z0-9_.-]{1,380})?$/.test(s3) ||
       etag.length > 256 || storage.length > 256 || /[\x00-\x1f\x7f]/.test(etag + storage)) {
       throw new Error('123 分享节点或文件信息无效，请重新打开分享')
     }
@@ -122,7 +131,7 @@ function preparePanSave(input: RestoreRequest, target: string): PanSave[] {
       's3keyFlag': s3, 'S3KeyFlag': s3, 'StorageNode': storage }
     const payload: PanSelection = { fileList: [file], shareKey: input.shareId, sharePwd: input.code,
       currentLevel: 1, superAdmin: null }
-    return { id: item.id, node: s3.split('-')[0], name: item.name, content: JSON.stringify(payload) }
+    return { id: item.id, folder: item.folder, node: s3.split('-')[0], name: item.name, content: JSON.stringify(payload) }
   })
 }
 
@@ -130,23 +139,34 @@ function checkPanTask(data: Json, task: string, source: PanSave, target: string)
   for (const key of ['taskID', 'taskId']) {
     if (data[key] !== undefined && field(data, [key]) !== task) throw new Error('123 转存任务编号不匹配')
   }
-  for (const key of ['parentFileID', 'parentFileId']) {
+  for (const key of ['parentFileID', 'parentFileId', 'ParentFileId']) {
     if (data[key] !== undefined && field(data, [key]) !== target) throw new Error('123 转存目标目录不匹配')
   }
-  if ((data['srcId'] !== undefined && field(data, ['srcId']) !== source.id) ||
-    (data['fileName'] !== undefined && field(data, ['fileName']) !== source.name) ||
+  // A provisional ID may invalidate a later reply, but is never a successful receipt.
+  const id = field(data, ['newFileId'])
+  if (id && id !== '0') {
+    if (!/^[1-9]\d{0,15}$/.test(id) || !Number.isSafeInteger(Number(id)) ||
+      (source.reportedId && source.reportedId !== id)) throw new Error('123 转存结果编号不匹配')
+    source.reportedId = id
+  }
+  const type = source.folder ? '1' : '0'
+  const expected: Fields = { 'srcId': source.id, 'srcID': source.id, 'srcType': type, 'type': type, 'Type': type,
+    'fileType': type, 'FileType': type, 'fileName': source.name, 'FileName': source.name }
+  if (Object.keys(expected).some((key: string) => data[key] !== undefined && field(data, [key]) !== expected[key]) ||
     ['failed', 'error', 'cancelled', 'canceled'].includes(field(data, ['state']).toLowerCase()) ||
     ['-1', '4', '5'].includes(field(data, ['status']))) throw new Error('123 转存任务失败，请刷新目标目录')
 }
 
 export class Pan123 extends Adapter {
   private restoring?: RestoreTransport
+  private restoreSubject: string = ''
   private content?: Pan123Content
   private pages?: Pan123Listing
   private retired: boolean = false
 
   close(): void {
     this.retired = true
+    this.restoreSubject = ''
     this.pages?.close()
     this.restoring?.close()
     this.content?.cancel()
@@ -156,10 +176,14 @@ export class Pan123 extends Adapter {
   async restore(request: RestoreRequest, destination: string): Promise<string[]> {
     if (this.retired || this.restoring) throw new Error('请核对当前转存任务')
     const jobs = preparePanSave(request, destination)
-    const port = new RestoreTransport(this.login)
+    // Only the service response obtained by this adapter can verify an
+    // alternate destination. Never substitute the subject stored at login.
+    const port = new RestoreTransport(this.login, this.restoreSubject)
+    this.restoreSubject = ''
     this.restoring = port
     const tasks = new Set<string>()
     const saved: string[] = []
+    const reserved = new Set<string>(jobs.map((source: PanSave) => panSaveKey(source.id, source.folder)))
     const uuid = this.uuid.replace(/-/g, '')
     try {
       for (const job of jobs) {
@@ -171,8 +195,10 @@ export class Pan123 extends Adapter {
         tasks.add(task)
         checkPanTask(created, task, job, destination)
         const result = await this.pollSave(port, uuid, task, job, destination)
-        if (result && (result === destination || saved.includes(result) || jobs.some((source: PanSave) => source.id === result))) {
-          throw new Error('123 转存结果编号不明确，请核对目录')
+        if (result) {
+          const key = panSaveKey(result, job.folder)
+          if (result === destination || reserved.has(key)) throw new Error('123 转存结果编号不明确，请核对目录')
+          reserved.add(key)
         }
         saved.push(result)
       }
@@ -197,7 +223,8 @@ export class Pan123 extends Adapter {
       for (const key of ['newFileId', 'FileId', 'fileId']) {
         if (data[key] === undefined) continue
         const value = field(data, [key])
-        if (!/^[1-9]\d{0,15}$/.test(value) || !Number.isSafeInteger(Number(value)) || (id && id !== value)) {
+        if (!/^[1-9]\d{0,15}$/.test(value) || !Number.isSafeInteger(Number(value)) ||
+          (id && id !== value) || (job.reportedId && job.reportedId !== value)) {
           throw new Error('123 转存返回的文件编号无效，请刷新目录')
         }
         id = value
@@ -267,8 +294,18 @@ export class Pan123 extends Adapter {
   }
 
   async identify(): Promise<string> {
+    this.restoreSubject = ''
     const data = await this.call('/b/api/user/info')
-    return field(data, ['UID', 'Uid', 'uid', 'UserId', 'userId'])
+    const keys = ['UID', 'Uid', 'uid', 'UserId', 'userId']
+    const subject = field(data, keys)
+    if (this.retired || data['error'] ||
+      (data['success'] !== undefined && !['1', 'true'].includes(String(data['success']))) ||
+      (data['code'] !== undefined && field(data, ['code']) !== '0') ||
+      keys.some((key: string) => data[key] !== undefined && field(data, [key]) !== subject)) {
+      throw new Error('无法确认 123 账号身份')
+    }
+    this.restoreSubject = subject
+    return subject
   }
 
   async capacity(): Promise<Capacity | undefined> {

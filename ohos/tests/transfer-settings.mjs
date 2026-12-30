@@ -152,3 +152,21 @@ test('long-press details track the right task, distinguish body and request peak
   view.refresh()
   assert.equal(view.inspecting, false)
 })
+
+test('details round remaining bytes up using the live rate and suppress stale completion estimates',()=>{
+  const {Download,Phase,transferFacts}=fixture()
+  const estimate=(bytes,extra={})=>transferFacts(Object.assign(new Download(),{
+    phase:Phase.Running,total:bytes+1234,received:1234,rate:10
+  },extra)).find(row=>row.title==='预计剩余')?.value
+  assert.equal(estimate(1),'1 秒')
+  assert.equal(estimate(590),'59 秒')
+  assert.equal(estimate(591),'1 分钟')
+  assert.equal(estimate(601),'2 分钟')
+  assert.equal(estimate(35401),'1 小时')
+  assert.equal(estimate(36001),'1 小时 1 分钟')
+  assert.equal(estimate(25*36000),'1 天 1 小时')
+  for(const extra of [{phase:Phase.Done},{phase:Phase.Paused},{total:0},{rate:0},{rate:Infinity},
+    {received:-1},{total:NaN},{publishing:true},{total:1234},{total:1233}]){
+    assert.equal(estimate(1000,extra),undefined)
+  }
+})

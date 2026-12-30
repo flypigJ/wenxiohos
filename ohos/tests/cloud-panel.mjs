@@ -34,10 +34,10 @@ test('multi-select download follows the selected rows, independent of unselected
   }
 })
 function panel() {
-  const names = ['showWeb','mutate','expired','loadDrive','loginContext','parent','presentSheet','closeSheet','finishSheet','clearSelection','clearFavorites','continueExpiry','restorePath',
+  const names = ['showWeb','beginAccounts','changeAccount','finishAccounts','chooseAccount','mutate','expired','loadDrive','loginContext','parent','presentSheet','closeSheet','finishSheet','clearSelection','clearFavorites','continueExpiry','restorePath',
     'load','previous','setDirection','folderFrame','refreshFolder','folderAction','liveFile','reloadHit','openHit','searchBatch',
-    'action','hitFavorite','showFavorites','updateFavorite','showFavoriteRows',
-    'destination','beginSelection','submitDestination','chooseSpace','switchWorkspace','spaceId','readOnly','remove','movable','lanzouEdit']
+    'action','favoriteLocation','hitFavorite','showFavorites','updateFavorite','showFavoriteRows',
+    'destination','beginSelection','submitDestination','chooseSpace','switchWorkspace','spaceId','readOnly','remove','movable','webEdit']
   const owner = { close() {}, async list() { throw new Error('expired') } }
   const events = []
   const store = {
@@ -54,7 +54,7 @@ function panel() {
   const source = [trail,direction,key,searchModel,'class Panel {',...names.map(method),'}'].join('\n')
   const {Panel, DirectoryTrail} = new Function('AccountStore','DriveLogin','touchFeedback','Presence','webview','$r',
     stripTypeScriptTypes(source, {mode:'transform'})+'; return {Panel,DirectoryTrail}')(store,
-      {expired: e => e.message === 'expired'},()=>{},{Check:'check'}, { WebviewController:class{} },key=>key)
+      {expired: e => e.message === 'expired'},()=>{},{Check:'check',Off:'off'}, { WebviewController:class{} },key=>key)
   const model = Object.assign(new Panel(),{
     link:{platform:'quark'}, owner, account:owner, drive:true, info:'ready', pending:false, web:false,
     driveRead:0, webRevision:0, busy:false, disposed:false, stack:[{id:'here'}], items:[{id:'old'}], error:'',
@@ -104,7 +104,7 @@ test('Lanzou allows a multiple-file move but not a mixed selection and retires a
     assert.deepEqual(edit.source,model.stack)
     assert.deepEqual(edit.destination,[target])
     assert.equal(model.sheetVisible,false)
-    assert.equal(model.editingLanzou,edit)
+    assert.equal(model.editingWeb,edit)
     edit.progress(1,2)
     assert.equal(model.batchMessage,'已移动 1 / 2 项')
     edit.submitted=2
@@ -116,12 +116,41 @@ test('Lanzou allows a multiple-file move but not a mixed selection and retires a
   await model.destination(model.items)
   await model.submitDestination(target.id,target,[target])
   assert.equal(model.sheetVisible,false)
-  assert.equal(model.editingLanzou,undefined)
+  assert.equal(model.editingWeb,undefined)
   assert.equal(model.batchMessage,'')
   assert.equal(model.picking,false)
   assert.deepEqual(model.chosen,[])
   assert.match(events[0],/已提交 2 项.*已确认 1 项/)
   await model.submitDestination(target.id,target,[target])
+  assert.deepEqual(events.slice(1),['refresh'])
+})
+
+test('CTFile move carries both paths and retires one uncertain batch before refreshing the source',async()=>{
+  const {model,owner,events}=panel()
+  model.link.platform='ctfile'
+  model.listingCurrent=()=>true
+  model.stack=[{id:'d1',folder:true,spaceId:'45'}]
+  model.items=[{id:'f7',folder:false,spaceId:'45'}]
+  const target={id:'@ctfile:46',folder:true,spaceId:'46',space:true}
+  model.toast=text=>events.push(text)
+  owner.move=async(items,parent,_grant,edit)=>{
+    assert.deepEqual(items,model.items)
+    assert.equal(parent,'0')
+    assert.deepEqual(edit.source,model.stack)
+    assert.deepEqual(edit.destination,[target])
+    assert.equal(model.sheetVisible,false)
+    assert.equal(edit.current(),true)
+    assert.equal(model.editingWeb,edit)
+    assert.match(model.batchMessage,/城通/)
+    edit.submitted=1
+    throw Error('result unknown')
+  }
+  model.loadDrive=async path=>{assert.deepEqual(path,model.stack);events.push('refresh')}
+  await model.destination(model.items)
+  await model.submitDestination('0',target,[target])
+  await model.submitDestination('0',target,[target])
+  assert.equal(model.editingWeb,undefined)
+  assert.match(events[0],/已提交 1 项.*已确认 0 项/)
   assert.deepEqual(events.slice(1),['refresh'])
 })
 
@@ -304,6 +333,7 @@ function sharedPanel() {
   const store={
     watching(){const value=state.generation;return ()=>value===state.generation},
     expired(){return state.expired},
+    ownerId(){return state.owner || ''},
     async expire(){events.push('expire');state.generation++;state.expired=true;state.onExpiry?.()}
   }
   const body=['renewShareLogin','requestLogin','resumeShare','endLogin'].map(method).join('\n')
@@ -588,5 +618,121 @@ test('stale or non-personal search actions cannot save a hit or remove a differe
     await model.openHit('取消收藏',[there],row)
     assert.deepEqual(events,[],change)
     assert.ok(!model.sheetVisible)
+  }
+})
+
+test('family copy is a read-only source action pinned to its original path and login generation',()=>{
+  const read=name=>readFileSync(new URL('../entry/src/main/ets/cloud/'+name,import.meta.url),'utf8')
+  const policy=read('copy/CopyPolicy.ets').replace(/^import .+$/gm,'').replace(/^export /gm,'')
+  const nameRule=read('uploads/UploadFile.ets').match(/function validName\(name: string\)[\s\S]*?\n}/)[0]
+  const actions=['action','canCopy','parent','readOnly','presentSheet','searchBatch'].map(method)
+  const source=[policy,nameRule,'class Panel {',...actions,'}'].join('\n')
+  const Panel=new Function('AccountStore','MAX_COPY_SELECTION',stripTypeScriptTypes(source,{mode:'transform'})+
+    '\nreturn Panel')({ownerId:()=> 'selected',canRelogin:()=>true},200)
+  for(const platform of ['c139','wopan','tianyi']){
+    const prefix='@'+platform+':123'
+    const root={space:true,folder:true,name:'家庭',spaceId:prefix,id:prefix,readOnly:true,download:'',bytes:0}
+    const child={...root,space:false,id:prefix+':d:1'}
+    const row={...child,folder:false,id:prefix+':f:2',name:'document.pdf',bytes:101,modified:161000,
+      grant:'fresh',contentRevision:'a'.repeat(64)}
+    let same=true
+    const s=Object.assign(new Panel(),{stack:[root,child],account:{},link:{platform},drive:true,mode:'',
+      downloadable:()=>true,listingCurrent:()=>same,toast(){},stopSearch(){this.searching=false}})
+    assert.equal(s.canCopy(),true)
+    for(const operation of ['移动','重命名','删除','分享','转存']){
+      s.action(operation,[row])
+      assert.equal(s.mode,'')
+    }
+    for(const bad of [root,child,{...row,spaceId:'elsewhere'},{...row,downloadBlocked:true},{...row,bytes:0}]){
+      s.action('复制到',[bad])
+      assert.equal(s.mode,'')
+    }
+    s.action('复制到',[row])
+    assert.equal(s.mode,'复制到')
+    assert.deepEqual(s.copyPaths,[[root,child]])
+    assert.notEqual(s.copyPaths[0],s.stack)
+    s.mode=''
+    s.searching=true
+    const other={...child,id:prefix+':d:5'}
+    s.searchBatch('复制到',[{path:[root,other],files:[row]}])
+    assert.equal(s.mode,'复制到')
+    assert.deepEqual(s.copyPaths,[[root,other]])
+    same=false
+    assert.equal(s.canCopy(),false)
+    s.listingCurrent=()=>true
+    assert.equal(s.copyCurrent(),false)
+  }
+})
+
+test('foreground events do not replay a manually selected family upload',()=>{
+  const task=readFileSync(new URL('../entry/src/main/ets/cloud/uploads/UploadTask.ets',import.meta.url),'utf8')
+  const start=task.match(/  start\(foregroundOnly:[\s\S]*?\n  }/)[0]
+  const Task=new Function(stripTypeScriptTypes('class T {\n'+start+'\n}',{mode:'transform'})+'\nreturn T')()
+  for(const manualResume of [false,true]){
+    const t=Object.assign(new Task(),{source:{manualResume},stopped:'background',queued:false,
+      pending:()=>true,owner:()=>true})
+    t.start(true)
+    assert.equal(t.queued,!manualResume)
+    t.start()
+    assert.ok(t.queued)
+  }
+})
+
+test('a share login resumes only the intended owner, bookmark and download location choice',async()=>{
+  const {model,state,file}=sharedPanel()
+  const calls=[]
+  model.load=async (path,after,bookmark)=>{model.session={};calls.push([path,after,bookmark])}
+  model.downloadBatch=async (_items,after,groups,choose)=>{calls.push([after,groups,choose])}
+  state.owner='original'
+  await model.resumeShare([],undefined,[],[],{owner:'original',bookmark:'selected'})
+  assert.deepEqual(calls.splice(0),[[[],true,'selected']])
+  state.owner='other'
+  await model.resumeShare([],undefined,[],[],{owner:'original',bookmark:'selected'})
+  await model.resumeShare([file],undefined,[],[],{owner:'original',chooseFolder:true})
+  assert.ok(calls.every(([path,after,bookmark])=>after===true&&!bookmark&&!path.length))
+  calls.length=0
+  state.owner='original'
+  await model.resumeShare([file],undefined,[],[],{owner:'original',chooseFolder:true})
+  assert.deepEqual(calls.at(-1),[true,[],true])
+})
+
+test('changing from inside a drive or share clears the previous listing before opening the new root',()=>{
+  for(const drive of [false,true])for(const result of ['switch','same','off','add','relogin','cancel']){
+    const {model,events,owner}=panel()
+    owner.close=()=>events.push('closed')
+    Object.assign(model,{drive,account:drive?owner:undefined,session:drive?undefined:{cancel:()=>events.push('closed')},
+      terms:{clear(){},bind(){}},accountRound:0,personal:drive,chosen:['old'],savedFiles:[{}],
+      onPresence:(id,status)=>events.push(status),nativeDrive:()=>true,
+      onClose:()=>events.push('exit'),load:(path,signed)=>events.push(['list',path,signed]),
+      enterDrive:adding=>events.push(['open',!!adding,model.reloginId]),
+      beginLogin:(_roots,_preview,_save,_groups,retry)=>events.push(['login',retry.owner,retry.root])})
+    model.beginAccounts()
+    const round=model.accountRound
+    assert.equal(model.sheetVisible,true)
+    model.chooseAccount(round-1,true,'stale')
+    assert.equal(model.sheetVisible,true)
+    if(result==='switch'||result==='off'){
+      model.changeAccount('quark',result==='switch'?'check':'off')
+      assert.deepEqual(model.stack,[])
+      assert.deepEqual(model.items,[])
+      assert.deepEqual(model.chosen,[])
+      assert.deepEqual(model.savedFiles,[])
+      assert.ok(events.includes('closed'))
+    }
+    if(result==='off'||result==='cancel')model.closeSheet()
+    else model.chooseAccount(round,result==='add'||result==='relogin',result==='relogin'?'specific':'')
+    assert.equal(events.some(e=>Array.isArray(e)),false)
+    model.finishSheet()
+    const id=result==='relogin'?'specific':''
+    if(result==='add'||result==='relogin')assert.deepEqual(events.at(-1),drive?['open',true,id]:['login',id,true])
+    if(result==='switch')assert.deepEqual(events.at(-1),drive?['open',false,'']:['list',[],true])
+    if(result==='off')assert.deepEqual(events.at(-1),drive?'exit':['list',[],false])
+    if(result==='same'||result==='cancel'){
+      assert.deepEqual(model.stack,[{id:'here'}])
+      assert.deepEqual(events,[])
+    }
+    const n=events.length
+    model.finishSheet()
+    assert.equal(events.length,n)
   }
 })

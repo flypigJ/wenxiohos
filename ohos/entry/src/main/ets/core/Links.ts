@@ -100,6 +100,96 @@ export function tianyiCopyLabel(url: string): PublicShareRoute | undefined {
   return label ? { url: url.slice(0, start), id: share.id, code: label[1] } : undefined
 }
 
+// The Unicom desktop and H5 pages put the public ID in the query or hash.
+// Preserve the route and client ID. Only a separately stored code may be removed.
+function wopanShareRoute(url: string): PublicShareRoute | undefined {
+  const match = /^(https:\/\/(?:pan\.wo\.cn|panservice\.mail\.wo\.cn)(?:\/s\/([a-z0-9_-]{1,200})\/?|(?:\/h5\/wocloudshare)?\/?(?:#\/share_code)?))\?([^?#]+)$/i.exec(url)
+  if (!match) return undefined
+  const kept: string[] = []
+  let id = match[2] ?? ''
+  let code = ''
+  let client = false
+  let from = false
+  for (const pair of match[3].split('&')) {
+    if (!code && /^shareCode=[a-z0-9_-]{1,32}$/i.test(pair)) {
+      code = pair.slice(pair.indexOf('=') + 1)
+      continue
+    }
+    if (!id && /^(?:shareId|surl)=[a-z0-9_-]{1,200}$/i.test(pair)) id = pair.slice(pair.indexOf('=') + 1)
+    else if (!client && /^clientId=\d{10}$/i.test(pair)) client = true
+    else if (!from && pair === 'from=copy') from = true
+    else return undefined
+    kept.push(pair)
+  }
+  if (!id) return undefined
+  return { url: match[1] + (kept.length ? '?' + kept.join('&') : ''), id, code }
+}
+
+// These readers accept a public ID in the URL. Only keep the exact ID
+// parameter (and CTFile's numeric folder). A second ID, passcode or unknown
+// field makes the URL unsuitable for history, even if browsing could work.
+function directoryShareRoute(url: string): PublicShareRoute | undefined {
+  if (!/[?#]/.test(url)) return undefined
+  const parts = /^(https:\/\/([a-z0-9.-]+))((?:\/?#)?\/[a-zA-Z0-9_/-]*)?(?:([?#])([^?#]+))?$/.exec(url)
+  if (!parts) return undefined
+  const host = parts[2]
+  const platform = classify(host)
+  const path = parts[3] ?? ''
+  const fragment = path.includes('#')
+  const route = path.replace(/^\/?#\//, '/')
+  if (fragment && (platform !== 'ctfile' || parts[4] === '#')) return undefined
+  let idKey = ''
+  let id = ''
+  if (host === 'pan.baidu.com' && /^\/share\/(?:init|link)\/?$/.test(route)) {
+    idKey = 'surl'
+  } else if (host === 'pan.baidu.com') {
+    id = /^\/s\/1([\w-]{1,128})\/?$/.exec(route)?.[1] ?? ''
+  } else if (platform === 'pan123' && /^(?:\/(?:s|123pan))?\/?$/.test(route)) {
+    idKey = 'sk'
+  } else if ((host === 'yun.139.com' || host === 'caiyun.139.com') && /^\/share(?:web)?\/?$/.test(route)) {
+    idKey = 'linkid'
+  } else if (host === 'yun.139.com' || host === 'caiyun.139.com') {
+    id = /^\/w\/(?:i\/)?([\w-]{1,128})\/?$/.exec(route)?.[1] ?? ''
+  } else if (host === 'share.weiyun.com') {
+    id = /^\/(?:s\/)?([\w-]{1,128})\/?$/.exec(route)?.[1] ?? ''
+  } else if (platform === 'ctfile') {
+    id = /^\/(?:f|file|d|dir|s)\/([a-zA-Z0-9]+(?:[-_][a-zA-Z0-9]+)*)\/?$/.exec(route)?.[1] ?? ''
+  } else if (platform === 'pan123') {
+    id = /^\/(?:s|123pan)\/([\w-]{1,128})\/?$/.exec(route)?.[1] ?? ''
+  } else if (/^(?:pan\.)?xunlei\.com$/.test(host) || /^(?:www\.)?(?:mypikpak\.(?:com|net)|guangyapan\.com)$/.test(host)) {
+    id = /^\/s\/([\w-]{1,128})\/?$/.exec(route)?.[1] ?? ''
+  } else if (/^(?:(?:www|share)\.)?feijipan\.com$/.test(host)) {
+    id = /^\/s\/([a-zA-Z0-9]{4,64})\/?$/.exec(route)?.[1] ?? ''
+  } else if (/^(?:www\.)?ilanzou\.com$/.test(host)) {
+    id = /^\/s\/([\w-]{2,128})\/?$/.exec(route)?.[1] ?? ''
+  }
+  if (idKey ? parts[4] !== '?' : !id) return undefined
+  let kept = ''
+  let code = ''
+  for (const pair of parts[5] ? parts[5].split('&') : []) {
+    const at = pair.indexOf('=')
+    const key = at < 0 ? '' : pair.slice(0, at).toLowerCase()
+    const value = pair.slice(at + 1)
+    if (idKey && key === idKey && !id && /^[\w-]{1,128}$/.test(value)) {
+      kept = pair
+      id = value
+    } else if (platform === 'ctfile' && !kept && parts[4] === '?' && key === 'd' && /^\d{1,32}$/.test(value)) {
+      kept = pair
+    } else {
+      const special = ['ctfile', 'feijipan', 'ilanzou'].includes(platform)
+      const named = /^(?:pwd|pass|passcode|password|pass_code|accesscode)$/.test(key) ||
+        special && key === 'code' || platform === 'ctfile' && key === 'p'
+      if (code || (!named && !(at < 0 && special && parts[4] === '#'))) return undefined
+      try { code = decodeURIComponent(value) } catch { return undefined }
+      if (!/^[a-zA-Z0-9]{1,12}$/.test(code) || /^https?$/i.test(code)) return undefined
+      if ((platform === 'feijipan' || platform === 'ilanzou') && code.length !== 4) return undefined
+      if (platform === 'pikpak' && (code.length < 4 || code.length > 10)) return undefined
+    }
+  }
+  if (!id) return undefined
+  return { url: parts[1] + path + (kept ? '?' + kept : ''), id, code }
+}
+
 // These providers place a public ID in the fragment or in a bare /m/i?ID.
 // Match the entire address. Trimming an unknown suffix could change which
 // share is opened or accidentally preserve a private URL in the library.
@@ -113,7 +203,7 @@ export function publicShareRoute(url: string): PublicShareRoute | undefined {
   if (mobile && (!pass || pass[1] === '&')) return { url: path, id: mobile[1], code: pass?.[2] ?? '' }
   const plane = /^(https:\/\/(?:www\.)?feijipan\.com\/?#\/s\/([A-Za-z0-9]{4,64})\/?)(?:\?(?:code|pwd|passcode|password|pass)=([A-Za-z0-9]{4}))?$/.exec(url)
   if (plane) return { url: plane[1], id: plane[2], code: plane[3] ?? '' }
-  return aliyunShareRoute(url) ?? tianyiShareRoute(url)
+  return aliyunShareRoute(url) ?? tianyiShareRoute(url) ?? wopanShareRoute(url) ?? directoryShareRoute(url)
 }
 
 interface PastedLink {
@@ -131,7 +221,7 @@ interface PastedCode {
 
 function pastedCodes(input: string): PastedCode[] {
   const codes: PastedCode[] = []
-  const labels = /(?:提取码|密码|访问码|口令|pwd)\s*(?:[为是]\s*)?(?:[:：=]\s*)?(?:[\[【（(]\s*)?([a-z0-9]{1,12})(?![a-z0-9])/ig
+  const labels = /(?:提取码|访问密码|密码|访问码|口令|pwd)\s*(?:[为是]\s*)?(?:[:：=]\s*)?(?:[\[【（(]\s*)?([a-z0-9]{1,12})(?![a-z0-9])/ig
   let match = labels.exec(input)
   while (match) {
     const param = /^pwd/i.test(match[0]) && /[a-z0-9_?&#]/i.test(input.charAt(match.index - 1))
@@ -164,7 +254,7 @@ function allowsLabel(platform: string, value: string, url: string = ''): boolean
 function beforeLabel(platform: string, url: string): boolean {
   if (platform === 'aliyun') return !!aliyunShareRoute(url)
   if (platform === 'tianyi') return !!tianyiShareRoute(url)
-  if ((platform === 'c139' || platform === 'feijipan') && publicShareRoute(url)) return true
+  if (publicShareRoute(url)) return true
   if (/[?#]/.test(url)) return false
   if (platform === 'weiyun') return /^https?:\/\/share\.weiyun\.com\/(?:s\/)?[\w-]+\/?$/i.test(url)
   if (platform === 'c139') return /^https?:\/\/[^/]+\/w\/(?:i\/)?[\w-]+\/?$/i.test(url)
@@ -209,8 +299,8 @@ function attachCodes(text: string, entries: PastedLink[], codes: PastedCode[]): 
 export function parseLinks(raw: string): Link[] {
   const input = raw.slice(0, 32768).replace(/https?\\:\/\//gi, (s: string) => s.replace('\\', ''))
     .replace(/([a-z0-9.:/?&=_%-])(?:删|%e5%88%a0)+(?=[a-z0-9.:/?&=_%-])/ig, '$1')
-    .replace(/\[(https:\/\/(?:www\.)?(?:alipan|aliyundrive)\.com[^\s\[\]()]{1,520})\]\(\1\)/g,
-      (whole: string, address: string) => aliyunShareRoute(address) ? address : whole)
+    .replace(/\[(https:\/\/[^\s\[\]()]{1,552})\]\(\1\)/g,
+      (whole: string, address: string) => publicShareRoute(address) ? address : whole)
     .replace(/\[(https:\/\/(?:h5\.)?cloud\.189\.cn\/[^\s\[\]()]{1,520})\]\(\1\)/g, '$1')
   const re = /magnet:\?xt=urn:btih:[\da-z]+[^\s<>"，。]*|ed2k:\/\/(?:\|file\||%7cfile%7c)[^\s<>，。]+|(?:https?:\/\/|(?:[a-z0-9][a-z0-9.-]*\.[a-z]{2,})\/)[^\s<>"'，。；！、【】《》「」“”‘’\u200b]+/ig
   const codes = pastedCodes(input)
@@ -254,7 +344,7 @@ export function parseLinks(raw: string): Link[] {
     const ali = platform === 'aliyun' ? aliyunShareRoute(url) : undefined
     if (platform === 'aliyun' && !ali) continue
     if (ali) url = ali.url
-    const route = platform === 'c139' || platform === 'feijipan' || platform === 'tianyi' ? publicShareRoute(url) : ali
+    const route = ali ?? publicShareRoute(url)
     const blocked = ali?.fast === true || platform === 'tianyi' && !route
     const embedded = blocked ? '' : route?.code || (provider && pwd ? pwd[1] : '')
     const code = embedded || copied?.code || ''
@@ -296,7 +386,7 @@ export function libraryLink(link: Link): Link | undefined {
   const url = route ? route.url : link.code && /^[a-z0-9]{1,12}$/i.test(link.code) ?
     link.url.replace(/[?#](?:pwd|passcode|password|pass)=([a-z0-9]{1,12})$/i,
       (whole: string, code: string) => code === link.code ? '' : whole) : link.url
-  if (!route && /[?#]/.test(url)) return undefined
+  if (!route && (/[?#]/.test(url) || url !== link.url && !beforeLabel(link.platform, url))) return undefined
   const entry: Link = { url, name: link.name, label: link.label, platform: link.platform, code: link.code }
   return publicHistory(entry) ? entry : undefined
 }
@@ -305,6 +395,7 @@ export function libraryLink(link: Link): Link | undefined {
 // decoded JSON field. Never URL-decode that field a second time.
 export function validShareCode(platform: string, code: string): boolean {
   if (typeof code !== 'string') return false
+  if (platform === 'wopan') return /^[a-z0-9_-]{1,32}$/i.test(code)
   return platform === 'quark' || platform === 'uc' ?
     /^[a-z0-9._+%~-]{1,128}$/i.test(code) : /^[a-z0-9]{1,12}$/i.test(code)
 }
@@ -338,6 +429,9 @@ export function retainShareCodes(links: Link[], addresses: string[], previous: L
 export function publicHistory(link: Link): boolean {
   const host = hostOf(link.url)
   if (!host || link.platform === 'direct' || classify(host) !== link.platform || link.url.length > 512) return false
+  // A literal escaped "#" in an ID is fine. A hidden query or fragment
+  // assignment is not a public ID and cannot go to preferences or backups.
+  if (/%(?:25)*(?:3f|23|26)(?:[a-z0-9_.+-]|%[a-f0-9]{2}){1,64}(?:=|%(?:25)*3d)/i.test(link.url)) return false
   if (link.platform === 'aliyun') {
     const route = aliyunShareRoute(link.url)
     return !!route && route.url === link.url && (!route.fast || !link.code)

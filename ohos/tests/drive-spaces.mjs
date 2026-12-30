@@ -101,10 +101,10 @@ const crypto={createMd:algo=>{
   const hash=createHash(algo)
   return {async update(v){hash.update(v.data)},async digest(){return {data:hash.digest()}}}
 }}
-function mobileFixture(responses) {
+function mobileFixture(responses,envelope=ok) {
   const {Mobile}=loadDrive(['drives/Session.ets','drives/Mobile.ets'],['Mobile'],{crypto})
   const basic=Buffer.from('pc:fixture-account:session').toString('base64')
-  return driveFixture(Mobile,'c139',responses.map(ok),{
+  return driveFixture(Mobile,'c139',responses.map(envelope),{
     cookie:true,access:'authorization=Basic%20'+encodeURIComponent(basic)+'; ud_id=guest-domain; skey=fixture'
   })
 }
@@ -133,6 +133,45 @@ test('Mobile switches account shape only for downloads and validates the issued 
   assert.ok(calls.every(c=>c.headers['x-yun-svc-type']==='2'&&c.headers['mcloud-skey']==='fixture'))
   await verifyReadOnly(drive,calls,root,file)
 })
+test('Mobile blocks explicit denials on personal and household tickets even alongside a usable URL',async()=>{
+  for(const family of [false,true]){
+    const ticket=family?{contentID:'doc1',downloadURL:fileUrl}:{fileId:'doc1',downloadUrl:fileUrl}
+    const denial=[{canDownload:false},{downloadBlocked:true},{downloadBlocked:'1'},{result:{allowDownload:0}},
+      {result:{downloadBlocked:true}}]
+    for(const outer of [false,true]){
+      const input=family?[household,parent,child]:[]
+      const start=input.length
+      input.push(...denial.map(flag=>outer?ticket:{...ticket,...flag}),{...ticket,downloadBlocked:'0'})
+      const {drive,calls}=mobileFixture(input,(data,i)=>outer&&i>=start?{...ok(data),...denial[i-start]}:ok(data))
+      let file={id:'doc1',folder:false,name:'test.jpg',bytes:1024,download:'',spaceId:'0'}
+      if(family){
+        const root=(await drive.list('@spaces'))[1]
+        const [dir]=await drive.list(root.id)
+        file=(await drive.list(dir.id))[0]
+      }
+      for(const flag of denial)await assert.rejects(drive.direct(file),/不允许下载/,JSON.stringify(flag))
+      assert.equal(await drive.direct(file),fileUrl)
+      assert.equal(calls.length,input.length)
+    }
+  }
+})
+
+test('Mobile never requests a ticket for a blocked personal or household directory entry',async()=>{
+  const own={fileId:'doc1',name:'test.jpg',size:'1024',type:'file'}
+  for(const flag of [{downloadBlocked:true},{result:{canDownload:false}}]){
+    const {drive,calls}=mobileFixture([{items:[{...own,...flag}]},household,parent,{...child,...flag}])
+    const [personal]=await drive.list('0')
+    const root=(await drive.list('@spaces'))[1]
+    const [dir]=await drive.list(root.id)
+    const [shared]=await drive.list(dir.id)
+    for(const row of [personal,shared]){
+      assert.equal(row.downloadBlocked,true)
+      await assert.rejects(drive.direct(row),/可下载/)
+    }
+    assert.equal(calls.length,4)
+  }
+})
+
 test('Mobile rejects a changed root, malformed path, duplicate household, and incomplete pagination',async()=>{
   for(const path of ['root:/unrelated/dir1','root:/main/../dir1','root:/main/dir1/child']){
     const {drive}=mobileFixture([household,parent,{...child,path}])

@@ -155,13 +155,18 @@ test('123 guest rows and later-page denials also disable temporary downloads, re
 
 test('123 guest metadata belongs to the exact kind when a folder and file use the same ID', async () => {
   const file = {...row(1), Etag:'file-etag', S3KeyFlag:'file-s3', StorageNode:'file-storage'}
-  const folder = {...row(1), Type:1, FileName:'directory'}
+  const folder = {...row(1), Type:1, FileName:'directory', S3KeyFlag:'dir-s3', Etag:'dir-etag', StorageNode:'dir-storage'}
   const s = fixture([{code:0,data:{InfoList:[file,folder],Next:'-1'}}])
   const share = s.share()
-  const [item] = await share.list('')
-  const request = {platform:'pan123',items:[item]}
+  const [item,directory] = await share.list('')
+  const request = {platform:'pan123',items:[directory,item]}
   share.restore(request)
-  assert.deepEqual(request.details,[{id:'1',etag:file.Etag,s3:file.S3KeyFlag,storage:file.StorageNode}])
+  assert.deepEqual(request.details,[
+    {id:'1',folder:true,etag:folder.Etag,s3:folder.S3KeyFlag,storage:folder.StorageNode},
+    {id:'1',folder:false,etag:file.Etag,s3:file.S3KeyFlag,storage:file.StorageNode}
+  ])
+  item.folder=true
+  assert.throws(()=>share.restore({platform:'pan123',items:[item]}))
 })
 
 test('123 guest copy uses only a consistent, full original Etag from the selected directory', async () => {

@@ -45,6 +45,7 @@ export class DownloadSource {
   private readonly ordinary: number
   private readonly fastEnabled: () => boolean
   private staleReservation: boolean = false
+  private refused: boolean = false
 
   constructor(url: string, headers: Record<string, string>, size: number, refresh: MediaRefresh,
     save: () => boolean, retries: number = 2, ordinary: number = 0, fastEnabled: () => boolean = () => false) {
@@ -61,7 +62,8 @@ export class DownloadSource {
   url(): string { return this.issued.url }
   headers(): Record<string, string> { return this.issued.headers }
   replaced(): boolean { return this.staleReservation }
-  denied(): boolean { return expiredStatus(this.status) }
+  restoreRefusal(): void { this.refused = true }
+  denied(): boolean { return this.refused || expiredStatus(this.status) }
   canRenew(): boolean { return !this.closed && this.attempts < this.renewals }
   resetBudget(): void { this.attempts = 0 }
 
@@ -171,6 +173,7 @@ export class DownloadSource {
     this.staleReservation = !reserved
     this.issued = ticket
     this.status = 0
+    this.refused = false
     if (!changedRoute) return
     resetRate(changedRoute)
     changedRoute.activeLanes = 0

@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
-const code=['core/Providers.ts','cloud/AccountCookies.ets','media/CloudMarks.ets','cloud/AccountStore.ets','cloud/Files.ts','cloud/NameTransliterator.ets','cloud/FileFavorites.ets',
+const code=['core/Providers.ts','core/Links.ts','cloud/AccountCookies.ets','media/CloudMarks.ets','cloud/AccountStore.ets','cloud/Files.ts','cloud/NameTransliterator.ets','cloud/FileFavorites.ets',
   'cloud/ContentLinks.ts','cloud/Personal.ets','cloud/DriveLogin.ets'].map(file=>
   readFileSync(new URL('../entry/src/main/ets/'+file,import.meta.url),'utf8')
     .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
@@ -55,6 +55,9 @@ async function setup(database=new DatabaseSync(':memory:')){
   const login=async(subject,platform='quark',suffix='one')=>{
     await store.prepareLogin()
     const auth={platform,subject,access:platform==='baidu'?'BDUSS=synthetic-'+subject:'__pus=synthetic-'+subject+'; __puus='+suffix,cookie:platform!=='aliyun',device:'',client:''}
+    if(platform==='wopan'){auth.cookie=false;auth.access='fixture'}
+    if(platform==='tianyi')auth.access='LOGIN_USER=fixture'
+    if(platform==='c139')auth.access='skey=fixture'
     await store.accept(store.begin(auth),auth,subject,subject)
     store.finishLogin()
     return FileFavorites.bind(platform)
@@ -508,4 +511,271 @@ test('legacy arrays migrate on first edit, keep Baidu digests, and never silentl
   await assert.rejects(old.list())
   await assert.rejects(old.save([root],target))
   assert.equal(raw,corrupt)
+})
+
+const sharedLink=(id='one')=>({platform:'quark',url:'https://pan.quark.cn/s/'+id,name:'分享',label:'夸克网盘',code:'p4ss'})
+test('shared files reopen under the same link and verified owner without retaining old grants or identifiers',async t=>{
+  const {database,store,login,FileFavorites}=await setup()
+  t.after(()=>database.close())
+  await login('first')
+  const first=store.ownerId('quark')
+  const saved=FileFavorites.bindShare(sharedLink(),'root-a')
+  await saved.list()
+  const parent=folder('folder-raw-id'), item=file('file-raw-id')
+  const [row]=await saved.save([parent],item,'复习')
+  assert.equal(saved.find([row],[parent],item)?.id,row.id)
+  assert.deepEqual(await FileFavorites.bindShare(sharedLink('two'),'root-b').list(),[])
+  const payload=database.prepare('SELECT * FROM shared_favorites').get()
+  assert.equal(payload.owner,first)
+  assert.equal(payload.address,sharedLink().url)
+  assert.equal(payload.code,'p4ss')
+  assert.doesNotMatch(JSON.stringify(payload),/private-grant|folder-raw-id|file-raw-id|secret-cookie|signed|preview/)
+  assert.equal((await FileFavorites.bind('quark').list()).length,0)
+  const [entry]=await FileFavorites.shared()
+  assert.equal(entry.note,'复习')
+  assert.equal(entry.name,item.name)
+  assert.equal((await entry.open()).code,'p4ss')
+  assert.doesNotMatch(JSON.stringify(entry),/p4ss|https|file-raw-id|folder-raw-id/)
+  const calls=[]
+  const fresh={...item,grant:'new'}
+  const landing=await saved.open(row,async(id,parents)=>{
+    calls.push([id,parents.map(d=>d.id)])
+    return id===''?[parent]:[fresh]
+  },()=>true)
+  assert.deepEqual(calls,[['',[]],[parent.id,[parent.id]]])
+  assert.equal(landing.focus.grant,'new')
+  const rebound=FileFavorites.bindShare(sharedLink(),'replaced-root')
+  const [old]=await rebound.list()
+  await assert.rejects(rebound.open(old,async id=>id?[fresh]:[parent],()=>true))
+  await assert.rejects(saved.open(row,async id=>id?[{...fresh,bytes:789}]:[parent],()=>true))
+  await assert.rejects(saved.open(row,async id=>id?[fresh,fresh]:[parent],()=>true))
+  await login('second')
+  assert.equal(entry.valid(),false)
+  await assert.rejects(entry.open())
+  await assert.rejects(entry.remove())
+  assert.deepEqual(await FileFavorites.shared(),[])
+  await FileFavorites.bindShare(sharedLink(),'root-a').save([],item)
+  await store.forget('quark',first)
+  assert.equal(database.prepare('SELECT count(*) FROM shared_favorites').get()['count(*)'],1)
+  const [current]=await FileFavorites.shared()
+  await current.remove()
+  assert.equal(database.prepare('SELECT count(*) FROM shared_favorites').get()['count(*)'],0)
+  await assert.rejects(current.open())
+})
+
+test('guest share folders use real directory IDs and late home actions cannot select a replacement',async t=>{
+  const {database,FileFavorites,store}=await setup()
+  t.after(()=>database.close())
+  assert.equal(FileFavorites.bindShare({...sharedLink(),url:sharedLink().url+'?token=not-a-location'},'root'),undefined)
+  const shelf=FileFavorites.bindShare(sharedLink(),'root-a')
+  const root=folder('first')
+  const [saved]=await shelf.save([],root)
+  const [home]=await FileFavorites.shared()
+  const calls=[]
+  const landing=await shelf.open(saved,async(id,parents)=>{
+    calls.push([id,parents.map(d=>d.id)])
+    return id===''?[root]:[file()]
+  },()=>true)
+  assert.deepEqual(calls,[['',[]],['first',['first']]])
+  assert.equal(landing.path[0].id,'first')
+  assert.equal(landing.files.length,1)
+  await shelf.save([],file())
+  await assert.rejects(home.remove())
+  assert.equal((await FileFavorites.shared()).length,2)
+  await store.clear()
+  assert.equal((await FileFavorites.shared()).length,0)
+})
+
+test('an Aliyun favorite survives the switch between implicit and explicit roots without duplicating it',async t=>{
+  const {login,database}=await setup()
+  t.after(()=>database.close())
+  const shelf=await login('first','aliyun')
+  const space={...folder('one:root'),space:true,spaceId:'one:root'}
+  const child={...folder('one:directory'),spaceId:space.id}
+  const leaf={...file('one:document'),spaceId:space.id}
+  const [row]=await shelf.save([child],leaf)
+  const calls=[]
+  const opened=await shelf.open(row,async parent=>{
+    calls.push(parent)
+    return parent==='@spaces'?[space]:parent===space.id?[child]:[leaf]
+  },()=>true)
+  assert.deepEqual(calls,['@spaces','one:root','one:directory'])
+  assert.deepEqual(opened.path.map(d=>d.id),[space.id,child.id])
+  const rows=await shelf.save([space,child],leaf)
+  assert.equal(rows.length,1)
+  assert.equal(shelf.find(rows,[child],leaf)?.id,row.id)
+  await assert.rejects(shelf.open(rows[0],async()=>[{...space,readOnly:true}],()=>true))
+})
+
+test('family favorites are read-only references to a reissued space and cannot fall back to personal IDs',async t=>{
+  const {login,database}=await setup()
+  t.after(()=>database.close())
+  for(const platform of ['tianyi','wopan','c139']){
+    const shelf=await login('first',platform)
+    const root='@'+platform+':f-1'
+    const space={...folder(root),spaceId:root,space:true,readOnly:true}
+    const child={...folder(root+':d:dir'),spaceId:root,readOnly:true}
+    const leaf={...file(root+':f:file'),spaceId:root,readOnly:true}
+    const [row]=await shelf.save([space,child],leaf)
+    assert.equal(row.file.readOnly,true)
+    const hits=[]
+    const walk=async id=>{
+      hits.push(id)
+      return id==='@spaces'?[space]:id===space.id?[child]:[leaf]
+    }
+    const landing=await shelf.open(row,walk,()=>true)
+    assert.deepEqual(hits,['@spaces',root,child.id])
+    assert.equal(landing.focus,leaf)
+    assert.equal(shelf.find([row],[space,child],leaf).id,row.id)
+    assert.equal(shelf.locate(row,[{...leaf,readOnly:false}]),undefined)
+    assert.equal(shelf.locate(row,[{...leaf,spaceId:root+'wrong'}]),undefined)
+    await assert.rejects(shelf.open(row,async()=>[],()=>true))
+    await assert.rejects(shelf.open(row,async()=>[{...space,readOnly:false}],()=>true))
+    await assert.rejects(shelf.save([child],leaf))
+    await assert.rejects(shelf.save([],leaf))
+    await assert.rejects(shelf.save([space],{...leaf,id:root+':d:file'}))
+    await assert.rejects(shelf.save([space],{...leaf,spaceId:root+'other'}))
+    await assert.rejects(shelf.save([space],{...leaf,id:'file',readOnly:false}))
+  }
+})
+
+test('the native share panel opens a home bookmark with fresh grants and never replaces a newer directory',async t=>{
+  const {database,FileFavorites}=await setup()
+  t.after(()=>database.close())
+  const link=sharedLink()
+  const folderRow=folder('folder-a'), leaf=file('document')
+  const shelf=FileFavorites.bindShare(link,'same-id')
+  await shelf.save([folderRow],leaf)
+  const [home]=await FileFavorites.shared()
+  const cloud=readFileSync(new URL('../entry/src/main/ets/cloud/CloudPanel.ets',import.meta.url),'utf8')
+  const methods=['bindFavorites','clearFavorites','showFavoriteRows','locateFavorite','favoriteOpened',
+    'savedKeys','favoriteLocation','hitFavorite','readOnly'].map(name=>{
+    const head=cloud.search(new RegExp('^  private (?:async )?'+name+'\\(','m'))
+    assert.notEqual(head,-1,name)
+    return cloud.slice(head,cloud.indexOf('\n  }',head)+4)
+  })
+  let problem=''
+  const trips=[],closed=[]
+  class Session{
+    constructor(){this.shareId='same-id'}
+    usesAccount(){return false}
+    cancel(){closed.push(this)}
+    async list(id,path){
+      trips.push([id,path.map(f=>f.id)])
+      if(!id && problem==='replaced')this.shareId='other'
+      if(id && problem==='moved')panel.driveRead++
+      if(id && problem==='login'){this.loginRequired=true;throw new Error('登录已过期')}
+      return id?[{...leaf,grant:'new-grant'}]:[folderRow]
+    }
+  }
+  const Model=new Function('FileFavorites','ShareSession','changeDirection','DriveLogin',
+    stripTypeScriptTypes('class Model {\n'+methods.join('\n')+'\n}',{mode:'transform'})+'\nreturn Model')(FileFavorites,Session,()=>0,{expired:e=>e.message==='登录已过期'})
+  const previous=new Session(),panel=Object.assign(new Model(),{drive:false,stack:[],link:await home.open(),
+    session:previous,sharedTarget:home.id,canSaveShare:()=>true,fastShare:()=>false,listingCurrent:()=>true,
+    driveRead:5,history:{clear(){}},setDirection(){},clearSelection(){},reveal(row){this.focus=row},
+    failure(e){this.error=e.message},toast(message){this.toastText=message}})
+  await panel.bindFavorites()
+  assert.equal(panel.favoritesReady,true)
+  assert.deepEqual(trips,[['',[]],[folderRow.id,[folderRow.id]]])
+  assert.equal(panel.focus.grant,'new-grant')
+  assert.equal(panel.hitFavorite(panel.stack,leaf),'取消收藏')
+  assert.deepEqual(panel.savedKeys(),['f:document'])
+  assert.deepEqual(closed,[previous])
+  const live=panel.session
+  problem='login'
+  const requested=[]
+  panel.nativeDrive=()=>true
+  panel.requestLogin=(...args)=>requested.push(args)
+  await panel.locateFavorite(home.id,true)
+  assert.deepEqual(requested,[[[],undefined,true,[],[],{bookmark:home.id}]])
+  await panel.locateFavorite(home.id,true,true)
+  assert.equal(requested.length,1)
+  assert.equal(panel.session,live)
+  assert.equal(panel.error,'登录已过期')
+  for(problem of ['replaced','moved']){
+    panel.sheetVisible=false
+    panel.busy=false
+    panel.focus=undefined
+    await panel.locateFavorite(home.id,true)
+    assert.equal(panel.focus,undefined)
+    assert.equal(panel.session,live)
+    assert.equal(closed.includes(live),false)
+  }
+})
+
+test('Baidu share folder bookmarks check fs IDs on every component before reading children',async t=>{
+  const {database,FileFavorites}=await setup()
+  t.after(()=>database.close())
+  const link={...sharedLink(),platform:'baidu',label:'百度网盘',url:'https://pan.baidu.com/s/1abcdEfghij'}
+  const shelf=FileFavorites.bindShare(link,'root')
+  const dir={...folder('/Folder'),grant:'123456789012345678'}
+  const swapped={...dir,grant:'223456789012345678'}
+  const [saved]=await shelf.save([],dir)
+  assert.equal(shelf.locate(saved,[swapped]),undefined)
+  assert.deepEqual(shelf.sharedKeys([saved],[],[swapped]),[])
+  assert.equal(shelf.locate(saved,[dir]),dir)
+  const child={...file('789','Study.pdf'),grant:undefined}
+  await shelf.save([dir],child)
+  const [record]=await FileFavorites.bindShare(link,'root').list().then(rows=>rows.filter(r=>!r.file.folder))
+  const calls=[]
+  const list=async parent=>{calls.push(parent);return parent?[child]:[swapped]}
+  await assert.rejects(shelf.open(saved,list,()=>true),/移动或变化/)
+  await assert.rejects(shelf.open(record,list,()=>true),/移动或变化/)
+  assert.deepEqual(calls,['',''])
+  assert.equal((await shelf.open(record,async parent=>parent?[child]:[dir],()=>true)).focus,child)
+  assert.ok(!database.prepare('SELECT items FROM shared_favorites').get().items.includes(dir.grant))
+  for(const grant of [undefined,'0','bad']) await assert.rejects(shelf.save([],{...dir,grant}))
+})
+
+test('the last share removal clears its address and code even when categories remain',async t=>{
+  const {database,FileFavorites}=await setup()
+  t.after(()=>database.close())
+  const shelf=FileFavorites.bindShare(sharedLink(),'root')
+  const stored=()=>database.prepare('SELECT address,code FROM shared_favorites').get()
+  await shelf.organize({kind:'create',name:'备忘'})
+  assert.equal(stored().address,'')
+  await shelf.save([],file())
+  assert.equal(stored().code,sharedLink().code)
+  const [home]=await FileFavorites.shared()
+  await home.remove()
+  assert.equal(stored().address,'')
+  assert.equal(stored().code,'')
+  const rebound=FileFavorites.bindShare(sharedLink(),'root')
+  assert.deepEqual(await rebound.list(),[])
+  assert.equal(rebound.folders()[0].name,'备忘')
+  await rebound.save([],file())
+  assert.equal((await (await FileFavorites.shared())[0].open()).code,sharedLink().code)
+})
+
+test('a damaged share is isolated without erasing it or hiding other bookmarks',async t=>{
+  const {database,FileFavorites}=await setup()
+  t.after(()=>database.close())
+  for(const id of ['good','broken'])await FileFavorites.bindShare(sharedLink(id),'root').save([],file(id,id))
+  database.prepare("UPDATE shared_favorites SET items='not-json' WHERE address=?").run(sharedLink('broken').url)
+  let unreadable=0
+  const visible=await FileFavorites.shared(()=>{unreadable++})
+  assert.equal(unreadable,1)
+  assert.deepEqual(visible.map(row=>row.name),['good'])
+  assert.equal(database.prepare("SELECT count(*) n FROM shared_favorites WHERE items='not-json'").get().n,1)
+})
+
+test('Tianyi and Wopan share bookmarks survive a runtime restart but cannot follow a changed short-link identity',async t=>{
+  const {database,FileFavorites}=await setup()
+  t.after(()=>database.close())
+  for(const [platform,url] of [['tianyi','https://cloud.189.cn/t/abc123'],['wopan','https://pan.wo.cn/?shareId=ABC']]){
+    const link={...sharedLink(),platform,url,code:''}
+    const dir={...folder('123'),contentRevision:'process1',bookmarkRevision:'a'.repeat(64)}
+    const item={...file('35'),contentRevision:'process1',bookmarkRevision:'b'.repeat(64)}
+    const again=FileFavorites.bindShare(link,'root')
+    assert.ok(again,platform)
+    await again.save([dir],item)
+    const shelf=FileFavorites.bindShare(link,'root')
+    const [saved]=await shelf.list()
+    const live={...item,contentRevision:'process2'}
+    const parent={...dir,contentRevision:'process2'}
+    assert.equal((await shelf.open(saved,async id=>id?[live]:[parent],()=>true)).focus,live)
+    await assert.rejects(shelf.open(saved,async id=>id?[live]:[{...parent,bookmarkRevision:'c'.repeat(64)}],()=>true))
+    assert.equal(shelf.locate(saved,[{...live,bookmarkRevision:'c'.repeat(64)}]),undefined)
+    assert.equal(shelf.locate(saved,[{...live,bookmarkRevision:undefined}]),undefined)
+  }
 })

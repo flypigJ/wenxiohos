@@ -56,7 +56,10 @@ export class DownloadDestination {
     if (!uri || !current()) return undefined
     const dir = await openFolder(context, uri)
     const label = dir.path.slice(dir.path.lastIndexOf('/') + 1).replace(/[\u202a-\u202e\u2066-\u2069]/g, '')
-    if (!label || !current()) return undefined
+    if (!current()) return undefined
+    if (!label || label.length > 255 || !await fs.access(dir.path, fs.AccessModeType.READ_WRITE)) throw new Error('folder')
+    await dir.check()
+    if (!current()) return undefined
     const folder: SaveFolder = { id: util.generateRandomUUID(true), label, ino: String(dir.ino), uri: '' }
     if (supportsPersistence()) {
       try {
@@ -76,6 +79,16 @@ export class DownloadDestination {
   static label(folder: SaveFolder): string {
     if (DownloadDestination.blocked.has(folder.id)) return folder.label + '（请重新选择）'
     return folder.uri ? folder.label : folder.label + '（仅本次运行）'
+  }
+
+  static same(first: SaveFolder, second: SaveFolder): boolean {
+    if (first.ino !== second.ino || !!first.uri !== !!second.uri) return false
+    const uri = first.uri || DownloadDestination.session.get(first.id)
+    return !!uri && uri === (second.uri || DownloadDestination.session.get(second.id))
+  }
+
+  static sharedSession(uri: string, folders: SaveFolder[]): boolean {
+    return folders.some((row: SaveFolder) => !row.uri && DownloadDestination.session.get(row.id) === uri)
   }
 
   private static async activate(uri: string): Promise<void> {

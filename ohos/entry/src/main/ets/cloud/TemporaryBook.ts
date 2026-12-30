@@ -77,6 +77,14 @@ export class TemporaryBook {
   // A player may return to an episode after giving its copy to the
   // queue. A stale or damaged task still blocks deletion, but cannot
   // authorize taking a new playback hold.
+  original(item: Download, capture: boolean): string {
+    const id = item.temporary
+    if (!id || (capture ? !this.held.has(id) : !this.reusable.has(id))) return ''
+    const row = this.rows.find((r: TemporaryRecord) => r.id === id)
+    if (!row || !row.copy || row.ready || row.owner !== item.owner || row.platform !== item.platform) return ''
+    return JSON.stringify([row.account, row.space, row.base, row.folder, row.copy, row.created])
+  }
+
   canReclaim(record: TemporaryRecord): boolean {
     return this.reusable.has(record.id) && !this.held.has(record.id) &&
       this.rows.some((r: TemporaryRecord) => !r.ready && r.id === record.id &&

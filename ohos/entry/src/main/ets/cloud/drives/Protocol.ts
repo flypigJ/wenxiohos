@@ -22,6 +22,7 @@ export interface Login {
 // Tokens and original share paths never enter history or the download queue.
 export interface RestoreDetail {
   id: string
+  folder?: boolean
   path?: string
   fsId?: string
   etag?: string

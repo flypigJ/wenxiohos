@@ -41,6 +41,7 @@ export struct DirectoryList {
   @Prop downloadable: boolean
   @Prop share: boolean
   @Prop canCopy: boolean = false
+  @Prop familyPath: DriveFile[] = []
   @Prop canUcShare: boolean = false
   @Prop canSave: boolean = false
   @Prop saved: string[] = []
@@ -71,7 +72,7 @@ export struct DirectoryList {
   }
 
   private copyShortcut(item: DriveFile): boolean {
-    return this.canCopy && (this.drive ? copySelection(item, this.platform) : this.direct(item) && shareCopySelection(item, this.platform))
+    return this.canCopy && (this.drive ? copySelection(item, this.platform, this.familyPath) : this.direct(item) && shareCopySelection(item, this.platform))
   }
 
   @Builder
@@ -108,6 +109,9 @@ export struct DirectoryList {
         if (this.copyShortcut(item) && this.direct(item)) {
           this.command('下载', $r('sys.symbol.arrow_down_circle'), item)
         }
+        if (this.direct(item)) {
+          this.command('下载到…', $r('sys.symbol.folder'), item)
+        }
         if (this.direct(item) && canCopyDownload(this.platform, this.drive, item)) {
           this.command('复制下载链接', $r('sys.symbol.link'), item)
         }
@@ -118,7 +122,7 @@ export struct DirectoryList {
         if (!item.folder && this.direct(item) && kind(item.name) !== 'file') {
           this.command(kind(item.name) === 'media' ? '播放' : '预览', $r('sys.symbol.eye'), item)
         }
-        if (this.canSave && !item.space && !item.readOnly) {
+        if (this.canSave && !item.space && (!this.drive || !item.readOnly || item.spaceId?.startsWith('@' + this.platform + ':'))) {
           if (this.saved.includes(fileKey(item))) { this.command('取消收藏', $r('sys.symbol.star_fill'), item) }
           else { this.command('收藏', $r('sys.symbol.star'), item) }
         }

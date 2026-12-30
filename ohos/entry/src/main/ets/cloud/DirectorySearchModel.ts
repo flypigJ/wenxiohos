@@ -157,28 +157,43 @@ export class DirectoryHistory {
   private enabled: boolean = false
   private terms: string[] = []
   private current?: () => boolean
+  private scope: string = ''
 
   bind(current: () => boolean): void {
-    this.clear()
+    this.setEnabled(false)
     this.current = current
+    this.scope = ''
   }
 
-  isEnabled(): boolean { return this.enabled }
+  // An exiting finder can still deliver menu callbacks. Retire its handle
+  // instead of rebinding it to another account, space or personal/share mode.
+  forScope(platform: string, personal: boolean, space: string, current: () => boolean): DirectoryHistory {
+    const key = JSON.stringify([platform, personal ? 'personal' : 'share', personal ? space : ''])
+    if (key === this.scope && this.current?.() && current()) return this
+    this.bind(() => false)
+    const next = new DirectoryHistory()
+    next.bind(current)
+    next.scope = key
+    return next
+  }
+
+  isEnabled(): boolean {
+    if (this.current && !this.current()) this.setEnabled(false)
+    return this.enabled
+  }
 
   setEnabled(on: boolean): void {
-    this.enabled = on
-    if (!on) this.clear()
+    this.enabled = on && (!this.current || this.current())
+    if (!this.enabled) this.clear()
   }
 
   list(): string[] {
-    if (this.current && !this.current()) this.clear()
-    return this.terms.slice()
+    return this.isEnabled() ? this.terms.slice() : []
   }
 
   add(keyword: string): void {
     const term = keyword.trim()
-    if (this.current && !this.current()) { this.clear(); return }
-    if (!this.enabled || !term || term.length > 120 || /[\u0000-\u001f\u007f]/.test(term)) return
+    if (!this.isEnabled() || !term || term.length > 120 || /[\u0000-\u001f\u007f]/.test(term)) return
     this.remove(term)
     this.terms = [term].concat(this.terms).slice(0, 12)
   }

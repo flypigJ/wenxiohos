@@ -95,6 +95,11 @@ export class TemporaryCopies {
       (!row.ready || TemporaryCopies.retry.has(row.id))
   }
 
+  static originalReceipt(item: Download, capture: boolean): string {
+    const entry = TemporaryCopies.ledger?.original(item, capture)
+    return entry ? digest(entry) : ''
+  }
+
   static reviews(): TemporaryReview[] {
     const out: TemporaryReview[] = []
     for (const row of TemporaryCopies.ledger?.detached() ?? []) {

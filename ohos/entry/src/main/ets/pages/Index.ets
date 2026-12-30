@@ -8,6 +8,8 @@ import { mobileCommand, ThunderCommand } from '../cloud/Commands'
 import { localCloudCommand } from '../cloud/QuarkCommand'
 import { CommandHistory, CommandRecord, ParsedCommand } from '../core/CommandHistory'
 import { CommandHistoryPanel } from '../core/CommandHistoryPanel'
+import { SharedFavorite } from '../cloud/FileFavorites'
+import { SharedFavoritesPanel } from '../cloud/SharedFavoritesPanel'
 import { arrangedDrives, DriveLayout, readLayout } from '../cloud/DriveLayout'
 import { DriveLayoutEditor } from '../cloud/DriveLayoutEditor'
 import { canList } from '../cloud/ExtraShares'
@@ -37,6 +39,7 @@ import { windowAppearance } from '../core/WindowAppearance'
 import { TransferPanel } from '../transfers/TransferPanel'
 import { Queue } from '../transfers/Queue'
 import { TemporaryCopies } from '../cloud/TemporaryCopies'
+import { OriginalRecovery } from '../cloud/OriginalRecovery'
 import { UploadQueue } from '../cloud/uploads/UploadQueue'
 import { DriveCopy } from '../cloud/copy/DriveCopy'
 import { Download, Phase, displaySize } from '../transfers/TransferModel'
@@ -73,6 +76,9 @@ struct Index {
   @State private selected: Link = emptyLink
   @State private personal: boolean = false
   private temporaryId: string = ''
+  private sharedTarget: string = ''
+  private sharedSelection?: SharedFavorite
+  @State private sharedSheet: boolean = false
   @State private web: boolean = false
   @State private mediaUrl: string = ''
   private mediaHeaders: Record<string, string> = {}
@@ -267,7 +273,7 @@ struct Index {
     if (this.tab === 1) this.refreshAccounts()
     try {
       DriveCopy.cleanup(this.context()).catch(() => this.toast('复制缓存未能清理'))
-      await Queue.init(this.context())
+      await Queue.init(this.context(), new OriginalRecovery())
       TemporaryCopies.init(this.context())
       UploadQueue.setConcurrency(Queue.options().crossTransferConcurrent)
       try { await UploadQueue.restore(this.context()) } catch { this.toast('未能读取中断的跨盘复制任务') }
@@ -413,6 +419,7 @@ struct Index {
 
   onBackPress(): boolean {
     if (this.routes.size()) return false
+    if (this.sharedSheet) { this.sharedSelection = undefined; this.sharedSheet = false; return true }
     if (this.commandSheet) { this.commandSheet = false; return true }
     if (this.accountSheet) { this.accountSheet = false; return true }
     if (this.layoutSheet) { this.layoutSheet = false; return true }
@@ -647,7 +654,21 @@ struct Index {
     })
   }
 
-  private async open(link: Link): Promise<void> {
+  private async openShared(): Promise<void> {
+    const item = this.sharedSelection
+    this.sharedSelection = undefined
+    if (!item || this.page || this.mediaUrl || this.tab !== 3 || this.sharedSheet) return
+    const revision = ++this.openRevision
+    try {
+      const link = await item.open()
+      if (!item.valid() || this.openRevision !== revision || this.tab !== 3 || this.mediaUrl || this.page || this.sharedSheet) return
+      await this.open(link, item.id)
+    } catch {
+      if (this.openRevision === revision) this.toast('收藏或账号已变化，请重新选择')
+    }
+  }
+
+  private async open(link: Link, sharedTarget: string = ''): Promise<void> {
     if (this.page === 'cloud' || this.mediaUrl) return
     const revision = ++this.openRevision
     if (link.platform === 'direct') {
@@ -679,13 +700,14 @@ struct Index {
       }
     }
     const deepCommand = this.tab === 0 && !this.page && /(?:quark|uc):\/\/share\/?\?/.test(this.raw)
-    if (this.remember && entry && !parsed && !deepCommand) {
+    if (!sharedTarget && this.remember && entry && !parsed && !deepCommand) {
       const recent: Link = { url: entry.url, name: entry.name, platform: entry.platform, label: entry.label, code: '' }
       this.history = [recent].concat(this.history.filter((item: Link) => item.url !== recent.url)).slice(0, 30)
       try { this.library?.persist('history', this.history) } catch { this.toast('未能保存打开记录') }
     }
     this.openingCommand = parsed
     this.selected = target
+    this.sharedTarget = sharedTarget
     this.temporaryId = ''
     this.personal = false
     this.adding = false
@@ -742,6 +764,7 @@ struct Index {
   private drive(provider: Provider, manage: boolean = false, adding: boolean = false, reloginId: string = '',
     temporaryId: string = ''): void {
     this.temporaryId = temporaryId
+    this.sharedTarget = ''
     this.adding = adding
     this.reloginId = reloginId
     const link: Link = { url: provider.home, name: provider.label, label: provider.label, platform: provider.id, code: '' }
@@ -770,7 +793,7 @@ struct Index {
 
   private clearAccounts(): void {
     this.getUIContext().showAlertDialog({
-      title: '退出所有网盘账号？', message: '将清除本机网盘账号、网页登录数据、口令历史、网盘播放进度、复制进度和账号内的文件收藏。分享收藏和已下载文件会保留。',
+      title: '退出所有网盘账号？', message: '将清除本机网盘账号、网页登录数据、口令历史、播放与复制进度，以及所有账号和游客的文件收藏。收藏的分享链接和已下载文件会保留。',
       primaryButton: { value: '取消', action: () => {} },
       secondaryButton: { value: '全部退出', fontColor: $r('app.color.danger'), action: async () => {
         const erased = this.eraseCommands()
@@ -820,6 +843,16 @@ struct Index {
         IconAction({ glyph: $r('sys.symbol.barcode_viewfinder'), label: '扫码', action: () => { this.scan() } })
       }
     }.width('100%').height(48)
+  }
+
+  @Builder
+  private sharedFavorites() {
+    SharedFavoritesPanel({ close: () => { this.sharedSelection = undefined; this.sharedSheet = false },
+      use: (item: SharedFavorite) => {
+        if (!this.sharedSheet || this.tab !== 3 || this.page || this.sharedSelection || !item.valid()) return
+        this.sharedSelection = item
+        this.sharedSheet = false
+      } })
   }
 
   @Builder
@@ -1214,7 +1247,19 @@ struct Index {
           this.option('导入备份', () => { this.backup(false) })
           this.option('退出所有网盘账号', () => this.clearAccounts())
         }.width('100%').backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted())).padding({ left: 16, right: 16 }).borderRadius(20)
-        this.groupTitle('我的收藏  ' + this.favorites.length)
+        this.groupTitle('我的收藏')
+        Column() {
+          this.option('分享文件收藏', () => {
+            this.openRevision++
+            this.sharedSelection = undefined
+            this.sharedSheet = true
+          })
+        }.width('100%').backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted()))
+        .padding({ left: 16, right: 16 }).borderRadius(20)
+        .bindSheet($$this.sharedSheet, this.sharedFavorites(), {
+          height: SheetSize.LARGE, showClose: false, dragBar: false, onDisappear: () => { this.openShared() }
+        })
+        this.groupTitle('收藏链接  ' + this.favorites.length)
         if (this.favorites.length === 0) {
           EmptyList({ glyph: $r('sys.symbol.star'), label: '暂无收藏' })
         }
@@ -1311,7 +1356,7 @@ struct Index {
       Column() {
         if (name === 'cloud') {
           CloudPanel({ link: this.selected, web: this.web, personal: this.personal, adding: this.adding,
-            reloginId: this.reloginId, temporaryId: this.temporaryId, onClose: () => this.routeBack('cloud'),
+            reloginId: this.reloginId, temporaryId: this.temporaryId, sharedTarget: this.sharedTarget, onClose: () => this.routeBack('cloud'),
             shareStored: !!this.saved(this.selected), storedCode: this.saved(this.selected)?.code ?? '',
             onStarShare: (link: Link) => { this.star(link) },
             onShareOpened: (link: Link, count: number) => this.shareOpened(link, count),

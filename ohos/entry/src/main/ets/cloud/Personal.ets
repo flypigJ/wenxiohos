@@ -2,7 +2,7 @@
 // The current app's ArkWeb session stays bound to a single HTTPS API origin.
 import { Login, Adapter, RestoreRequest } from './drives/Protocol'
 import { createAdapter } from './drives/Factory'
-import { LanzouEdit, WebDisk } from './WebDisk'
+import { WebEdit, WebDisk } from './WebDisk'
 import { CookieDrive } from './CookieDrive'
 import { QuarkFast } from './QuarkFast'
 import { UcContent, UcMedia, UcQuality, UcVersion, ucAllowed, ucSelect, ucVideo } from './UcContent'
@@ -452,9 +452,20 @@ export class Personal {
     return ids
   }
 
-  async move(items: DriveFile[], folder: string, destinationId: string = '', edit?: LanzouEdit): Promise<void> {
+  async moveFolders(path: DriveFile[], current: () => boolean): Promise<DriveFile[]> {
+    if (this.closed || this.platform !== 'ctfile' || !this.disk) throw new Error('请重新选择城通空间')
+    return this.disk.moveFolders(path, current)
+  }
+
+  async createMoveFolder(path: DriveFile[], name: string, current: () => boolean): Promise<void> {
+    if (this.closed || this.platform !== 'ctfile' || !this.disk) throw new Error('请重新选择城通空间')
+    await this.disk.createMoveFolder(path, name, current)
+  }
+
+  async move(items: DriveFile[], folder: string, destinationId: string = '', edit?: WebEdit): Promise<void> {
     const ids = this.selection(items)
-    if (!folder || ids.includes(folder)) throw new Error('目标目录无效')
+    // CTFile checks the target against the selected workspace as well as its folder ID.
+    if (!folder || (this.platform !== 'ctfile' && ids.includes(folder))) throw new Error('目标目录无效')
     if (this.extra) return this.extra.change(items, folder)
     if (this.disk) return this.disk.move(items, folder, edit)
     if (this.other) return this.other.move(items, folder, destinationId)
@@ -462,7 +473,7 @@ export class Personal {
       filelist: ids, exclude_fids: [] }))
   }
 
-  async remove(items: DriveFile[], edit?: LanzouEdit): Promise<void> {
+  async remove(items: DriveFile[], edit?: WebEdit): Promise<void> {
     const ids = this.selection(items)
     if (this.extra) return this.extra.change(items)
     if (this.disk) return this.disk.remove(items, edit)

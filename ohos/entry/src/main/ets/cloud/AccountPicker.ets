@@ -15,6 +15,7 @@ export struct AccountPicker {
   onRelogin: (round: number, id: string) => void = () => {}
   onSelect: (round: number) => void = () => {}
   onChanged: (platform: string, status: Presence) => void = () => {}
+  onWorking?: (round: number, pending: boolean) => void
   onClose: (round: number) => void = () => {}
   @State private rows: AccountRow[] = []
   @State private loading: boolean = true
@@ -40,6 +41,7 @@ export struct AccountPicker {
   }
 
   private close(): void {
+    if (this.working && this.onWorking) return
     this.closed = true
     this.onClose(this.round)
   }
@@ -78,6 +80,7 @@ export struct AccountPicker {
     const round = this.round
     const changed = this.onChanged
     this.working = true
+    this.onWorking?.(round, true)
     this.error = ''
     try {
       if (!row.selected) {
@@ -88,13 +91,17 @@ export struct AccountPicker {
       }
       if (this.current(round)) this.onSelect(round)
     } catch { if (this.current(round)) this.error = '切换失败，请重试' }
-    finally { if (this.current(round)) this.working = false }
+    finally {
+      if (this.current(round)) this.working = false
+      this.onWorking?.(round, false)
+    }
   }
 
   private async rename(row: AccountRow): Promise<void> {
     if (!this.current(this.round) || this.working || this.editing !== row.id) return
     const round = this.round
     this.working = true
+    this.onWorking?.(round, true)
     this.error = ''
     try {
       await AccountStore.rename(this.platform, row.id, this.draft.trim())
@@ -103,7 +110,10 @@ export struct AccountPicker {
       touchFeedback()
       await this.refresh()
     } catch { if (this.current(round)) this.error = '请输入不同的账号备注' }
-    finally { if (this.current(round)) this.working = false }
+    finally {
+      if (this.current(round)) this.working = false
+      this.onWorking?.(round, false)
+    }
   }
 
   private async forget(row: AccountRow): Promise<void> {
@@ -112,6 +122,7 @@ export struct AccountPicker {
     const round = this.round
     const changed = this.onChanged
     this.working = true
+    this.onWorking?.(round, true)
     this.error = ''
     try {
       await AccountStore.forget(platform, row.id)
@@ -120,14 +131,17 @@ export struct AccountPicker {
       touchFeedback()
       await this.refresh()
     } catch { if (this.current(round)) this.error = '未能退出账号，请重试' }
-    finally { if (this.current(round)) this.working = false }
+    finally {
+      if (this.current(round)) this.working = false
+      this.onWorking?.(round, false)
+    }
   }
 
   private confirm(row: AccountRow): void {
     const round = this.round
     this.getUIContext().showAlertDialog({
       title: '退出“' + row.title + '”？',
-      message: '将移除此账号的本机登录信息、播放进度和文件收藏。其他账号、分享收藏和已下载文件会保留。',
+      message: '将移除此账号的本机登录信息、播放进度、个人盘和分享内的文件收藏。其他账号、收藏的分享链接和已下载文件会保留。',
       primaryButton: { value: '取消', action: () => {} },
       secondaryButton: { value: '退出', fontColor: $r('app.color.warning'), action: () => {
         if (this.current(round)) this.forget(row)

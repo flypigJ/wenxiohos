@@ -7,7 +7,7 @@ const { DriveV1, Guangya } = loadDrive(['drives/DriveV1.ts', 'drives/Guangya.ts'
 const request = (platform, ids = ['42']) => ({
   platform, shareId: 'share', code: '', token: 'share-token', parent: '0', ancestors: [],
   items: ids.map(id => ({ id, name: id + '.txt', folder: false, bytes: 4, download: '' })),
-  details: ids.map(id => ({ id, s3: 'node-1' }))
+  details: ids.map(id => ({ id, folder: false, s3: 'node-1' }))
 })
 
 test('Xunlei confirms only distinct destination IDs from the complete trace or single-file receipt', async () => {

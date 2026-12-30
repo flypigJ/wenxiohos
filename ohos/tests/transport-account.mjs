@@ -28,7 +28,7 @@ async function setup(storage=new Map()) {
   const db={
     async createTransaction(){
       return {execute:async(sql,args)=>{
-        if(!sql.startsWith('DELETE FROM file_favorites')) await db.executeSql(sql,args)
+        if(!sql.startsWith('DELETE FROM file_favorites')&&!sql.startsWith('DELETE FROM shared_favorites')) await db.executeSql(sql,args)
       },commit:async()=>{},rollback:async()=>{}}
     },
     async executeSql(sql,args){

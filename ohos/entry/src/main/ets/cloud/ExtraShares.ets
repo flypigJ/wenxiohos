@@ -21,7 +21,7 @@ import { rcp } from '@kit.RemoteCommunicationKit'
 import { util } from '@kit.ArkTS'
 import { hash } from '@kit.CoreFileKit'
 import { Link, hostOf, classify, publicShareRoute, tianyiShareRoute } from '../core/Links'
-import { DriveFile, DriveSource, contentMd5, exactLength, fileKey, fileTime, pikpakRevision } from './Files'
+import { DriveFile, DriveSource, contentMd5, exactLength, fileTime, pikpakRevision } from './Files'
 
 type Json = Record<string, Object>
 type Fields = Record<string, string>
@@ -276,7 +276,7 @@ export class ExtraShares {
   private restoreToken: string = ''
   private restoreCode: string = ''
   private restoreDenied: boolean = false
-  private restoreDetails: Map<string, RestoreDetail> = new Map()
+  private restoreDetails: Map<DriveFile, RestoreDetail> = new Map()
   private members: Set<DriveFile> = new Set()
 
   private readonly restoreBinding?: CopyBinding
@@ -433,8 +433,8 @@ export class ExtraShares {
     request.token = this.restoreToken
     if (request.platform === 'pan123') {
       request.details = request.items.map((row: DriveFile): RestoreDetail => {
-        const detail = this.restoreDetails.get(fileKey(row))
-        if (!detail) throw new Error('未取得转存所需的文件信息')
+        const detail = this.restoreDetails.get(row)
+        if (!detail || detail.id !== row.id || detail.folder !== row.folder) throw new Error('未取得转存所需的文件信息')
         return detail
       })
     }
@@ -661,13 +661,16 @@ export class ExtraShares {
 
   // Reopening a short link may resolve to a different share. A retry and a
   // cross-drive copy can compare this identity without retaining any grant.
-  private shareRevision(shareId: string, parent: string, file: DriveFile, fid: string = ''): string {
+  private markShare(shareId: string, parent: string, file: DriveFile, fid: string = ''): void {
     if (!ExtraShares.revisionSalt) ExtraShares.revisionSalt = util.generateRandomUUID(true)
-    const identity: string[] = [ExtraShares.revisionSalt, this.link.platform, shareId, parent,
-      file.folder ? 'folder' : 'file', file.id, fid]
-    const digest = hash.createHash('sha256')
-    digest.update(new util.TextEncoder().encodeInto(JSON.stringify(identity)).buffer as ArrayBuffer)
-    return digest.digest().toLowerCase()
+    const identity: string[] = [this.link.platform, shareId, parent, file.folder ? 'folder' : 'file', file.id, fid]
+    const digest = (values: string[]): string => {
+      const value = hash.createHash('sha256')
+      value.update(new util.TextEncoder().encodeInto(JSON.stringify(values)).buffer as ArrayBuffer)
+      return value.digest().toLowerCase()
+    }
+    file.bookmarkRevision = digest(identity)
+    file.contentRevision = digest([ExtraShares.revisionSalt].concat(identity))
   }
 
   private async unicom(folder: string): Promise<DriveFile[]> {
@@ -704,7 +707,7 @@ export class ExtraShares {
       if (type !== '0' && type !== '1') throw new Error(BAD_LIST)
       result.add(field(row, ['id', 'fileId']), field(row, ['name', 'fileName']), type === '0', field(row, ['size', 'fileSize']), undefined, 'wopan', row)
       const file = result.files[result.files.length - 1]
-      file.contentRevision = this.shareRevision(shareId, parent, file, file.grant)
+      this.markShare(shareId, parent, file, file.grant)
       if (!allowed || !publicAllowed(row) || (!file.folder && !file.grant)) file.downloadBlocked = true
       if (!file.folder) {
         if (row['size'] === undefined && row['fileSize'] === undefined) file.exactBytes = false
@@ -1042,6 +1045,7 @@ export class ExtraShares {
       if (isSet(data['Expired'])) throw new Error(NOT_AVAILABLE)
       const raw = data['InfoList'] ?? data['infoList']
       const items = array(Array.isArray(raw) ? raw : unpack(raw)['list'])
+      if (!Array.isArray(raw)) this.checkRestore(unpack(raw))
       if (allowed && (!publicAllowed(data) || !publicAllowed(response))) {
         allowed = false
         result.restrict(false)
@@ -1064,8 +1068,18 @@ export class ExtraShares {
           entry.md5 = digest
           entry.contentRevision = digest
         }
-        this.restoreDetails.set(fileKey(entry), { id: entry.id, s3: field(item, ['S3KeyFlag', 's3KeyFlag']),
-          etag: field(item, ['Etag', 'ETag', 'etag']), storage: field(item, ['StorageNode', 'storageNode']) })
+        const s3 = field(item, ['S3KeyFlag', 's3KeyFlag', 's3keyFlag'])
+        const etag = field(item, ['Etag', 'ETag', 'etag'])
+        const storage = field(item, ['StorageNode', 'storageNode'])
+        const type = entry.folder ? '1' : '0'
+        const expected: Fields = { 'fileId': entry.id, 'fileID': entry.id, 'id': entry.id, 'type': type,
+          'ParentFileId': folder || '0', 'parentFileId': folder || '0', 'parentFileID': folder || '0',
+          'fileName': entry.name, 'S3KeyFlag': s3, 's3KeyFlag': s3, 's3keyFlag': s3, 'Etag': etag,
+          'ETag': etag, 'etag': etag, 'StorageNode': storage, 'storageNode': storage }
+        if (field(item, ['Type']) !== type || Object.keys(expected).some((key: string) =>
+          item[key] !== undefined && ((typeof item[key] !== 'number' && typeof item[key] !== 'string') ||
+            field(item, [key]) !== expected[key]))) entry.restoreBlocked = true
+        this.restoreDetails.set(entry, { id: entry.id, folder: entry.folder, s3, etag, storage })
       }
       const next = field(data, ['Next'])
       if (!items.length || next === '-1' || (!next && items.length < 100)) return result.files
@@ -1154,7 +1168,7 @@ export class ExtraShares {
           result.add(field(row, ['id', 'fileId']), field(row, ['name', 'fileName']),
             kind === 'folderList', field(row, ['size', 'fileSize']), field(row, ['lastOpTime', 'createDate']), 'tianyi', row)
           const file = result.files[result.files.length - 1]
-          file.contentRevision = this.shareRevision(shareId, folder || home, file)
+          this.markShare(shareId, folder || home, file)
           if (!publicAllowed(row)) file.downloadBlocked = true
           if (!file.folder) {
             file.grant = shareId

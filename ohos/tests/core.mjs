@@ -573,3 +573,151 @@ test('shared ticket recovery rejects denied, unregistered, ambiguous, version-ch
     assert.equal(calls.length,2)
   }
 })
+
+test('Wopan full and short public links retain routing fields and keep share codes out of history',()=>{
+  const {libraryLink,displayUrl}=load()
+  for(const [original,expected] of [
+    ['https://pan.wo.cn/?shareId=A_1&shareCode=A123','https://pan.wo.cn/?shareId=A_1'],
+    ['https://pan.wo.cn/#/share_code?surl=A_1&shareCode=A123','https://pan.wo.cn/#/share_code?surl=A_1'],
+    ['https://panservice.mail.wo.cn/h5/wocloudshare/?clientId=1001000035&shareCode=A123&shareId=A_1',
+     'https://panservice.mail.wo.cn/h5/wocloudshare/?clientId=1001000035&shareId=A_1'],
+    ['https://pan.wo.cn/s/A_1?shareCode=A123','https://pan.wo.cn/s/A_1'],
+    ['https://pan.wo.cn/s/A_1?from=copy 提取码：A123','https://pan.wo.cn/s/A_1?from=copy']
+  ]){
+    const [link]=parseLinks(original)
+    const item=libraryLink(link)
+    assert.equal(item?.url,expected,original)
+    assert.equal(item.code,'A123')
+    assert.equal(publicHistory(item),true)
+    assert.ok(!displayUrl(link.url).includes('A123'))
+    if(link.url.includes('shareCode='))assert.equal(libraryLink({...link,code:'xxxx'}),undefined)
+  }
+  for(const raw of ['?shareId=A&token=private','?shareId=A&surl=B','?shareId=A&clientId=other',
+    '?shareId=A&shareCode=a&shareCode=b','#/share_code?shareId=A&extra=X','s/id?shareId=B','s/id?from=sensitive',
+    '?shareId=A%23token','?surl=A?shareCode=A123','?shareId=abc&shareCode=abc%26cookie']){
+    const [link]=parseLinks('https://pan.wo.cn/'+raw)
+    assert.equal(libraryLink(link),undefined,raw)
+  }
+})
+
+test('native query-based shares keep their public ID after code edits and history lookup',()=>{
+  const {libraryLink,displayUrl,correctShareCode}=load()
+  for(const [url,plain,platform] of [
+    ['https://pan.baidu.com/share/init?surl=Ab_C-d&pass=b123','https://pan.baidu.com/share/init?surl=Ab_C-d','baidu'],
+    ['https://pan.baidu.com/share/link?pwd=b123&surl=Id_1','https://pan.baidu.com/share/link?surl=Id_1','baidu'],
+    ['https://www.123pan.com/?sk=Ab_C-d&accessCode=b123','https://www.123pan.com/?sk=Ab_C-d','pan123'],
+    ['https://www.123684.com/s?pwd=b123&sk=ID-A','https://www.123684.com/s?sk=ID-A','pan123'],
+    ['https://yun.139.com/share?linkID=Ab_cd&pwd=b123','https://yun.139.com/share?linkID=Ab_cd','c139'],
+    ['https://caiyun.139.com/shareweb/?accessCode=b123&linkID=Ab_cd','https://caiyun.139.com/shareweb/?linkID=Ab_cd','c139'],
+    ['https://url69.ctfile.com/dir/1-2?d=1700&p=b123','https://url69.ctfile.com/dir/1-2?d=1700','ctfile']
+  ]){
+    const [link]=parseLinks(url+' 提取码：other')
+    assert.equal(link.platform,platform)
+    assert.equal(link.code,'b123',url)
+    assert.equal(publicHistory(link),false)
+    assert.equal(displayUrl(url),plain.slice(8))
+    const item=libraryLink(link)
+    assert.equal(item?.url,plain,url)
+    assert.equal(publicHistory(item),true)
+    assert.equal(libraryLink({...link,code:'bad1'}),undefined)
+    const changed=correctShareCode(link,'ok12')
+    assert.equal(changed.url,plain)
+    assert.equal(changed.code,'ok12')
+    assert.equal(parseLinks(plain+'（访问密码：xy19）')[0].code,'xy19')
+    assert.equal(parseLinks(plain+'（访问密码：xy19）')[0].url,plain)
+  }
+})
+
+test('provider-specific share codes use the same safe route on paste, edit and reopen',()=>{
+  const {libraryLink,displayUrl}=load()
+  for(const [plain,suffix] of [
+    ['https://pan.xunlei.com/s/Foo-1','?pass_code=b123'],
+    ['https://xunlei.com/s/Foo-1','#pass_code=b123'],
+    ['https://www.mypikpak.net/s/ABC_2','?pass_code=b123'],
+    ['https://author.share.123pan.cn/123pan/Ab-3','?accessCode=b123'],
+    ['https://share.feijipan.com/s/ID0001','?code=b123'],
+    ['https://www.ilanzou.com/s/ID0001','#b123'],
+    ['https://url53.ctfile.com/f/5-8-ID','?P=b123'],
+    ['https://url.ctfile.cn/#/file/5-8-ID','?p=b123'],
+    ['https://www.400gb.com/d/key-123','#b123'],
+    ['https://pipipan.com/s/ID456','#p=b123'],
+    ['https://www.545c.com/dir/ID456','?code=b123'],
+    ['https://url69.ctfile.com/d/ID456','?p=%62%31%32%33']
+  ]){
+    const raw=plain+suffix
+    const [link]=parseLinks('提取码：no01\n'+raw)
+    assert.equal(link.code,'b123',raw)
+    assert.equal(link.url,raw)
+    assert.equal(publicHistory(link),false)
+    assert.equal(libraryLink(link)?.url,plain)
+    assert.equal(displayUrl(raw),plain.slice(8))
+    assert.equal(parseLinks(plain)[0].code,'')
+    assert.equal(publicHistory(parseLinks(plain)[0]),true)
+    const pasted=parseLinks('['+raw+']('+raw+')')
+    assert.equal(pasted.length,1)
+    assert.equal(pasted[0].url,raw)
+    assert.equal(pasted[0].code,'b123')
+  }
+})
+
+test('unknown, conflicting, encoded or authenticated parameters never become shared bookmark routes',()=>{
+  const {libraryLink}=load()
+  for(const url of [
+    'https://pan.baidu.com/share/init?surl=A&surl=B',
+    'https://pan.baidu.com/share/init?surl=A&token=secret',
+    'https://pan.baidu.com/share/link?surl=A&pass=b123&pwd=b123',
+    'https://pan.baidu.com/share/init?surl=A%26pwd%3Db123',
+    'https://pan.baidu.com/share/init?surl=A#pwd=b123',
+    'https://pan.baidu.com/login?surl=A',
+    'https://pan.baidu.com/s/1ID?surl=Other',
+    'https://pan.baidu.com.evil.test/share/init?surl=A',
+    'https://pan.baidu.com:8080/share/init?surl=A',
+    'http://pan.baidu.com/share/init?surl=A',
+    'https://www.123pan.com/s/ABC?sk=other',
+    'https://www.123684.com/s?sk=ID&sign=secret',
+    'https://www.123684.com/login?sk=ID',
+    'https://yun.139.com/share?linkID=abc&linkCode=secret',
+    'https://yun.139.com/share?linkCode=secret',
+    'https://yun.139.com/share?linkID=one&linkID=two',
+    'https://url69.ctfile.com/d/abc?p=b123&fk=private',
+    'https://url69.ctfile.com/d/abc?d=one',
+    'https://url69.ctfile.com/d/abc?d=1&d=2',
+    'https://url69.ctfile.com/d/abc?p=b123&accessCode=no01',
+    'https://url69.ctfile.com/help/d/abc?p=b123',
+    'https://url69.ctfile.com/d/abc?p=%2526',
+    'https://url69.ctfile.com/d/abc?p=overlongCodeHere',
+    'https://url69.ctfile.com/d/abc?p=http',
+    'https://pan.xunlei.com/s/ABC?pass_code_token=secret',
+    'https://pan.xunlei.com/s/ABC?pass_code=b123&sign=private',
+    'https://www.mypikpak.com/s/ABC?pass_code=a',
+    'https://share.feijipan.com/s/Abcd?code=a12345',
+    'https://api.feijipan.com/s/Abcd?code=b123'
+  ]){
+    const [link]=parseLinks(url)
+    assert.ok(link,url)
+    assert.equal(publicHistory(link),false,url)
+    assert.equal(libraryLink(link),undefined,url)
+  }
+})
+
+test('standalone access codes require an actual share path and never turn an encoded parameter into history',()=>{
+  const {libraryLink}=load()
+  for(const raw of ['https://pan.baidu.com/share/init?password=abcd','https://pan.baidu.com/login?pwd=A123',
+    'https://www.123pan.com/s?pwd=abc1','https://yun.139.com/share?pwd=abc1',
+    'https://www.ctfile.com/f/123%3Fsign%3Dabc123',
+    'https://pan.xunlei.com/s/123%253fpass_code%253Dabc1',
+    'https://www.123pan.com/s/name%23authorization=example',
+    'https://pan.baidu.com/s/1Key%3Faccess_token=example?pwd=abc1']){
+    const [link]=parseLinks(raw)
+    assert.ok(link,raw)
+    assert.equal(publicHistory(link),false,raw)
+    assert.equal(libraryLink(link),undefined,raw)
+  }
+  for(const raw of ['https://pan.baidu.com/s/1File_A','https://yun.139.com/w/i/Big1',
+    'https://caiyun.139.com/w/File-B','https://share.weiyun.com/s/Example','https://www.guangyapan.com/s/Study_Ab']){
+    const [link]=parseLinks(raw+'?accessCode=u123')
+    assert.equal(link.code,'u123',raw)
+    assert.equal(libraryLink(link)?.url,raw)
+  }
+  assert.ok(libraryLink(parseLinks('https://pan.quark.cn/s/album%23A')[0]))
+})

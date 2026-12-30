@@ -7,17 +7,268 @@ const src=['Files.ts','DirectorySearchModel.ts','DirectorySearch.ets'].map(name=
   readFileSync(new URL('../entry/src/main/ets/cloud/'+name,import.meta.url),'utf8')
     .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
 const load=new Function('AccountStore','DriveLogin',stripTypeScriptTypes(src,{mode:'transform'})+
-  '\nreturn {DirectoryHistory, DirectorySearch, directoryTypes, matchesDirectory, directorySelection}')
+  '\nreturn {DirectoryCache, DirectoryHistory, DirectorySearch, directoryTypes, matchesDirectory, directorySelection, refreshSearchGroup}')
 const store={version:0,watching(platform){
   assert.notEqual(platform,'github')
   const version=this.version
   return ()=>version===this.version
 }}
-const {DirectoryHistory,DirectorySearch,directoryTypes,matchesDirectory,directorySelection}=load(store,
+const {DirectoryCache,DirectoryHistory,DirectorySearch,directoryTypes,matchesDirectory,directorySelection,refreshSearchGroup}=load(store,
   {expired:err=>err.message==='登录已过期，请重新登录'})
 const file=(id,name=id)=>({id,name,folder:false,bytes:31,download:'',thumbnail:'https://example.org/t'})
 const folder=(id,name=id)=>({id,name,folder:true,bytes:0,download:''})
 const query=()=>({list:async()=>{throw Error('unexpected read')}})
+
+test('personal search reuses clean metadata across keywords for 45 seconds without renewing the deadline or authorizing an old result',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:10000})
+  const cache=new DirectoryCache('quark'),calls=[],items=[folder('d')]
+  const row={...file('f','name.txt'),modified:20,exactBytes:true,readOnly:true,restoreBlocked:true}
+  const reader={list:async id=>{calls.push(id);return id==='0'?items:[row]}}
+  const run=word=>new DirectorySearch('quark',reader,undefined,cache).start([],items,word)
+  const first=await run('name')
+  assert.equal(first.groups[0].files[0].thumbnail,row.thumbnail)
+  row.name='changed.txt'
+  t.mock.timers.tick(44999)
+  const result=await run('.txt')
+  const hit=result.groups[0].files[0]
+  assert.equal(hit.name,'name.txt')
+  assert.equal(hit.thumbnail,undefined)
+  assert.equal(hit.readOnly,true)
+  assert.equal(hit.restoreBlocked,true)
+  assert.deepEqual(calls,['d'])
+  await assert.rejects(refreshSearchGroup('quark',result.groups[0],true,reader.list,()=>true),/已变化/)
+  hit.name='edited.txt'
+  assert.equal((await run('name')).matches,1)
+  t.mock.timers.tick(1)
+  assert.equal((await run('changed')).matches,1)
+  assert.deepEqual(calls,['d','0','d','0','d'])
+})
+
+test('search cache never retains grants, URLs, custom response fields or share listings, and evicts the least recently read directory',async()=>{
+  const cache=new DirectoryCache('quark')
+  const row=file('f','name.txt')
+  for(const change of [{grant:'x'}, {download:row.thumbnail}, {id:row.thumbnail}, {spaceId:row.thumbnail},
+    {contentRevision:'x'}, {name:row.thumbnail}]) {
+    cache.remember('d',[row,{...row,...change}])
+    assert.equal(cache.read('d'),undefined)
+  }
+  cache.remember('d',[{...row,other:row.thumbnail}])
+  assert.equal(JSON.stringify(Array.from(cache.pages.values())).includes(row.thumbnail),false)
+  let reads=0
+  const share={fork:()=>({list:async()=>{reads++;return [row]},cancel(){}})}
+  for(let i=0;i<2;i++){
+    const result=await new DirectorySearch('quark',undefined,share,cache).start([],[folder('d')],'name')
+    assert.equal(result.groups[0].files[0].thumbnail,row.thumbnail)
+  }
+  assert.equal(reads,2)
+  for(let i=1;i<128;i++) cache.remember(String(i),[])
+  assert.equal(cache.read('d').length,1)
+  cache.remember('128',[])
+  assert.equal(cache.read('1'),undefined)
+  cache.remember('129',Array(20001).fill(row))
+  assert.equal(cache.read('129'),undefined)
+  assert.equal(cache.read('d').length,1)
+})
+
+test('scope changes and account replacement retire old search data, including cancelled and mismatched responses',async()=>{
+  const cache=new DirectoryCache('aliyun'),calls=[]
+  const scope={...folder('a:root'),space:true,spaceId:'a:root'}
+  const row={...file('f','name.txt'),spaceId:'a:root'}
+  const reader={list:async id=>{calls.push(id);return [row]}}
+  const run=all=>new DirectorySearch('aliyun',reader,undefined,cache).start([scope],[row],'name','全部',undefined,all)
+  await run(true)
+  await run(true)
+  await run(false)
+  assert.deepEqual(calls,['a:root','a:root'])
+  cache.clear()
+  await assert.rejects(new DirectorySearch('aliyun',{list:async()=>[{...row,spaceId:'b:root'}]},undefined,cache)
+    .start([scope],[row],'name','全部',undefined,true),/空间/)
+  assert.equal(cache.read('a:root'),undefined)
+  let release
+  const job=new DirectorySearch('aliyun',{list:()=>new Promise(done=>{release=done})},undefined,cache)
+  const pending=job.start([scope],[row],'name','全部',undefined,true)
+  job.cancel()
+  await assert.rejects(pending,/已停止/)
+  release([row])
+  await new Promise(done=>setImmediate(done))
+  assert.equal(cache.read('a:root'),undefined)
+  await run(true)
+  store.version++
+  await assert.rejects(run(true),/登录状态已变更/)
+  assert.equal(cache.pages.size,0)
+  assert.equal(calls.length,3)
+})
+
+function finderView(platform,rows,reader,path=[],session) {
+  const finder=readFileSync(new URL('../entry/src/main/ets/cloud/DirectoryFinder.ets',import.meta.url),'utf8')
+  const methods=['aboutToAppear','private stop','private filter','private display','private async submit',
+    'private eligible','private endSelection','private begin','private open','private apply','aboutToDisappear'].map(prefix=>{
+    const start=finder.indexOf('  '+prefix+'(')
+    assert.ok(start>=0,prefix)
+    return finder.slice(start,finder.indexOf('\n  }',start)+4)
+  })
+  const Finder=new Function('DirectorySearch','DirectoryCache','matchesDirectory','ThumbnailSession','touchFeedback','directorySelection',
+    stripTypeScriptTypes('class Finder {\n'+methods.join('\n')+'\n}',{mode:'transform'})+
+    '\nreturn Finder')(DirectorySearch,DirectoryCache,matchesDirectory,class {close(){}},()=>{},directorySelection)
+  const ui=Object.assign(new Finder(),{platform,rows,path,word:'name',type:'全部',everywhere:true,
+    owner:reader,session,errors:[],actions:[],hits:[],recent:new DirectoryHistory(),onBackReady(){},
+    data:{replace(hits){ui.hits=hits},getData(i){return ui.hits[i]},totalCount(){return ui.hits.length}},
+    choose:name=>ui.actions.push(name),batch:name=>ui.actions.push(name),onError:err=>ui.errors.push(err),
+    getUIContext:()=>({getFocusController:()=>({clearFocus(){}})})})
+  ui.aboutToAppear()
+  return ui
+}
+
+test('finder refresh replaces the viewport and descendants and closing releases the entire search cache',async()=>{
+  const calls=[],items=[folder('d')]
+  const ui=finderView('quark',items,{list:async id=>{calls.push(id);return id==='0'?items:[file('f','name.txt')]}})
+  const cache=ui.cache
+  await ui.submit()
+  await ui.submit()
+  assert.deepEqual(calls,['d'])
+  await ui.submit(true)
+  await ui.submit()
+  assert.deepEqual(calls,['d','0','d'])
+  assert.ok(cache.read('0'))
+  ui.aboutToDisappear()
+  assert.equal(cache.read('0'),undefined)
+  assert.equal(cache.read('d'),undefined)
+  assert.equal(ui.cache,undefined)
+})
+
+test('returning to the current directory after refresh cannot revive an uncacheable or expired entry',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:10000})
+  for(const platform of ['pikpak','quark']){
+    const calls=[]
+    const row=name=>({...file('f',name+'name.txt'),contentRevision:platform==='pikpak'?'gcid':''})
+    let live='new'
+    const ui=finderView(platform,[row('old')],{async list(id){
+      calls.push(id)
+      return id==='0'?[row(live),folder('d')]:[file('nested','nested-name.txt')]
+    }})
+    const names=()=>ui.hits.map(hit=>hit.file.name)
+    assert.deepEqual(names(),['oldname.txt'])
+    await ui.submit(true)
+    assert.deepEqual(names(),['newname.txt','nested-name.txt'])
+    if(platform==='quark'){
+      ui.filter(true)
+      assert.deepEqual(names(),['newname.txt'])
+      assert.deepEqual(calls,['0','d'])
+      t.mock.timers.tick(45000)
+    }else assert.equal(ui.cache.read('0'),undefined)
+    live='latest'
+    ui.filter(true)
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.deepEqual(names(),['latestname.txt'])
+    assert.deepEqual(calls,['0','d','0'])
+    if(platform==='pikpak')assert.equal(ui.cache.read('0'),undefined)
+    live='last'
+    await ui.submit(true)
+    ui.filter(true)
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.deepEqual(names(),['lastname.txt'])
+    assert.deepEqual(ui.errors,[])
+    ui.aboutToDisappear()
+  }
+})
+
+test('local-only fallback never reuses the initial subfolder on a late read, account change or failed refresh',async()=>{
+  const calls=[],pending=[]
+  const dir=folder('a')
+  const ui=finderView('pikpak',[file('f','oldname.txt')],{async list(id){
+    calls.push(id)
+    if(id==='0'&&calls.length===1)return [dir]
+    if(calls.length===2)return [{...file('f','newname.txt'),contentRevision:'gcid'}]
+    return new Promise((resolve,reject)=>pending.push({resolve,reject}))
+  }},[dir])
+  const tick=()=>new Promise(resolve=>setImmediate(resolve))
+  await ui.submit()
+  assert.deepEqual(ui.hits.map(hit=>hit.file.name),['newname.txt'])
+  ui.filter(true)
+  assert.deepEqual(calls,['0','a','a'])
+  ui.word='name.'
+  ui.filter()
+  assert.equal(ui.hits.length,0)
+  assert.equal(calls.length,3)
+  ui.filter(true)
+  pending[1].resolve([file('f','latestname.txt')])
+  await tick()
+  pending[0].resolve([file('f','cancelledname.txt')])
+  await tick()
+  const selected=ui.hits[0]
+  assert.equal(selected.file.name,'latestname.txt')
+  const failed=ui.submit(true)
+  pending[2].reject(Error('offline'))
+  await failed
+  assert.equal(ui.hits.length,0)
+  assert.equal(ui.errors.length,1)
+  ui.filter(true)
+  store.version++
+  pending[3].resolve([file('f','foreignname.txt')])
+  await tick()
+  ui.filter(true)
+  ui.open('复制名称',selected)
+  assert.deepEqual(ui.hits,[])
+  assert.deepEqual(ui.actions,[])
+  assert.deepEqual(calls,['0','a','a','a','0','a'])
+  ui.aboutToDisappear()
+})
+
+test('an uncacheable share refresh uses its own reader and never stores or falls back to a previous grant',async()=>{
+  const calls=[]
+  let releases=0
+  const dir=folder('a')
+  const item=grant=>({...file('f','name.txt'),grant})
+  const session={fork:()=>({async list(id){
+    calls.push(id)
+    return id===''?[dir]:[item('grant-'+calls.length)]
+  },cancel(){releases++}})}
+  const ui=finderView('quark',[item('old')],undefined,[dir],session)
+  await ui.submit()
+  assert.equal(ui.hits[0].file.grant,'grant-2')
+  ui.filter(true)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(calls,['','a','a'])
+  assert.equal(releases,2)
+  assert.equal(ui.hits[0].file.grant,'grant-3')
+  assert.equal(ui.cache.read('a'),undefined)
+  ui.filter()
+  assert.deepEqual(ui.hits,[])
+  assert.equal(ui.refreshLocal,true)
+  store.version++
+  ui.filter(true)
+  assert.equal(ui.refreshLocal,false)
+  assert.equal(calls.length,3)
+  ui.aboutToDisappear()
+})
+
+test('download and download-to forward the same eligible search rows and keep multi-directory selections scoped',async()=>{
+  for(const action of ['下载','下载到…']){
+    const a=folder('a'),b=folder('b')
+    const denied={...file('blocked','name.txt'),downloadBlocked:true}
+    const ui=finderView('quark',[a,b,denied],{list:async()=>[file('same','name.txt')]})
+    ui.downloadable=true
+    await ui.submit()
+    const [blocked,first,second]=ui.hits
+    const events=[]
+    ui.choose=(name,path,row)=>events.push([name,path[0].id,row.id])
+    ui.batch=(name,groups)=>events.push([name,groups.map(g=>[g.parent,g.files[0].id])])
+    ui.open(action,blocked)
+    ui.open(action,first)
+    ui.begin()
+    assert.deepEqual(ui.selectable,[1,2])
+    ui.apply(action)
+    ui.chosen=[1,2]
+    ui.apply(action)
+    second.file.downloadBlocked=true
+    ui.apply(action)
+    store.version++
+    ui.chosen=[1]
+    ui.apply(action)
+    assert.deepEqual(events,[[action,'a','same'],[action,[['a','same'],['b','same']]]])
+    ui.aboutToDisappear()
+  }
+})
 
 test('category and name filters match upstream CloudSearchCategory and accept an explicit category without a keyword',async()=>{
   assert.deepEqual(directoryTypes,['全部','视频','文档','图片','音频','压缩包','文件夹','其他'])
@@ -165,6 +416,113 @@ test('history is opt-in, scoped to the page and active identity, bounded, privat
   a.setEnabled(false)
   a.setEnabled(true)
   assert.deepEqual(a.list(),[])
+})
+
+test('a finder may reuse terms within a drive, never across an album, family, account, share or workspace',()=>{
+  const open=(history,platform,drive,space)=>history.forScope(platform,drive,space,store.watching(platform))
+  let history=new DirectoryHistory()
+  for(const [platform,drive,space] of [
+    ['aliyun',true,'a:root'],['aliyun',true,'b:root'],['aliyun',true,''],['aliyun',false,''],
+    ['c139',true,'0'],['c139',true,'@c139:a'],['wopan',true,'@wopan:a'],
+    ['tianyi',true,'@tianyi:a'],['ctfile',true,'@ctfile:1'],['ctfile',true,'@ctfile:2']
+  ]){
+    const old=history
+    history=open(old,platform,drive,space)
+    assert.notEqual(history,old)
+    assert.equal(history.isEnabled(),false)
+    history.add('disabled')
+    assert.deepEqual(history.list(),[])
+    history.setEnabled(true)
+    history.add('first')
+    history.add('Second')
+    assert.equal(open(history,platform,drive,space),history)
+    old.setEnabled(true)
+    old.add('late')
+    old.remove('first')
+    assert.deepEqual(old.list(),[])
+    assert.deepEqual(history.list(),['Second','first'])
+  }
+  const stale=history
+  store.version++
+  assert.equal(stale.isEnabled(),false)
+  assert.deepEqual(stale.list(),[])
+  history=open(stale,'ctfile',true,'@ctfile:2')
+  assert.notEqual(history,stale)
+  assert.equal(history.isEnabled(),false)
+  history.setEnabled(true)
+  history.add('new')
+  history.bind(store.watching('ctfile'))
+  assert.equal(history.isEnabled(),false)
+  assert.deepEqual(history.list(),[])
+})
+
+test('the search chip removes one term without re-running it, and obsolete chips cannot run after deletion or sign-out',()=>{
+  const finder=readFileSync(new URL('../entry/src/main/ets/cloud/DirectoryFinder.ets',import.meta.url),'utf8')
+  const methods=['useTerm','removeTerm'].map(name=>{
+    const start=finder.indexOf('  private '+name+'(')
+    assert.ok(start>=0,name)
+    return finder.slice(start,finder.indexOf('\n  }',start)+4)
+  })
+  const Finder=new Function(stripTypeScriptTypes('class Finder {\n'+methods.join('\n')+'\n}',{mode:'transform'})+'\nreturn Finder')()
+  const recent=new DirectoryHistory()
+  recent.bind(store.watching('quark'))
+  recent.setEnabled(true)
+  recent.add('first')
+  recent.add('second')
+  const calls=[]
+  const ui=Object.assign(new Finder(),{recent,terms:recent.list(),remember:true,filter(){},submit(){calls.push(this.word)}})
+  ui.removeTerm('second')
+  ui.useTerm('second')
+  assert.deepEqual(ui.terms,['first'])
+  assert.deepEqual(calls,[])
+  ui.useTerm('first')
+  assert.deepEqual(calls,['first'])
+  store.version++
+  ui.useTerm('first')
+  assert.deepEqual(ui.terms,[])
+  assert.deepEqual(calls,['first'])
+})
+
+test('opening search after a breadcrumb return, favorite jump or workspace switch derives fresh privacy context',()=>{
+  const page=readFileSync(new URL('../entry/src/main/ets/cloud/CloudPanel.ets',import.meta.url),'utf8')
+  const methods=['startSearch','spaceId'].map(name=>{
+    const start=page.indexOf('  private '+name+'(')
+    assert.ok(start>=0,name)
+    return page.slice(start,page.indexOf('\n  }',start)+4)
+  })
+  const Panel=new Function('AccountStore','Curve',
+    stripTypeScriptTypes('class Panel {\n'+methods.join('\n')+'\n}',{mode:'transform'})+'\nreturn Panel')(store,{})
+  const ui=Object.assign(new Panel(),{terms:new DirectoryHistory(),drive:true,stack:[],items:[],link:{platform:'aliyun'},
+    setDirection(){},getUIContext:()=>({animateTo:(_options,fn)=>fn()}),listingCurrent:store.watching('aliyun')})
+  ui.stack=[{space:true,spaceId:'a:root'}]
+  ui.startSearch()
+  ui.terms.setEnabled(true)
+  ui.terms.add('private')
+  const first=ui.terms
+  ui.stack.push({spaceId:'a:root'})
+  ui.startSearch()
+  assert.deepEqual(ui.terms.list(),['private'])
+  ui.stack=[{space:true,spaceId:'b:root'}]
+  ui.startSearch()
+  assert.equal(ui.terms.isEnabled(),false)
+  assert.deepEqual(first.list(),[])
+  ui.terms.setEnabled(true)
+  ui.terms.add('second')
+  ui.stack=[]
+  ui.items=[{space:true,spaceId:'a:root'},{space:true,spaceId:'b:root'}]
+  ui.startSearch()
+  assert.deepEqual(ui.terms.list(),[])
+  ui.link.platform='ctfile'
+  ui.items=[]
+  let workspace='1'
+  ui.account={readWorkspace:()=>workspace}
+  ui.startSearch()
+  ui.terms.setEnabled(true)
+  ui.terms.add('scope')
+  workspace='2'
+  ui.startSearch()
+  assert.equal(ui.terms.isEnabled(),false)
+  assert.deepEqual(ui.terms.list(),[])
 })
 
 test('a file and a folder with the same numeric ID are independent in either order', async () => {

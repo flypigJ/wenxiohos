@@ -6,7 +6,7 @@ import { namePinyin } from './NameTransliterator'
 import { FileAction, NameDialog, fileMaterial, selectionSize } from './FileControls'
 import { FileGlyph } from './FileIcons'
 import { Personal } from './Personal'
-import { AccountRow } from './AccountStore'
+import { AccountRow, AccountStore } from './AccountStore'
 import { ManualDestination } from './ManualDestination'
 
 interface Line {
@@ -47,6 +47,7 @@ export struct Destination {
   private current: DriveFile[] = []
   private disposed: boolean = false
   private readStamp: number = 0
+  private moveCurrent: () => boolean = () => true
   private scroller: ListScroller = new ListScroller()
   private nameDialog: CustomDialogController = new CustomDialogController({
     builder: NameDialog({ existing: this.current.map((f: DriveFile) => f.name),
@@ -55,6 +56,7 @@ export struct Destination {
   })
 
   aboutToAppear(): void {
+    if (this.movingAcrossSpaces()) this.moveCurrent = AccountStore.watching(this.platform)
     this.onBackReady((): boolean => {
       if (this.saving) return true
       if (this.disposed) return false
@@ -81,7 +83,12 @@ export struct Destination {
   }
 
   private parent(): string {
+    if (this.movingAcrossSpaces() && this.path.length === 1) return '0'
     return this.path.length ? this.path[this.path.length - 1].id : '0'
+  }
+
+  private movingAcrossSpaces(): boolean {
+    return this.platform === 'ctfile' && !!this.source && !this.copying
   }
 
   private async switchOwner(index: number): Promise<void> {
@@ -113,7 +120,8 @@ export struct Destination {
     const selected = this.path[level]
     for (const item of this.levels[level] ?? []) {
       const expanded = !!selected && sameFile(item, selected)
-      const disabled = item.readOnly === true || (!!this.source && this.selection.some((f: DriveFile) => sameFile(f, item)))
+      const disabled = item.readOnly === true || (!!this.source && this.selection.some((f: DriveFile) =>
+        sameFile(f, item) && (!this.movingAcrossSpaces() || f.spaceId === item.spaceId)))
       result.push({ item, stamp: this.readStamp, depth: level + 1, expanded, disabled })
       if (expanded) this.flatten(level + 1, result)
     }
@@ -142,7 +150,9 @@ export struct Destination {
     try {
       if (!this.levels.length && !this.source) await owner.connect()
       if (!active()) return
-      let entries = await owner.list(this.parent())
+      const scoped = this.movingAcrossSpaces()
+      let entries = scoped ? await owner.moveFolders(path, () => active() && this.moveCurrent()) :
+        await owner.list(this.parent())
       if (!active()) return
       if (!this.levels.length && this.verifyTarget) await this.verifyTarget(owner)
       if (this.manual) {
@@ -161,13 +171,17 @@ export struct Destination {
       }
       if (!active()) return
       this.current = entries
-      this.spaces = path.some((f: DriveFile) => f.readOnly) || entries.some((f: DriveFile) => f.space)
-      this.issue = destinationIssue(this.selection, this.source, path, entries, this.wholePackage, this.copying)
+      this.spaces = (scoped && !path.length) || path.some((f: DriveFile) => f.readOnly) ||
+        entries.some((f: DriveFile) => f.space)
+      // The first level selects a workspace, not a folder. IDs are local to that workspace.
+      const origin = scoped && path[0]?.spaceId !== this.selection[0]?.spaceId ? '' : this.source
+      this.issue = scoped && !path.length ? '请选择要存放的网盘空间' :
+        destinationIssue(this.selection, origin, scoped ? path.slice(1) : path, entries, this.wholePackage, this.copying)
       const children = entries.filter((f: DriveFile) => f.folder)
       this.levels = this.levels.slice(0, path.length).concat([filterFiles(children, '', '名称', false, namePinyin)])
       this.showTree()
       if (path.length) {
-        const index = this.rows.findIndex((line: Line) => line.item.id === this.parent())
+        const index = this.rows.findIndex((line: Line) => line.item.id === path[path.length - 1].id)
         if (index >= 0) this.scroller.scrollToIndex(index, true, ScrollAlign.AUTO)
       } else this.scroller.scrollEdge(Edge.Top)
     } catch (err) {
@@ -187,7 +201,9 @@ export struct Destination {
       if (this.verifyTarget) await this.verifyTarget(owner)
       if (this.manual) await this.manual.verify(owner)
       if (this.disposed) return
-      await owner.writeName(this.parent(), name, undefined, this.path[this.path.length - 1]?.grant)
+      if (this.movingAcrossSpaces()) {
+        await owner.createMoveFolder(this.path, name, () => !this.disposed && this.moveCurrent())
+      } else await owner.writeName(this.parent(), name, undefined, this.path[this.path.length - 1]?.grant)
     } catch (err) {
       if (!this.disposed) {
         this.onError(err as Error)
@@ -223,14 +239,18 @@ export struct Destination {
       Column({ space: 3 }) {
         Text(line.item.name).fontSize(14).fontWeight(FontWeight.Medium).maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.ink'))
-        if (line.item.modified) {
+        if (this.movingAcrossSpaces() && line.item.space) {
+          Text(line.item.spaceId === this.selection[0]?.spaceId ? '当前空间' : '空间编号 ' + line.item.spaceId)
+            .fontSize(12).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.muted'))
+        } else if (line.item.modified) {
           Text(fileDate(line.item.modified)).fontSize(12).maxLines(1).fontColor($r('app.color.muted'))
         }
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       SymbolGlyph(line.expanded ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_right'))
         .fontColor([$r('app.color.files_chevron')]).fontSize(16)
     }.padding({ left: 12 + Math.min(line.depth, 6) * 12, right: 12 }).height(56).width('100%')
-      .borderRadius(16).backgroundColor(line.item.id === this.parent() ? $r('app.color.files_target') : Color.Transparent)
+      .borderRadius(16).backgroundColor(line.item.id === this.path[this.path.length - 1]?.id ?
+        $r('app.color.files_target') : Color.Transparent)
       .attributeModifier(pressLight).opacity(line.disabled ? 0.38 : 1).enabled(!line.disabled).accessibilityGroup(true)
       .onClick(() => this.choose(line))
   }

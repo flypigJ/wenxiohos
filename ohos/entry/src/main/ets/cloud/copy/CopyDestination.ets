@@ -17,6 +17,7 @@ import { UploadQueue } from '../uploads/UploadQueue'
 import { DriveCopy } from './DriveCopy'
 import { CopyTree } from './CopyTree'
 import { CopySource } from './CopySource'
+import { copySelection, familyCopyPath } from './CopyPolicy'
 
 interface TargetAccount {
   platform: string
@@ -34,6 +35,7 @@ export struct CopyDestination {
   share?: Link
   sharePath: DriveFile[] = []
   sourcePaths: DriveFile[][] = []
+  familyCurrent: () => boolean = () => false
   selection: DriveFile[] = []
   close: () => void = () => {}
   onQueued: (count: number) => void = () => {}
@@ -47,6 +49,7 @@ export struct CopyDestination {
   private target?: TargetAccount
   private binding?: CopyBinding
   private source: () => boolean = () => false
+  private family: boolean = false
   private back?: () => boolean
   private disposed: boolean = false
   private submitting: boolean = false
@@ -56,9 +59,13 @@ export struct CopyDestination {
     const owner = AccountStore.ownerId(platform)
     const current = AccountStore.watching(platform)
     const share = !!this.share && this.share.platform === platform
-    this.source = (): boolean => (share || !!owner) && current() && AccountStore.ownerId(platform) === owner
+    this.family = !this.share && this.parent.startsWith('@')
+    const listing = this.family ? this.familyCurrent : () => true
+    this.source = (): boolean => (share || !!owner) && current() && AccountStore.ownerId(platform) === owner &&
+      !!listing && listing()
     const options: TargetAccount[] = []
     for (const p of providers) {
+      if (this.family && p.id === platform) continue
       if (!UploadQueue.supports(p.id)) continue
       const accounts = AccountStore.copyRows(p.id, platform, share)
       for (const row of accounts) {
@@ -168,6 +175,25 @@ export struct CopyDestination {
     }
   }
 
+  private validFamily(): boolean {
+    return this.family && !this.share && this.source() && this.selection.length > 0 &&
+      this.sourcePaths.length === this.selection.length && this.selection.every((file: DriveFile, index: number) => {
+        const path = this.sourcePaths[index]
+        return !!path && familyCopyPath(this.platform, path) && copySelection(file, this.platform, path) &&
+          (path[0].id === this.parent || this.parent.startsWith(path[0].id + ':d:'))
+      })
+  }
+
+  // Destination checks proposed names against the chosen writable directory.
+  // It never receives an actionable family locator. Submit uses the original
+  // read-only rows and revalidates their exact account, space and ancestry.
+  private destinationNames(): DriveFile[] {
+    if (!this.family) return this.selection
+    if (!this.validFamily()) return []
+    return this.selection.map((file: DriveFile): DriveFile =>
+      ({ id: '', name: file.name, bytes: file.bytes, folder: false, download: '' }))
+  }
+
   private async submit(destination: string, directory?: DriveFile): Promise<void> {
     const owner = this.owner
     const target = this.target
@@ -186,10 +212,16 @@ export struct CopyDestination {
       const share = this.share
       if (share && (share.platform !== this.platform || target.platform === this.platform)) throw new Error('请重新选择网盘')
       if (this.sourcePaths.length && this.sourcePaths.length !== this.selection.length) throw new Error('请重新选择原文件')
+      if (this.family && (this.platform === target.platform || !this.validFamily())) {
+        throw new Error('请重新选择家庭空间文件')
+      }
       const sources = this.selection.map((file: DriveFile, index: number): CopySource => {
         const path = this.sourcePaths[index]
         if (share) return createShareCopy(context, share, path ?? this.sharePath, file, Queue.options(), this.source, binding)
         const parent = path ? (path.length ? path[path.length - 1].id : '0') : this.parent
+        if (this.family) {
+          return new DriveCopy(context, this.platform, parent, file, wifi, this.source, binding, undefined, path)
+        }
         return file.folder ? new CopyTree(context, this.platform, parent, file, wifi, this.source, binding) :
           new DriveCopy(context, this.platform, parent, file, wifi, this.source, binding)
       })
@@ -212,7 +244,7 @@ export struct CopyDestination {
         onSelect: (row: DriveFile) => { this.selectSpace(row) },
         close: () => this.reset(), onError: () => this.notify('未能读取目标空间') })
     } else if (this.browsing && this.owner && this.target) {
-      Destination({ owner: this.owner, platform: this.target.platform, copying: true, selection: this.selection,
+      Destination({ owner: this.owner, platform: this.target.platform, copying: true, selection: this.destinationNames(),
         verifyTarget: (owner: Personal) => this.verify(owner),
         title: this.target.label + (this.target.name ? ' · ' + this.target.name : ''),
         close: () => this.reset(), commit: (id: string, directory?: DriveFile) => this.submit(id, directory),

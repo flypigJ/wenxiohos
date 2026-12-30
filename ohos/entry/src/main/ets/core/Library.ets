@@ -3,7 +3,20 @@ import { fileIo as fs, picker, hash } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
 import { preferences } from '@kit.ArkData'
 import { Secrets } from './Secrets'
+import { Provider, providers } from './Providers'
+import { FileOrder } from '../cloud/Files'
 import { Link, libraryLink, parseLinks, publicHistory, tianyiCopyLabel, validShareCode } from './Links'
+
+export interface BrowserDisplay {
+  grid: boolean
+  order: FileOrder
+  reverse: boolean
+}
+
+function validDisplay(value: BrowserDisplay): boolean {
+  return !!value && typeof value.grid === 'boolean' && typeof value.reverse === 'boolean' &&
+    ['名称', '时间', '大小', '类型'].includes(value.order)
+}
 
 interface Origin { normalizedUrl?: string, url?: string, passcode?: string, kind?: string }
 interface CloudSession { sourceLink?: Origin, mode?: string }
@@ -222,7 +235,7 @@ export class Library {
 
   persist(key: string, values: Link[], durable: boolean = false): void {
     if (key !== 'history') throw new Error('请使用收藏操作更新列表')
-    const list = packLinks(values.filter((item: Link) => !!savedUrl(item.url, false)).slice(0, 100), false)
+    const list = packLinks(values.filter((item: Link) => !!item && !!savedUrl(item.url, false)).slice(0, 100), false)
     if (durable) {
       this.write([{ key, value: JSON.stringify(list) }])
       return
@@ -248,6 +261,22 @@ export class Library {
   }
   saveBackground(value: string): void {
     this.write([{ key: 'homeBackground', value }])
+  }
+  browserDisplay(platform: string): BrowserDisplay {
+    const fallback: BrowserDisplay = { grid: false, order: '名称', reverse: false }
+    if (!providers.some((item: Provider) => item.id === platform)) return fallback
+    try {
+      const raw = this.db.getSync('browser.' + platform, '')
+      if (typeof raw !== 'string' || !raw || raw.length > 128) return fallback
+      const saved = JSON.parse(raw) as BrowserDisplay
+      if (validDisplay(saved)) return { grid: saved.grid, order: saved.order, reverse: saved.reverse }
+    } catch (_) {}
+    return fallback
+  }
+  saveBrowserDisplay(platform: string, value: BrowserDisplay): void {
+    if (!providers.some((item: Provider) => item.id === platform) || !validDisplay(value)) return
+    const saved: BrowserDisplay = { grid: value.grid, order: value.order, reverse: value.reverse }
+    this.write([{ key: 'browser.' + platform, value: JSON.stringify(saved) }])
   }
   driveLayout(): string {
     const saved = this.db.getSync('driveLayout', '')
@@ -301,7 +330,11 @@ export class Library {
     const raw = source?.normalizedUrl || source?.url || entry.url || entry.sourceLink || entry.normalizedUrl
     const link = typeof raw === 'string' ? savedUrl(raw, true) : undefined
     if (!link) return undefined
-    if (typeof source?.passcode === 'string' && /^[a-z0-9]{1,12}$/i.test(source.passcode)) link.code = source.passcode
+    if (typeof source?.passcode === 'string' && (/^[a-z0-9]{1,12}$/i.test(source.passcode) ||
+      link.platform === 'wopan' && validShareCode(link.platform, source.passcode))) {
+      if (link.code && link.code !== source.passcode) return undefined
+      link.code = source.passcode
+    }
     const name = labelFor(entry.customName)
     if (name && name !== link.code) link.alias = name
     return link

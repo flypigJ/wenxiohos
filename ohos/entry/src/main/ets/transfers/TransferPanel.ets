@@ -90,6 +90,20 @@ function rangeNote(reason: string): string {
   }
 }
 
+function remainingTime(item: Download): string {
+  if (item.phase !== Phase.Running || item.publishing || !Number.isSafeInteger(item.total) ||
+    !Number.isSafeInteger(item.received) || item.received < 0 || item.received >= item.total ||
+    !Number.isFinite(item.rate) || item.rate <= 0) return ''
+  const seconds = Math.ceil((item.total - item.received) / item.rate)
+  if (!Number.isSafeInteger(seconds) || seconds < 1) return ''
+  if (seconds < 60) return seconds + ' 秒'
+  const minutes = Math.ceil(seconds / 60)
+  if (minutes < 60) return minutes + ' 分钟'
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return hours + ' 小时' + (minutes % 60 ? ' ' + minutes % 60 + ' 分钟' : '')
+  return Math.floor(hours / 24) + ' 天 ' + hours % 24 + ' 小时'
+}
+
 // Display only measured numbers and known labels. Task titles, URLs, account
 // identifiers, temporary object keys and raw provider errors stay outside.
 function transferFacts(item: Download, route: string = ''): TransferFact[] {
@@ -112,6 +126,8 @@ function transferFacts(item: Download, route: string = ''): TransferFact[] {
   if (note) facts.push({ title: '分片状态', value: note })
   if (route && rangeNote(route)) facts.push({ title: '当前网络', value: rangeNote(route) })
   if (item.phase === Phase.Running) facts.push({ title: '当前速度', value: displaySize(item.rate) + '/s' })
+  const remaining = remainingTime(item)
+  if (remaining) facts.push({ title: '预计剩余', value: remaining })
   facts.push({ title: '限速', value: item.limit > 0 ? displaySize(item.limit * 1024) + '/s' : '不限速' })
   if (Number.isInteger(item.peakLanes) && item.peakLanes > 0) {
     facts.push({ title: '本次请求并发峰值', value: item.peakLanes + ' 路' })

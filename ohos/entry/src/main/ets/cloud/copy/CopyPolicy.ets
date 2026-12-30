@@ -41,7 +41,47 @@ function copyEntry(file: DriveFile): boolean {
     file.id.length <= 8192 && !/[\x00-\x1f\x7f]/.test(file.id) && validName(file.name)
 }
 
-export function copySelection(file: DriveFile, platform: string = ''): boolean {
+// The scoped ID is only a local locator. The copy reader must enumerate
+// @spaces and every ancestor again before handing it back to the adapter.
+function familyNode(platform: string, space: string, item: DriveFile, root: boolean, folder: boolean): boolean {
+  if (item.readOnly !== true || !!item.space !== root || item.folder !== folder || item.spaceId !== space ||
+    item.downloadBlocked || item.restoreBlocked || item.download || !item.name || item.name.length > 1024 ||
+    /[\x00-\x1f\x7f]/.test(item.name)) return false
+  if (root) return item.id === space
+  const prefix = space + (folder ? ':d:' : ':f:')
+  if (!item.id || !item.id.startsWith(prefix)) return false
+  const raw = item.id.slice(prefix.length)
+  return platform === 'tianyi' ? /^[1-9]\d{0,31}$/.test(raw) : /^[a-zA-Z0-9_-]{1,256}$/.test(raw) && raw !== '0'
+}
+
+export function familyCopyPath(platform: string, path: DriveFile[]): boolean {
+  if (!['c139', 'tianyi', 'wopan'].includes(platform) || !path.length || path.length > 64) return false
+  const space = path[0].id
+  const prefix = '@' + platform + ':'
+  if (!space || !space.startsWith(prefix)) return false
+  const home = space.slice(prefix.length)
+  if (platform === 'tianyi' ? !/^[1-9]\d{0,31}$/.test(home) : !/^[a-zA-Z0-9_-]{1,128}$/.test(home) || home === '0') {
+    return false
+  }
+  const seen = new Set<string>()
+  for (let i = 0; i < path.length; i++) {
+    const step = path[i]
+    if (!familyNode(platform, space, step, i === 0, true) || seen.has(step.id)) return false
+    seen.add(step.id)
+  }
+  return true
+}
+
+// Only callers supplying the complete, selected personal path may opt in.
+// Shares, directory walks and recovery deliberately use the two-argument form.
+export function copySelection(file: DriveFile, platform: string = '', familyPath?: DriveFile[]): boolean {
+  if (familyPath?.length && (familyPath[0].id.startsWith('@') || familyPath[0].spaceId?.startsWith('@'))) {
+    if (!familyCopyPath(platform, familyPath) || !familyNode(platform, familyPath[0].id, file, false, false) ||
+      !validName(file.name) || /\.(?:m3u8|mpd)$/i.test(file.name) || file.exactBytes === false ||
+      !Number.isSafeInteger(file.bytes) || file.bytes <= 0) return false
+    if (platform === 'wopan') return !!file.grant && /^[0-9a-f]{64}$/.test(file.contentRevision ?? '')
+    return Number.isSafeInteger(file.modified) && (file.modified ?? 0) > 0
+  }
   return file.folder ? copyEntry(file) : copyable(file, platform)
 }
 

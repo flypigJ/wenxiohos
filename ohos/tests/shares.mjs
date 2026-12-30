@@ -762,11 +762,25 @@ test('save permissions for seven providers are derived only from the fresh share
       assert.equal(request.owner,'123')
       assert.equal(request.details[0].fsId,'9')
     }
-    if(request.platform==='pan123') assert.deepEqual(request.details,[{id:'9',s3:'bucket',etag:'hash',storage:'shard'}])
+    if(request.platform==='pan123') assert.deepEqual(request.details,[{id:'9',folder:false,s3:'bucket',etag:'hash',storage:'shard'}])
     assert.deepEqual(request.ancestors,[])
     share.cancel()
     await assert.rejects(share.prepareRestore([base],[],()=>true))
   }
+})
+
+test('123 manual saves reselect both kinds by ID from the fresh page and honor denials or conflicting metadata',async()=>{
+  const url='https://www.123pan.com/s/Test'
+  const file={FileId:'9',FileName:'one',Type:0,Size:5,S3KeyFlag:'file-node'}
+  const folder={FileId:'9',FileName:'two',Type:1,S3KeyFlag:'folder-node'}
+  const selected=[{id:'9',name:'two',folder:true,bytes:0},{id:'9',name:'one',folder:false,bytes:5}]
+  const open=(patch={},flags={})=>browse(url,[{code:0,data:{InfoList:{list:[{...file,...patch},folder],...flags}}}]).share
+  const r=await open({CanDownload:false}).prepareRestore(selected,[],()=>true)
+  assert.deepEqual(r.details.map(d=>[d.id,d.folder,d.s3]),[['9',true,'folder-node'],['9',false,'file-node']])
+  for(const patch of [{type:1},{FileId:10},{fileId:'10'},{ParentFileId:'7'},{CanTransfer:false},{s3KeyFlag:'wrong-node'}]){
+    await assert.rejects(open(patch).prepareRestore(selected,[],()=>true))
+  }
+  await assert.rejects(open({},{CanSave:false}).prepareRestore(selected,[],()=>true))
 })
 
 test('PikPak reconstructs the entire path and removes UI-only path prefixes for a selected directory',async()=>{
@@ -856,4 +870,26 @@ test('ILanzou keeps browser headers on a public original and a root denial revok
   const [denied]=await session.list('11')
   assert.equal(denied.download,'')
   assert.equal(denied.downloadBlocked,true)
+})
+
+test('Tianyi and Wopan separate temporary transfer revisions from stable bookmark identity',async()=>{
+  for(const platform of ['tianyi','wopan']){
+    const issue=async (salt,shareId='992',fid='example')=>{
+      const parsed=platform==='wopan'?browse('https://pan.wo.cn/?shareId='+shareId+'&shareCode=pass',[
+        {STATUS:'200',RSP:{RSP_CODE:'0000',DATA:[{id:'42',name:'folder',type:0},{type:1,id:'5',name:'a',size:5,fid}]}}
+      ]):browse('https://cloud.189.cn/t/reopen',[{fileId:'10',isFolder:1,shareType:3},{shareId},{
+        fileListAO:{count:2, folderList:[{id:'42',name:'folder'}],fileList:[{id:'5',name:'a',size:'5'}]}
+      }],'CODE')
+      parsed.session.constructor.revisionSalt=salt
+      return parsed.session.list('')
+    }
+    const first=await issue('first'),fresh=await issue('second'),other=await issue('second','991')
+    for(const [i,row] of first.entries()){
+      assert.match(row.bookmarkRevision,/^[a-f0-9]{64}$/)
+      assert.notEqual(row.contentRevision,fresh[i].contentRevision)
+      assert.equal(row.bookmarkRevision,fresh[i].bookmarkRevision)
+      assert.notEqual(row.bookmarkRevision,other[i].bookmarkRevision)
+    }
+    if(platform==='wopan')assert.notEqual(first[1].bookmarkRevision,(await issue('second','992','new-fid'))[1].bookmarkRevision)
+  }
 })

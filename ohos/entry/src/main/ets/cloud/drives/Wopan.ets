@@ -220,7 +220,7 @@ export class Wopan extends Adapter {
           } else {
             if (!this.namespace) this.namespace = util.generateRandomUUID(true)
             file.grant = this.namespace + ':' + String(++this.revision)
-            if (!scope) file.contentRevision = this.contentRevision(parent, file.id, fid)
+            file.contentRevision = this.contentRevision(parent, file.id, fid)
             this.downloadIds.set(file.id, { id: file.id, remoteId: raw, parent, name: file.name, bytes: file.bytes,
               modified: file.modified, fid, revision: file.grant, contentRevision: file.contentRevision })
           }

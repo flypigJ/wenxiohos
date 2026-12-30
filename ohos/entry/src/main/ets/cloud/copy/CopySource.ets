@@ -47,6 +47,7 @@ export interface CopyJournal {
 export interface CopySource {
   readonly name: string
   readonly folder?: boolean
+  readonly manualResume?: boolean
   origin?(): CopyOrigin | undefined
   scan?(check: () => void): Promise<CopyPlan>
   readonly bytes: number

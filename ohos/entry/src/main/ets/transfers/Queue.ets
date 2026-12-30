@@ -1,4 +1,5 @@
 import { AccountStore } from '../cloud/AccountStore'
+import { OriginalHint, OriginalRecovery } from '../cloud/OriginalRecovery'
 import { Batch, BatchResult } from './Folder'
 import { configureRanges, DownloadSource } from './DownloadSource'
 import { DownloadDestination } from './DownloadDestination'
@@ -27,6 +28,11 @@ export interface QueueResult {
   login: boolean
 }
 
+interface FolderSelection {
+  folder: SaveFolder
+  current: () => boolean
+}
+
 // request.agent holds the URL, cookies and range-resume state. The app-owned index
 // only contains local paths and display metadata, never Task.config or error URLs.
 export class Queue {
@@ -44,11 +50,16 @@ export class Queue {
   private static fast: Map<string, Parallel | DriveRanges> = new Map<string, Parallel | DriveRanges>()
   private static sources: Map<string, DownloadSource> = new Map()
   private static renewing: Map<string, boolean> = new Map()
+  private static originals?: OriginalRecovery
   private static initialized: boolean = false
   private static changingFolder: boolean = false
+  private static selections: Map<string, FolderSelection> = new Map()
+  private static unassigned: Set<SaveFolder> = new Set()
+  private static deferredRelease: Set<string> = new Set()
   private static copying: boolean = false
   private static copyRequested: boolean = false
   private static releasing?: Promise<void>
+  private static readonly releaseError: string = '未能撤销旧目录授权，请在系统设置中检查'
   static folderWarning: string = ''
   static warning: string = ''
   private static observer?: (items: Download[]) => void
@@ -67,8 +78,9 @@ export class Queue {
     return Number.isInteger(value) && value >= 0 && value <= 64 ? value : 64
   }
 
-  static async init(context: common.UIAbilityContext): Promise<void> {
+  static async init(context: common.UIAbilityContext, originals?: OriginalRecovery): Promise<void> {
     Queue.ctx = context
+    if (originals) Queue.originals = originals
     if (Queue.initialized) { await Queue.reconcile(); return }
     AccountStore.onRevoked((platform: string, localId: string) => { Queue.revoke(platform, localId) })
     Queue.dir = context.filesDir + '/transfers'
@@ -104,6 +116,7 @@ export class Queue {
         if (!clean.folders.some((row: SaveFolder) => row.id === clean.options.downloadFolder)) {
           clean.options.downloadFolder = undefined
         }
+        let sanitized = false
         for (let item of restored.items) {
           if (typeof item.file !== 'string' || typeof item.tid !== 'string' ||
             !/^[A-Za-z0-9-]+_[^/\\]+$/.test(item.file)) continue
@@ -113,6 +126,10 @@ export class Queue {
           item.retryLimit = Queue.retries(item.retryLimit)
           item.fast = item.fast === true && item.platform === 'quark' && !!item.owner
           item.temporary = typeof item.temporary === 'string' && !!item.owner ? item.temporary : ''
+          if (item.original !== undefined && item.original !== '' && !Queue.originals?.valid(item)) {
+            item.original = ''
+            sanitized = true
+          }
           item.usedLanes = item.usedLanes || 0
           item.httpStatus = item.httpStatus || 0
           item.httpVersion = item.httpVersion || ''
@@ -124,34 +141,43 @@ export class Queue {
           if (implicitEight && !item.rangeMode && item.rangeLanes === 8 &&
             item.phase === Phase.Paused && item.received === 0) item.rangeMode = 'auto'
           if ((item.phase as string).startsWith('等待网络')) item.phase = Phase.Waiting
-          if (item.phase === Phase.Done) Queue.checkFile(item)
-          else if (item.tid.startsWith('hls-')) {
+          if (item.phase !== Phase.Done && item.tid.startsWith('hls-')) {
             item.phase = Phase.Lost
             item.detail = '请重新添加播放列表'
           }
-          recoverDelivery(item, clean.folders)
           clean.items.push(item)
         }
+        Queue.isolate(clean.items)
+        for (const item of clean.items) {
+          if (item.original === '') Queue.hold(item)
+          else if (item.phase === Phase.Done) Queue.checkFile(item)
+          recoverDelivery(item, clean.folders)
+        }
         Queue.index = clean
+        if (sanitized) Queue.save()
       } catch (_) {
         Queue.damaged = true
         fs.renameSync(path, path + '.corrupt-' + Date.now())
         Queue.warning = '传输记录损坏，已保留原文件和下载内容'
       }
       for (const item of Queue.index.items) {
+        if (item.original === '') continue
         const temp = Queue.path(item) + '.part'
         if (item.publishing === true) {
           await Queue.publish(item)
           continue
         }
         if (item.rangeReason === 'version-changed' && !terminal(item.phase)) {
-        item.phase = Phase.Lost
-        item.detail = ''
-        continue
-      }
-      if (item.sourceExpired && !terminal(item.phase)) {
           item.phase = Phase.Lost
-          item.detail = '下载地址已失效，请重新解析'
+          item.detail = ''
+          continue
+        }
+        if (item.sourceExpired && !terminal(item.phase)) {
+          // Reopen only after an explicit resume, after the temporary
+          // journal has observed this queue. No provider request at boot.
+          const recoverable = Queue.candidate(item) && Queue.emptyLocal(item)
+          item.phase = recoverable ? Phase.Paused : Phase.Lost
+          item.detail = recoverable ? '' : '下载地址已失效，请重新解析'
           continue
         }
         if (item.rangeLanes && !terminal(item.phase)) {
@@ -212,14 +238,116 @@ export class Queue {
     }
   }
 
+  private static unique(item: Download): boolean {
+    const items = Queue.index.items
+    return items.includes(item) && !items.some((other: Download) => other !== item &&
+      (other.tid === item.tid || other.file === item.file || !!item.temporary && other.temporary === item.temporary))
+  }
+
+  // Empty is a durable quarantine marker, distinct from a legacy task
+  // without a fingerprint. Never downgrade a damaged binding to legacy.
+  private static isolate(items: Download[]): void {
+    const used = new Map<string, Download>()
+    for (const item of items) {
+      const keys = ['task:' + item.tid, 'file:' + item.file]
+      if (item.temporary && item.original !== undefined) keys.push('copy:' + item.temporary)
+      for (const key of keys) {
+        const before = used.get(key)
+        if (before) {
+          before.original = ''
+          item.original = ''
+        } else used.set(key, item)
+      }
+    }
+  }
+
+  private static hold(item: Download): void {
+    item.phase = Phase.Paused
+    item.rangeReason = 'reservation-mismatch'
+    item.detail = '未能核对原下载任务'
+    resetRate(item)
+  }
+
+  private static bound(item: Download): boolean {
+    return item.original === undefined || !!item.original && !!Queue.originals?.valid(item) && Queue.unique(item)
+  }
+
+  private static matchesStatus(item: Download, info: request.agent.TaskInfo): boolean {
+    // A completed task may have retired its config. Check the ordinary
+    // status fields before accepting completion or an empty refusal.
+    return item.original === undefined || !!item.original && item.tid === info.tid &&
+      info.action === request.agent.Action.DOWNLOAD && (!info.saveas || info.saveas === Queue.path(item))
+  }
+
+  private static matchesTask(item: Download, task: request.agent.Task): boolean {
+    if (item.original === undefined) return true
+    const config = task.config
+    return Queue.bound(item) && task.tid === item.tid && !!config &&
+      config.action === request.agent.Action.DOWNLOAD && typeof config.url === 'string' &&
+      config.url.startsWith('https://') && config.saveas === Queue.path(item) &&
+      (!item.wifi || config.network === request.agent.Network.WIFI && config.metered === false && config.roaming === false)
+  }
+
+  private static candidate(item: Download): boolean {
+    return !!item.original && !!item.retryLimit && Queue.bound(item)
+  }
+
+  private static emptyLocal(item: Download): boolean {
+    try {
+      const path = Queue.path(item)
+      return item.received === 0 && !fs.accessSync(path + '.part.ranges') &&
+        !fs.accessSync(path + '.part.ranges.tmp') &&
+        (!fs.accessSync(path + '.part') || fs.statSync(path + '.part').size === 0) &&
+        (!fs.accessSync(path) || fs.statSync(path).size === 0)
+    } catch { return false }
+  }
+
+  // The OS retains the original request. Reauthorize the exact file
+  // independently on a refusal, without copying the URL into the index.
+  private static recoverSource(item: Download, task: request.agent.Task): DownloadSource | undefined {
+    if (!item.original || !item.retryLimit || !Queue.matchesTask(item, task)) return undefined
+    const config = task.config
+    const renew = Queue.originals?.refresh(item, (): boolean => Queue.unique(item))
+    if (!renew) return undefined
+    const source = new DownloadSource(config.url, (config.headers ?? {}) as Record<string, string>, item.expectedSize,
+      renew, () => Queue.save(), item.retryLimit, Queue.configuredLanes(item.platform), () => Queue.options().quarkFast)
+    if (item.sourceExpired) source.restoreRefusal()
+    Queue.sources.set(item.tid, source)
+    return source
+  }
+
+  private static markSingle(item: Download): void {
+    if (!item.original || !Queue.unique(item) || !Queue.emptyLocal(item)) return
+    const changed = Queue.originals?.leaveFastRanges(item, true)
+    if (!changed) return
+    // It is still a range reader. Never reinterpret this slot as a
+    // single-file OS download pointing at the refused fast address.
+    item.original = changed
+    item.rangeLanes = 1
+  }
+
+  private static idleSingle(item: Download, info: request.agent.TaskInfo): boolean {
+    return Queue.originals?.singleOwner(item) === true && Queue.matchesStatus(item, info) &&
+      info.progress.state === request.agent.State.INITIALIZED && info.progress.processed === 0 && Queue.emptyLocal(item)
+  }
+
   private static async restoreRanges(item: Download): Promise<boolean> {
     try {
-      const progress = (await request.agent.show(item.tid)).progress
+      const info = await request.agent.show(item.tid)
+      if (!Queue.matchesStatus(item, info)) { Queue.hold(item); return true }
+      const progress = info.progress
+      const single = item.rangeLanes === 1
+      if (single && !Queue.idleSingle(item, info)) { Queue.hold(item); return true }
       // Completed reservations can retire their configuration before the
       // next launch. Let normal reconciliation check the local file.
       if (progress.state === request.agent.State.COMPLETED || progress.state === request.agent.State.REMOVED ||
         progress.state === request.agent.State.STOPPED) return false
-      const config = (await request.agent.getTask(Queue.ctx, item.tid)).config
+      const task = await request.agent.getTask(Queue.ctx, item.tid)
+      // The OS can start a task during the handle lookup. Recheck before
+      // creating a single reader for a previously refused placeholder.
+      if (single && !Queue.idleSingle(item, await request.agent.show(item.tid))) { Queue.hold(item); return true }
+      if (!Queue.matchesTask(item, task)) { Queue.hold(item); return true }
+      const config = task.config
       if (!config || config.action !== request.agent.Action.DOWNLOAD || !config.url.startsWith('https://') ||
         (item.wifi && (config.network !== request.agent.Network.WIFI || config.metered === true))) {
         // Never resume a reservation that lost the original network policy.
@@ -228,14 +356,20 @@ export class Queue {
         item.detail = '暂时无法恢复下载，请重试'
         return true
       }
-      if (progress.state !== request.agent.State.INITIALIZED || item.rangeLanes <= 1 ||
+      if (progress.state !== request.agent.State.INITIALIZED || item.rangeLanes < 1 ||
         !connectionChoices.includes(item.rangeLanes) || item.limit ||
         !Number.isSafeInteger(item.expectedSize) || item.expectedSize <= 0) {
         item.rangeReason = 'system-owned'
         item.transport = 'system'
         return false
       }
-      const job = new DriveRanges(Queue.ctx, config, item, item.rangeLanes)
+      const source = Queue.sources.get(item.tid) ?? Queue.recoverSource(item, task)
+      if (item.sourceExpired && !source) {
+        item.phase = Phase.Lost
+        item.detail = '下载地址已失效，请重新解析'
+        return true
+      }
+      const job = new DriveRanges(Queue.ctx, config, item, item.rangeLanes, source, () => Queue.markSingle(item))
       if (item.phase === Phase.Paused) job.routeLimit(Queue.path(item) + '.part')
       Queue.fast.set(item.tid, job)
       if (active(item.phase)) item.phase = Phase.Paused
@@ -288,6 +422,64 @@ export class Queue {
     return Queue.index.items.filter((row: Download) => !terminal(row.phase))
   }
 
+  // A scan owns an opaque, process-local handle. Its first item can finish
+  // before the next page arrives. A new selection must not revive an old one,
+  // even if both selected the default folder or the same directory.
+  static async pickFolder(current: () => boolean = () => true): Promise<string | undefined> {
+    if (!current()) return undefined
+    if (!Queue.initialized) throw new Error('下载服务尚未就绪')
+    if (Queue.changingFolder) throw new Error('正在选择下载目录')
+    Queue.changingFolder = true
+    let choice: SaveFolder | undefined
+    try {
+      if (Queue.releasing) await Queue.releasing
+      if (!current()) return undefined
+      try { choice = await DownloadDestination.choose(Queue.ctx, current) }
+      catch { throw new Error('无法写入所选目录，请重新选择') }
+      if (!choice || !current()) return undefined
+      const picked = choice
+      Queue.deferredRelease.delete(picked.uri)
+      const id = util.generateRandomUUID(true)
+      if (!id || !picked.id || id === picked.id || Queue.selections.has(id) ||
+        Queue.index.folders.some((row: SaveFolder) => row.id === picked.id || row.id === id)) {
+        throw new Error('目录选择已失效，请重试')
+      }
+      const existing = Queue.index.folders.find((row: SaveFolder) => DownloadDestination.same(row, picked))
+      if (existing) {
+        await Queue.releaseFolder(picked)
+        choice = undefined
+        if (!current()) return undefined
+      } else {
+        // Journal the grant before returning. If the process dies during
+        // scanning, startup drops it unless a queued item still needs it.
+        Queue.index.folders.push(picked)
+        if (!Queue.save()) {
+          Queue.index.folders.pop()
+          throw new Error('未能保存下载目录，请检查剩余空间')
+        }
+        Queue.unassigned.add(picked)
+      }
+      Queue.selections.set(id, { folder: existing ?? picked, current })
+      return id
+    } finally {
+      if (choice && !Queue.index.folders.includes(choice)) await Queue.releaseFolder(choice)
+      Queue.changingFolder = false
+      Queue.scheduleDelivery()
+    }
+  }
+
+  static async closeFolder(id?: string): Promise<void> {
+    if (!id || !Queue.selections.delete(id)) return
+    // Never wait for an unrelated export, or revoke its permission while
+    // the writer is still staging. Its serial delivery loop drains the holds.
+    if (Queue.copying || Queue.changingFolder) { Queue.scheduleDelivery(); return }
+    Queue.copying = true
+    try {
+      Queue.releasing = Queue.retireFolders()
+      await Queue.releasing
+    } finally { Queue.finishDelivery() }
+  }
+
   // The caller captured this exact set when showing the scope prompt. New
   // jobs and jobs that finished during the picker cannot be silently retargeted.
   static async changeFolder(reset: boolean, include: Download[], current: () => boolean): Promise<boolean> {
@@ -300,6 +492,7 @@ export class Queue {
       if (!reset) {
         choice = await DownloadDestination.choose(Queue.ctx, current)
         if (!choice || !current()) return false
+        Queue.deferredRelease.delete(choice.uri)
       }
       const selected = new Set<Download>(include)
       const items = Queue.unfinished().filter((item: Download) => selected.has(item))
@@ -323,24 +516,66 @@ export class Queue {
   }
 
   private static async releaseFolder(folder: SaveFolder): Promise<void> {
-    try { await DownloadDestination.release(folder, Queue.index.folders) }
-    catch { Queue.folderWarning = '未能撤销旧目录授权，请在系统设置中检查' }
+    const folders = Queue.index.folders
+    // A cancelled picker may have persisted a URI another batch is
+    // using under a temporary grant. Deactivate only after that batch.
+    if (folder.uri && !folders.some((row: SaveFolder) => row.uri === folder.uri) &&
+      DownloadDestination.sharedSession(folder.uri, folders)) {
+      folders.push(folder)
+      Queue.unassigned.add(folder)
+      Queue.save()
+      return
+    }
+    try {
+      await DownloadDestination.release(folder, folders.filter((other: SaveFolder) => other !== folder))
+      const index = folders.indexOf(folder)
+      if (index >= 0) folders.splice(index, 1)
+      if (!Queue.deferredRelease.size && Queue.folderWarning === Queue.releaseError) Queue.folderWarning = ''
+    } catch {
+      Queue.folderWarning = Queue.releaseError
+      if (!folder.uri) return
+      // Retry on process restart, never on every progress update. This
+      // record has no consumer, so it cannot trigger a fresh export.
+      Queue.deferredRelease.add(folder.uri)
+      if (!folders.some((other: SaveFolder) => other.id === folder.id || other.uri === folder.uri)) {
+        folders.push(folder)
+        Queue.save()
+      }
+    }
   }
 
   private static async retireFolders(): Promise<void> {
     const previous = Queue.index.folders
     const used = new Set<string>()
+    Queue.selections.forEach((selection: FolderSelection) => used.add(selection.folder.id))
     const id = Queue.options().downloadFolder
     if (id) used.add(id)
     for (const row of Queue.index.items) {
-      if (row.folderId && row.delivery === Delivery.Pending &&
+      if (row.folderId && (row.delivery === Delivery.Pending || row.delivery === Delivery.Saving) &&
         row.phase !== Phase.Lost && row.phase !== Phase.Invalid) used.add(row.folderId)
     }
-    const retired = previous.filter((row: SaveFolder) => !used.has(row.id))
+    let retired = previous.filter((row: SaveFolder) => !used.has(row.id) && !Queue.deferredRelease.has(row.uri) &&
+      (!row.uri || !DownloadDestination.sharedSession(row.uri, previous)))
     if (!retired.length) return
-    Queue.index.folders = previous.filter((row: SaveFolder) => used.has(row.id))
-    if (!Queue.save()) { Queue.index.folders = previous; return }
-    for (const row of retired) await Queue.releaseFolder(row)
+    // Journal the absence of live consumers BEFORE asking the system to
+    // revoke. A crash during that call must leave a grant to check on startup.
+    if (!Queue.save()) {
+      // Even under storage pressure an uncommitted selection cannot have
+      // a durable consumer. Keep every other potentially live grant.
+      retired = retired.filter((row: SaveFolder) => Queue.unassigned.has(row))
+    }
+    for (const row of retired) {
+      Queue.unassigned.delete(row)
+      await Queue.releaseFolder(row)
+    }
+    if (retired.length) Queue.save()
+  }
+
+  private static finishDelivery(): void {
+    Queue.releasing = undefined
+    Queue.copying = false
+    // A completion or a settings change can land during permission release.
+    if (Queue.copyRequested) Queue.scheduleDelivery()
   }
 
   private static scheduleDelivery(): void {
@@ -379,12 +614,7 @@ export class Queue {
       }
     }).catch(() => {
       Queue.folderWarning = '未能保存到所选目录，下载仍保留在应用内'
-    }).finally(() => {
-      Queue.releasing = undefined
-      Queue.copying = false
-      // A completion or a settings change can land during permission release.
-      if (Queue.copyRequested) Queue.scheduleDelivery()
-    })
+    }).finally(() => Queue.finishDelivery())
   }
 
   static configure(max: number, wifi: boolean, limit: number, parallel: boolean, lanes: number = 0,
@@ -470,9 +700,17 @@ export class Queue {
   static async add(url: string, name: string, headers: Record<string, string> = {}, batch?: Batch,
     expectedSize: number = 0, platform: string = '', owner: string = '',
     valid: () => boolean = () => true, refresh?: MediaRefresh, fast: boolean = false,
-    temporary: string = '', fastReason: string = ''): Promise<void> {
+    temporary: string = '', fastReason: string = '', original?: OriginalHint, destination?: string): Promise<void> {
     if (!Queue.initialized) throw new Error('下载服务尚未就绪')
-    const current = (): boolean => valid() && (!owner || AccountStore.downloadId(platform) === owner)
+    const selection = destination === undefined ? undefined : Queue.selections.get(destination)
+    if (destination !== undefined && !selection) throw new Error('目录选择已失效，请重新选择')
+    const current = (): boolean => {
+      try {
+        return valid() && (!owner || AccountStore.downloadId(platform) === owner) &&
+          (!selection || Queue.selections.get(destination ?? '') === selection && selection.current() &&
+            Queue.index.folders.includes(selection.folder))
+      } catch { return false }
+    }
     if (!current()) throw new Error('账号已变更或下载已停止')
     const source = checkedUrl(url)
     const item = new Download()
@@ -511,12 +749,13 @@ export class Queue {
       (/\.m3u8$/i.test(source.split('?')[0]) || /\.m3u8$/i.test(item.name))) {
       item.tid = 'hls-' + util.generateRandomUUID(true)
       const job = new Hls(source, item)
-      assignFolder(item, Queue.options().downloadFolder)
+      assignFolder(item, selection ? selection.folder.id : Queue.options().downloadFolder)
       Queue.index.items.push(item)
       if (!Queue.save()) {
         Queue.index.items.pop()
         throw new Error(Queue.warning)
       }
+      if (selection) Queue.unassigned.delete(selection.folder)
       Queue.hls.set(item.tid, job)
       await Queue.tick()
       return
@@ -528,24 +767,31 @@ export class Queue {
     } catch (err) {
       throw new Error('系统无法创建下载任务，错误码 ' + (err as BusinessError).code)
     }
+    if (!item.tid || Queue.index.items.some((row: Download) => row.tid === item.tid)) {
+      throw new Error('未能核对系统下载任务')
+    }
     if (!current()) {
       try { await request.agent.remove(item.tid) } catch {}
       throw new Error('账号已变更或下载已停止')
     }
     if (platform) configureRanges(item, source, configured)
-    assignFolder(item, Queue.options().downloadFolder)
+    if (refresh && owner && original && item.expectedSize > 0 && source.startsWith('https://')) {
+      item.original = Queue.originals?.capture(item, original) || undefined
+    }
+    assignFolder(item, selection ? selection.folder.id : Queue.options().downloadFolder)
     Queue.index.items.push(item)
     if (!Queue.save()) {
       Queue.index.items.pop()
       await request.agent.remove(item.tid)
       throw new Error(Queue.warning)
     }
+    if (selection) Queue.unassigned.delete(selection.folder)
     const resolver = refresh && platform && item.expectedSize > 0 && source.startsWith('https://') ?
       new DownloadSource(source, headers, item.expectedSize, refresh, () => Queue.save(), item.retryLimit,
         ordinary, () => Queue.options().quarkFast) : undefined
     if (resolver) Queue.sources.set(item.tid, resolver)
     if (item.rangeLanes) {
-      Queue.fast.set(item.tid, new DriveRanges(Queue.ctx, config, item, item.rangeLanes, resolver))
+      Queue.fast.set(item.tid, new DriveRanges(Queue.ctx, config, item, item.rangeLanes, resolver, () => Queue.markSingle(item)))
     } else if (!platform && !owner && Queue.options().parallel && !item.wifi && item.limit === 0 && Object.keys(headers).length === 0) {
       Queue.fast.set(item.tid, new Parallel(source, item))
     }
@@ -605,6 +851,7 @@ export class Queue {
   private static checkFile(item: Download): void {
     Queue.clearSource(item.tid)
     item.sourceExpired = false
+    item.original = undefined
     try {
       const size = fs.statSync(Queue.path(item)).size
       if ((item.total > 0 && size !== item.total) || (item.expectedSize > 0 && size !== item.expectedSize)) {
@@ -628,14 +875,29 @@ export class Queue {
       if (item.phase !== Phase.Running || age < 0) resetRate(item)
       else if (age >= 2000) item.rate = 0
     }
-    if (item.busy || item.publishing || terminal(item.phase) || item.rangeLanes || Queue.hls.has(item.tid) || Queue.fast.has(item.tid)) return
+    if (item.original === '' || item.busy || item.publishing || terminal(item.phase) ||
+      item.rangeLanes || Queue.hls.has(item.tid) || Queue.fast.has(item.tid)) return
     // Polling must never lock out a pause/delete gesture. If the user changed
     // state before show() returned, its snapshot no longer applies.
     const before = item.phase
+    const tid = item.tid
     try {
-      const info = await request.agent.show(item.tid)
-      if (item.busy || item.phase !== before) return
+      const info = await request.agent.show(tid)
+      if (item.busy || item.phase !== before || item.tid !== tid) return
+      if (!Queue.matchesStatus(item, info)) { Queue.hold(item); return }
       const p = info.progress
+      // The system may already be running the transfer on cold start.
+      // Reattach only to a live, matching reservation. Do not start it,
+      // reissue its URL, or let a late getTask revive a removed row.
+      if (item.original && !item.sourceExpired && item.retryLimit && !Queue.sources.has(tid) &&
+        (p.state === request.agent.State.RUNNING || p.state === request.agent.State.WAITING ||
+          p.state === request.agent.State.RETRYING)) {
+        const task = await request.agent.getTask(Queue.ctx, tid)
+        if (item.busy || item.phase !== before || item.tid !== tid || Queue.controls.has(item) ||
+          !Queue.index.items.includes(item) || Queue.sources.has(tid)) return
+        if (!Queue.matchesTask(item, task)) { Queue.hold(item); return }
+        Queue.recoverSource(item, task)?.watch(task)
+      }
       item.detail = ''
       if (p.sizes.length > 0 && p.sizes[0] >= 0) item.total = p.sizes[0]
       else if (p.state === request.agent.State.COMPLETED) item.total = p.processed
@@ -676,7 +938,7 @@ export class Queue {
       }
       sample(item, p.processed, Date.now())
     } catch (err) {
-      if (item.busy || item.phase !== before) return
+      if (item.busy || item.phase !== before || item.tid !== tid) return
       if ((err as BusinessError).code === 21900006) item.phase = Phase.Lost
       else item.detail = '暂时无法读取传输状态'
     }
@@ -708,6 +970,19 @@ export class Queue {
     }
   }
 
+  private static async retireTask(item: Download): Promise<boolean> {
+    try {
+      if (item.original !== undefined) {
+        const task = await request.agent.getTask(Queue.ctx, item.tid)
+        if (!Queue.matchesTask(item, task)) { Queue.hold(item); return false }
+      }
+      await request.agent.remove(item.tid)
+    } catch (err) {
+      if ((err as BusinessError).code !== 21900006) throw new Error('未能停止系统下载任务')
+    }
+    return true
+  }
+
   // Mark a fully verified local file *before* removing the never-started
   // system reservation. If either step fails, retry only the local publish.
   private static async publish(item: Download): Promise<void> {
@@ -721,9 +996,7 @@ export class Queue {
       if (!Queue.save() || !(expected > 0)) throw new Error('index')
       if (fs.accessSync(temp)) {
         if (fs.statSync(temp).size !== expected) throw new Error('size')
-        try { await request.agent.remove(item.tid) } catch (error) {
-          if ((error as BusinessError).code !== 21900006) throw new Error('reservation')
-        }
+        if (!await Queue.retireTask(item)) return
         fs.renameSync(temp, path)
       }
       // A restart between the rename and the final index update lands here.
@@ -791,7 +1064,9 @@ export class Queue {
   }
 
   private static async emptyFailure(item: Download): Promise<boolean> {
-    const progress = (await request.agent.show(item.tid)).progress
+    const info = await request.agent.show(item.tid)
+    if (!Queue.matchesStatus(item, info)) return false
+    const progress = info.progress
     if (progress.state !== request.agent.State.FAILED || progress.processed !== 0 || item.received > 0) return false
     const path = Queue.path(item)
     return !fs.accessSync(path + '.part') && !fs.accessSync(path + '.part.ranges') &&
@@ -818,7 +1093,7 @@ export class Queue {
       const config = Queue.config(item, ticket.url, ticket.headers, Queue.dir + '/' + next)
       const created = await request.agent.create(Queue.ctx, config)
       reservation = created.tid
-      if (!reservation || reservation === tid) {
+      if (!reservation || Queue.index.items.some((other: Download) => other.tid === reservation)) {
         reservation = ''
         throw new Error('reservation')
       }
@@ -828,8 +1103,12 @@ export class Queue {
       const previousMode = item.rangeMode
       const previousReason = item.rangeReason
       const previousTransport = item.transport
+      const previousOrigin = item.original
+      const renamed = previousOrigin ? Queue.originals?.renamed(item, reservation, next) : undefined
+      if (previousOrigin && !renamed) throw new Error('reservation')
       const changed = source.reprofile(item, ticket)
       item.tid = reservation
+      item.original = renamed || undefined
       item.sourceExpired = false
       item.file = next
       item.phase = Phase.Ready
@@ -846,6 +1125,7 @@ export class Queue {
         item.tid = tid
         item.sourceExpired = true
         item.file = file
+        item.original = previousOrigin
         item.retries--
         throw new Error('storage')
       }
@@ -920,6 +1200,21 @@ export class Queue {
   }
 
   private static async start(item: Download): Promise<void> {
+    if (!Queue.bound(item)) { Queue.hold(item); return }
+    if (item.rangeLanes === 1 && !Queue.fast.has(item.tid)) {
+      // A queued resume may have waited behind other files. Check this
+      // particular placeholder only at admission, before asking for a URL.
+      item.busy = true
+      try {
+        if (!await Queue.restoreRanges(item) || !Queue.fast.has(item.tid)) { Queue.hold(item); return }
+        if (Queue.syncAll || Queue.batching || Queue.controls.has(item) || !Queue.allowed(item) ||
+          Queue.usingSlots().length >= Queue.options().concurrency) {
+          Queue.fast.delete(item.tid)
+          Queue.clearSource(item.tid)
+          return
+        }
+      } finally { item.busy = false }
+    }
     const hls = Queue.hls.get(item.tid)
     if (hls) {
       Queue.runHls(item, hls)
@@ -937,7 +1232,9 @@ export class Queue {
     }
     item.busy = true
     try {
-      const progress = (await request.agent.show(item.tid)).progress
+      const info = await request.agent.show(item.tid)
+      if (!Queue.matchesStatus(item, info)) { Queue.hold(item); return }
+      const progress = info.progress
       const state = progress.state
       if (state === request.agent.State.COMPLETED) {
         item.total = progress.sizes.length && progress.sizes[0] >= 0 ? progress.sizes[0] : progress.processed
@@ -950,7 +1247,20 @@ export class Queue {
         return
       }
       const task = await request.agent.getTask(Queue.ctx, item.tid)
-      source?.watch(task)
+      if (!Queue.matchesTask(item, task)) { Queue.hold(item); return }
+      // Relinquish the range-only proof durably before handing this task
+      // to the OS. An ambiguous handoff cannot mint a new placeholder.
+      const recovery = Queue.originals
+      if (recovery?.rangeOwner(item)) {
+        const previous = item.original
+        const plain = recovery.leaveFastRanges(item, false)
+        if (!plain) { Queue.hold(item); return }
+        item.original = plain
+        if (!Queue.save()) { item.original = previous; Queue.hold(item); return }
+      }
+      const resolver = source ?? Queue.recoverSource(item, task)
+      if (item.sourceExpired && !resolver) throw new Error('expired')
+      resolver?.watch(task)
       if (item.limit > 0) await task.setMaxSpeed(item.limit * 1024)
       // Opening the OS handle and applying a speed cap can both suspend.
       // A lower cap, bulk pause or sign-out may have arrived meanwhile.
@@ -1051,6 +1361,11 @@ export class Queue {
     try {
       if (previous) await previous
       if (!Queue.index.items.includes(item)) return
+      if (!Queue.bound(item)) {
+        Queue.hold(item)
+        Queue.save()
+        throw new Error('未能核对原下载任务')
+      }
       if (action !== 'resume') Queue.interrupt(item)
       if (item.busy) await Queue.waitUntilIdle(item)
       if (action === 'pause') await Queue.pauseOne(item)
@@ -1122,10 +1437,13 @@ export class Queue {
       else if (fast) await fast.pause()
       else if (active(item.phase)) {
         const task = await request.agent.getTask(Queue.ctx, item.tid)
+        if (!Queue.matchesTask(item, task)) { Queue.hold(item); Queue.save(); return }
         try {
           await task.pause()
         } catch (err) {
-          const now = (await request.agent.show(item.tid)).progress
+          const info = await request.agent.show(item.tid)
+          if (!Queue.matchesStatus(item, info)) { Queue.hold(item); Queue.save(); return }
+          const now = info.progress
           if (now.state === request.agent.State.COMPLETED) {
             item.total = now.sizes.length && now.sizes[0] >= 0 ? now.sizes[0] : now.processed
             Queue.checkFile(item)
@@ -1154,18 +1472,38 @@ export class Queue {
       Queue.save()
       return
     }
-    if (item.sourceExpired && !Queue.sources.has(item.tid)) {
-      item.phase = Phase.Lost
-      item.detail = '下载地址已失效，请重新解析'
-      Queue.save()
-      return
-    }
     if (!Queue.allowed(item)) throw new Error('请先登录下载时使用的账号')
-    if (item.rangeLanes && !Queue.fast.has(item.tid)) {
+    if (item.sourceExpired && !Queue.sources.has(item.tid)) {
+      if (!Queue.candidate(item) || !Queue.emptyLocal(item)) {
+        item.phase = Phase.Lost
+        item.detail = '下载地址已失效，请重新解析'
+        Queue.save()
+        return
+      }
+      if (AccountStore.ownerId(item.platform) !== item.owner || AccountStore.downloadId(item.platform) !== item.owner) {
+        throw new Error('请先切换到下载时使用的账号')
+      }
+      if (!item.rangeLanes) {
+        item.busy = true
+        try {
+          if (!await Queue.emptyFailure(item)) {
+            Queue.hold(item)
+            item.detail = '无法核对原下载状态，任务已保留'
+            Queue.save()
+            throw new Error(item.detail)
+          }
+          const task = await request.agent.getTask(Queue.ctx, item.tid)
+          if (!Queue.allowed(item) || !Queue.recoverSource(item, task)) throw new Error('未能核对原下载任务')
+        } finally { item.busy = false }
+      }
+    }
+    if (item.rangeLanes > 1 && !Queue.fast.has(item.tid)) {
       item.busy = true
       try {
-        if (!await Queue.restoreRanges(item)) item.rangeLanes = 0
-        else if (!Queue.fast.has(item.tid)) return
+        if (!await Queue.restoreRanges(item)) {
+          if (item.sourceExpired) throw new Error('未能核对原下载任务')
+          item.rangeLanes = 0
+        } else if (!Queue.fast.has(item.tid)) return
       } finally {
         item.busy = false
         Queue.save()
@@ -1191,12 +1529,9 @@ export class Queue {
         const hls = Queue.hls.get(item.tid)
         if (hls) await hls.pause()
         Queue.hls.delete(item.tid)
-      } else {
-        try {
-          await request.agent.remove(item.tid)
-        } catch (err) {
-          if ((err as BusinessError).code !== 21900006) throw new Error('未能停止系统下载任务')
-        }
+      } else if (!await Queue.retireTask(item)) {
+        Queue.save()
+        throw new Error('未能核对原下载任务')
       }
       const path = Queue.path(item)
       if (fs.accessSync(path)) await fs.unlink(path)

@@ -239,6 +239,7 @@ export class UploadTask {
   }
 
   start(foregroundOnly: boolean = false): void {
+    if (foregroundOnly && this.source?.manualResume) return
     // A quick pause / resume must not touch caches still in the old run.
     if (!foregroundOnly && this.running && this.stopped === 'pause') this.resumeAfterDrain = true
     if (!this.pending() || this.running || this.queued || this.uncertain || this.removed ||

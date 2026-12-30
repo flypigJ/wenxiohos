@@ -46,9 +46,9 @@ test('CTFile default workspace, token isolation, exact object and checked asynch
   assert.equal(dir.folder,true)
   assert.deepEqual([s.drive.used,s.drive.total],[50,100])
   assert.equal(await s.drive.direct(file),'https://example.org/item')
-  await s.drive.move([file],dir.id)
+  await s.drive.writeName('0','renamed',file)
   await assert.rejects(s.drive.remove([file]),/未成功/)
-  assert.deepEqual(s.calls[4].body,{ids:'f5',target_folder_id:'d4',workspace_id:'1'})
+  assert.deepEqual(s.calls[4].body,{id:'f5',name:'renamed',is_rename:1,workspace_id:'1'})
   assert.ok(s.calls.every(c=>c.url.origin==='https://api.ctfile.com'))
   assert.equal(s.calls[0].headers.Cookie,s.cookie)
   assert.ok(s.calls.slice(1).every(c=>!c.headers.Cookie && c.headers.Authorization==='Bearer token'))
@@ -267,6 +267,143 @@ test('CTFile permits read-only browsing but blocks all writes and stale selectio
     }
     assert.equal(s.calls.length,5)
   }
+})
+
+async function ctMoving(same=false){
+  const spaces=[{...owned,name:'Source'}, {...owned,id:'46',name:'Other',is_default:false},
+    {...owned,id:'47',owner_id:'999'}, {...owned,id:'48',read_only:1}]
+  const target=same?'45':'46', dest=same?'d6':'d4'
+  const root={fid:'d4',name:'Original'},folder={fid:dest,name:'Target'}
+  const files=[object,{fid:'d5',name:'collection'}]
+  const rows={'45:d0':[root],'45:d4':files,'46:d0':[folder],[target+':'+dest]:[]}
+  if(same)rows['45:d0'].push(folder)
+  const s=open('ctfile',req=>{
+    const path=req.url.pathname,body=req.body
+    if(path.endsWith('/exchange-token'))return ctAuth
+    if(path.endsWith('/workspace/manage/list'))return ctOk({workspaces:spaces})
+    if(path.endsWith('/browse/list')){
+      const key=body.workspace_id+':'+body.folder_id
+      const found=rows[key]
+      assert.ok(found,key)
+      const changed=s.onList?.(key)
+      if(changed?.code)return changed
+      return ctOk({workspace_id:body.workspace_id,folder_id:body.folder_id,results:found,totalNum:found.length})
+    }
+    if(path.endsWith('/manage/move')){
+      s.moves.push(body)
+      if(s.onMove)return s.onMove()
+      rows[target+':'+dest]=files
+      rows['45:d4']=[]
+      return ctOk({job_id:'42',background:true,...body})
+    }
+    if(path.endsWith('/bulk/status')){
+      assert.deepEqual(body,{job_id:'42'})
+      return s.status??ctOk({job_id:'42',operation_status:'completed',errors:[]})
+    }
+    if(path.endsWith('/manage/create-folder')){
+      s.created=body
+      return ctOk({folder_id:'d8',workspace_id:body.workspace_id})
+    }
+    assert.fail(path)
+  })
+  s.rows=rows;s.spaces=spaces;s.moves=[]
+  await s.drive.connect(false,'45')
+  const [origin]=await s.drive.list('0')
+  s.items=await s.drive.list(origin.id)
+  const choices=await s.drive.moveFolders([],()=>true)
+  assert.deepEqual(choices.map(row=>row.spaceId),['45','46'])
+  const space=choices.find(row=>row.spaceId===target)
+  const directory=(await s.drive.moveFolders([space],()=>true)).find(row=>row.id===dest)
+  s.edit={current:()=>true,source:[origin],destination:[space,directory],submitted:0,confirmed:0}
+  s.run=()=>s.drive.move(s.items,dest,s.edit)
+  return s
+}
+
+test('CTFile moves one immutable batch to the chosen workspace, checks its job and both directories, and retains the source',async()=>{
+  for(const same of [false,true]){
+    const s=await ctMoving(same)
+    await s.run()
+    assert.deepEqual(s.moves,[{workspace_id:'45',ids:'f7,d5',target_folder_id:same?'d6':'d4',target_workspace_id:same?'45':'46'}])
+    assert.equal(s.drive.readSpace(),'45')
+    assert.deepEqual([s.edit.submitted,s.edit.confirmed],[2,2])
+    await assert.rejects(s.run())
+    assert.equal(s.moves.length,1)
+  }
+})
+
+test('CTFile root targets are explicit and a dispatched synchronous move checks both sides even when stopped',async()=>{
+  const s=await ctMoving()
+  s.edit.destination.pop()
+  s.onMove=()=>{
+    s.edit.cancelled=true
+    s.rows['46:d0'].push(...s.rows['45:d4'])
+    s.rows['45:d4']=[]
+    return ctOk({job_id:'',background:'0',success:true})
+  }
+  const submit=s.drive.move(s.items,'0',s.edit)
+  await assert.rejects(s.drive.move(s.items,'0',{...s.edit,consumed:false}))
+  await submit
+  assert.equal(s.edit.confirmed,2)
+  assert.deepEqual(s.moves,[{workspace_id:'45',ids:'f7,d5',target_folder_id:'d0',target_workspace_id:'46'}])
+})
+
+test('CTFile rejects stale selections, mismatched or denied paths, collisions and revoked access before moving',async()=>{
+  for(const corrupt of [
+    s=>s.edit.destination.shift(),s=>s.edit.destination.pop(),s=>s.edit.source.splice(0),
+    s=>s.edit.destination[1].spaceId='45',s=>s.edit.destination[0].id='@ctfile:45',
+    s=>s.rows['45:d0']=[{fid:'d4',name:'other'}],s=>s.rows['46:d0']=[{fid:'d4',name:'changed'}],
+    s=>s.rows['45:d4']=[{...object,size:6},s.rows['45:d4'][1]],
+    s=>s.rows['45:d4']=[{...object,can_move:0},s.rows['45:d4'][1]],
+    s=>s.rows['46:d0']=[{fid:'d4',name:'Target',read_only:1}],
+    s=>s.rows['46:d4']=[{fid:'d3',name:'ONE.bin'}],
+    s=>s.spaces[1].owner_id='999',s=>s.spaces[1].read_only=1,s=>s.spaces[0].can_write=false,s=>s.spaces[1].can_move=false,
+    s=>s.onList=key=>key==='46:d4'&&ctOk({results:[],totalNum:0,has_more:true}),
+    s=>s.onList=key=>key==='46:d4'&&ctOk({results:[],workspace_id:'45'}),
+    s=>s.onList=()=>s.version++,s=>s.onList=()=>s.edit.cancelled=true,
+    s=>s.onList=key=>{if(key==='46:d4')s.spaces[1].can_write=false}
+  ]){
+    const s=await ctMoving()
+    corrupt(s)
+    await assert.rejects(s.run(),String(corrupt))
+    assert.equal(s.moves.length,0,String(corrupt))
+    assert.equal(s.edit.submitted,0)
+  }
+  const s=await ctMoving(true)
+  s.edit.destination=[s.edit.destination[0],...s.edit.source,s.items[1]]
+  await assert.rejects(s.drive.move(s.items,'d5',s.edit))
+  assert.equal(s.moves.length,0)
+})
+
+test('CTFile uncertain jobs, wrong target echoes and incomplete postconditions never confirm or replay',async()=>{
+  for(const corrupt of [
+    s=>s.onMove=()=>{throw Error('response lost')},
+    s=>s.onMove=()=>ctOk({success:true}),
+    s=>s.onMove=()=>ctOk({background:true}),
+    s=>s.onMove=()=>{s.version++;return ctOk({job_id:'42'})},
+    s=>s.status=ctOk({status:'completed',job_id:'43'}),
+    s=>s.status=ctOk({status:'completed',target_workspace_id:'45'}),
+    s=>s.status=ctOk({status:'completed',target_folder_id:'d8'}),
+    s=>s.status=ctOk({status:'completed',errors:[1]}),
+    s=>s.status={code:200,success:false,data:{success:true,status:'completed'}},
+    s=>s.onMove=()=>{s.rows['46:d4']=s.rows['45:d4'];return ctOk({success:true})},
+    s=>s.onMove=()=>{s.rows['46:d4']=[{...object,fid:'f8'},s.rows['45:d4'][1]];s.rows['45:d4']=[];return ctOk({success:true})}
+  ]){
+    const s=await ctMoving()
+    corrupt(s)
+    await assert.rejects(s.run(),String(corrupt))
+    await assert.rejects(s.run())
+    assert.deepEqual([s.moves.length,s.edit.submitted,s.edit.confirmed],[1,2,0],String(corrupt))
+  }
+})
+
+test('CTFile creates a folder only under the rechecked target, without switching the source workspace',async()=>{
+  const s=await ctMoving()
+  await s.drive.createMoveFolder(s.edit.destination,'new',()=>true)
+  assert.deepEqual(s.created,{workspace_id:'46',folder_id:'d4',name:'new'})
+  assert.equal(s.drive.uploadSpace(),'45')
+  s.spaces[1].owner_id='999'
+  await assert.rejects(s.drive.createMoveFolder(s.edit.destination,'other',()=>true))
+  assert.equal(s.created.name,'new')
 })
 
 test('CTFile shares exactly one current file or folder with account defaults in its own workspace',async()=>{

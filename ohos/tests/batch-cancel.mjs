@@ -8,7 +8,7 @@ import { test } from 'node:test'
 const source = path => readFileSync(new URL('../entry/src/main/ets/' + path, import.meta.url), 'utf8')
   .replace(/^import .+$/gm, '').replace(/^export /gm, '')
 const page = source('cloud/CloudPanel.ets')
-const panel = ['stopBatch', 'finishScan', 'downloadBatch', 'savedKeys', 'locateFavorite'].map(name => {
+const panel = ['stopBatch', 'finishScan', 'downloadBatch', 'favoriteLocation', 'savedKeys', 'locateFavorite'].map(name => {
   const index = page.search(new RegExp('^  private (?:async )?' + name + '\\(', 'm'))
   assert.ok(index >= 0, name)
   return page.slice(index, page.indexOf('\n  }', index) + 4)
@@ -66,7 +66,10 @@ function fixture(platform = 'xunlei', share = false, transport = {}) {
   }
   const queue = {
     options: () => ({ quarkGuest: true, temporaryShares: true, quarkFast: false }),
-    async add(url, name, headers, batch, bytes, platform, owner, current) {
+    async pickFolder(valid) { state.picks = (state.picks ?? 0) + 1; return state.pick?.(valid) },
+    async closeFolder(id) { (state.closedFolders ??= []).push(id) },
+    async add(url, name, headers, batch, bytes, platform, owner, current, ...tail) {
+      if (tail[5]) (state.destinations ??= []).push(tail[5])
       if (state.create) await state.create()
       if (!current()) throw new Error('已停止')
       state.tasks.push({ name, batch, owner, bytes, headers })
@@ -438,5 +441,37 @@ test('an account switch or cancellation between groups keeps only the task that 
     assert.equal(state.summaries[0].added,1)
     assert.equal(state.summaries[0].stopped,true)
     assert.equal(model.scanning,false)
+  }
+})
+
+test('one-time folder selection covers the entire batch and is released on failure, account switch and cancellation',async()=>{
+  for(const mode of ['ok','ordinary','cancel','changed','failure','stop','login']){
+    const {state,model}=fixture('pan115',true)
+    const other={...file,id:'second',name:'b.txt'}
+    let prepared=false
+    state.pick=async valid=>{
+      assert.equal(valid(),true)
+      if(mode==='cancel')return undefined
+      if(mode==='changed')state.version++
+      if(mode==='stop')model.stopBatch()
+      return 'private-choice'
+    }
+    state.prepare=async (session,items)=>{
+      prepared=true
+      if(mode==='login'){session.loginRequired=true;throw Error('请登录')}
+      if(mode==='failure')throw Error('文件已变化')
+      return items
+    }
+    let retry
+    model.requestLogin=(...args)=>{retry=args.at(-1)}
+    await model.downloadBatch([file,other],false,[],mode!=='ordinary')
+    const sent=['ok','ordinary'].includes(mode)
+    assert.equal(state.tasks.length,sent?2:0,mode)
+    assert.equal(state.picks||0,mode==='ordinary'?0:1)
+    assert.equal(prepared,!['cancel','changed','stop'].includes(mode),mode)
+    assert.deepEqual(state.closedFolders??[],['ordinary','cancel'].includes(mode)?[]:['private-choice'])
+    assert.deepEqual(state.destinations??[],mode==='ok'?['private-choice','private-choice']:[])
+    assert.equal(model.scanning,false)
+    if(mode==='login')assert.equal(retry?.chooseFolder,true)
   }
 })

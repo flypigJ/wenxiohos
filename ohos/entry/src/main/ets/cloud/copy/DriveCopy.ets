@@ -5,7 +5,7 @@ import { common } from '@kit.AbilityKit'
 import { fileIo as fs, hash } from '@kit.CoreFileKit'
 import { CopyOrigin, CopySource, ReuseFile } from './CopySource'
 import { CopyCache } from './CopyCache'
-import { checkCopyContent, checkCopyTarget, copyable, copyRateLimited } from './CopyPolicy'
+import { checkCopyContent, checkCopyTarget, copyable, copyRateLimited, copySelection, familyCopyPath } from './CopyPolicy'
 import { DriveFile, DriveSource, contentMd5, gcidPartBytes, hasPikpakRevision, pikpakBlockSize, pikpakRevision } from '../Files'
 import { ShareOrigin, ShareReader } from './ShareOrigin'
 import { DriveLogin } from '../DriveLogin'
@@ -53,6 +53,8 @@ export class DriveCopy implements CopySource {
   private readonly requested: () => boolean
   private readonly target?: CopyBinding
   private readonly share?: ShareOrigin
+  private readonly family?: DriveFile[]
+  private familyVersion: string = ''
   private sharedReader?: ShareReader
   private cache?: CopyCache
   private drive?: Personal
@@ -65,7 +67,16 @@ export class DriveCopy implements CopySource {
   private cleanupWork?: Promise<void>
 
   constructor(context: common.UIAbilityContext, platform: string, parent: string, file: DriveFile,
-    wifi: boolean, valid: () => boolean, target?: CopyBinding, share?: ShareOrigin) {
+    wifi: boolean, valid: () => boolean, target?: CopyBinding, share?: ShareOrigin, familyPath?: DriveFile[]) {
+    if (familyPath) {
+      if (share || !target || !target.ownerId || target.platform === platform ||
+        !familyCopyPath(platform, familyPath) || familyPath[familyPath.length - 1].id !== parent ||
+        !copySelection(file, platform, familyPath)) throw new Error('copy-denied')
+      this.family = familyPath.map((dir: DriveFile): DriveFile => ({
+        id: dir.id, name: dir.name, folder: true, space: dir.space, spaceId: dir.spaceId,
+        bytes: 0, modified: dir.modified, readOnly: true, download: ''
+      }))
+    }
     this.target = target
     this.share = share
     this.root = context.cacheDir
@@ -75,18 +86,18 @@ export class DriveCopy implements CopySource {
     this.name = file.name
     this.listedBytes = file.bytes
     this.exact = file.exactBytes
-    this.length = copyable(file) ? file.bytes : 0
+    this.length = this.family || copyable(file) ? file.bytes : 0
     this.modified = file.modified
     this.space = file.spaceId
     this.baiduId = platform === 'baidu' ? file.grant : undefined
     this.contentRevision = platform === 'wopan' || platform === 'pikpak' ? file.contentRevision : undefined
     const checksum = share && platform === 'uc' ? file.contentRevision ?? file.md5 : file.md5
-    this.originalMd5 = (share && platform !== 'pikpak') || ['uc', 'aliyun', 'xunlei', 'pan123', 'guangya', 'tianyi'].includes(platform) ?
+    this.originalMd5 = !this.family && ((share && platform !== 'pikpak') || ['uc', 'aliyun', 'xunlei', 'pan123', 'guangya', 'tianyi'].includes(platform)) ?
       contentMd5(checksum ?? '') : ''
     this.wifi = wifi
     this.selected = share ? share.selected === file && share.link.platform === platform && copyable(file, platform) :
-      personalDownload(platform) && copyable(file, platform) && !!parent && parent.length <= 8192 &&
-      !parent.startsWith('@') && !/[\x00-\x1f\x7f]/.test(parent)
+      personalDownload(platform) && (!!this.family || (copyable(file, platform) && !!parent && parent.length <= 8192 &&
+      !parent.startsWith('@') && !/[\x00-\x1f\x7f]/.test(parent)))
     this.owner = AccountStore.ownerId(platform)
     this.current = AccountStore.watching(platform)
     this.requested = valid
@@ -98,9 +109,10 @@ export class DriveCopy implements CopySource {
 
   get bytes(): number { return this.length }
   get pendingLength(): boolean { return this.selected && this.length === 0 }
+  get manualResume(): boolean { return !!this.family }
 
   origin(): CopyOrigin | undefined {
-    if (this.share || !this.target || !this.owner) return undefined
+    if (this.share || this.family || !this.selected || !this.target || !this.owner) return undefined
     return { platform: this.platform, ownerId: this.owner, parent: this.parent, wifi: this.wifi,
       item: { id: this.id, name: this.name, folder: false, bytes: this.listedBytes, download: '',
         exactBytes: this.exact, modified: this.modified, spaceId: this.space, grant: this.baiduId,
@@ -109,6 +121,8 @@ export class DriveCopy implements CopySource {
 
   valid(): boolean {
     try {
+      if (this.family && (this.target?.platform === this.platform ||
+        this.platform !== 'c139' && !AccountStore.canRelogin(this.platform, this.owner))) return false
       return (this.share ? this.share.valid() : !!this.owner) && this.current() && this.requested() && (!this.target || this.target.valid()) &&
         this.owner === AccountStore.ownerId(this.platform)
     } catch { return false }
@@ -161,7 +175,30 @@ export class DriveCopy implements CopySource {
     } finally { this.abort = undefined }
   }
 
+  private async verifyFamily(drive: Personal, path: DriveFile[], check: () => void): Promise<void> {
+    // Mobile exposes no independent profile ID. Its original listing guard,
+    // active owner and account generation must survive the whole operation.
+    if (this.platform !== 'c139') {
+      const subject = await this.network(drive.identify())
+      this.guard(check)
+      if (!subject || subject !== AccountStore.active(this.platform)?.subject) throw new Error('account')
+    }
+    const live: DriveFile[] = []
+    let parent = '@spaces'
+    for (const dir of path) {
+      const rows = await this.network(drive.list(parent))
+      this.guard(check)
+      const found = rows.filter((row: DriveFile) => row.id === dir.id)
+      if (found.length !== 1 || found[0].name !== dir.name || found[0].modified !== dir.modified) throw new Error('copy-changed')
+      live.push(found[0])
+      if (!familyCopyPath(this.platform, live)) throw new Error('copy-denied')
+      parent = dir.id
+    }
+  }
+
   private async verify(drive: Personal, check: () => void): Promise<DriveFile> {
+    this.guard(check)
+    if (this.family) await this.verifyFamily(drive, this.family, check)
     this.guard(check)
     const rows = await this.network(drive.list(this.parent))
     this.guard(check)
@@ -172,9 +209,9 @@ export class DriveCopy implements CopySource {
       this.guard(check)
       if (!AccountStore.verifyCopy(this.target, subject, true)) throw new Error('account')
     }
-    const matches = rows.filter((row: DriveFile) => !row.folder && row.id === this.id)
+    const matches = rows.filter((row: DriveFile) => (!!this.family || !row.folder) && row.id === this.id)
     const file = matches[0]
-    if (matches.length !== 1 || !copyable(file, this.platform) || file.name !== this.name ||
+    if (matches.length !== 1 || file.folder || !copySelection(file, this.platform, this.family) || file.name !== this.name ||
       file.bytes !== this.listedBytes || file.exactBytes !== this.exact ||
       file.modified !== this.modified || file.spaceId !== this.space ||
       (!!this.originalMd5 && contentMd5(file.md5 ?? '') !== this.originalMd5) ||
@@ -182,6 +219,26 @@ export class DriveCopy implements CopySource {
       (this.platform === 'pikpak' && this.contentRevision !== file.contentRevision) ||
       (this.platform === 'baidu' && (!this.baiduId || file.grant !== this.baiduId))) throw new Error('copy-changed')
     return file
+  }
+
+  // A previously issued URL may remain readable after household access was
+  // revoked. Re-authorize the live row and compare a bounded read from its
+  // new URL without forwarding the old validator to another CDN.
+  private async verifyFamilyTicket(drive: Personal, item: DriveFile, first: number, check: () => void): Promise<void> {
+    this.guard(check)
+    const ticket = await this.network(drive.direct(item))
+    this.guard(check)
+    checkCopyTarget(this.platform, ticket.url, ticket.headers)
+    if (ticket.bytes !== undefined && ticket.bytes !== this.bytes) throw new Error('copy-changed')
+    const reader = new OnlineReader(ticket.url, ticket.headers, true)
+    this.reader = reader
+    const sample = await this.network(reader.read(1, this.bytes, 0, '', true))
+    this.guard(check)
+    reader.close()
+    this.reader = undefined
+    if (sample.version !== this.familyVersion || sample.total !== this.bytes || sample.data.byteLength !== 1 ||
+      new Uint8Array(sample.data)[0] !== first) throw new Error('copy-changed')
+    checkCopyContent(this.name, sample.type, sample.data, false)
   }
 
   private async read(cache: CopyCache, check: () => void, progress: (done: number) => void,
@@ -201,7 +258,7 @@ export class DriveCopy implements CopySource {
         this.guard(check)
       }
       // Public metadata alone cannot authorize a remote write.
-      const probe = !this.pendingLength && !this.share && !!reuse && (!!this.originalMd5 || this.platform === 'baidu')
+      const probe = !this.pendingLength && !this.share && !this.family && !!reuse && (!!this.originalMd5 || this.platform === 'baidu')
       if (!probe && !this.pendingLength) {
         fallback = 'copy-space'
         writer = await cache.create(this.bytes)
@@ -287,6 +344,7 @@ export class DriveCopy implements CopySource {
       const partSize = gcid ? pikpakBlockSize(this.bytes) : 0
       let version = ''
       let offset = 0
+      let first = -1
       progress(0)
       while (offset < this.bytes) {
         this.guard(check)
@@ -297,6 +355,12 @@ export class DriveCopy implements CopySource {
         if (block.total !== this.bytes || block.data.byteLength !== length) throw new Error('copy-changed')
         if (offset === 0) {
           version = block.version
+          if (this.family) {
+            if (!/^"[!#-~]{1,254}"$/.test(version)) throw new Error('copy-reply')
+            if (this.familyVersion && this.familyVersion !== version) throw new Error('copy-changed')
+            this.familyVersion = version
+            first = new Uint8Array(block.data)[0]
+          }
           if (length < this.bytes && !version) throw new Error('copy-reply')
         } else if (block.version !== version) throw new Error('copy-changed')
         checkCopyContent(this.name, block.type, block.data, offset === 0)
@@ -334,6 +398,7 @@ export class DriveCopy implements CopySource {
         if (this.platform === 'wopan' && (!current.grant || after.grant !== current.grant)) {
           throw new Error('copy-changed')
         }
+        if (this.family) await this.verifyFamilyTicket(this.drive, after, first, check)
       } else throw new Error('stopped')
       this.guard(check)
       fallback = 'copy-space'

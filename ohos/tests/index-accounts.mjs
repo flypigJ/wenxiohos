@@ -223,3 +223,21 @@ test('pull to refresh supersedes an older automatic scan, including stale failur
   assert.deepEqual(active(), ['quark'])
   assert.equal(view.usageText('quark'), '45 / 100')
 })
+
+test('a picker above a live directory can pin the sheet until an account mutation has finished',async()=>{
+  for(const operation of ['select','forget']){
+    const {view,open,release}=pickerFixture()
+    const sheet=open('quark')
+    const working=[]
+    sheet.onWorking=(round,busy)=>working.push([round,busy])
+    const result=sheet[operation]({id:'A',selected:operation==='forget'})
+    sheet.close()
+    assert.equal(view.accountSheet,true)
+    assert.deepEqual(working,[[sheet.round,true]])
+    release()
+    await result
+    assert.deepEqual(working,[[sheet.round,true],[sheet.round,false]])
+    if(operation==='forget')sheet.close()
+    assert.equal(view.accountSheet,false)
+  }
+})

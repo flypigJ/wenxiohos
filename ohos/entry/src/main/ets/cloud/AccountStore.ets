@@ -7,6 +7,7 @@ import { accountFields, browserCookie, checkFor, cookieOwner, forgetWeb } from '
 import { cookieSignal, loginSites } from './drives/Session'
 import { Login } from './drives/Protocol'
 import { CloudMarks } from '../media/CloudMarks'
+import { Link, libraryLink, validShareCode } from '../core/Links'
 
 // The pre-multi-account browser stays separate. Selecting or removing a new
 // account must never import its authorization into that browser.
@@ -44,7 +45,19 @@ export interface CopyBinding {
 
 // The account scope is captured here. A task's local owner ID is display
 // metadata and cannot grant access to a different account's favorites.
+interface SharedContent {
+  rows: Object[]
+}
+
+export interface SharedShelf {
+  provider: string
+  owner: string
+  source: string
+  items: string
+}
+
 export interface FavoriteScope {
+  location?: () => Promise<Link>
   valid: () => boolean
   records: (change?: (saved: string) => string) => Promise<string>
 }
@@ -135,6 +148,9 @@ export class AccountStore {
     await db.executeSql('CREATE TABLE IF NOT EXISTS sessions (provider TEXT PRIMARY KEY, state TEXT NOT NULL)')
     await db.executeSql('CREATE TABLE IF NOT EXISTS file_favorites (provider TEXT NOT NULL, owner TEXT NOT NULL, ' +
       'items TEXT NOT NULL, PRIMARY KEY(provider, owner))')
+    await db.executeSql('CREATE TABLE IF NOT EXISTS shared_favorites (provider TEXT NOT NULL, owner TEXT NOT NULL, ' +
+      'source TEXT NOT NULL, address TEXT NOT NULL, code TEXT NOT NULL, items TEXT NOT NULL, changed INTEGER NOT NULL, ' +
+      'PRIMARY KEY(provider,owner,source))')
     const old = preferences.getPreferencesSync(context, { name: 'wenxi_library' })
     const books: Map<string, Book> = new Map()
     for (const p of providers) {
@@ -251,6 +267,20 @@ export class AccountStore {
     return !!verifiedId(subject) && AccountStore.copies.get(binding)?.(source)?.login.subject === subject
   }
 
+  // Only an ordinary login may use the active-account check. A revoked or
+  // unverified destination remains a bound login and must never fall back.
+  static restoreBound(login: Login, serviceId: string): boolean | undefined {
+    const binding = AccountStore.copyIssued.get(login)
+    if (!binding) return undefined
+    const resolve = AccountStore.copies.get(binding)
+    const source = resolve?.(true)
+    const target = resolve?.(false)
+    const book = AccountStore.books.get(login.platform)
+    return login.platform === 'pan123' && !!book && !!source && !!target && source.id !== target.id &&
+      copyAccount(book, source, true) && copyAccount(book, target, true) &&
+      AccountStore.valid(login, binding) && AccountStore.verifyCopy(binding, serviceId)
+  }
+
   // Validate before using even cached directory information. Capture the
   // original guard so a replaced callback cannot authorize a pending response.
   static watchCopy(binding: CopyBinding, platform: string, cookie?: string): () => boolean {
@@ -280,6 +310,89 @@ export class AccountStore {
     // verified as the same owner may recover their existing positions.
     if (!keepProgress) CloudMarks.revoke(platform, localId)
     try { AccountStore.revoked?.(platform, localId) } catch {}
+  }
+
+  private static shareOwner(platform: string): string {
+    if (!AccountStore.db || !AccountStore.books.has(platform) || AccountStore.expired(platform)) return ''
+    return AccountStore.ownerId(platform) || (AccountStore.knownWeb(platform) ? '' : 'guest')
+  }
+
+  static async sharedShelves(): Promise<SharedShelf[]> {
+    await AccountStore.queue
+    const db = AccountStore.db
+    if (!db) throw new Error('请解锁设备后重试')
+    const scopes = new Map<string, () => boolean>()
+    for (const p of providers) scopes.set(p.id, AccountStore.watching(p.id))
+    const rows = await db.querySql('SELECT provider,owner,source,items FROM shared_favorites ORDER BY changed DESC')
+    const shelves: SharedShelf[] = []
+    try {
+      while (rows.goToNextRow()) {
+        const provider = rows.getString(0)
+        const owner = rows.getString(1)
+        if (owner && owner === AccountStore.shareOwner(provider) && scopes.get(provider)?.()) {
+          shelves.push({ provider, owner, source: rows.getString(2), items: rows.getString(3) })
+        }
+      }
+    } finally { rows.close() }
+    return shelves
+  }
+
+  // Public addresses and codes live in the encrypted account database.
+  // No web profile, temporary URL, file grant or playback ticket is saved.
+  static sharedScope(platform: string, key: string, link?: Link, expected: string = ''): FavoriteScope | undefined {
+    const owner = AccountStore.shareOwner(platform)
+    if (!owner || (expected && expected !== owner) || !/^[0-9a-f]{64}$/.test(key)) return undefined
+    const entry = link ? libraryLink(link) : undefined
+    if (link && (!entry || entry.platform !== platform || entry.code && !validShareCode(platform, entry.code))) return undefined
+    const watching = AccountStore.watching(platform)
+    const valid = (): boolean => watching() && AccountStore.shareOwner(platform) === owner
+    const keys: string[] = [platform, owner, key]
+    const condition = 'WHERE provider=? AND owner=? AND source=?'
+    const changed = '收藏已变化，请重新打开'
+    const location = async (): Promise<Link> => {
+      await AccountStore.queue
+      const db = AccountStore.db
+      const provider = providers.find((p: Provider) => p.id === platform)
+      if (!valid() || !db || !provider) throw new Error(changed)
+      const rows = await db.querySql('SELECT address,code FROM shared_favorites ' + condition, keys)
+      try {
+        if (!valid() || !rows.goToNextRow()) throw new Error(changed)
+        const code = rows.getString(1)
+        const result = libraryLink({ platform, url: rows.getString(0), code, label: provider.label, name: provider.label })
+        if (!result || code && !validShareCode(platform, code)) throw new Error(changed)
+        return result
+      } finally { rows.close() }
+    }
+    const records = (change?: (saved: string) => string): Promise<string> => {
+      const result = AccountStore.queue.then(async (): Promise<string> => {
+        const db = AccountStore.db
+        if (!valid() || !db) throw new Error(changed)
+        const rows = await db.querySql('SELECT items FROM shared_favorites ' + condition, keys)
+        let saved = '[]'
+        try { if (rows.goToNextRow()) saved = rows.getString(0) } finally { rows.close() }
+        if (!valid()) throw new Error(changed)
+        if (!change) return saved
+        const next = change(saved)
+        if (next.length > 240000) throw new Error('收藏过多，请移除部分项目')
+        if (next === '[]') await db.executeSql('DELETE FROM shared_favorites ' + condition, keys)
+        else if (!(JSON.parse(next) as SharedContent).rows.length) {
+          // Empty local categories can be reused without retaining a public link or code.
+          await db.executeSql('INSERT OR REPLACE INTO shared_favorites (provider,owner,source,address,code,items,changed) ' +
+            'VALUES (?,?,?,?,?,?,?)', [platform, owner, key, '', '', next, Date.now()])
+        } else if (entry) {
+          await db.executeSql('INSERT OR REPLACE INTO shared_favorites (provider,owner,source,address,code,items,changed) ' +
+            'VALUES (?,?,?,?,?,?,?)', [platform, owner, key, entry.url, entry.code, next, Date.now()])
+        } else {
+          if (saved === '[]') throw new Error(changed)
+          await db.executeSql('UPDATE shared_favorites SET items=?,changed=? ' + condition,
+            [next, Date.now(), platform, owner, key])
+        }
+        return next
+      })
+      AccountStore.queue = result.then(() => {}, () => {})
+      return result
+    }
+    return { valid, records, location }
   }
 
   static favorites(platform: string): FavoriteScope | undefined {
@@ -315,6 +428,8 @@ export class AccountStore {
       await tx.execute(sql, values)
       if (owner) await tx.execute('DELETE FROM file_favorites WHERE provider=? AND owner=?', [platform, owner])
       else await tx.execute('DELETE FROM file_favorites')
+      if (owner) await tx.execute('DELETE FROM shared_favorites WHERE provider=? AND owner=?', [platform, owner])
+      else await tx.execute('DELETE FROM shared_favorites')
       await CloudMarks.erase(tx, platform, owner)
       await tx.commit()
     } catch {

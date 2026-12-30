@@ -223,3 +223,64 @@ test('drive order is local and an unsuccessful flush restores the prior choice',
   assert.throws(()=>s.library.saveDriveLayout('{}'))
   assert.equal(s.library.driveLayout(),value)
 })
+
+test('file display follows a drive across opens and does not store paths or accounts',()=>{
+  const s=setup(), defaults={grid:false,order:'名称',reverse:false}
+  const layout={grid:true,order:'时间',reverse:true}
+  assert.deepEqual(s.library.browserDisplay('quark'),defaults)
+  s.library.saveBrowserDisplay('quark',{...layout, path:'/dir', account:'do not persist'})
+  const reopened=new s.library.constructor({})
+  assert.deepEqual(reopened.browserDisplay('quark'),layout)
+  assert.deepEqual(reopened.browserDisplay('baidu'),defaults)
+  assert.equal(s.db.size,1)
+  const [key,value]=s.db.entries().next().value
+  assert.deepEqual(JSON.parse(value),layout)
+  s.fail=1
+  assert.throws(()=>reopened.saveBrowserDisplay('quark',defaults))
+  assert.deepEqual(s.library.browserDisplay('quark'),layout)
+  for(const bad of ['{','null','[]','{}',JSON.stringify({...layout,order:'path'}),JSON.stringify({...layout,reverse:'false'})]){
+    s.db.set(key,bad)
+    assert.deepEqual(reopened.browserDisplay('quark'),defaults)
+  }
+  reopened.saveBrowserDisplay('unknown',layout)
+  reopened.saveBrowserDisplay('baidu',{...layout,order:'路径'})
+  assert.equal(s.db.size,1)
+  for(const order of ['名称','时间','类型','大小']){
+    reopened.saveBrowserDisplay('baidu',{...layout,order})
+    assert.deepEqual(s.library.browserDisplay('baidu'),{...layout,order})
+  }
+})
+
+test('public query IDs survive backup and history without their codes or private parameters',async()=>{
+  const s=setup()
+  const originals=['https://pan.baidu.com/share/init?surl=ABC_1&pwd=Ba12',
+    'https://pan.wo.cn/?shareId=ABC_1&shareCode=Wo_12',
+    'https://www.123pan.com/?sk=ID-B&accessCode=Pa12',
+    'https://url.ctfile.com/#/f/123-abc?p=CT12',
+    'https://pan.xunlei.com/s/ID-B?pass_code=XL12',
+    'https://yun.139.com/share?linkID=ABC&pwd=Mo12']
+  const urls=['https://pan.baidu.com/share/init?surl=ABC_1','https://pan.wo.cn/?shareId=ABC_1',
+    'https://www.123pan.com/?sk=ID-B','https://url.ctfile.com/#/f/123-abc',
+    'https://pan.xunlei.com/s/ID-B','https://yun.139.com/share?linkID=ABC']
+  const passcodes=['Ba12','Wo_12','Pa12','CT12','XL12','Mo12']
+  const incoming=(url,passcode='')=>({isShareLink:true,session:{mode:'share',sourceLink:{kind:'cloudShare',normalizedUrl:url,passcode}}})
+  const entries=originals.map(url=>incoming(url))
+  entries.push(incoming('https://pan.baidu.com/share/init?surl=Mismatch&pwd=XX12','YY12'),
+    incoming('https://www.123pan.com/?sk=ID-X&signature=secret'),
+    incoming('https://yun.139.com/share?linkID=X&access_token=private'))
+  s.body=backup(body(entries))
+  assert.equal(await s.library.restore(),urls.length)
+  assert.deepEqual((await s.full()).map(link=>link.url),urls)
+  assert.deepEqual((await s.full()).map(link=>link.code),passcodes)
+  assert.deepEqual(s.read().map(link=>link.code),urls.map(()=>''))
+  s.library.persist('history',await s.full())
+  assert.deepEqual(s.library.read('history').map(link=>link.url),urls)
+  await s.library.save()
+  assert.deepEqual(JSON.parse(s.output).favorites.map(saved=>saved.url),urls)
+  const publicData=s.output+JSON.stringify(Array.from(s.db))
+  for(const code of [...passcodes,'Mismatch','secret','private']) assert.ok(!publicData.includes(code),code)
+  const next=setup()
+  next.body=s.output
+  assert.equal(await next.library.restore(),urls.length)
+  assert.deepEqual((await next.full()).map(link=>link.code),urls.map(()=>''))
+})

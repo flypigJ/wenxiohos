@@ -3,6 +3,8 @@
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { util } from '@kit.ArkTS'
 import { AccountStore } from '../AccountStore'
+import { restoreAllowed } from '../ContentLinks'
+import { copyEntryKey } from '../Files'
 import { unpackShare } from '../ShareCodec'
 import { Fields, Json, Login, RestoreRequest, field, record } from './Protocol'
 
@@ -20,10 +22,12 @@ export function checkRestoreSelection(request: RestoreRequest, platform: string)
   const names = new Set<string>()
   for (const item of request.items) {
     const name = item.name.normalize('NFC').toLowerCase()
+    const key = copyEntryKey(platform, item)
     if (item.restoreBlocked || item.readOnly || item.space || (item.spaceId && item.spaceId !== '0') ||
+      !item.id || typeof item.folder !== 'boolean' ||
       !name.trim() || /[\/\\\x00-\x1f\x7f]/.test(name) || name === '.' || name === '..' ||
-      !Number.isSafeInteger(item.bytes) || item.bytes < 0 || names.has(name) || ids.has(item.id)) throw new Error(INVALID)
-    ids.add(item.id)
+      !Number.isSafeInteger(item.bytes) || item.bytes < 0 || names.has(name) || ids.has(key)) throw new Error(INVALID)
+    ids.add(key)
     names.add(name)
   }
 }
@@ -40,7 +44,8 @@ export function restoreFlags(row: Json, mobile: boolean): void {
       throw new Error('网盘拒绝转存，请检查授权和目标目录')
     }
   }
-  if (row['error'] || (row['success'] !== undefined && !['1', 'true'].includes(String(row['success'])))) {
+  if ((!mobile && !restoreAllowed(row)) || row['error'] ||
+    (row['success'] !== undefined && !['1', 'true'].includes(String(row['success'])))) {
     throw new Error('网盘未完成转存，请核对目标目录')
   }
 }
@@ -55,11 +60,13 @@ function restoreJson(raw: string): Json {
 
 export class RestoreTransport {
   private readonly login: Login
+  private readonly serviceId: string
   private closed: boolean = false
   private session?: rcp.Session
 
-  constructor(login: Login) {
+  constructor(login: Login, serviceId: string = '') {
     this.login = login
+    this.serviceId = serviceId
   }
 
   close(): void {
@@ -69,6 +76,9 @@ export class RestoreTransport {
 
   check(): void {
     if (this.closed) throw new Error('转存已停止，请核对目标目录')
+    const bound = AccountStore.restoreBound(this.login, this.serviceId)
+    if (bound === false) throw new Error('目标账号已变更，请重新选择')
+    if (bound === true) return
     const current = AccountStore.active(this.login.platform)
     if (!AccountStore.valid(this.login) || !this.login.access ||
       (current ? current.access !== this.login.access || current.cookie !== this.login.cookie :
@@ -122,6 +132,14 @@ export class RestoreTransport {
       if (!mobile && field(response, ['code']) !== '0') throw new Error(UNKNOWN)
       const data = record(response['data'])
       restoreFlags(data, mobile)
+      if (!mobile) {
+        // A conflicting outer ID cannot validate a different nested task or
+        // promote an unconfirmed copy into a cleanup receipt.
+        for (const key of ['taskID', 'taskId', 'srcId', 'srcType', 'parentFileID', 'parentFileId', 'newFileId']) {
+          if (response[key] !== undefined && (!field(response, [key]) ||
+            field(response, [key]) !== field(data, [key]))) throw new Error(UNKNOWN)
+        }
+      }
       this.check()
       return data
     } finally {

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
+import { loadDrive } from './support/drive.mjs'
 
 const files = ['core/Providers.ts', 'cloud/drives/Protocol.ts', 'cloud/AccountCookies.ets',
   'cloud/drives/Session.ets', 'media/CloudMarks.ets', 'cloud/AccountStore.ets', 'cloud/drives/Transport.ets',
@@ -67,6 +68,48 @@ async function setup(rows = new Map()) {
   }
   return { store, state, rows, add, ...api }
 }
+
+test('123 manual saves use only the freshly verified second account and retire its authority on revocation or switch', async () => {
+  for (const mode of ['ok','unverified','wrong-owner','conflict','revoked','switch-back','expired','revoke-post','wrong-platform','fallback']) {
+    const { store, add } = await setup()
+    const target = await add('pan123','B')
+    const active = await add('pan123','A')
+    if (mode==='wrong-platform') await add('aliyun','C')
+    const binding=store.bindCopy('pan123',target,mode==='wrong-platform'?'aliyun':'pan123')
+    const login=store.copyLogin(binding,'pan123')
+    const calls=[]
+    const rcp={
+      Request:class {constructor(url,method,headers){Object.assign(this,{url,method,headers})}},
+      createSession:()=>({close(){},async fetch(req){
+        calls.push(req.method)
+        assert.equal(req.headers.Authorization,'Bearer token-B')
+        if(mode==='revoke-post')await store.forget('pan123',target)
+        const data=req.method==='POST'?{taskID:'first'}:{status:2,newFileId:43}
+        req.destination(new TextEncoder().encode(JSON.stringify({code:0,data})).buffer)
+        return {statusCode:200}
+      }})
+    }
+    const {Pan123}=loadDrive(['drives/RestoreTransport.ets','drives/Pan123.ets'],['Pan123'],{rcp,AccountStore:store})
+    const drive=new Pan123(login,{close(){},async send(req){
+      assert.equal(req.path,'/b/api/user/info')
+      assert.equal(req.headers.authorization,'Bearer token-B')
+      return {code:0,data:mode==='conflict'?{UID:'id-B',userId:'id-A'}:{UID:mode==='wrong-owner'?'id-A':'id-B'}}
+    }})
+    if(mode==='conflict')await assert.rejects(drive.identify())
+    else if(mode!=='unverified')await drive.identify()
+    if(mode==='revoked')await store.forget('pan123',target)
+    if(mode==='fallback')Object.assign(login,store.active('pan123'))
+    if(mode==='switch-back'){await store.select('pan123',target);await store.select('pan123',active)}
+    if(mode==='expired')await store.expire('pan123')
+    const restore=()=>drive.restore({platform:'pan123',shareId:'share',parent:'0',ancestors:[],code:'',token:'',
+      items:[{id:'42',name:'example',bytes:1,folder:false,download:''}],
+      details:[{id:'42',folder:false,s3:'node-1'}]},'7')
+    if(mode==='ok')assert.deepEqual(await restore(),['43'])
+    await assert.rejects(restore(),mode)
+    assert.deepEqual(calls,mode==='ok'?['POST','GET']:mode==='revoke-post'?['POST']:[],mode)
+    if(mode!=='expired')assert.equal(store.ownerId('pan123'),active)
+  }
+})
 
 test('same drive copy pins only the chosen saved account, even with another login pending', async () => {
   const { store, add, accountCookie, state } = await setup()

@@ -37,6 +37,7 @@ export class Download {
   rangeMode: string = ''
   rangeReason: string = ''
   sourceExpired: boolean = false
+  original?: string
   activeLanes: number = 0
   publishing: boolean = false
   peakLanes: number = 0

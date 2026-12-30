@@ -1,8 +1,30 @@
 import { hash } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
 import { AccountStore, FavoriteScope } from './AccountStore'
-import { DriveFile, filterFiles } from './Files'
+import { DriveFile, fileKey, filterFiles } from './Files'
+import { Link, libraryLink } from '../core/Links'
+import { providers, Provider } from '../core/Providers'
 import { namePinyin } from './NameTransliterator'
+
+export interface SharedFavorite {
+  id: string
+  platform: string
+  label: string
+  name: string
+  folder: boolean
+  path: string
+  note: string
+  created: number
+  valid: () => boolean
+  open: () => Promise<Link>
+  remove: () => Promise<void>
+}
+
+function sharedKey(values: string[]): string {
+  const digest = hash.createHash('sha256')
+  digest.update(new util.TextEncoder().encodeInto(JSON.stringify(values)).buffer as ArrayBuffer)
+  return digest.digest().toLowerCase()
+}
 
 export interface FileFavorite {
   id: string
@@ -61,7 +83,7 @@ function baiduIdentity(file: DriveFile): string {
 const changed = '收藏已失效，请重新打开网盘'
 const invalid = '此项目无法收藏'
 const savedFields = ['version', 'folders', 'sort', 'rows', 'id', 'path', 'file', 'note', 'createdAt', 'name',
-  'folder', 'bytes', 'modified', 'space', 'spaceId', 'identities', 'folderId', 'pinned', 'lastOpenedAt']
+  'folder', 'bytes', 'modified', 'space', 'spaceId', 'readOnly', 'identities', 'folderId', 'pinned', 'lastOpenedAt']
 const favoriteId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const sorts: FavoriteSort[] = ['manual', 'newest', 'recent', 'name']
 
@@ -86,13 +108,25 @@ function folderName(value: string, folders: FavoriteFolder[], id: string = ''): 
 
 // Reconstruct from a small, explicit projection even when reading the database.
 // Only the live directory, never a bookmark, can supply a transfer or preview.
+function familyNode(platform: string, file: DriveFile): boolean {
+  if (!['c139', 'tianyi', 'wopan'].includes(platform) || !file?.readOnly || !file.spaceId ||
+    !file.spaceId.startsWith('@' + platform + ':') || !/^@[a-z0-9]+:[a-zA-Z0-9_-]{1,128}$/.test(file.spaceId) ||
+    file.spaceId.endsWith(':0') || typeof file.id !== 'string') return false
+  if (file.space) return file.folder && file.id === file.spaceId
+  const prefix = file.spaceId + (file.folder ? ':d:' : ':f:')
+  return file.id.startsWith(prefix) && /^[^@/\\\x00-\x1f\x7f][^/\\\x00-\x1f\x7f]{0,511}$/.test(file.id.slice(prefix.length))
+}
+
 function node(platform: string, file: DriveFile, first: boolean): DriveFile {
-  if (!file || !safeLabel(file.id, 4096) || !file.id.trim() || file.id === '0' || file.id.startsWith('@') || file.id.startsWith('//') ||
+  const family = familyNode(platform, file)
+  if (!file || !safeLabel(file.id, 4096) || !file.id.trim() || file.id === '0' || !family && file.id.startsWith('@') || file.id.startsWith('//') ||
     /(^|[\/\\])\.\.?([\/\\]|$)/.test(file.id) || !safeLabel(file.name, 1024) || !file.name.trim() ||
-    /[\/\\]/.test(file.name) || file.name === '.' || file.name === '..' || file.readOnly ||
+    /[\/\\]/.test(file.name) || file.name === '.' || file.name === '..' || file.readOnly && !family ||
     (file.space && !first) ||
     typeof file.folder !== 'boolean' || !Number.isSafeInteger(file.bytes) || file.bytes < 0) throw new Error(invalid)
-  if (platform === 'aliyun') {
+  if (platform === 'share') {
+    if (file.space || file.spaceId || !/^[a-f0-9]{64}$/.test(file.id)) throw new Error(invalid)
+  } else if (platform === 'aliyun') {
     const parts = file.id.split(':')
     if (parts.length !== 2 || !/^[A-Za-z0-9_-]{1,128}$/.test(parts[0]) || !parts[1] ||
       file.spaceId !== parts[0] + ':root' || (parts[1] === 'root') !== !!file.space) throw new Error(invalid)
@@ -101,9 +135,10 @@ function node(platform: string, file: DriveFile, first: boolean): DriveFile {
     // the workspace from whichever one is currently the default.
     if (file.space || (file.spaceId !== undefined &&
       (typeof file.spaceId !== 'string' || !/^(?:0|[1-9]\d{0,31})$/.test(file.spaceId)))) throw new Error(invalid)
-  } else if (file.space || (file.spaceId !== undefined && file.spaceId !== '0')) throw new Error(invalid)
+  } else if (!family && (file.space || (file.spaceId !== undefined && file.spaceId !== '0'))) throw new Error(invalid)
   const clean: DriveFile = { id: file.id, name: file.name, folder: file.folder,
     bytes: file.folder ? 0 : file.bytes, download: '' }
+  if (family) clean.readOnly = true
   if (file.space) clean.space = true
   if (file.spaceId) clean.spaceId = file.spaceId
   if (!file.folder && file.modified && Number.isSafeInteger(file.modified) && file.modified > 0) clean.modified = file.modified
@@ -122,6 +157,7 @@ function bookmark(platform: string, id: string, path: DriveFile[], file: DriveFi
     seen.add(item.id)
     trail.push(item)
   }
+  if (target.readOnly && (!trail[0]?.space || !trail[0].readOnly)) throw new Error(invalid)
   const parent = trail.length ? trail[trail.length - 1].id : '0'
   return { id, path: trail, parent, file: target, note: noteOf(note), createdAt: created }
 }
@@ -211,11 +247,21 @@ export function moveFavorite(rows: FileFavorite[], from: number, to: number): Fi
   return result
 }
 
+// An Aliyun account with a single personal drive can list its contents
+// directly at '0'. The same root may be explicit after another space opens.
+function stableTrail(path: DriveFile[], file: DriveFile): DriveFile[] {
+  if (file.spaceId && /^[a-zA-Z0-9_-]+:root$/.test(file.spaceId) && path[0]?.space &&
+    !path[0].readOnly && path[0].id === file.spaceId && path[0].spaceId === file.spaceId) return path.slice(1)
+  return path
+}
+
 function sameLocation(saved: FileFavorite, path: DriveFile[], file: DriveFile): boolean {
-  return !file.readOnly && !file.space && saved.file.folder === file.folder && saved.file.id === file.id &&
-    saved.file.spaceId === file.spaceId && saved.path.length === path.length &&
-    path.every((p: DriveFile, i: number) => p.folder && !p.readOnly && p.id === saved.path[i].id &&
-      p.spaceId === saved.path[i].spaceId && !!p.space === !!saved.path[i].space)
+  const previous = stableTrail(saved.path, saved.file)
+  const next = stableTrail(path, file)
+  return !!file.readOnly === !!saved.file.readOnly && !file.space && saved.file.folder === file.folder &&
+    saved.file.id === file.id && saved.file.spaceId === file.spaceId && previous.length === next.length &&
+    next.every((p: DriveFile, i: number) => p.folder && !!p.readOnly === !!previous[i].readOnly &&
+      p.id === previous[i].id && p.spaceId === previous[i].spaceId && !!p.space === !!previous[i].space)
 }
 
 function assignFolder(book: FavoriteData, row: FileFavorite, id: string): void {
@@ -257,7 +303,11 @@ export class FileFavorites {
   private categories: FavoriteFolder[] = []
   private ordering: FavoriteSort = 'manual'
 
-  private constructor(platform: string, scope: FavoriteScope) {
+  private share: string = ''
+  private sharePlatform: string = ''
+
+  private constructor(platform: string, scope: FavoriteScope, share: string = '') {
+    this.share = share
     this.platform = platform
     this.scope = scope
   }
@@ -265,6 +315,76 @@ export class FileFavorites {
   static bind(platform: string): FileFavorites | undefined {
     const scope = AccountStore.favorites(platform)
     return scope ? new FileFavorites(platform, scope) : undefined
+  }
+
+  static bindShare(link: Link, root: string): FileFavorites | undefined {
+    const entry = libraryLink(link)
+    if (!entry) return undefined
+    const key = sharedKey([entry.platform, entry.url])
+    const scope = AccountStore.sharedScope(entry.platform, key, entry)
+    if (!scope) return undefined
+    const shelf = new FileFavorites('share', scope, sharedKey([key, root]))
+    shelf.sharePlatform = entry.platform
+    return shelf
+  }
+
+  // Browsing saved shares uses only the local index. Read the public
+  // address and extraction code after a tap, never into a visible row.
+  static async shared(unreadable?: () => void): Promise<SharedFavorite[]> {
+    const entries: SharedFavorite[] = []
+    for (const group of await AccountStore.sharedShelves()) {
+      const platform = group.provider
+      const provider = providers.find((p: Provider) => p.id === platform)
+      const scope = AccountStore.sharedScope(platform, group.source, undefined, group.owner)
+      if (!scope || !provider) continue
+      const shelf = new FileFavorites('share', scope)
+      let rows: FileFavorite[] = []
+      try { rows = shelf.read(group.items) } catch {
+        unreadable?.()
+        continue
+      }
+      for (const row of rows) {
+        const valid = (): boolean => scope.valid() && shelf.known.has(row.id)
+        const open = async (): Promise<Link> => {
+          if (!valid() || !scope.location || await scope.records() !== group.items) throw new Error(changed)
+          const link = await scope.location()
+          if (!valid() || sharedKey([platform, link.url]) !== group.source) throw new Error(changed)
+          link.manualCode = true
+          return link
+        }
+        const remove = async (): Promise<void> => {
+          if (!valid()) throw new Error(changed)
+          await shelf.organize({ kind: 'remove', id: row.id })
+        }
+        entries.push({ id: row.id, name: row.file.name, label: provider.label, folder: row.file.folder,
+          platform, note: row.note, path: row.path.map((folder: DriveFile) => folder.name).join(' / '),
+          created: row.createdAt, valid, open, remove })
+      }
+    }
+    return entries.filter((entry: SharedFavorite) => entry.valid())
+      .sort((a: SharedFavorite, b: SharedFavorite) => b.created - a.created)
+  }
+
+  private identity(row: DriveFile): DriveFile {
+    if (this.platform !== 'share') return row
+    if (!this.share || row.space || !row.id || !row.id.trim() || row.id.length > 4096 ||
+      row.id === '0' || row.id === '.' || row.id === '..') throw new Error(invalid)
+    // Only Baidu share directories use a reusable path as their row ID.
+    // Their grant holds fs_id. Other providers can issue a new grant per visit.
+    const source = this.sharePlatform === 'baidu' && row.folder ? baiduIdentity(row) : row.id
+    let revision = row.folder ? '' : row.contentRevision ?? ''
+    if (this.sharePlatform === 'wopan' || this.sharePlatform === 'tianyi') {
+      if (!row.bookmarkRevision || !/^[a-f0-9]{64}$/.test(row.bookmarkRevision)) throw new Error(invalid)
+      revision = row.bookmarkRevision
+    }
+    const id = sharedKey([this.share, row.spaceId ?? '', row.folder ? 'folder' : 'file', source,
+      row.folder ? '' : row.md5 ?? '', revision])
+    return { id, name: row.name, folder: row.folder, bytes: row.bytes, modified: row.modified, download: '' }
+  }
+
+  forShare(link: Link, root: string): boolean {
+    const entry = libraryLink(link)
+    return !!entry && !!this.share && this.share === sharedKey([sharedKey([entry.platform, entry.url]), root])
   }
 
   valid(): boolean { return this.scope.valid() }
@@ -284,9 +404,14 @@ export class FileFavorites {
       const book = unpackFavorites(this.platform, value)
       change(book)
       if (book.rows.length > 300) throw new Error('收藏过多，请移除部分项目')
+      if (this.platform === 'share' && !book.rows.length && !book.folders.length) return '[]'
       return JSON.stringify(book, savedFields)
     }) : await this.scope.records()
     if (!this.valid()) throw new Error(changed)
+    return this.read(data)
+  }
+
+  private read(data: string): FileFavorite[] {
     const book = unpackFavorites(this.platform, data)
     const rows = orderedFavorites(book)
     this.snapshot = data
@@ -300,7 +425,8 @@ export class FileFavorites {
   list(): Promise<FileFavorite[]> { return this.update() }
 
   async save(path: DriveFile[], file: DriveFile, note: string = '', folderId?: string): Promise<FileFavorite[]> {
-    const next = bookmark(this.platform, util.generateRandomUUID(true), path, file, note, Date.now())
+    const next = bookmark(this.platform, util.generateRandomUUID(true),
+      path.map((dir: DriveFile) => this.identity(dir)), this.identity(file), note, Date.now())
     if (this.platform === 'baidu') next.identities = path.concat([file]).map((item: DriveFile) => baiduIdentity(item))
     return this.update((book: FavoriteData) => {
       const rows = book.rows
@@ -379,23 +505,48 @@ export class FileFavorites {
 
   find(rows: FileFavorite[], path: DriveFile[], file: DriveFile): FileFavorite | undefined {
     if (!this.valid()) return undefined
-    return rows.find((row: FileFavorite) => sameLocation(row, path, file) && this.known.get(row.id) === JSON.stringify(row))
+    try {
+      const trail = path.map((dir: DriveFile) => this.identity(dir))
+      const target = this.identity(file)
+      return rows.find((row: FileFavorite) => sameLocation(row, trail, target) && this.known.get(row.id) === JSON.stringify(row))
+    } catch { return undefined }
+  }
+
+  personalKeys(rows: FileFavorite[], path: DriveFile[], workspace?: string): string[] {
+    if (this.share || !this.valid()) return []
+    return rows.filter((row: FileFavorite) => (workspace === undefined || row.file.spaceId === workspace) &&
+      sameLocation(row, path, row.file)).map((row: FileFavorite) => fileKey(row.file))
+  }
+
+  sharedKeys(rows: FileFavorite[], path: DriveFile[], files: DriveFile[]): string[] {
+    if (!this.share || !this.valid() || !rows.length) return []
+    const names = new Set<string>()
+    for (const row of rows) if (row.path.length === path.length) names.add(row.file.name)
+    return files.filter((file: DriveFile) => names.has(file.name) && !!this.find(rows, path, file))
+      .map((file: DriveFile) => fileKey(file))
+  }
+
+  private matches(row: DriveFile, expected: DriveFile): boolean {
+    if (row.folder !== expected.folder || !!row.space !== !!expected.space) return false
+    try {
+      const clean = this.identity(row)
+      return clean.id === expected.id && clean.spaceId === expected.spaceId
+    } catch { return false }
   }
 
   locate(saved: FileFavorite, files: DriveFile[]): DriveFile | undefined {
     if (!this.valid() || this.known.get(saved.id) !== JSON.stringify(saved)) return undefined
-    const matches = files.filter((file: DriveFile) => file.id === saved.file.id && file.folder === saved.file.folder &&
-      file.spaceId === saved.file.spaceId)
+    const matches = files.filter((file: DriveFile) => this.matches(file, saved.file))
     if (matches.length !== 1) return undefined
     const fresh = matches[0]
-    if (fresh.readOnly || fresh.space || fresh.folder !== saved.file.folder || fresh.name !== saved.file.name) return undefined
+    if ((!this.share && !!fresh.readOnly !== !!saved.file.readOnly) || fresh.space || fresh.folder !== saved.file.folder || fresh.name !== saved.file.name) return undefined
     if (!fresh.folder && (fresh.bytes !== saved.file.bytes ||
-      (saved.file.modified && fresh.modified && saved.file.modified !== fresh.modified))) return undefined
+      (saved.file.modified && (this.share || fresh.modified) && saved.file.modified !== fresh.modified))) return undefined
     if (saved.identities && saved.identities[saved.path.length] !== baiduIdentity(fresh)) return undefined
     return fresh
   }
 
-  async open(saved: FileFavorite, list: (parent: string) => Promise<DriveFile[]>,
+  async open(saved: FileFavorite, list: (parent: string, trail: DriveFile[]) => Promise<DriveFile[]>,
     current: () => boolean): Promise<FavoriteLanding> {
     const check = (): void => {
       if (!current() || !this.valid() || this.known.get(saved.id) !== JSON.stringify(saved)) throw new Error(changed)
@@ -404,14 +555,23 @@ export class FileFavorites {
     // Rebuild all live ancestors. In particular, writes need each Baidu
     // folder's current fs_id, which cannot be derived from a saved pathname.
     const path: DriveFile[] = []
-    let parent = saved.path[0]?.space ? '@spaces' : '0'
+    let parent = this.share ? '' : saved.path[0]?.space ? '@spaces' : '0'
+    if (this.platform === 'aliyun' && !saved.path[0]?.space) {
+      const spaces = await list('@spaces', [])
+      check()
+      const roots = spaces.filter((dir: DriveFile) => dir.space && dir.folder && dir.id === saved.file.spaceId &&
+        dir.spaceId === saved.file.spaceId)
+      if (roots.length !== 1 || roots[0].readOnly) throw new Error(moved)
+      path.push(roots[0])
+      parent = roots[0].id
+    }
     for (let i = 0; i < saved.path.length; i++) {
       const expected = saved.path[i]
-      const children = await list(parent)
+      const children = await list(parent, path.slice())
       check()
-      const matches = children.filter((row: DriveFile) => row.folder && row.id === expected.id &&
-        row.spaceId === expected.spaceId && !!row.space === !!expected.space)
-      if (matches.length !== 1 || matches[0].readOnly || matches[0].name !== expected.name) throw new Error(moved)
+      const matches = children.filter((row: DriveFile) => this.matches(row, expected))
+      if (matches.length !== 1 || (!this.share && !!matches[0].readOnly !== !!expected.readOnly) ||
+        (matches[0].name !== expected.name && !(this.platform === 'aliyun' && expected.space))) throw new Error(moved)
       const actual = matches[0]
       if (this.platform === 'baidu') {
         const identity = baiduIdentity(actual)
@@ -420,14 +580,14 @@ export class FileFavorites {
       path.push(actual)
       parent = actual.id
     }
-    const files = await list(parent)
+    const files = await list(parent, path.slice())
     check()
     const focus = this.locate(saved, files)
     if (!focus) throw new Error(moved)
     // Legacy Baidu bookmarks have no stable ID. Reveal the live entry
     // without automatically entering a possibly replaced folder.
     if (!focus.folder || (this.platform === 'baidu' && !saved.identities)) return { path, files, focus }
-    const children = await list(focus.id)
+    const children = await list(focus.id, path.concat([focus]))
     check()
     return { path: path.concat([focus]), files: children }
   }

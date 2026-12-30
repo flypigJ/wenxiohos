@@ -9,9 +9,9 @@ import { hostOf } from '../core/Links'
 
 type Fields = Record<string, Object>
 
-// One confirmation covers one immutable source selection. Lanzou has no
-// batch receipt, so a lost response must stop the remaining submissions.
-export interface LanzouEdit {
+// A single confirmation covers one selection. CTFile submits the whole batch
+// once, whereas Lanzou submits one item at a time and stops on a lost reply.
+export interface WebEdit {
   source: DriveFile[]
   destination: DriveFile[]
   current: () => boolean
@@ -71,7 +71,8 @@ function checkCtPacket(data: Fields, content?: Fields): void {
   if (!webReply(content) || (data['share_links'] !== undefined && content['share_links'] !== undefined)) {
     throw new Error(SHARE_INVALID)
   }
-  for (const key of ['passcode', 'workspace_id', 'id', 'fid', 'ids', 'folder_id']) {
+  for (const key of ['passcode', 'workspace_id', 'id', 'fid', 'ids', 'folder_id', 'target_workspace_id',
+    'target_folder_id', 'job_id', 'operation_status', 'background']) {
     if (data[key] !== undefined && content[key] !== undefined && field(data, key) !== field(content, key)) {
       throw new Error(SHARE_INVALID)
     }
@@ -82,10 +83,63 @@ function ctFlag(value: Object, expected: boolean): boolean {
   return value === expected || value === (expected ? 1 : 0) || value === (expected ? '1' : '0') || value === String(expected)
 }
 
-function ctWritable(row: Fields, user: string): boolean {
-  return !!user && field(row, 'owner_id') === user &&
-    (row['read_only'] === undefined || ctFlag(row['read_only'], false)) &&
+function ctAllowsWrite(row: Fields): boolean {
+  return (row['read_only'] === undefined || ctFlag(row['read_only'], false)) &&
     (row['can_write'] === undefined || ctFlag(row['can_write'], true))
+}
+
+function ctWritable(row: Fields, user: string): boolean {
+  return !!user && field(row, 'owner_id') === user && ctAllowsWrite(row)
+}
+
+function ctCanMove(row: Fields, user: string): boolean {
+  return ctAllowsWrite(row) && (row['owner_id'] === undefined || field(row, 'owner_id') === user) &&
+    (row['can_move'] === undefined || ctFlag(row['can_move'], true))
+}
+
+function ctSnapshot(item: DriveFile): DriveFile {
+  if (!item.name || !item.id || !item.spaceId || item.readOnly || typeof item.folder !== 'boolean') {
+    throw new Error(SHARE_STALE)
+  }
+  return { id: item.id, folder: item.folder, name: item.name, bytes: item.bytes, exactBytes: item.exactBytes,
+    modified: item.modified, space: item.space, spaceId: item.spaceId, download: '' }
+}
+
+function ctMatch(item: DriveFile, actual: DriveFile | undefined, space: string, ancestor: boolean = false): void {
+  if (!actual || actual.spaceId !== space || actual.readOnly || actual.space || item.space ||
+    actual.id !== item.id || actual.folder !== item.folder || actual.name !== item.name ||
+    (!ancestor && (actual.bytes !== item.bytes || actual.modified !== item.modified ||
+      actual.exactBytes !== item.exactBytes))) throw new Error(SHARE_STALE)
+}
+
+function ctMoveName(name: string): string {
+  return name.normalize('NFC').toLowerCase()
+}
+
+function ctDirectory(path: DriveFile[], space: string): string {
+  if (path.length > 128) throw new Error(SHARE_STALE)
+  const seen = new Set<string>()
+  for (const folder of path) {
+    if (!folder.folder || folder.id === '0' || folder.space || folder.spaceId !== space || seen.has(folder.id)) {
+      throw new Error(SHARE_STALE)
+    }
+    folderId(folder.id, true)
+    seen.add(folder.id)
+  }
+  return path.length ? path[path.length - 1].id : '0'
+}
+
+function ctCheckMoveReply(reply: Fields, body: Fields, job: string): void {
+  for (const key of ['workspace_id', 'target_workspace_id', 'target_folder_id', 'ids']) {
+    if (reply[key] !== undefined && field(reply, key) !== body[key]) throw new Error(SHARE_STALE)
+  }
+  if (reply['job_id'] !== undefined && (job || (reply['job_id'] !== '' && reply['job_id'] !== null)) &&
+    (!/^[a-zA-Z0-9_.:-]{1,256}$/.test(job) || job === '0' ||
+    field(reply, 'job_id') !== job)) throw new Error(SHARE_STALE)
+  if (reply['operation'] !== undefined && field(reply, 'operation') !== 'move') throw new Error(SHARE_STALE)
+  const state = field(reply, 'operation_status') || field(reply, 'status')
+  if (state && !['completed', 'success', '200', '0'].includes(state) &&
+    !(job && ['queued', 'running', 'processing'].includes(state))) throw new Error(SHARE_STALE)
 }
 
 function ctSpaceName(row: Fields): string {
@@ -227,7 +281,7 @@ export class WebDisk {
     if (this.bound && !this.bound()) throw new Error('登录状态已变更，请重新打开网盘')
   }
 
-  private async call(path: string, fields: Fields, before?: () => void): Promise<Fields> {
+  private async call(path: string, fields: Fields, before?: () => void, moveSpace?: string): Promise<Fields> {
     const connection = this.connection
     const cookie = await accountCookie(this.endpoint, this.pinned, this.binding)
     this.ensureActive()
@@ -248,7 +302,14 @@ export class WebDisk {
         if (path.startsWith('file/') && path !== 'file/bulk/status') {
           if (!this.workspace) throw new Error('未选择存储空间')
           if (!path.startsWith('file/browse/') && !this.uploadSpace()) throw new Error('此空间仅供浏览')
-          fields['workspace_id'] = this.workspace
+          // Never switch the source session. Only guarded target browsing
+          // and explicit folder creation can address a second owned space.
+          if (moveSpace !== undefined && (!before || !this.uploadSpace() ||
+            !['file/browse/list', 'file/manage/create-folder'].includes(path) ||
+            !this.available.some((row: Fields) => field(row, 'id') === moveSpace && ctWritable(row, this.user)))) {
+            throw new Error(SHARE_STALE)
+          }
+          fields['workspace_id'] = moveSpace ?? this.workspace
         }
       }
       body = JSON.stringify(fields)
@@ -398,7 +459,7 @@ export class WebDisk {
     }
   }
 
-  async spaces(): Promise<DriveFile[]> {
+  async spaces(moving: boolean = false): Promise<DriveFile[]> {
     this.ensureActive()
     if (!this.ct) return []
     const connection = this.connection
@@ -409,7 +470,7 @@ export class WebDisk {
     return this.available.map((row: Fields): DriveFile => {
       const id = field(row, 'id')
       return { id: '@ctfile:' + id, spaceId: id, space: true, folder: true, bytes: 0, download: '',
-        name: ctSpaceName(row), readOnly: !ctWritable(row, this.user) }
+        name: ctSpaceName(row), readOnly: !ctWritable(row, this.user) || (moving && !ctCanMove(row, this.user)) }
     })
   }
 
@@ -441,20 +502,23 @@ export class WebDisk {
     return this.readList(parent)
   }
 
-  private async readList(parent: string, before?: () => void): Promise<DriveFile[]> {
+  private async readList(parent: string, before?: () => void, moveSpace?: string): Promise<DriveFile[]> {
     const folder = folderId(parent, this.ct)
+    const space = moveSpace ?? this.workspace
     const connection = this.connection
     const rows: DriveFile[] = []
     const seen = new Set<string>()
+    let expectedTotal: number | undefined
     for (let page = this.ct ? 1 : 0; page <= 100; page++) {
       const result = this.ct ? await this.call('file/browse/list', {
         'folder_id': folder, 'start': rows.length, 'pagesize': 100, 'orderby': 'old'
-      }, before) : page === 0 ? await this.call('', { 'task': 47, 'folder_id': folder }, before) :
+      }, before, moveSpace) : page === 0 ? await this.call('', { 'task': 47, 'folder_id': folder }, before) :
         await this.call('', { 'task': 5, 'folder_id': folder, 'pg': page }, before)
       if (connection !== this.connection) throw new Error(SHARE_STALE)
-      if (this.ct && result['workspace_id'] !== undefined && field(result, 'workspace_id') !== this.workspace) {
+      if (this.ct && result['workspace_id'] !== undefined && field(result, 'workspace_id') !== space) {
         throw new Error(SHARE_STALE)
       }
+      if (moveSpace && !ctCanMove(result, this.user)) throw new Error('此目录仅供浏览')
       if (before) {
         before()
         if ((result['folder_id'] !== undefined && field(result, 'folder_id') !== folder) ||
@@ -472,13 +536,16 @@ export class WebDisk {
         const id = this.ct ? field(row, 'fid') || field(row, 'key') :
           (page === 0 ? 'd:' + (field(row, 'fol_id') || field(row, 'id')) : 'f:' + field(row, 'id'))
         if (this.ct && ((before && row['key'] !== undefined && field(row, 'key') !== id) ||
-          (row['workspace_id'] !== undefined && field(row, 'workspace_id') !== this.workspace))) throw new Error(SHARE_STALE)
+          (row['workspace_id'] !== undefined && field(row, 'workspace_id') !== space))) throw new Error(SHARE_STALE)
+        if (moveSpace && row['parent_id'] !== undefined && ![folder, folder.slice(1)].includes(field(row, 'parent_id'))) {
+          throw new Error(SHARE_STALE)
+        }
         const name = (!this.ct && page > 0 ? field(row, 'name_all') : '') || field(row, 'name')
         const item: DriveFile = { id, name, folder: id.startsWith('d'), download: '', bytes: sizeOf(field(row, 'size')),
-          modified: fileTime(field(row, 'mtime') || field(row, 'time')) }
+          modified: fileTime(field(row, 'mtime') || field(row, 'time') || (this.ct ? field(row, 'date') : '')) }
         if (this.ct) {
-          item.spaceId = this.workspace
-          if (!this.ownsWorkspace) item.readOnly = true
+          item.spaceId = space
+          if (!this.ownsWorkspace || (moveSpace && !ctCanMove(row, this.user))) item.readOnly = true
         }
         if (!item.folder && (!this.ct || !/^\d+$/.test(field(row, 'size')))) item.exactBytes = false
         if (!item.folder) item.thumbnail = thumbnailUrl(this.ct ? 'ctfile' : 'lanzou',
@@ -491,6 +558,15 @@ export class WebDisk {
       const total = Number(result['totalNum'])
       if (before && this.ct && result['totalNum'] !== undefined &&
         (!Number.isSafeInteger(total) || total < rows.length)) throw new Error(SHARE_STALE)
+      if (moveSpace) {
+        if (result['totalNum'] !== undefined && exactLength(result['totalNum']) === undefined) throw new Error(SHARE_STALE)
+        if (expectedTotal !== undefined && expectedTotal !== total) throw new Error(SHARE_STALE)
+        if (total >= 0) expectedTotal = total
+        if (result['has_more'] !== undefined) {
+          if (ctFlag(result['has_more'], false) && (expectedTotal === undefined || rows.length === total)) return rows
+          if (!ctFlag(result['has_more'], true) || !entries.length || rows.length === total) throw new Error(SHARE_STALE)
+        }
+      }
       if (this.ct && total >= 0 && rows.length >= total) return rows
       if (page > 0 && entries.length === 0) {
         if (this.ct && rows.length < total) throw new Error('目录分页中断')
@@ -506,17 +582,25 @@ export class WebDisk {
     return fileId(item, true)
   }
 
-  private async change(op: string, body: Fields): Promise<void> {
+  private async change(op: string, body: Fields, dispatch?: () => void, guard?: () => void): Promise<void> {
     const connection = this.connection
-    const reply = await this.call('file/manage/' + op, body)
+    const reply = await this.call('file/manage/' + op, body, dispatch)
     const job = field(reply, 'job_id')
+    if (guard) {
+      guard()
+      ctCheckMoveReply(reply, body, job)
+    }
     if (!job) {
-      if (reply['background']) throw new Error('城通未返回任务标识，请在官网核对')
+      if (reply['background'] && !ctFlag(reply['background'], false)) throw new Error('城通未返回任务标识，请在官网核对')
       return
     }
     for (let i = 0; i < 24; i++) {
       if (connection !== this.connection) throw new Error(SHARE_STALE)
-      const status = await this.call('file/bulk/status', { 'job_id': job })
+      const status = await this.call('file/bulk/status', { 'job_id': job }, guard)
+      if (guard) {
+        guard()
+        ctCheckMoveReply(status, body, job)
+      }
       const state = field(status, 'operation_status') || field(status, 'status')
       if (state === 'completed' && (!status['errors'] ||
         (Array.isArray(status['errors']) && (status['errors'] as Object[]).length === 0))) return
@@ -549,18 +633,164 @@ export class WebDisk {
     } else await this.call('', { 'task': 46, 'file_id': id, 'file_name': name, 'type': 2 })
   }
 
-  async move(items: DriveFile[], parent: string, edit?: LanzouEdit): Promise<void> {
-    const dest = folderId(parent, this.ct)
-    if (this.ct) {
-      const ids = items.map((item: DriveFile) => this.writableId(item)).join(',')
-      return this.change('move', { 'ids': ids, 'target_folder_id': dest })
-    }
+  async move(items: DriveFile[], parent: string, edit?: WebEdit): Promise<void> {
+    folderId(parent, this.ct)
+    if (this.ct) return this.ctMove(items, parent, edit)
     await this.lanChange(items, edit, parent)
   }
 
-  async remove(items: DriveFile[], edit?: LanzouEdit): Promise<void> {
+  async remove(items: DriveFile[], edit?: WebEdit): Promise<void> {
     if (this.ct) return this.change('delete', { 'ids': items.map((item: DriveFile) => this.writableId(item)).join(',') })
     await this.lanChange(items, edit)
+  }
+
+  private moveGuard(current: () => boolean): () => void {
+    const connection = this.connection
+    const source = this.uploadSpace()
+    const user = this.user
+    if (this.binding || !source || !user) throw new Error('仅可在本人可写的城通空间中移动')
+    const active = AccountStore.watching('ctfile')
+    return (): void => {
+      this.ensureActive()
+      if (!current() || !active() || connection !== this.connection || user !== this.user ||
+        source !== this.uploadSpace()) throw new Error(SHARE_ACCOUNT)
+    }
+  }
+
+  private async checkMoveSpaces(guard: () => void, target?: DriveFile): Promise<void> {
+    guard()
+    const rows = await this.workspaces(guard)
+    guard()
+    const source = rows.find((row: Fields) => field(row, 'id') === this.workspace)
+    this.available = rows
+    if (!source || !ctWritable(source, this.user)) {
+      this.ownsWorkspace = false
+      if (!source) this.workspace = ''
+      throw new Error('来源空间不可写，请重新选择')
+    }
+    if (!ctCanMove(source, this.user) || ctSpaceName(source) !== this.name) throw new Error(SHARE_STALE)
+    if (!target) return
+    const chosen = rows.find((row: Fields) => field(row, 'id') === target.spaceId)
+    if (!target.folder || !target.space || target.id !== '@ctfile:' + target.spaceId ||
+      !chosen || !ctWritable(chosen, this.user) || !ctCanMove(chosen, this.user) || ctSpaceName(chosen) !== target.name) {
+      throw new Error('目标空间已变更或不可写，请重新选择')
+    }
+  }
+
+  async moveFolders(path: DriveFile[], current: () => boolean): Promise<DriveFile[]> {
+    const guard = this.moveGuard(current)
+    const chosen = path.map(ctSnapshot)
+    await this.checkMoveSpaces(guard, chosen[0])
+    guard()
+    if (!chosen.length) {
+      const spaces = await this.spaces(true)
+      guard()
+      return spaces.filter((row: DriveFile) => !row.readOnly)
+    }
+    const space = chosen[0].spaceId ?? ''
+    const parent = ctDirectory(chosen.slice(1), space)
+    return this.readList(parent, guard, space)
+  }
+
+  private async movePath(path: DriveFile[], space: string, guard: () => void): Promise<DriveFile[]> {
+    let rows = await this.readList('0', guard, space)
+    for (const folder of path) {
+      guard()
+      ctMatch(folder, rows.find((row: DriveFile) => row.id === folder.id), space, true)
+      rows = await this.readList(folder.id, guard, space)
+    }
+    guard()
+    return rows
+  }
+
+  async createMoveFolder(path: DriveFile[], name: string, current: () => boolean): Promise<void> {
+    const guard = this.moveGuard(current)
+    name = name.trim()
+    if (!path.length || this.sharing || this.editing || !name || /[\/\\\x00-\x1f]/.test(name) ||
+      name === '.' || name === '..') throw new Error(SHARE_STALE)
+    const chosen = path.map(ctSnapshot)
+    const space = chosen[0].spaceId ?? ''
+    const folders = chosen.slice(1)
+    const parent = ctDirectory(folders, space)
+    this.editing = true
+    try {
+      await this.checkMoveSpaces(guard, chosen[0])
+      const rows = await this.movePath(folders, space, guard)
+      if (rows.some((row: DriveFile) => ctMoveName(row.name) === ctMoveName(name))) throw new Error('目标目录已有同名项目')
+      await this.checkMoveSpaces(guard, chosen[0])
+      const reply = await this.call('file/manage/create-folder', {
+        'folder_id': folderId(parent, true), 'name': name
+      }, guard, space)
+      guard()
+      if ((reply['workspace_id'] !== undefined && field(reply, 'workspace_id') !== space) ||
+        !/^d?[1-9]\d*$/.test(field(reply, 'folder_id'))) throw new Error(SHARE_STALE)
+    } finally { this.editing = false }
+  }
+
+  private async ctMove(items: DriveFile[], parent: string, edit?: WebEdit): Promise<void> {
+    if (!edit || edit.consumed || edit.submitted || edit.confirmed || !edit.destination.length ||
+      this.editing || this.sharing || !items.length || items.length > 100) throw new Error(SHARE_STALE)
+    edit.consumed = true
+    const guard = this.moveGuard((): boolean => {
+      if (edit.cancelled && !edit.submitted) throw new Error('已停止操作')
+      return edit.current()
+    })
+    const source = edit.source.map(ctSnapshot)
+    const chosen = edit.destination.map(ctSnapshot)
+    const destination = chosen.slice(1)
+    const origin = this.workspace
+    const target = chosen[0].spaceId ?? ''
+    const from = ctDirectory(source, origin)
+    const selection = items.map(ctSnapshot)
+    const ids = selection.map((file: DriveFile) => this.writableId(file))
+    const same = target === origin
+    if (new Set(ids).size !== ids.length || source.some((folder: DriveFile) => ids.includes(folder.id)) ||
+      parent !== ctDirectory(destination, target) || (same && (parent === from ||
+      destination.some((folder: DriveFile) => ids.includes(folder.id))))) throw new Error('请重新选择目标目录')
+    this.editing = true
+    try {
+      await this.checkMoveSpaces(guard, chosen[0])
+      const live = await this.movePath(source, origin, guard)
+      for (const file of selection) ctMatch(file, live.find((row: DriveFile) => row.id === file.id), origin)
+      const before = await this.movePath(destination, target, guard)
+      const names = new Set<string>(before.map((row: DriveFile) => ctMoveName(row.name)))
+      for (const file of selection) {
+        if (names.has(ctMoveName(file.name))) throw new Error('目标目录已有同名项目')
+        names.add(ctMoveName(file.name))
+      }
+      await this.checkMoveSpaces(guard, chosen[0])
+      await this.change('move', {
+        'ids': ids.join(','), 'target_workspace_id': target, 'target_folder_id': folderId(parent, true)
+      }, () => {
+        guard()
+        if (edit.submitted) throw new Error(SHARE_STALE)
+        edit.submitted = selection.length
+      }, guard)
+      // Even a completed job may be partial. Confirm the batch only when every
+      // original disappeared and arrived with the same identity in the target.
+      await this.checkMoveSpaces(guard, chosen[0])
+      const remaining = await this.readList(from, guard, origin)
+      const results = await this.readList(parent, guard, target)
+      guard()
+      const pending = new Set<string>(remaining.map((row: DriveFile) => row.id))
+      const moved = new Map<string, DriveFile>()
+      const selected = new Set<string>(selection.map((file: DriveFile) => ctMoveName(file.name)))
+      for (const row of results) {
+        const name = ctMoveName(row.name)
+        if (!selected.has(name)) continue
+        if (moved.has(name)) throw new Error(SHARE_STALE)
+        moved.set(name, row)
+      }
+      for (const file of selection) {
+        if (pending.has(file.id)) throw new Error(SHARE_STALE)
+        ctMatch(file, moved.get(ctMoveName(file.name)), target)
+      }
+      edit.confirmed = selection.length
+      edit.progress?.(edit.confirmed, selection.length)
+    } catch (error) {
+      if (edit.submitted) throw new Error('城通移动结果未确认，请核对两端目录，勿重复提交')
+      throw error as Error
+    } finally { this.editing = false }
   }
 
   private async lanPath(root: DriveFile[], path: DriveFile[], guard: () => void): Promise<DriveFile[]> {
@@ -594,7 +824,7 @@ export class WebDisk {
     }
   }
 
-  private async lanChange(items: DriveFile[], edit?: LanzouEdit, target?: string): Promise<void> {
+  private async lanChange(items: DriveFile[], edit?: WebEdit, target?: string): Promise<void> {
     if (!edit || this.binding || this.editing || this.sharing || edit.consumed || edit.submitted || edit.confirmed ||
       !items.length || items.length > 100 || new Set(items.map((file: DriveFile) => file.id)).size !== items.length) {
       throw new Error(SHARE_STALE)

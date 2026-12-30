@@ -13,7 +13,9 @@ const source = [validName,...['cloud/Files.ts','cloud/Capabilities.ts','cloud/Co
   'cloud/copy/CopyCache.ets','cloud/copy/DriveCopy.ets'].map(code)]
   .join('\n').replace(/^import .+$/gm, '').replace(/^export /gm, '')
 const build = new Function('hash','fs','statfs','util','rcp','DriveLogin','AccountStore','WifiAccess','setInterval',
-  'clearInterval','Date',stripTypeScriptTypes(source,{mode:'transform'})+'\nreturn DriveCopy')
+  'clearInterval','Date',stripTypeScriptTypes(source,{mode:'transform'})+'\nreturn {DriveCopy,copySelection,familyCopyPath,destinationIssue}')
+const FamilySpaces = new Function(stripTypeScriptTypes(code('cloud/drives/FamilySpaces.ts')
+  .replace(/^import .+$/gm,'').replace(/^export /gm,''),{mode:'transform'})+'\nreturn FamilySpaces')()
 
 const root = '/sandbox/cache'
 const chunk = 4 * 1024 * 1024
@@ -92,6 +94,7 @@ function fixture(data = Buffer.from('fixture-data')) {
     }
   }
   const accountStore={verifyCopy:(binding,subject,source)=>source===true&&subject==='A'&&binding.ownerId==='B',
+    active:()=>({subject:state.subject}),canRelogin:()=>!!state.subject,
     ownerId:()=>state.owner, watching:()=>{const book=state.book;return ()=>book===state.book}}
   const login={
     expired:err=>err.message.includes('登录已过期'),
@@ -100,8 +103,9 @@ function fixture(data = Buffer.from('fixture-data')) {
       if (state.loggedOut) return undefined
       return {
         async connect(){if (state.connectError) throw new Error(state.connectError)},
-        async identify(){return state.identity},
+        async identify(){if(state.onIdentify) return state.onIdentify();return state.identity},
         async list(parent){
+          if (state.familyList) return state.familyList(parent,++state.lists)
           assert.equal(parent,state.parent)
           state.lists++
           events.push('list')
@@ -160,7 +164,7 @@ function fixture(data = Buffer.from('fixture-data')) {
     const instance=createHash(algorithm)
     return {update:block=>instance.update(Buffer.from(block)),digest:()=>instance.digest('hex').toUpperCase()}
   }}
-  const DriveCopy=build(hash,fs,{getFreeSize:async()=>state.free},util,rcp,login,accountStore,wifi,
+  const {DriveCopy,copySelection,familyCopyPath,destinationIssue}=build(hash,fs,{getFreeSize:async()=>state.free},util,rcp,login,accountStore,wifi,
     fn=>{timers.set(++seq,fn);return seq},id=>timers.delete(id),{now:()=>clock})
   const context={cacheDir:root}
   const source=(wifi=true,file=state.row,platform='quark',binding)=>
@@ -174,8 +178,164 @@ function fixture(data = Buffer.from('fixture-data')) {
     assert.deepEqual([...entries.keys()],[root])
   }
   const tick=ms=>{clock+=ms;for(const fn of timers.values())fn()}
-  return {state,source,fs,handles,entries,requests,events,timers,cleanup,tick,DriveCopy,context,put}
+  return {state,source,fs,handles,entries,requests,events,timers,cleanup,tick,DriveCopy,context,put,copySelection,familyCopyPath,destinationIssue}
 }
+
+// Exercise the real, scoped FamilySpaces locators using only the in-memory
+// transfer fixture above. No household data or persistent copy records.
+function familyFixture(platform='tianyi'){
+  const f=fixture()
+  const {state:s}=f
+  const spaces=new FamilySpaces(platform)
+  const root=spaces.publish(spaces.begin(),[{id:'1',name:'家庭云'}])[1]
+  const dir=spaces.children([{id:'2',name:'资料',folder:true,bytes:0,download:''}],spaces.locate(root.id,true))[0]
+  s.parent=dir.id
+  s.row=spaces.children([{...s.row,id:'3',download:''}],spaces.locate(dir.id,true))[0]
+  if(platform==='wopan') Object.assign(s.row,{contentRevision:'a'.repeat(64),grant:'local'})
+  s.identity=s.subject=platform==='c139'?'':'A'
+  s.onIdentify=()=>{assert.notEqual(platform,'c139');return s.identity}
+  s.headers={'User-Agent':'test'}
+  s.url='https://'+({tianyi:'download.cloud.189.cn',c139:'yun.139.com',wopan:'cdn.pan.wo.cn'})[platform]+'/file'
+  const parents=[]
+  const listing=id=>{
+    parents.push(id)
+    if(id==='@spaces') return [{...root}]
+    if(id===root.id) return [{...dir}]
+    assert.equal(id,dir.id)
+    return [{...s.row}]
+  }
+  s.familyList=listing
+  const path=[root,dir],binding={platform:'quark',ownerId:'B',valid:()=>true}
+  const copy=(dirs=path,item=s.row,target=binding)=>new f.DriveCopy(f.context,platform,s.parent,item,true,
+    ()=>s.current,target,undefined,dirs)
+  return {...f,root,dir,path,parents,copy,listing,binding}
+}
+
+test('family copies must re-list membership and every parent before and after a full read, without rapid writes or recovery',async()=>{
+  for (const platform of ['c139','tianyi','wopan']) {
+    const f=familyFixture(platform)
+    const {state:s,path,root,dir}=f
+    assert.ok(f.familyCopyPath(platform,path))
+    assert.equal(f.copySelection(s.row,platform),false)
+    assert.equal(f.copySelection(s.row,platform,path),true)
+    assert.equal(f.copySelection(dir,platform,[root]),false)
+    const copy=f.copy()
+    assert.equal(copy.manualResume,true)
+    assert.equal(copy.origin(),undefined)
+    assert.equal(copy.pendingLength,false)
+    const handle=await copy.prepare(()=>{},()=>{},async()=>assert.fail('no rapid write for a family file'))
+    assert.deepEqual(f.handles.get(handle.fd).node.bytes,s.data)
+    assert.deepEqual(f.parents,['@spaces',root.id,dir.id,'@spaces',root.id,dir.id])
+    assert.equal(s.directs,2)
+    assert.equal(f.requests.length,2)
+    assert.equal(f.requests.at(-1).headers.Range,'bytes=0-0')
+    assert.equal(f.requests.at(-1).headers['If-Range'],undefined)
+    await f.cleanup(copy,handle)
+  }
+})
+
+test('household locators do not authorize folders, unversioned or restricted rows, mixed paths or a same-provider target',()=>{
+  const f=familyFixture()
+  const {state:s,root,dir,path}=f
+  for(const patch of [{folder:true},{readOnly:false},{id:'3'},{spaceId:'@tianyi:2'},{space:true},
+    {downloadBlocked:true},{restoreBlocked:true},{exactBytes:false},{bytes:0},{modified:undefined},{name:'entry.m3u8'}]){
+    assert.throws(()=>f.copy(path,{...s.row,...patch}),/copy-denied/)
+  }
+  for(const bad of [[],[root],[dir],[dir,root],[root,{...dir,spaceId:'@tianyi:2'}],
+    [root,{...dir,readOnly:false}],[root,dir,dir],[root,{...dir,downloadBlocked:true}]]){
+    assert.throws(()=>f.copy(bad),/copy-denied/)
+  }
+  assert.throws(()=>f.copy(path,s.row,{...f.binding,platform:'tianyi'}),/copy-denied/)
+  const wo=familyFixture('wopan')
+  assert.throws(()=>wo.copy(wo.path,{...wo.state.row,contentRevision:undefined}),/copy-denied/)
+})
+
+test('picker exposes names only to the target checker and binds explicit family copies to the original listing',async()=>{
+  const f=familyFixture('c139'),s=f.state,queued=[]
+  const model=code('cloud/copy/CopyDestination.ets').split('  build() {')[0].replace(/^import .+$/gm,'')
+    .replace(/@Component\s+export struct CopyDestination/,'class CopyDestination').replaceAll('@State ','')+'}'
+  const store={ownerId:()=>s.owner,watching:()=>()=>true,copyRows:()=>[{id:f.binding.ownerId,selected:true}]}
+  const queue={supports:()=>true,copy:async(_,platform,destination,items)=>{
+    assert.equal(platform,f.binding.platform)
+    assert.equal(destination,'0')
+    queued.push(...items)
+    return items.length
+  }}
+  const Picker=new Function('AccountStore','providers','UploadQueue','Queue','DriveCopy','touchFeedback',
+    'copySelection','familyCopyPath',stripTypeScriptTypes(model,{mode:'transform'})+';return CopyDestination')(
+      store,[{id:'c139'},{id:f.binding.platform}],queue,{options:()=>({wifi:true})},f.DriveCopy,()=>{},f.copySelection,f.familyCopyPath)
+  let original=true
+  const ui=Object.assign(new Picker(),{platform:'c139',parent:s.parent,selection:[s.row],sourcePaths:[f.path],
+    familyCurrent:()=>original,getUIContext:()=>({getHostContext:()=>f.context,getPromptAction:()=>({showToast(){}})})})
+  ui.aboutToAppear()
+  assert.deepEqual(ui.entries.map(t=>t.platform),[f.binding.platform])
+  assert.equal(queued.length,0)
+  const names=ui.destinationNames()
+  assert.deepEqual(names,[{id:'',name:s.row.name,bytes:s.row.bytes,folder:false,download:''}])
+  assert.equal(f.destinationIssue(names,'',[],[],false,true),'')
+  assert.ok(f.destinationIssue(names,'',[f.root],[],false,true))
+  assert.ok(f.destinationIssue(names,'',[],names,false,true))
+  assert.ok(f.destinationIssue(ui.selection,'',[],[],false,true))
+  assert.equal(s.row.readOnly,true)
+  Object.assign(ui,{owner:{uploadSpace:()=>''},target:ui.entries[0],binding:f.binding})
+  ui.sourcePaths=[]
+  await ui.submit('0')
+  assert.equal(queued.length,0)
+  ui.sourcePaths=[f.path]
+  await ui.submit('0')
+  assert.equal(queued.length,1)
+  assert.equal(queued[0].manualResume,true)
+  assert.equal(queued[0].valid(),true)
+  original=false
+  ui.familyCurrent=()=>true
+  assert.equal(queued[0].valid(),false)
+  assert.deepEqual(ui.destinationNames(),[])
+  await ui.submit('0')
+  assert.equal(queued.length,1)
+  assert.equal(s.opens,0)
+})
+
+test('family reads stop on changed account, missing household, revoked permission, substituted content or invalidated listing',async()=>{
+  for(const mode of ['owner','profile','expired','household','moved','denied','replaced','receipt','weak','version','cancel']){
+    const f=familyFixture(mode==='replaced'?'wopan':mode==='expired'||mode==='cancel'?'c139':'tianyi')
+    const {state:s}=f
+    const copy=f.copy()
+    if(mode==='profile') s.identity='B'
+    if(mode==='owner') s.owner='B'
+    if(mode==='expired') s.book={}
+    if(mode==='weak') s.version='W/"old"'
+    s.familyList=(id,index)=>{
+      const rows=f.listing(id)
+      if(index===4&&mode==='household')return []
+      if(index===5&&mode==='moved')rows[0].name+='2'
+      if(index===6&&mode==='denied')rows[0].downloadBlocked=true
+      if(index===6&&mode==='replaced')rows[0].contentRevision='b'.repeat(64)
+      if(index===6&&mode==='receipt')rows[0].modified++
+      return rows
+    }
+    s.onResponse=(reply,req,n)=>{
+      if(mode==='version'&&n===2)reply.headers.ETag='"other"'
+      if(mode==='cancel')s.current=false
+    }
+    await assert.rejects(copy.prepare(()=>{},()=>{}),/copy-changed|copy-reply|account/)
+    if(['owner','profile','expired'].includes(mode))assert.equal(s.directs,0)
+    assert.equal(copy.origin(),undefined)
+    await f.cleanup(copy)
+  }
+})
+
+test('an interrupted household recheck releases all bytes and a manual retry cannot silently switch the selected version',async()=>{
+  const f=familyFixture('c139'),copy=f.copy()
+  f.state.onResponse=(reply,req,n)=>{if(n===2)reply.statusCode=503}
+  await assert.rejects(copy.prepare(()=>{},()=>{}),/copy-network/)
+  await f.cleanup(copy)
+  assert.equal(f.requests.length,2)
+  f.state.version='"new-entity"'
+  await assert.rejects(copy.prepare(()=>{},()=>{}),/copy-changed/)
+  await f.cleanup(copy)
+  assert.equal(f.requests.length,3)
+  assert.equal(copy.origin(),undefined)
+})
 
 test('PikPak relays verify binary GCID pieces across range boundaries, including the last short piece', async()=>{
   const data=Buffer.alloc(chunk+262144+17)

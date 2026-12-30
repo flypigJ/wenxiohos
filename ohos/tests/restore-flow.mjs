@@ -63,6 +63,23 @@ test('12 explicit save routes are independent of the share download matrix',asyn
   }
 })
 
+test('123 confirms matching file and directory numbers only for distinct kinds and fresh target entries',async()=>{
+  const pair=[a,{...b,id:a.id}]
+  const rows=pair.map(row=>({...row,id:'44'}))
+  for(const mode of ['valid','other-provider','duplicate','replaced','mismatch','same-name']){
+    const s=fixture(mode==='other-provider'?'quark':'pan123')
+    s.after=[rows]
+    s.result=['44','44']
+    if(mode==='duplicate')s.after=[[rows[0],{...rows[1],folder:false}]]
+    if(mode==='replaced')s.before=[{...rows[0],name:'present'}]
+    if(mode==='mismatch')s.result=['44','45']
+    if(mode==='same-name')s.before=[{...rows[0],name:'REPORT.TXT'}]
+    if(mode==='valid')await s.run(pair)
+    else await assert.rejects(s.run(pair))
+    assert.equal(s.writes,mode==='same-name'?0:1)
+  }
+})
+
 test('changed accounts, explicit limits and normalized name conflicts are stopped before any write',async()=>{
   for(const mode of ['blocked','account','late','same','repeated','folders','unicode']){
     const s=fixture()

@@ -9,9 +9,10 @@ const source = readFileSync(new URL('../entry/src/main/ets/cloud/Destination.ets
   .replace(/@Component\s+export struct Destination/, 'class Destination').replaceAll('@State ', '') + '\n}'
 class Scroller { scrollToIndex() {} scrollEdge() {} }
 const Destination = new Function('destinationIssue', 'filterFiles', 'sameFile', 'namePinyin', 'ListScroller',
-  'CustomDialogController', 'NameDialog', 'DialogAlignment', 'ScrollAlign', 'Edge', 'touchFeedback',
+  'CustomDialogController', 'NameDialog', 'DialogAlignment', 'ScrollAlign', 'Edge', 'touchFeedback', 'AccountStore',
   stripTypeScriptTypes(source, {mode:'transform'}) + '\nreturn Destination')(
-  destinationIssue, filterFiles, sameFile, undefined, Scroller, class { close() {} }, () => {}, {}, {}, {}, () => {})
+  destinationIssue, filterFiles, sameFile, undefined, Scroller, class { close() {} }, () => {}, {}, {}, {}, () => {},
+  {watching:()=>()=>true})
 const panel = readFileSync(new URL('../entry/src/main/ets/cloud/CloudPanel.ets', import.meta.url), 'utf8')
 const dismiss = panel.match(/onWillDismiss: (\(event: DismissSheetAction\)[^]*?\n        })/)[1]
 const requestDismiss = new Function('event', stripTypeScriptTypes('(' + dismiss + ')(event)', {mode:'transform'}))
@@ -63,6 +64,52 @@ test('back during a destination read discards a late child and keeps the parent 
     assert.equal(view.busy, false)
     assert.equal(view.back(), false)
   }
+})
+
+test('CTFile keeps equal folder IDs in different workspaces distinct, including both roots and folder creation', async () => {
+  const spaces=['45','46'].map(spaceId=>({...folder('@ctfile:'+spaceId),spaceId,space:true}))
+  const moving={...folder('d4'),spaceId:'45'}
+  const other={...folder('d4'),name:'target',spaceId:'46'}
+  const writes=[], messages=[]
+  const view=Object.assign(new Destination(),{
+    platform:'ctfile',source:'0',selection:[moving],
+    owner:{
+      async moveFolders(path,active){
+        assert.ok(active())
+        if(!path.length)return spaces
+        if(path.length>1)return []
+        return [path[0].spaceId==='45'?moving:other]
+      },
+      async createMoveFolder(path,name,active){assert.ok(active());writes.push(['create',path.map(r=>r.id),name])}
+    },
+    commit:async(parent,_dir,path)=>{writes.push(['move',path.map(r=>r.id),parent])},
+    getUIContext:()=>({getPromptAction:()=>({showToast:o=>messages.push(o.message)})}),
+    onError:error=>assert.fail(error)
+  })
+  view.aboutToAppear()
+  await tick()
+  assert.equal(view.spaces,true)
+  await view.accept()
+  assert.match(messages.at(-1),/空间/)
+  view.choose(view.rows.find(row=>row.item.id==='@ctfile:45'))
+  await tick()
+  assert.equal(view.rows.find(row=>row.item.id==='d4').disabled,true)
+  await view.accept()
+  assert.match(messages.at(-1),/当前/)
+  view.choose(view.rows.find(row=>row.item.id==='@ctfile:46'))
+  await tick()
+  assert.equal(view.parent(),'0')
+  await view.accept()
+  view.choose(view.rows.find(row=>row.item.id==='d4'))
+  await tick()
+  await view.createFolder('folder')
+  await tick()
+  await view.accept()
+  assert.deepEqual(writes,[
+    ['move',['@ctfile:46'],'0'],
+    ['create',['@ctfile:46','d4'],'folder'],
+    ['move',['@ctfile:46','d4'],'d4']
+  ])
 })
 
 test('rapid back through two levels ignores the superseded parent and preserves the latest conflict check', async () => {

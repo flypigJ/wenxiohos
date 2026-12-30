@@ -117,11 +117,14 @@ export class DriveRanges {
   private restored: boolean = false
   private networkLost: boolean = false
   private readonly source?: DownloadSource
+  private readonly fallback?: () => void
   private needsSource: boolean = false
 
   constructor(ctx: common.UIAbilityContext, config: request.agent.Config, item: Download, lanes: number,
-    source?: DownloadSource) {
+    source?: DownloadSource, fallback?: () => void) {
     this.source = source
+    this.fallback = fallback
+    this.needsSource = !!source && item.sourceExpired === true
     this.ctx = ctx
     this.config = config
     this.item = item
@@ -684,6 +687,7 @@ export class DriveRanges {
         try {
           const ticket = await source.next(this.item, () => !this.stopped)
           if (this.stopped) return false
+          const refused = this.item.rangeReason === 'denied' && this.lanes > 1 && !this.done && !this.saved
           if (this.done && source.url() !== ticket.url) {
             // ETags are scoped to the resource. Two CDNs may reuse a tag for
             // different bytes. A different URL must supply every byte anew.
@@ -703,6 +707,7 @@ export class DriveRanges {
           if (switched) {
             // The original OS reservation has the refused URL. Even a
             // single-lane fallback must read only from the renewed grant.
+            if (refused && !this.item.rangeLanes) this.fallback?.()
             this.lanes = Math.max(1, this.item.rangeLanes)
             this.receiving = 0
           }

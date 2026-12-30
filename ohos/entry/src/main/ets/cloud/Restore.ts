@@ -18,6 +18,10 @@ function normalizedName(item: DriveFile): string {
   return item.name.normalize('NFC').toLowerCase()
 }
 
+function typedId(item: DriveFile): string {
+  return (item.folder ? 'd:' : 'f:') + item.id
+}
+
 function selectedNames(items: DriveFile[]): Set<string> {
   if (!items.length || items.length > 100) throw new Error('请选择 1 至 100 个项目')
   const names = new Set<string>()
@@ -25,7 +29,7 @@ function selectedNames(items: DriveFile[]): Set<string> {
   for (const item of items) {
     if (item.restoreBlocked || item.space || item.readOnly) throw new Error('所选项目不允许转存')
     const name = normalizedName(item)
-    const key = (item.folder ? 'd:' : 'f:') + item.id
+    const key = typedId(item)
     if (!item.id || !name.trim() || name === '.' || name === '..' || /[\/\\\x00-\x1f\x7f]/.test(name) ||
       names.has(name) || ids.has(key)) throw new Error('请检查所选项目是否重名或重复')
     names.add(name)
@@ -36,7 +40,8 @@ function selectedNames(items: DriveFile[]): Set<string> {
 
 // A submitted task can still be pending or partially successful. Poll only
 // read operations and require a unique matching row for every source.
-export function completeRestore(platform: string, items: DriveFile[], ids: string[], rows: DriveFile[]): boolean {
+export function completeRestore(platform: string, items: DriveFile[], ids: string[], rows: DriveFile[],
+  previous?: Set<string>): boolean {
   const byName = new Map<string, DriveFile[]>()
   for (const row of rows) {
     const key = normalizedName(row)
@@ -55,11 +60,13 @@ export function completeRestore(platform: string, items: DriveFile[], ids: strin
     }
     const file = matches[0]
     const id = platform === 'baidu' ? file.grant ?? '' : file.id
-    if (!id || file.space || file.readOnly || seen.has(id) || matches.length !== 1 || file.name !== item.name ||
+    const key = platform === 'pan123' ? typedId(file) : id
+    if (!id || file.space || file.readOnly || seen.has(key) || previous?.has(key) || matches.length !== 1 ||
+      file.name !== item.name || (platform === 'pan123' && item.md5 && file.md5 && item.md5 !== file.md5) ||
       file.folder !== item.folder || (ids[i] && id !== ids[i]) ||
       (!item.folder && item.exactBytes !== false && item.bytes > 0 &&
         (file.exactBytes === false || file.bytes !== item.bytes))) throw new Error(uncertainRestore)
-    seen.add(id)
+    seen.add(key)
   }
   return !missing
 }
@@ -123,7 +130,8 @@ export class ShareRestore {
     const request = await source.prepareRestore(selected, path, current)
     check()
     if (request.platform !== platform || !request.shareId || request.items.length !== selected.length ||
-      request.items.some((row: DriveFile, i: number) => row.name !== selected[i].name || row.folder !== selected[i].folder ||
+      request.items.some((row: DriveFile, i: number) => (platform === 'pan123' && row.id !== selected[i].id) ||
+        row.name !== selected[i].name || row.folder !== selected[i].folder ||
         row.bytes !== selected[i].bytes)) throw new Error('分享内容已变化，请刷新后重新选择')
     selectedNames(request.items)
     const fast = fastPackage(request, selected, path)
@@ -131,6 +139,7 @@ export class ShareRestore {
     check()
     if (before.some((file: DriveFile) => file.space)) throw new Error('请选择可写入的个人空间')
     if (!fast && before.some((file: DriveFile) => names.has(normalizedName(file)))) throw new Error('目标目录已有同名项目')
+    const previous = platform === 'pan123' ? new Set<string>(before.map(typedId)) : undefined
     if (platform === 'baidu') {
       request.destinationId = destinationId
       await drive.verifyDestination(parent, destinationId)
@@ -155,7 +164,7 @@ export class ShareRestore {
         this.confirmedRows = rows
         return
       }
-      if (completeRestore(platform, request.items, ids, rows)) return
+      if (completeRestore(platform, request.items, ids, rows, previous)) return
     }
     throw new Error(uncertainRestore)
   }

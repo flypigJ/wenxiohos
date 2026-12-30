@@ -12,6 +12,8 @@ export interface DriveFile {
   thumbnail?: string
   grant?: string
   contentRevision?: string
+  // Stable short-link identity for local bookmarks only. Never a download grant.
+  bookmarkRevision?: string
   // An unmodified provider digest of the original, never a download token.
   md5?: string
   space?: boolean

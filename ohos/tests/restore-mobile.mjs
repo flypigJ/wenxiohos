@@ -22,7 +22,7 @@ function fixture(replies,options={}){
   const s={active:true,requests:[],packed:[],closed:0}
   const login={platform,access:'authorization='+encodeURIComponent(authorization)+'; skey=do-not-send; ud_id=private',
     cookie:true,...options.login}
-  const AccountStore={active:()=>s.active?login:undefined,valid:l=>s.active&&l===login,
+  const AccountStore={restoreBound:()=>undefined,active:()=>s.active?login:undefined,valid:l=>s.active&&l===login,
     confirm:async l=>s.active&&l===login&&!options.deny,legacy:()=>false}
   const crypto={createMd(algo){
     const h=createHash(algo)

@@ -153,6 +153,12 @@ function stableEntry(row: DriveFile, folder: boolean, baidu: boolean, personal: 
   return !row.id.includes('/')
 }
 
+// A persisted fingerprint must obey the same checks as a live personal
+// reader. An estimated length cannot be carried over to a new process.
+export function stablePersonalEntry(platform: string, row: DriveFile, folder: boolean): boolean {
+  return stableEntry(row, folder, platform === 'baidu', true)
+}
+
 // This resolver is valid only in memory. Do not retain a closed Personal,
 // a live share grant, the original request headers or any page references.
 export function downloadRefresh(link: Link, file: DriveFile, stack: DriveFile[], personal: boolean,

@@ -65,7 +65,7 @@ async function fromCopy(origin: PreviewOrigin, lease: TemporaryLease, chosen: Dr
     if (file.bytes > 0 && source.bytes !== undefined && source.bytes !== file.bytes) return false
     const refresh = downloadRefresh(origin.link, file, path, true, false, owner, '', false, source.fast === true)
     await Queue.add(source.url, chosen.name, source.headers, undefined, source.bytes ?? file.bytes, platform, owner,
-      valid, refresh, source.fast === true, lease.id, source.fastReason ?? '')
+      valid, refresh, source.fast === true, lease.id, source.fastReason ?? '', lease.confirmed ? { file, path } : undefined)
     // The queue commit is authoritative even if its screen has closed.
     try { origin.added() } catch {}
     return true
