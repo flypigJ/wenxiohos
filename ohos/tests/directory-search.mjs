@@ -107,7 +107,7 @@ function finderView(platform,rows,reader,path=[],session,recent=new DirectoryHis
   const methods=['aboutToAppear','private stop','private filter','private showRows','private sortBy','private display','private async submit',
     'private readHistory','private showHistory','private saveHistory','private chooseHistory','private async changeHistory',
     'private async rememberTerm','private scope','private removeTerm','private useTerm',
-    'private identified','private eligible','private restorable','private copyable','private splitSelection','private selectFor','private allowed',
+    'private identified','private eligible','private restorable','private copyable','private locationBelowShortcuts','private splitSelection','private selectFor','private allowed',
     'private endSelection','private begin','private toggle','private open','private apply','aboutToDisappear'].map(prefix=>{
     const start=finder.indexOf('  '+prefix+'(')
     assert.ok(start>=0,prefix)
@@ -960,6 +960,9 @@ test('mixed search permissions offer explicit download, save and copy sets and n
   ui.begin()
   assert.equal(ui.splitSelection(),true)
   assert.deepEqual(ui.hits.map(hit=>hit.file.id),['c','d','m','r'])
+  // Only c can download, restore and copy. All remaining rows have a
+  // free shortcut for Locate, including rows that cannot be downloaded.
+  assert.deepEqual(ui.hits.map(hit=>ui.locationBelowShortcuts(hit)),[true,false,false,false])
   ui.chosen=[1,3]
   ui.begin(2)
   assert.deepEqual(ui.chosen,[1,3])

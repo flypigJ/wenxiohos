@@ -90,6 +90,11 @@ export struct DirectoryList {
     return this.canCopy && (this.drive ? copySelection(item, this.platform, this.familyPath) : this.direct(item) && shareCopySelection(item, this.platform))
   }
 
+  private nameBelowShortcuts(item: DriveFile): boolean {
+    if (this.drive) return this.share && this.editable(item)
+    return this.share && !item.restoreBlocked && this.copyShortcut(item)
+  }
+
   @Builder
   private quick(name: string, icon: Resource, item: DriveFile) {
     ActionTile({ title: name, icon, menu: true, action: () => this.action(name, item) }).layoutWeight(1)
@@ -98,12 +103,17 @@ export struct DirectoryList {
   @Builder
   private shortcuts(item: DriveFile) {
     Row() {
-      if (this.share && this.editable(item)) { this.quick('分享', $r('sys.symbol.share'), item) }
-      if (this.copyShortcut(item)) { this.quick('复制到', $r('sys.symbol.plus_square_on_square'), item) }
-      else if (this.direct(item)) { this.quick('下载', $r('sys.symbol.arrow_down_circle'), item) }
-      if (!this.drive && this.share && !item.restoreBlocked) { this.quick('转存', $r('sys.symbol.folder_badge_plus'), item) }
-      if (this.movable(item)) { this.quick('移动', $r('sys.symbol.arrow_right_folder_circle'), item) }
-      if (!this.share || !this.editable(item)) {
+      if (this.drive) {
+        if (this.share && this.editable(item)) { this.quick('分享', $r('sys.symbol.share'), item) }
+        if (this.copyShortcut(item)) { this.quick('复制到', $r('sys.symbol.plus_square_on_square'), item) }
+        else if (this.direct(item)) { this.quick('下载', $r('sys.symbol.arrow_down_circle'), item) }
+        if (this.movable(item)) { this.quick('移动', $r('sys.symbol.arrow_right_folder_circle'), item) }
+      } else {
+        if (this.direct(item)) { this.quick('下载', $r('sys.symbol.arrow_down_circle'), item) }
+        if (this.share && !item.restoreBlocked) { this.quick('转存', $r('sys.symbol.folder_badge_plus'), item) }
+        if (this.copyShortcut(item)) { this.quick('复制到', $r('sys.symbol.plus_square_on_square'), item) }
+      }
+      if (!this.nameBelowShortcuts(item)) {
         this.quick('复制名称', $r('sys.symbol.doc_text_on_doc_text'), item)
       }
     }.width('100%').height(54)
@@ -124,7 +134,7 @@ export struct DirectoryList {
       } else {
         MenuItem(this.shortcuts(item))
         MenuItemGroup() {
-          if (this.copyShortcut(item) && this.direct(item)) {
+          if (this.drive && this.copyShortcut(item) && this.direct(item)) {
             this.command('下载', $r('sys.symbol.arrow_down_circle'), item)
           }
           if (this.direct(item) && canSelectFolder()) {
@@ -147,7 +157,7 @@ export struct DirectoryList {
           if (this.selectable) {
             this.command('多选', $r('sys.symbol.checkmark_circle'), item)
           }
-          if (this.share && this.editable(item)) {
+          if (this.nameBelowShortcuts(item)) {
             this.command('复制名称', $r('sys.symbol.doc_text_on_doc_text'), item)
           }
           if (this.editable(item)) {

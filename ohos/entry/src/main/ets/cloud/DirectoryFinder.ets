@@ -427,6 +427,11 @@ export struct DirectoryFinder {
       .onClick(() => this.open(name, hit))
   }
 
+  private locationBelowShortcuts(hit: DirectoryHit): boolean {
+    if (this.owner) return this.manageAction('移动', hit.path, hit.file)
+    return this.copyable(hit) && this.restorable(hit)
+  }
+
   @Builder
   private shortcut(name: string, icon: Resource, hit: DirectoryHit) {
     ActionTile({ title: name, icon, menu: true, action: () => this.open(name, hit) }).layoutWeight(1)
@@ -435,12 +440,17 @@ export struct DirectoryFinder {
   @Builder
   private shortcuts(hit: DirectoryHit) {
     Row() {
-      if (this.manageAction('分享', hit.path, hit.file)) { this.shortcut('分享', $r('sys.symbol.share'), hit) }
-      if (this.copyable(hit)) { this.shortcut('复制到', $r('sys.symbol.plus_square_on_square'), hit) }
-      else if (this.eligible(hit)) { this.shortcut('下载', $r('sys.symbol.arrow_down_circle'), hit) }
-      if (this.restorable(hit)) { this.shortcut('转存', $r('sys.symbol.folder_badge_plus'), hit) }
-      if (this.manageAction('移动', hit.path, hit.file)) { this.shortcut('移动', $r('sys.symbol.arrow_right_folder_circle'), hit) }
-      else { this.shortcut('定位', $r('sys.symbol.folder'), hit) }
+      if (this.owner) {
+        if (this.manageAction('分享', hit.path, hit.file)) { this.shortcut('分享', $r('sys.symbol.share'), hit) }
+        if (this.copyable(hit)) { this.shortcut('复制到', $r('sys.symbol.plus_square_on_square'), hit) }
+        else if (this.eligible(hit)) { this.shortcut('下载', $r('sys.symbol.arrow_down_circle'), hit) }
+        if (this.manageAction('移动', hit.path, hit.file)) { this.shortcut('移动', $r('sys.symbol.arrow_right_folder_circle'), hit) }
+      } else {
+        if (this.eligible(hit)) { this.shortcut('下载', $r('sys.symbol.arrow_down_circle'), hit) }
+        if (this.restorable(hit)) { this.shortcut('转存', $r('sys.symbol.folder_badge_plus'), hit) }
+        if (this.copyable(hit)) { this.shortcut('复制到', $r('sys.symbol.plus_square_on_square'), hit) }
+      }
+      if (!this.locationBelowShortcuts(hit)) { this.shortcut('定位', $r('sys.symbol.folder'), hit) }
     }.width('100%').height(54)
   }
 
@@ -450,7 +460,7 @@ export struct DirectoryFinder {
       if (this.identified(hit)) { MenuItem(this.shortcuts(hit)) }
       MenuItemGroup() {
         if (this.eligible(hit)) {
-          if (this.copyable(hit)) { this.command('下载', $r('sys.symbol.arrow_down_circle'), hit) }
+          if (this.owner && this.copyable(hit)) { this.command('下载', $r('sys.symbol.arrow_down_circle'), hit) }
           if (canSelectFolder()) { this.command('下载到…', $r('sys.symbol.folder'), hit) }
           if (canCopyDownload(this.platform, !!this.owner, hit.file)) {
             this.command('复制下载链接', $r('sys.symbol.link'), hit)
@@ -462,7 +472,7 @@ export struct DirectoryFinder {
             this.command(kind(hit.file.name) === 'media' ? '播放' : '预览', $r('sys.symbol.eye'), hit)
           }
         }
-        if (this.manageAction('移动', hit.path, hit.file)) { this.command('定位', $r('sys.symbol.folder'), hit) }
+        if (this.locationBelowShortcuts(hit)) { this.command('定位', $r('sys.symbol.folder'), hit) }
         if (this.favoriteAction(hit.path, hit.file) === '收藏') {
           this.command('收藏', $r('sys.symbol.star'), hit)
         } else if (this.favoriteAction(hit.path, hit.file) === '取消收藏') {
