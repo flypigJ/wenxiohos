@@ -174,6 +174,7 @@ export struct CloudPanel {
   @State private searching: boolean = false
   @State private hitDepth: number = -1
   private searchOrigin?: SearchOrigin
+  private cancelHit?: () => void
   @State private stack: DriveFile[] = []
   @State private error: string = ''
   private terms: DirectoryHistory = new DirectoryHistory()
@@ -327,10 +328,8 @@ export struct CloudPanel {
     }
     if (this.picking) { this.clearSelection(); return true }
     if (this.searching) {
-      if (this.busy) {
-        this.driveRead++
-        this.busy = false
-      } else if (!this.searchBack?.()) this.stopSearch(true)
+      if (this.cancelHit) this.cancelHit()
+      else if (!this.searchBack?.()) this.stopSearch(true)
       return true
     }
     if (this.hitDepth >= 0 && this.stack.length <= this.hitDepth) {
@@ -682,8 +681,11 @@ export struct CloudPanel {
     this.searchOrigin = undefined
     this.hitDepth = -1
     if (!origin) return false
+    // The original Lanzou page may have finished or failed while visiting
+    // the result. Its reader owns the latest rows and retry state.
+    const page = origin.session ? this.pages.get(origin.session) : undefined
     if (!restore || this.disposed || this.web || this.account !== origin.owner || !origin.current() ||
-      !this.listingCurrent?.()) {
+      !this.listingCurrent?.() || (page && !page.current())) {
       origin.history.clear()
       origin.session?.cancel()
       return false
@@ -697,13 +699,13 @@ export struct CloudPanel {
     this.history = origin.history
     this.session?.cancel()
     this.session = origin.session
-    this.listingCurrent = origin.current
-    this.pageState = origin.pageState
+    this.listingCurrent = page?.current ?? origin.current
+    this.pageState = page?.state ?? origin.pageState
     this.error = ''
     this.highlight = ''
     this.stack = origin.stack
     this.scrollOffset = origin.offset
-    this.items = origin.rows
+    this.items = page?.rows ?? origin.rows
     return true
   }
 
@@ -713,6 +715,7 @@ export struct CloudPanel {
   }
 
   private stopSearch(restore: boolean = false): void {
+    this.cancelHit?.()
     this.finishVisit(restore)
     this.searchBack = undefined
     this.searching = false
@@ -966,8 +969,7 @@ export struct CloudPanel {
 
   // Search snapshots can refer to a sibling or a renamed/replaced parent.
   // Validate the chain before switching folders, including same-path hits.
-  private async reloadHit(path: DriveFile[], hit: DriveFile, inspect: boolean, extra: DriveFile[] = [],
-    keepResults: boolean = false): Promise<boolean> {
+  private async reloadHit(path: DriveFile[], hit: DriveFile, inspect: boolean, extra: DriveFile[] = []): Promise<boolean> {
     const owner = this.account
     const previous = this.session
     if (!owner && !previous) return false
@@ -978,6 +980,16 @@ export struct CloudPanel {
       this.account === owner && this.session === previous && signed()
     let child: ShareSession | undefined
     let rows: DriveFile[] = []
+    // Cancel only this lookup. The finder and any adopted listing keep
+    // separate readers, and an old finally must not detach a newer lookup.
+    const cancel = (): void => {
+      this.cancelHit = undefined
+      this.driveRead++
+      this.busy = false
+      child?.cancel()
+      child = undefined
+    }
+    this.cancelHit = cancel
     this.busy = true
     try {
       if (!owner) child = previous!.fork()
@@ -988,7 +1000,9 @@ export struct CloudPanel {
           return rows
         }, valid, inspect)
       if (!valid()) return false
-      if (keepResults && !this.searchOrigin) {
+      // Keep the origin until all post-read permission and identity checks
+      // succeed, including commands that will then leave the finder.
+      if (!this.searchOrigin) {
         this.searchOrigin = {
           stack: this.stack, rows: this.items, offset: this.scrollOffset, pageState: this.pageState,
           owner, session: previous, current: this.listingCurrent ?? signed, history: this.history
@@ -1019,6 +1033,7 @@ export struct CloudPanel {
       }
       return false
     } finally {
+      if (this.cancelHit === cancel) this.cancelHit = undefined
       child?.cancel()
       if (read === this.driveRead && !this.disposed) this.busy = false
     }
@@ -1054,7 +1069,7 @@ export struct CloudPanel {
   }
 
   private async openHit(name: string, path: DriveFile[], hit: DriveFile, extra: DriveFile[] = []): Promise<void> {
-    if (!this.searching || this.disposed || this.busy || this.pending) return
+    if (!this.searching || this.disposed || this.busy || this.pending || this.scanning || this.web) return
     if (name === '复制名称') { this.onCopy(hit.name); return }
     if (this.listingCurrent && !this.listingCurrent()) { this.toast('账号已变更，请重新打开'); return }
     const favorite = name === '收藏' || name === '取消收藏'
@@ -1077,9 +1092,9 @@ export struct CloudPanel {
       this.toast('所选项目不支持此操作')
       return
     }
-    const keepResults = ['打开', '预览', '播放', '定位', '详情'].includes(name)
+    const keepResults = ['打开', '预览', '播放', '定位', '详情', '下载', '下载到…'].includes(name)
     const owner = this.account
-    if (!await this.reloadHit(path, hit, inspect, extra, keepResults) || this.disposed || this.busy || this.web || this.error ||
+    if (!await this.reloadHit(path, hit, inspect, extra) || !this.searching || this.disposed || this.busy || this.web || this.error ||
       this.account !== owner || (this.listingCurrent && !this.listingCurrent())) return
     const current = this.liveFile(hit)
     if (!current) {
@@ -1095,7 +1110,6 @@ export struct CloudPanel {
       this.toast('收藏状态已变化，请重新选择')
       return
     }
-    if (!keepResults) this.stopSearch()
     if (name === '定位' || (name === '打开' && current.folder)) {
       this.hitDepth = this.stack.length + (name === '打开' ? 1 : 0)
       this.searching = false
@@ -1113,11 +1127,12 @@ export struct CloudPanel {
       }
       if (!restorableHit(this.stack, targets)) { this.toast('所选项目不允许转存'); return }
     }
+    if (!keepResults) this.stopSearch()
     this.reveal(current)
     if (name !== '定位') this.action(name, targets)
   }
 
-  private searchBatch(name: string, groups: DirectoryGroup[]): void {
+  private async searchBatch(name: string, groups: DirectoryGroup[], accepted?: () => void): Promise<void> {
     if (!this.searching || this.disposed || this.busy || this.pending || this.scanning || this.web || !groups.length) return
     if (this.listingCurrent && !this.listingCurrent()) { this.toast('账号已变更，请重新打开'); return }
     if (name === '转存') {
@@ -1164,8 +1179,15 @@ export struct CloudPanel {
       this.copyPaths = paths
       this.presentSheet(name)
     } else if (name === '下载' || name === '下载到…') {
-      this.stopSearch()
-      this.downloadBatch(items, false, groups, name === '下载到…')
+      const finder = this.searchBack
+      const current = (): boolean => !this.disposed && this.searching && !this.web && this.searchBack === finder &&
+        this.listingCurrent?.() === true
+      try {
+        const added = await this.downloadBatch(items, false, groups, name === '下载到…')
+        if (added && current()) accepted?.()
+      } catch (err) {
+        if (current()) this.failure(err as Error)
+      }
     }
   }
 
@@ -1916,6 +1938,11 @@ export struct CloudPanel {
       else if (active && signed() && promptLogin && !result.added) {
         if (sent) this.toast('已提交转存，请在登录后核对网盘目录')
         this.requestLogin(sent ? [] : permitted, undefined, expired, [], sent ? [] : groups, { chooseFolder })
+      } else if (active && signed() && this.searching && this.batchMessage) {
+        // The directory banner is unmounted in search. Surface failures
+        // here, without carrying them back to an unrelated directory.
+        this.toast(this.batchMessage)
+        this.batchMessage = ''
       }
     }
     return result.added > 0 || emptySaved
@@ -3497,7 +3524,9 @@ export struct CloudPanel {
           favoriteAction: (path: DriveFile[], file: DriveFile) => this.hitFavorite(path, file),
           manageAction: (name: string, path: DriveFile[], file: DriveFile) => this.canManageHit(name, path, file),
           close: () => this.stopSearch(true), onBackReady: (handler: () => boolean) => { this.searchBack = handler },
-          batch: (action: string, groups: DirectoryGroup[]) => this.searchBatch(action, groups),
+          batch: (action: string, groups: DirectoryGroup[], accepted: () => void) => {
+            this.searchBatch(action, groups, accepted)
+          },
           choose: (name: string, path: DriveFile[], file: DriveFile) => { this.openHit(name, path, file) },
           onError: (reason: Error) => {
             if (!this.drive && this.listingCurrent?.() && /请先登录|登录已过期/.test(reason.message)) {

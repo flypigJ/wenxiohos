@@ -55,9 +55,9 @@ function panel() {
   const shares=read('ShareCapabilities.ts').replace(/^import .+$/gm,'').replace(/^export /gm,'')
   const browseOnly=read('FileControls.ets').match(/function browseOnlyEntry\([^]*?\n\}/)[0]
   const source = [trail,direction,key,searchModel,restore,shares,browseOnly,'class Panel {',...names.map(method),'}'].join('\n')
-  const {Panel, DirectoryTrail} = new Function('AccountStore','DriveLogin','touchFeedback','Presence','webview','$r',
+  const {Panel, DirectoryTrail} = new Function('AccountStore','DriveLogin','touchFeedback','Presence','webview','$r','kind',
     stripTypeScriptTypes(source, {mode:'transform'})+'; return {Panel,DirectoryTrail}')(store,
-      {expired: e => e.message === 'expired'},()=>{},{Check:'check',Off:'off'}, { WebviewController:class{} },key=>key)
+      {expired: e => e.message === 'expired'},()=>{},{Check:'check',Off:'off'}, { WebviewController:class{} },key=>key,()=> 'file')
   const model = Object.assign(new Panel(),{
     link:{platform:'quark'}, owner, account:owner, drive:true, info:'ready', pending:false, web:false,
     driveRead:0, webRevision:0, busy:false, disposed:false, stack:[{id:'here'}], items:[{id:'old'}], error:'',
@@ -1147,6 +1147,188 @@ test('a returned share result releases its reader and never restores a changed a
     assert.deepEqual(closed,[changed?'origin':'hit'])
     assert.equal(model.session,changed?child:origin)
     assert.equal(model.stack===initial,!changed)
+  }
+})
+
+test('leaving a share lookup stops its own reader before a late answer and never stops a newer lookup',async()=>{
+  for (const cancel of ['back','exit','switch']) {
+    const {model,parent,file,tree,initial}=searchVisit()
+    const closed=[], pending=[]
+    const origin={cancel:()=>closed.push('origin'),fork(){
+      const id=pending.length
+      return {cancel:()=>closed.push(id),list:async key=>key?tree[key]:new Promise(resolve=>pending.push(resolve))}
+    }}
+    Object.assign(model,{drive:false,account:undefined,session:origin})
+    const first=model.openHit('定位',[parent],file)
+    if(cancel==='switch') {
+      model.mode='账号'
+      model.terms={clear(){}}
+      model.changeAccount('quark','switch')
+      assert.deepEqual(closed.sort(),[0,'origin'])
+      pending[0](tree[0])
+      await first
+      assert.equal(model.session,undefined)
+      assert.deepEqual(model.stack,[])
+      assert.equal(closed.length,2)
+      continue
+    }
+    if(cancel==='exit')model.stopSearch(true)
+    else model.previous(false)
+    assert.deepEqual(closed,[0])
+    assert.equal(model.busy,false)
+    assert.equal(model.session,origin)
+    assert.equal(model.stack,initial)
+    model.searching=true
+    const second=model.openHit('定位',[parent],file)
+    pending[0](tree[0])
+    await first
+    assert.equal(model.busy,true)
+    assert.deepEqual(closed,[0])
+    pending[1](tree[0])
+    await second
+    assert.deepEqual(closed,[0])
+    assert.equal(model.busy,false)
+    model.previous(false)
+    assert.deepEqual(closed,[0,1])
+    assert.equal(model.session,origin)
+  }
+})
+
+test('returning from search restores late Lanzou pages, including failures that need a retry',async()=>{
+  for(const outcome of ['done','more','retry']){
+    const {model,parent,file,tree,rows}=searchVisit()
+    let end, more=true
+    const combined=rows.concat([file])
+    const child={cancel(){},list:async key=>tree[key||'0']}
+    const origin={fork:()=>child,cancel(){},hasMoreLanzou:()=>more,async nextLanzouPage(){
+      await new Promise(resolve=>{end=resolve})
+      if(outcome==='retry')throw Error('offline')
+      more=outcome==='more'
+      return combined
+    }}
+    Object.assign(model,{drive:false,account:undefined,link:{platform:'lanzou'},session:origin,
+      pageState:'more',searching:false})
+    model.pages.set(origin,{rows,state:'more',current:model.listingCurrent})
+    const paging=model.nextPage(model.folderStamp,true)
+    assert.equal(model.pageState,'loading')
+    model.searching=true
+    await model.openHit('定位',[parent],file)
+    assert.equal(model.session,child)
+    end()
+    await paging
+    model.previous(false)
+    model.previous(false)
+    assert.equal(model.session,origin)
+    assert.equal(model.pageState,outcome==='done'?'':outcome)
+    assert.equal(model.items,outcome==='retry'?rows:combined)
+    if(outcome==='retry'){
+      origin.nextLanzouPage=async()=>{more=false;return combined}
+      await model.nextPage(model.folderStamp,false)
+      assert.equal(model.items,combined)
+      assert.equal(model.pageState,'')
+    }
+  }
+})
+
+test('a changed folder never consumes the search origin, and a retry can still use it',async()=>{
+  for(const name of ['下载','转存']){
+    const {model,parent,dir,tree,initial,rows,events}=searchVisit()
+    const closed=[]
+    const origin={cancel:()=>closed.push('origin'),fork:()=>({
+      cancel:()=>closed.push('hit'),list:async key=>tree[key||'0']})}
+    Object.assign(model,{drive:false,account:undefined,session:origin,canShare:()=>true,
+      toast:message=>events.push(message)})
+    const history=model.history
+    await model.openHit(name,[parent],{...dir,modified:4})
+    assert.match(events.pop(),/变化/)
+    assert.deepEqual(closed,['hit'])
+    assert.equal(model.searching,true)
+    assert.equal(model.stack,initial)
+    assert.equal(model.items,rows)
+    assert.equal(model.history,history)
+    assert.equal(model.session,origin)
+    await model.openHit('定位',[parent],dir)
+    model.previous(false)
+    assert.deepEqual(closed,['hit','hit'])
+    assert.equal(model.session,origin)
+  }
+})
+
+test('ordinary search taps and both download commands keep the finder and original directory',async()=>{
+  for(const name of ['打开','下载','下载到…']){
+    const {model,parent,file,initial,rows,events,back}=searchVisit()
+    file.name='application.hap'
+    delete model.action
+    Object.assign(model,{downloadable:()=>true,downloadBatch:async([item],after,groups,destination)=>{
+      events.push([item,!!destination,model.stack[0]])
+      return true
+    }})
+    await model.openHit(name,[parent],file)
+    assert.deepEqual(events,[[file,name==='下载到…',parent]])
+    assert.equal(model.searching,true)
+    assert.equal(model.searchBack,back)
+    model.previous(false)
+    assert.equal(model.stack,initial)
+    assert.equal(model.items,rows)
+    assert.equal(model.scrollOffset,135)
+  }
+})
+
+test('batch download ends selection only for an accepted request in the original active finder',async()=>{
+  for(const name of ['下载','下载到…']){
+    for(const outcome of ['ok','cancel','account','exit']){
+      const {model,parent,file,dir,initial,events,back}=searchVisit()
+      const groups=[{path:[parent],files:[file]},{path:[],files:[dir]}]
+      let done
+      model.downloadBatch=(items,after,selected,choose)=>{
+        assert.deepEqual(items,[file,dir])
+        assert.equal(selected,groups)
+        assert.equal(choose,name==='下载到…')
+        return new Promise(resolve=>{done=resolve})
+      }
+      const pending=model.searchBatch(name,groups,()=>events.push('accepted'))
+      assert.equal(model.searching,true)
+      assert.equal(model.searchBack,back)
+      assert.deepEqual(events,[])
+      if(outcome==='account')model.listingCurrent=()=>false
+      if(outcome==='exit')model.stopSearch()
+      done(outcome!=='cancel')
+      await pending
+      assert.deepEqual(events,outcome==='ok'?['accepted']:[])
+      assert.equal(model.stack,initial)
+      assert.equal(model.searching,outcome!=='exit')
+    }
+  }
+})
+
+test('a search download reports failures where the user is, toasts once on success and stays silent on picker cancellation',async()=>{
+  const folder=readFileSync(new URL('../entry/src/main/ets/transfers/Folder.ts',import.meta.url),'utf8')
+    .replace(/^import .+$/gm,'').replace(/^export /gm,'')
+  const source=[folder,'class Download {',method('downloadBatch'),method('finishScan'),'}'].join('\n')
+  for(const outcome of ['success','error','cancel','partial']){
+    const {model,file,events,store}=searchVisit()
+    const selection=outcome==='partial'?[file,{...file,id:'other'}]:[file]
+    let plans=0
+    const queue={options:()=>({}),pickFolder:async()=>undefined,finishBatch:()=>true,
+      async planOriginal(){
+        plans++
+        if(outcome==='error'||plans>1)throw Error('网盘请求失败')
+        return true
+      }}
+    store.downloadOwner=async()=> 'owner'
+    const Download=new Function('AccountStore','Queue','kind','DriveLogin','util','touchFeedback','ShareSession',
+      stripTypeScriptTypes(source,{mode:'transform'})+';return Download')(store,queue,()=> 'file',
+        {expired:()=>false},{generateRandomUUID:()=> 'batch'},()=>{},class {cancel(){}})
+    model.account.forkReader=()=>({close(){},downloadSelection:async()=>selection})
+    model.finishScan=Download.prototype.finishScan
+    model.toast=message=>events.push(message)
+    const added=await Download.prototype.downloadBatch.call(model,selection,false,[],outcome==='cancel')
+    assert.equal(added,['success','partial'].includes(outcome))
+    if(outcome==='partial')assert.match(events[0],/加入 1 个文件.*1 项未加入.*网盘请求失败/)
+    else assert.deepEqual(events,outcome==='success'?['已加入下载列表']:outcome==='error'?['网盘请求失败']:[])
+    assert.equal(model.batchMessage,'')
+    assert.equal(model.scanning,false)
+    assert.equal(model.searching,true)
   }
 })
 

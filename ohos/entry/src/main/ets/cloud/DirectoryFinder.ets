@@ -35,7 +35,7 @@ export struct DirectoryFinder {
   favoriteAction: (path: DriveFile[], file: DriveFile) => string = () => ''
   close: () => void = () => {}
   choose: (action: string, path: DriveFile[], file: DriveFile) => void = () => {}
-  batch: (action: string, groups: DirectoryGroup[]) => void = () => {}
+  batch: (action: string, groups: DirectoryGroup[], accepted: () => void) => void = () => {}
   onBackReady: (handler: () => boolean) => void = () => {}
   onError: (error: Error) => void = () => {}
   @State order: FileOrder = '名称'
@@ -301,7 +301,10 @@ export struct DirectoryFinder {
         const verb = name === '转存' ? '转存' : name === '复制到' ? '复制' : '下载'
         throw new Error('部分项目不支持' + verb + '，请重新选择')
       }
-      this.batch(name, directorySelection(hits))
+      const selected = this.chosen
+      this.batch(name, directorySelection(hits), () => {
+        if (!this.closed && this.picking && this.chosen === selected && this.cache?.valid()) this.endSelection()
+      })
     } catch (err) { this.onError(err as Error) }
   }
 

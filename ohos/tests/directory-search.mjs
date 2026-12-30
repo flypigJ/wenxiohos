@@ -808,6 +808,37 @@ test('share search can save a no-download selection while protecting blocked anc
   assert.deepEqual(ui.actions,['转存'])
 })
 
+test('accepted search downloads clear just the submitted selection without losing the query or results',()=>{
+  for(const action of ['下载','下载到…']){
+    for(const outcome of ['accepted','replaced','closed']){
+      const ui=finderView('quark',[file('a','name-a'),file('b','name-b')],{})
+      ui.downloadable=true
+      let accept
+      const hits=ui.hits
+      ui.batch=(name,groups,done)=>{
+        assert.equal(name,action)
+        assert.deepEqual(groups[0].files,[hits[0].file])
+        accept=done
+      }
+      ui.begin(0)
+      ui.apply(action)
+      assert.deepEqual(ui.chosen,[0])
+      if(outcome==='replaced') {ui.endSelection();ui.begin(1)}
+      if(outcome==='closed')ui.aboutToDisappear()
+      accept()
+      if(outcome==='accepted'){
+        assert.equal(ui.picking,false)
+        assert.deepEqual(ui.chosen,[])
+        assert.equal(ui.word,'name')
+        assert.equal(ui.hits,hits)
+      }else if(outcome==='replaced'){
+        assert.equal(ui.picking,true)
+        assert.deepEqual(ui.chosen,[1])
+      }
+    }
+  }
+})
+
 test('mixed search permissions offer explicit download, save and copy sets and never silently shrink a batch',()=>{
   const rows=[{...file('d','name-d.txt'),restoreBlocked:true},
     {...file('r','name-r.txt'),downloadBlocked:true},file('c','name-c.txt'),file('m','name-m.m3u8')]

@@ -107,12 +107,14 @@ export async function refreshSearchGroup(platform: string, group: DirectoryGroup
     }
     return entries
   }
-  const match = (file: DriveFile, entries: Map<string, DriveFile>): DriveFile => {
+  const match = (file: DriveFile, entries: Map<string, DriveFile>, target: boolean = false): DriveFile => {
     const row = entries.get(searchKey(file))
     if (!row || row.name !== file.name || !!row.space !== !!file.space || !!row.readOnly !== !!file.readOnly ||
       (!inspecting && (row.downloadBlocked || (!personal && row.restoreBlocked && !file.restoreBlocked))) ||
       (platform === 'baidu' && (personal || file.folder) && (!file.grant || row.grant !== file.grant)) ||
-      (!file.folder && (row.bytes !== file.bytes || row.modified !== file.modified || row.md5 !== file.md5 ||
+      // A selected folder must still match the displayed row before a
+      // reader is adopted. Ancestors may have changed unrelated siblings.
+      ((target || !file.folder) && (row.bytes !== file.bytes || row.modified !== file.modified || row.md5 !== file.md5 ||
         row.contentRevision !== file.contentRevision || (file.exactBytes !== false && row.exactBytes === false)))) {
       throw new Error(changed)
     }
@@ -124,7 +126,7 @@ export async function refreshSearchGroup(platform: string, group: DirectoryGroup
     parent = folder.id
   }
   const rows = await read()
-  const files = group.files.map((file: DriveFile) => match(file, rows))
+  const files = group.files.map((file: DriveFile) => match(file, rows, true))
   return { path, files, parent, relative: group.relative }
 }
 
