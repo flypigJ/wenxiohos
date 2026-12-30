@@ -9,8 +9,28 @@ export enum Phase {
   Invalid = '本地文件缺失或不完整'
 }
 
+// A sandbox download can succeed independently of the user-selected copy.
+// Only an explicit assignment can create a pending copy, never a migration.
+export enum Delivery {
+  Pending = 'pending',
+  Saving = 'saving',
+  Saved = 'saved',
+  Failed = 'failed',
+  Review = 'review'
+}
+
+export interface SaveFolder {
+  id: string
+  label: string
+  ino: string
+  uri: string
+}
+
 export class Download {
   tid: string = ''
+  folderId?: string
+  delivery?: Delivery
+  savedName?: string
   platform: string = ''
   owner: string = ''
   rangeLanes: number = 0
@@ -88,6 +108,7 @@ export function driveLimits(saved: Record<string, number> | undefined, except: s
 }
 
 export class Options {
+  downloadFolder?: string
   driveConnections: number = 0
   byDrive: Record<string, number> = {}
   quarkFast: boolean = true
@@ -109,6 +130,35 @@ export function active(p: Phase): boolean {
 
 export function terminal(p: Phase): boolean {
   return p === Phase.Done || p === Phase.Lost || p === Phase.Invalid
+}
+
+export function assignFolder(item: Download, id?: string): void {
+  if (terminal(item.phase)) return
+  item.folderId = id || undefined
+  item.delivery = id ? Delivery.Pending : undefined
+}
+
+export function recoverDelivery(item: Download, folders: SaveFolder[]): void {
+  // Once a move could have occurred we cannot infer failure from a missing
+  // receipt. Only manual export may retry an uncertain result.
+  if (item.delivery === Delivery.Saving) item.delivery = Delivery.Review
+  if (item.delivery !== Delivery.Pending) {
+    item.folderId = undefined
+  } else if (!item.folderId || !folders.some((folder: SaveFolder) => folder.id === item.folderId) ||
+    item.phase === Phase.Lost || item.phase === Phase.Invalid) {
+    item.folderId = undefined
+    item.delivery = Delivery.Failed
+  }
+}
+
+export function deliveryNote(item: Download): string {
+  if (item.phase !== Phase.Done) return ''
+  if (item.delivery === Delivery.Review) return '请核对下载目录，应用内已保留原件'
+  if (item.delivery === Delivery.Failed) return '仅保存在应用内，长按可导出'
+  if (item.delivery === Delivery.Saved && item.savedName && item.savedName !== item.name) {
+    return '已另存为 ' + item.savedName
+  }
+  return ''
 }
 
 export function canPause(p: Phase): boolean {

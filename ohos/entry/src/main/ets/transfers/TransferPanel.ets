@@ -16,7 +16,7 @@ import { Queue } from './Queue'
 import { WifiAccess } from './WifiAccess'
 import { UploadList } from './UploadList'
 import { Provider, providers } from '../core/Providers'
-import { limitsFor, active, canPause, canResume, displaySize, Download, isMedia, Phase } from './TransferModel'
+import { limitsFor, active, canPause, canResume, displaySize, Download, isMedia, Phase, Delivery, deliveryNote, terminal } from './TransferModel'
 
 interface TaskView { item: Download }
 interface GroupView { group: TransferSection }
@@ -94,6 +94,12 @@ function rangeNote(reason: string): string {
 // identifiers, temporary object keys and raw provider errors stay outside.
 function transferFacts(item: Download, route: string = ''): TransferFact[] {
   const facts: TransferFact[] = []
+  if (item.delivery && item.phase === Phase.Done) {
+    const saved = item.delivery === Delivery.Saved ? '已另存到所选目录' :
+      item.delivery === Delivery.Failed ? '仅保存在应用内' :
+        item.delivery === Delivery.Review ? '请核对所选目录' : '正在保存'
+    facts.push({ title: '下载目录', value: saved })
+  }
   if (item.platform === 'quark') facts.push({ title: '下载方式', value: item.fast ? '夸克快传' : '夸克直链' })
   if (item.platform === 'quark' && !item.fast && item.fastReason && rangeNote(item.fastReason)) {
     facts.push({ title: '快传回退', value: rangeNote(item.fastReason) })
@@ -207,6 +213,9 @@ export struct TransferPanel {
   @State private expanded: string[] = []
   @State private selected: string[] = []
   @State private settings: boolean = false
+  @State private folderLabel: string = ''
+  @State private choosingFolder: boolean = false
+  private folderRevision: number = 0
   @State private reviews: TemporaryReview[] = []
   private viewCopy?: TemporaryReview
   onTemporary: (platform: string, id: string) => void = () => {}
@@ -256,6 +265,8 @@ export struct TransferPanel {
   }
 
   aboutToDisappear(): void {
+    this.folderRevision++
+    this.choosingFolder = false
     this.exportRevision++
     this.exporting = ''
     if (this.timer >= 0) clearInterval(this.timer)
@@ -273,6 +284,7 @@ export struct TransferPanel {
 
   private refresh(): void {
     const config = Queue.options()
+    this.folderLabel = Queue.folderLabel()
     this.concurrent = config.concurrency
     this.crossConcurrent = config.crossTransferConcurrent
     this.limit = config.limit
@@ -284,7 +296,7 @@ export struct TransferPanel {
     this.ucGuest = config.ucGuest
     this.temporaryShares = config.temporaryShares
     this.lanes = Queue.connectionSetting(this.profileId())
-    this.warning = Queue.warning || Queue.cleanupWarning
+    this.warning = Queue.warning || Queue.cleanupWarning || Queue.folderWarning
     if (this.settings) this.refreshReviews()
     this.rows = Queue.all()
     if (this.inspecting) {
@@ -352,6 +364,10 @@ export struct TransferPanel {
   }
 
   private async save(item: Download): Promise<void> {
+    if (item.delivery === Delivery.Pending || item.delivery === Delivery.Saving) {
+      this.toast('正在保存到下载目录')
+      return
+    }
     try {
       if (await Queue.exportFile(item)) this.toast('文件已导出')
     } catch (_) {
@@ -422,7 +438,8 @@ export struct TransferPanel {
       group.items.length !== group.count) return false
     const first = group.items[0]
     return group.items.every((row: Download) =>
-      !!row.safePath?.length && row.platform === first.platform && row.owner === first.owner)
+      !!row.safePath?.length && row.platform === first.platform && row.owner === first.owner &&
+      row.delivery !== Delivery.Pending && row.delivery !== Delivery.Saving)
   }
 
   private selectGroup(group: TransferSection): void {
@@ -506,6 +523,78 @@ export struct TransferPanel {
     return lanes === 0 ? '自动' : lanes === 1 ? '单路' : lanes + ' 路'
   }
 
+  private async changeFolder(reset: boolean): Promise<void> {
+    if (this.choosingFolder || !this.settings || !this.activeTab) return
+    touchFeedback()
+    const revision = ++this.folderRevision
+    const current = (): boolean => revision === this.folderRevision && this.activeTab && this.settings
+    this.choosingFolder = true
+    try {
+      const pending = Queue.unfinished()
+      let include = false
+      if (reset && !this.folderLabel) {
+        const assigned = pending.filter((row: Download) => !!row.folderId)
+        if (!assigned.length) return
+        try {
+          const answer = await this.getUIContext().getPromptAction().showDialog({
+            title: '仅保存在应用内？',
+            message: '有 ' + assigned.length + ' 个任务仍使用之前的下载目录。',
+            buttons: [
+              { text: '取消', color: $r('app.color.ink') },
+              { text: '恢复默认', color: $r('app.color.link') }
+            ]
+          })
+          if (!current() || answer.index !== 1) return
+          include = true
+        } catch { return }
+      } else if (pending.length) {
+        try {
+          const answer = await this.getUIContext().getPromptAction().showDialog({
+            title: reset ? '恢复默认下载目录' : '更改下载目录',
+            message: '是否同时更改 ' + pending.length + ' 个未完成任务的保存位置？',
+            buttons: [
+              { text: '仅新任务', color: $r('app.color.link') },
+              { text: '包括未完成任务', color: $r('app.color.link') },
+              { text: '取消', color: $r('app.color.ink') }
+            ]
+          })
+          if (!current() || (answer.index !== 0 && answer.index !== 1)) return
+          include = answer.index === 1
+        } catch { return }
+      }
+      if (await Queue.changeFolder(reset, include ? pending : [], current) && current()) this.refresh()
+    } catch (error) {
+      if (!current()) return
+      const reason = (error as Error).message
+      this.toast(reason === 'export-unsupported' ? '此设备不支持选择文件夹' :
+        reason === 'index' ? '目录设置未保存，请检查剩余空间' : '无法使用此目录，请选择其他本地文件夹')
+    } finally {
+      if (revision === this.folderRevision) this.choosingFolder = false
+    }
+  }
+
+  @Builder
+  private downloadFolder() {
+    Row({ space: 10 }) {
+      Row({ space: 10 }) {
+        Column({ space: 2 }) {
+          Text('下载目录').fontSize(16).fontColor($r('app.color.ink'))
+          Text(this.folderLabel || '仅保存在应用内').fontSize(12).fontColor($r('app.color.muted'))
+            .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([$r('app.color.muted')])
+      }.layoutWeight(1).constraintSize({ minHeight: 72 }).padding({ top: 6, bottom: 6 })
+        .enabled(!this.choosingFolder).accessibilityGroup(true)
+        .accessibilityText('更改下载目录，' + (this.folderLabel || '仅保存在应用内'))
+        .onClick(() => { this.changeFolder(false) }).attributeModifier(pressLight)
+      if (this.folderLabel || this.rows.some((row: Download) => !!row.folderId && !terminal(row.phase))) {
+        Button('恢复默认').fontSize(14).height(40).fontColor($r('app.color.link'))
+          .backgroundColor(Color.Transparent).enabled(!this.choosingFolder).attributeModifier(pressLight)
+          .accessibilityText('恢复默认下载目录').onClick(() => { this.changeFolder(true) })
+      }
+    }.width('100%')
+  }
+
   @Builder
   private divider() {
     Divider().strokeWidth(0.5).color($r('app.color.files_divider'))
@@ -584,6 +673,8 @@ export struct TransferPanel {
   preferences() {
     Column({ space: 12 }) {
       Column() {
+        this.downloadFolder()
+        this.divider()
         this.settingSwitch('仅 Wi-Fi 下载', '', () => this.wifi, (value: boolean) => {
           this.update(this.concurrent, value, this.limit, this.parallel, this.retries)
         })
@@ -636,7 +727,8 @@ export struct TransferPanel {
         }.alignItems(HorizontalAlign.Start).width('100%').padding({ left: 12, right: 12 }).borderRadius(16)
           .backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
       }
-      Text('网络、并发上限、限速和重试设置对新任务生效。').fontSize(12).fontColor($r('app.color.muted'))
+      Text((this.folderLabel ? '下载完成后另存到所选目录，应用内保留原件。' : '') +
+        '网络、并发上限、限速和重试设置对新任务生效。').fontSize(12).fontColor($r('app.color.muted'))
         .padding({ left: 12, right: 12 })
     }.width('100%').alignItems(HorizontalAlign.Start).padding({ top: 8, left: 16, right: 16, bottom: 24 })
   }
@@ -719,6 +811,10 @@ export struct TransferPanel {
                   .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
               }
             }.width('100%')
+          }
+          if (deliveryNote(view.item)) {
+            Text(deliveryNote(view.item)).fontSize(12).fontColor($r('app.color.muted'))
+              .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
           }
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         if (!this.selected.length) { this.transferActions(() => [view.item]) }
@@ -858,6 +954,8 @@ export struct TransferPanel {
       }.width('100%').height(48)
         .bindSheet($$this.settings, this.preferences(), { height: SheetSize.LARGE,
           title: { title: '传输设置' }, showClose: true, onDisappear: () => {
+            this.folderRevision++
+            this.choosingFolder = false
             const row = this.viewCopy
             this.viewCopy = undefined
             if (row && this.activeTab && !this.settings) this.onTemporary(row.platform, row.id)

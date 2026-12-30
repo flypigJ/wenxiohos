@@ -5,6 +5,12 @@ import { randomUUID, randomBytes } from 'node:crypto'
 
 const common = ['Files.ts', 'ContentLinks.ts', 'ShareCapabilities.ts', 'drives/Protocol.ts', 'drives/FamilySpaces.ts']
 
+// Non-persistent upload fixtures have no reservations from a prior process.
+export const emptyCopyRecovery = {async open() {
+  return {rows: () => [], shows: () => true, busy: () => false, hasTarget: () => false,
+    register() {}, pause() {}, forget() {}}
+}}
+
 export function loadDrive(files, names, env={}) {
   const listing = files.includes('drives/Pan123.ets') && !files.includes('Pan123Listing.ets') ? ['Pan123Listing.ets'] : []
   const source = [...common,...listing,...files].map(file =>
@@ -21,6 +27,9 @@ export function loadDrive(files, names, env={}) {
     },
     cryptoFramework:{createRandom:()=>({generateRandomSync:n=>({data:randomBytes(n)})})},
     setTimeout:fn=>fn(), ...env
+  }
+  if (files.includes('uploads/UploadQueue.ets') && !files.includes('uploads/CopyRecovery.ets')) {
+    context.CopyRecovery ??= emptyCopyRecovery
   }
   const script=stripTypeScriptTypes(source,{mode:'transform'})+'\nreturn {'+names.join(',')+'}'
   return new Function(...Object.keys(context),script)(...Object.values(context))

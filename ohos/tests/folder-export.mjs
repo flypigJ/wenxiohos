@@ -4,7 +4,7 @@ import { stripTypeScriptTypes } from 'node:module'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-const source = ['TransferModel.ts', 'Folder.ts', 'FolderExport.ets'].map(name =>
+const source = ['TransferModel.ts', 'Folder.ts', 'FolderWriter.ets', 'FolderExport.ets'].map(name =>
   readFileSync(new URL('../entry/src/main/ets/transfers/' + name, import.meta.url), 'utf8'))
   .join('\n').replace(/^import .+$/gm, '').replace(/^export /gm, '')
 const build = new Function('Queue', 'fs', 'fileUri', 'picker', 'util', 'canIUse',

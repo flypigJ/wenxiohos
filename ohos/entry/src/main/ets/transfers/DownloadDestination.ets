@@ -1,0 +1,164 @@
+// AGPL-3.0-only. The picker is the only source of a folder grant. No display
+// name, provider path or download URL is ever interpreted as a local URI.
+import { common } from '@kit.AbilityKit'
+import { util } from '@kit.ArkTS'
+import { fileIo as fs, fileShare } from '@kit.CoreFileKit'
+import { batchName } from './Folder'
+import { checkFolderUri, checkParts, ExportDirectory, FolderWriter, openFolder, Payload, sameSource, selectFolderUri, UUID } from './FolderWriter'
+import { Download, SaveFolder } from './TransferModel'
+
+function policy(uri: string): fileShare.PolicyInfo[] {
+  checkFolderUri(uri)
+  return [{ uri, operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE }]
+}
+
+function supportsPersistence(): boolean {
+  return canIUse('SystemCapability.FileManagement.AppFileService.FolderAuthorization')
+}
+
+async function persisted(uri: string): Promise<boolean> {
+  if (!supportsPersistence()) return false
+  const results = await fileShare.checkPersistentPermission(policy(uri))
+  return results.length === 1 && results[0] === true
+}
+
+export class DownloadDestination {
+  // Never serialize a short-lived URI or treat its presence as authorization.
+  private static session: Map<string, string> = new Map()
+  private static blocked: Set<string> = new Set()
+  private static active: Set<string> = new Set()
+  private static activating: Map<string, Promise<void>> = new Map()
+
+  static restore(rows?: SaveFolder[]): SaveFolder[] {
+    if (!Array.isArray(rows)) return []
+    const result: SaveFolder[] = []
+    const seen = new Set<string>()
+    const duplicate = new Set<string>()
+    for (const row of rows) {
+      if (!row || typeof row.id !== 'string' || !UUID.test(row.id) || typeof row.ino !== 'string' ||
+        !/^\d{1,24}$/.test(row.ino) || typeof row.uri !== 'string' || typeof row.label !== 'string' ||
+        !row.label || row.label.length > 255 || /[\\/\x00-\x1f\x7f]/.test(row.label)) continue
+      if (seen.has(row.id)) {
+        duplicate.add(row.id)
+        continue
+      }
+      seen.add(row.id)
+      if (row.uri) {
+        try { checkFolderUri(row.uri) } catch { continue }
+      } else DownloadDestination.blocked.add(row.id)
+      result.push(row)
+    }
+    return result.filter((row: SaveFolder) => !duplicate.has(row.id))
+  }
+
+  static async choose(context: common.UIAbilityContext, current: () => boolean): Promise<SaveFolder | undefined> {
+    const uri = await selectFolderUri(context)
+    if (!uri || !current()) return undefined
+    const dir = await openFolder(context, uri)
+    const label = dir.path.slice(dir.path.lastIndexOf('/') + 1).replace(/[\u202a-\u202e\u2066-\u2069]/g, '')
+    if (!label || !current()) return undefined
+    const folder: SaveFolder = { id: util.generateRandomUUID(true), label, ino: String(dir.ino), uri: '' }
+    if (supportsPersistence()) {
+      try {
+        if (!await persisted(uri)) {
+          if (!current()) return undefined
+          await fileShare.persistPermission(policy(uri))
+        }
+        // The picker has already made this grant active for this process.
+        folder.uri = uri
+        DownloadDestination.active.add(uri)
+      } catch {} // The picker still grants access for this session.
+    }
+    if (!folder.uri) DownloadDestination.session.set(folder.id, uri)
+    return folder
+  }
+
+  static label(folder: SaveFolder): string {
+    if (DownloadDestination.blocked.has(folder.id)) return folder.label + '（请重新选择）'
+    return folder.uri ? folder.label : folder.label + '（仅本次运行）'
+  }
+
+  private static async activate(uri: string): Promise<void> {
+    if (DownloadDestination.active.has(uri)) return
+    let pending = DownloadDestination.activating.get(uri)
+    if (!pending) {
+      pending = fileShare.activatePermission(policy(uri)).then(() => {
+        DownloadDestination.active.add(uri)
+      }).finally(() => { DownloadDestination.activating.delete(uri) })
+      DownloadDestination.activating.set(uri, pending)
+    }
+    await pending
+  }
+
+  private static async open(context: common.UIAbilityContext, folder: SaveFolder): Promise<ExportDirectory> {
+    try {
+      const uri = folder.uri || DownloadDestination.session.get(folder.id)
+      if (!uri) throw new Error('folder')
+      if (folder.uri) {
+        if (!await persisted(uri)) throw new Error('revoked')
+        await DownloadDestination.activate(uri)
+      }
+      const directory = await openFolder(context, uri)
+      if (String(directory.ino) !== folder.ino) throw new Error('replaced')
+      DownloadDestination.blocked.delete(folder.id)
+      return directory
+    } catch {
+      DownloadDestination.blocked.add(folder.id)
+      DownloadDestination.active.delete(folder.uri)
+      throw new Error('folder')
+    }
+  }
+
+  static async check(context: common.UIAbilityContext, folder: SaveFolder): Promise<void> {
+    try { await DownloadDestination.open(context, folder) } catch {}
+  }
+
+  static async release(folder: SaveFolder, keep: SaveFolder[]): Promise<void> {
+    const uri = folder.uri
+    DownloadDestination.session.delete(folder.id)
+    DownloadDestination.blocked.delete(folder.id)
+    if (!uri || keep.some((row: SaveFolder) => row.uri === uri)) return
+    try { await DownloadDestination.activating.get(uri) } catch {}
+    DownloadDestination.active.delete(uri)
+    if (supportsPersistence() && await persisted(uri)) {
+      try { await fileShare.deactivatePermission(policy(uri)) } catch {}
+      await fileShare.revokePermission(policy(uri))
+    }
+  }
+
+  static async save(context: common.UIAbilityContext, folder: SaveFolder, item: Download,
+    current: () => boolean, commit: (name: string) => void): Promise<void> {
+    const guard = (): void => { if (!current()) throw new Error('cancelled') }
+    const separator = item.file.indexOf('_')
+    if (separator < 1 || !UUID.test(item.file.slice(0, separator)) || item.file.slice(separator + 1) !== item.name ||
+      !item.name || /[/\\\x00-\x1f\x7f]/.test(item.name) || !Number.isSafeInteger(item.received) ||
+      item.received < 0 || item.total !== item.received || item.expectedSize > 0 && item.expectedSize !== item.received) {
+      throw new Error('export-source')
+    }
+    const parts = item.batchId && item.safePath ? item.safePath : [batchName(item.name)]
+    checkParts(parts)
+    const home = new ExportDirectory(context.filesDir, await fs.lstat(context.filesDir))
+    const path = context.filesDir + '/transfers'
+    const downloads = new ExportDirectory(path, await fs.lstat(path), home)
+    const cache = new ExportDirectory(context.cacheDir, await fs.lstat(context.cacheDir))
+    const entry: Payload = { path: path + '/' + item.file, parts: [parts[parts.length - 1]], bytes: item.received }
+    const stat = await fs.lstat(entry.path)
+    if (!sameSource(entry, stat)) throw new Error('export-source')
+    entry.stat = stat
+    guard()
+    const root = await DownloadDestination.open(context, folder)
+    let parent = root
+    for (const part of parts.slice(0, -1)) {
+      guard()
+      parent = await parent.child(part, guard)
+    }
+    const writer = new FolderWriter(parent, cache, downloads, guard)
+    await writer.copy(entry, async (name: string): Promise<void> => {
+      // The system grant can be revoked while staging a large file.
+      const now = await DownloadDestination.open(context, folder)
+      if (now.path !== root.path) throw new Error('folder')
+      guard()
+      commit(name)
+    })
+  }
+}

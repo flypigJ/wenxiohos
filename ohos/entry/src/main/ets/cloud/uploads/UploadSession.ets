@@ -47,6 +47,7 @@ function checkRate(row: UploadReply): void {
 }
 
 function listingFailure(message: string): string {
+  if (/^space$|城通存储空间不可用|城通空间标识无效|存储空间已变更/.test(message)) return 'space'
   if (/登录已过期|请重新登录网盘/.test(message)) return 'login'
   if (/请求过于频繁|服务限流|HTTP 429|^rate-limit$/.test(message)) return 'rate-limit'
   return 'list'
@@ -236,6 +237,8 @@ export class UploadSession implements UploadState {
   private storage: string = ''
   private verifiedFolder?: Map<string, DriveFile[]>
   private sent: boolean = false
+  beforeSubmit?: () => void
+  afterDecline?: () => void
   reservation: string = ''
 
   get submitted(): boolean { return this.sent }
@@ -243,6 +246,9 @@ export class UploadSession implements UploadState {
   set submitted(value: boolean) {
     // Never lock a relay that is already offline before starting a write.
     if (value) this.check()
+    if (!value && this.ambiguous) return
+    if (value && !this.sent) this.beforeSubmit?.()
+    if (!value && this.sent && !this.reservation) this.afterDecline?.()
     this.sent = value
   }
 
@@ -325,9 +331,15 @@ export class UploadSession implements UploadState {
     if (previous) {
       // The first hash may already be on the wire. Neither name is safe
       // to replay if the server assigned that request to the other file.
-      this.sent = previous.submitted
+      const submitted = previous.submitted
       previous.ambiguous = true
+      this.ambiguous = true
       try { previous.client?.cancel() } catch {}
+      if (submitted) {
+        // Keep both targets blocked in memory even if the journal is full.
+        this.sent = true
+        this.beforeSubmit?.()
+      }
       throw new Error('receipt')
     }
     this.quarkTask = key
@@ -379,7 +391,7 @@ export class UploadSession implements UploadState {
       if (this.ali && await this.ali.uploadTarget(this.parent) !== this.parent) throw new Error('space')
       if (this.web && this.platform === 'ctfile') {
         if (!this.connected) {
-          await this.web.connect()
+          await this.web.connect(false, this.workspace)
           this.connected = true
         }
         if (!this.workspace || this.web.uploadSpace() !== this.workspace) throw new Error('space')
@@ -532,7 +544,7 @@ export class UploadSession implements UploadState {
     return this.platform === 'lanzou'
   }
 
-  async verifyCompleted(name: string, size: number, key: string): Promise<void> {
+  async verifyCompleted(name: string, size: number, key: string, md5: string = ''): Promise<void> {
     this.check()
     // Only prior receipts share this snapshot. Preflight, commit and final
     // confirmation always obtain fresh listings from the selected account.
@@ -548,7 +560,8 @@ export class UploadSession implements UploadState {
     }
     const rows = this.verifiedFolder.get(name.normalize('NFC').toLowerCase()) ?? []
     if (rows.length !== 1 || rows[0].folder || rows[0].name !== name ||
-      !this.sameSize(rows[0], size) || this.identity(rows[0]) !== key) throw new Error('replaced')
+      !this.sameSize(rows[0], size) || this.identity(rows[0]) !== key ||
+      (md5 && rows[0].md5 && contentMd5(rows[0].md5) !== md5)) throw new Error('replaced')
   }
 
   async confirm(file: UploadFile, id: string): Promise<string> {

@@ -9,6 +9,7 @@ import { ActionTile, fileCommandIcon, fileMaterial, fileMenuOptions, fileMenuPre
 import { kind } from '../core/Links'
 import { EmptyList } from '../core/Controls'
 import { ucVideo } from './UcContent'
+import { canCopyDownload } from './DownloadLink'
 
 @Component
 export struct DirectoryList {
@@ -105,6 +106,9 @@ export struct DirectoryList {
       MenuItemGroup() {
         if (this.copyShortcut(item) && this.direct(item)) {
           this.command('下载', $r('sys.symbol.arrow_down_circle'), item)
+        }
+        if (this.direct(item) && canCopyDownload(this.platform, this.drive, item)) {
+          this.command('复制下载链接', $r('sys.symbol.link'), item)
         }
         if (this.drive && this.platform === 'uc' && this.direct(item) && ucVideo(item)) {
           this.command('下载可播放版本', $r('sys.symbol.film'), item)

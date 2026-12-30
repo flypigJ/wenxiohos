@@ -116,7 +116,7 @@ export class BatchShare {
       this.writer = writer
       let files = plan.files
       if (plan.platform === 'ctfile') {
-        await writer.connect()
+        await writer.connect(false, account.uploadSpace())
         const space = writer.uploadSpace()
         if (!space || files[0].spaceId !== space || account.uploadSpace() !== space) throw new Error(changed)
       } else if (!web) {

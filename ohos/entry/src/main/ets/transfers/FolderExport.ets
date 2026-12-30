@@ -1,35 +1,10 @@
 // AGPL-3.0-only. One temporary folder grant for this explicit export.
-// Never use a display path or a provider URL to open a file.
 import { common } from '@kit.AbilityKit'
-import { util } from '@kit.ArkTS'
-import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit'
+import { fileIo as fs } from '@kit.CoreFileKit'
 import { batchName, sections, TransferSection } from './Folder'
+import { checkParts, ExportDirectory, FolderWriter, Payload, sameSource, selectedDirectory, UUID } from './FolderWriter'
 import { Queue } from './Queue'
-import { Download, Phase } from './TransferModel'
-
-const READ = fs.OpenMode.READ_ONLY | fs.OpenMode.NOFOLLOW | fs.OpenMode.NONBLOCK
-const WRITE = fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.NOFOLLOW | fs.OpenMode.NONBLOCK
-const UUID = /^(?:[0-9a-f]{32}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/i
-
-function absolute(path: string): boolean {
-  return path.startsWith('/') && !/[\\\x00-\x1f\x7f]/.test(path) &&
-    path.slice(1).split('/').every((part: string) => !!part && part !== '.' && part !== '..')
-}
-
-function checkParts(parts: string[]): void {
-  if (!Array.isArray(parts) || !parts.length || parts.length > 33) throw new Error('export-path')
-  for (const part of parts) {
-    if (typeof part !== 'string' || !part || part.length > 72 || part !== batchName(part)) throw new Error('export-path')
-    try { encodeURIComponent(part) } catch { throw new Error('export-path') }
-  }
-}
-
-interface Payload {
-  path: string
-  parts: string[]
-  bytes: number
-  stat?: fs.Stat
-}
+import { Delivery, Download, Phase } from './TransferModel'
 
 class ExportPlan {
   readonly title: string
@@ -84,148 +59,6 @@ class ExportPlan {
   }
 }
 
-class ExportDirectory {
-  readonly path: string
-  readonly ino: bigint
-  readonly parent?: ExportDirectory
-
-  constructor(path: string, stat: fs.Stat, parent?: ExportDirectory) {
-    if (!absolute(path) || !stat.isDirectory() || stat.isSymbolicLink()) throw new Error('export-path')
-    this.path = path
-    this.ino = stat.ino
-    this.parent = parent
-  }
-
-  async check(): Promise<void> {
-    if (this.parent) await this.parent.check()
-    const stat = await fs.lstat(this.path)
-    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.ino !== this.ino) throw new Error('export-path')
-  }
-
-  async create(name: string, guard: () => void, unique: boolean = false): Promise<ExportDirectory> {
-    for (let i = 0; i < (unique ? 1000 : 1); i++) {
-      const target = this.path + '/' + (i ? batchName(name, ' (' + i + ')') : name)
-      guard()
-      await this.check()
-      if (unique && await fs.access(target)) continue
-      guard()
-      // mkdir is non-recursive: never merge with an existing directory.
-      await fs.mkdir(target)
-      const result = new ExportDirectory(target, await fs.lstat(target), this)
-      await result.check()
-      return result
-    }
-    throw new Error('export-path')
-  }
-}
-
-async function selectedDirectory(context: common.UIAbilityContext): Promise<ExportDirectory | undefined> {
-  if (!canIUse('SystemCapability.FileManagement.UserFileService.FolderSelection')) throw new Error('export-unsupported')
-  const options = new picker.DocumentSelectOptions()
-  options.maxSelectNumber = 1
-  options.selectMode = picker.DocumentSelectMode.FOLDER
-  const uris = await new picker.DocumentViewPicker(context).select(options)
-  if (!uris.length) return undefined
-  const uri = uris[0].replace(/\/+$/, '')
-  const prefix = 'file://docs/'
-  if (uris.length !== 1 || !uri.startsWith(prefix) || /[?#\\\x00-\x1f\x7f]/.test(uri) ||
-    new fileUri.FileUri(uri).isRemoteUri()) throw new Error('export-path')
-  for (const segment of uri.slice(prefix.length).split('/')) {
-    const part = decodeURIComponent(segment)
-    if (!part || part === '.' || part === '..' || /[/\\\x00-\x1f\x7f]/.test(part)) throw new Error('export-path')
-  }
-  const handle = await fs.open(uri, READ | fs.OpenMode.DIR)
-  try {
-    const path = handle.path.replace(/\/+$/, '')
-    const dir = new ExportDirectory(path, await fs.stat(handle.fd))
-    if (!path.endsWith('/' + handle.name) || path === context.filesDir || path.startsWith(context.filesDir + '/') ||
-      path === context.cacheDir || path.startsWith(context.cacheDir + '/')) throw new Error('export-path')
-    await dir.check()
-    return dir
-  } finally { await fs.close(handle) }
-}
-
-function sameSource(entry: Payload, stat: fs.Stat): boolean {
-  const before = entry.stat
-  return stat.isFile() && !stat.isSymbolicLink() && stat.size === entry.bytes &&
-    (!before || before.ino === stat.ino && before.mtime === stat.mtime && before.ctime === stat.ctime &&
-      before.mtimeNs === stat.mtimeNs && before.ctimeNs === stat.ctimeNs)
-}
-
-class FolderWriter {
-  private readonly root: ExportDirectory
-  private readonly cache: ExportDirectory
-  private readonly downloads: ExportDirectory
-  private readonly guard: () => void
-  private readonly dirs: Map<string, ExportDirectory> = new Map()
-
-  constructor(root: ExportDirectory, cache: ExportDirectory, downloads: ExportDirectory, guard: () => void) {
-    this.root = root
-    this.cache = cache
-    this.downloads = downloads
-    this.guard = guard
-  }
-
-  async directory(parts: string[]): Promise<ExportDirectory> {
-    let dir = this.root
-    let key = ''
-    for (const name of parts) {
-      key += '/' + name
-      const existing = this.dirs.get(key)
-      dir = existing ?? await dir.create(name, this.guard)
-      this.dirs.set(key, dir)
-    }
-    return dir
-  }
-
-  async copy(entry: Payload): Promise<void> {
-    const parent = await this.directory(entry.parts.slice(0, -1))
-    const target = parent.path + '/' + entry.parts[entry.parts.length - 1]
-    const temporary = this.cache.path + '/wenxi-folder-' + util.generateRandomUUID(true) + '.tmp'
-    await this.cache.check()
-    await this.downloads.check()
-    this.guard()
-    const source = await fs.open(entry.path, READ)
-    let staged: fs.Stat | undefined
-    try {
-      if (source.path !== entry.path || !sameSource(entry, await fs.stat(source.fd))) throw new Error('export-source')
-      if (await fs.access(temporary)) throw new Error('export-write')
-      this.guard()
-      const output = await fs.open(temporary, WRITE)
-      try {
-        const stat = await fs.stat(output.fd)
-        if (!stat.isFile() || stat.isSymbolicLink() || stat.size || output.path !== temporary) throw new Error('export-write')
-        staged = stat
-        await fs.copyFile(source.fd, output.fd)
-        await fs.fsync(output.fd)
-        if ((await fs.stat(output.fd)).size !== entry.bytes) throw new Error('export-write')
-        if (!sameSource(entry, await fs.stat(source.fd))) throw new Error('export-source')
-      } finally { await fs.close(output) }
-      await this.cache.check()
-      const bytes = await fs.lstat(temporary)
-      if (bytes.ino !== staged.ino || !bytes.isFile() || bytes.isSymbolicLink() || bytes.size !== entry.bytes) {
-        throw new Error('export-write')
-      }
-      await parent.check()
-      this.guard()
-      // Mode 1 fails if the destination exists. Never truncate a user file.
-      await fs.moveFile(temporary, target, 1)
-      staged = undefined
-      const saved = await fs.lstat(target)
-      if (!saved.isFile() || saved.isSymbolicLink() || saved.size !== entry.bytes) throw new Error('export-write')
-    } finally {
-      try { await fs.close(source) }
-      finally {
-        if (staged) {
-          await this.cache.check()
-          const pending = await fs.lstat(temporary)
-          if (pending.isFile() && !pending.isSymbolicLink() && pending.ino === staged.ino) await fs.unlink(temporary)
-        }
-      }
-    }
-  }
-}
-
 export class FolderExport {
   static async save(context: common.UIAbilityContext, group: TransferSection,
     current: () => boolean = () => true, progress: (done: number, total: number) => void = () => {}): Promise<number> {
@@ -238,7 +71,8 @@ export class FolderExport {
     if (selected.size !== rows.length || rows.some((item: Download) => !selected.delete(item.tid))) {
       throw new Error('export-source')
     }
-    if (rows.some((item: Download) => item.busy)) throw new Error('export-busy')
+    if (rows.some((item: Download) => item.busy || item.delivery === Delivery.Pending ||
+      item.delivery === Delivery.Saving)) throw new Error('export-busy')
     const guard = (): void => { if (!current()) throw new Error('export-stopped') }
     const dir = context.filesDir + '/transfers'
     const plan = new ExportPlan(dir, batch)

@@ -69,6 +69,20 @@ function ctFlag(value: Object, expected: boolean): boolean {
   return value === expected || value === (expected ? 1 : 0) || value === (expected ? '1' : '0') || value === String(expected)
 }
 
+function ctWritable(row: Fields, user: string): boolean {
+  return !!user && field(row, 'owner_id') === user &&
+    (row['read_only'] === undefined || ctFlag(row['read_only'], false)) &&
+    (row['can_write'] === undefined || ctFlag(row['can_write'], true))
+}
+
+function ctSpaceName(row: Fields): string {
+  return field(row, 'name') || (ctFlag(row['is_private'], true) ? '私有空间' : '公开空间')
+}
+
+function ctSpaceOrder(row: Fields): number {
+  return (ctFlag(row['is_default'], true) ? 0 : 2) + (ctFlag(row['is_private'], true) ? 1 : 0)
+}
+
 function shareCode(values: Object[]): string {
   let pass = ''
   for (const value of values) {
@@ -139,6 +153,8 @@ export class WebDisk {
   private cookie: string = ''
   private token: string = ''
   private workspace: string = ''
+  private available: Fields[] = []
+  private connection: number = 0
   private ownsWorkspace: boolean = false
   private user: string = ''
   private closed: boolean = false
@@ -166,6 +182,7 @@ export class WebDisk {
     this.issued = undefined
     this.token = ''
     this.user = ''
+    this.available = []
     this.cookie = ''
     try { this.client?.cancel() } catch {}
   }
@@ -176,8 +193,10 @@ export class WebDisk {
   }
 
   private async call(path: string, fields: Fields, before?: () => void): Promise<Fields> {
+    const connection = this.connection
     const cookie = await accountCookie(this.endpoint, this.pinned, this.binding)
     this.ensureActive()
+    if (connection !== this.connection) throw new Error('存储空间已变更，请刷新目录')
     if (this.cookie && this.cookie !== cookie) throw new Error('登录状态已变更，请重新打开网盘')
     if (!cookie) throw new Error('请先登录网盘')
     this.cookie = cookie
@@ -193,6 +212,7 @@ export class WebDisk {
         headers['Authorization'] = 'Bearer ' + this.token
         if (path.startsWith('file/') && path !== 'file/bulk/status') {
           if (!this.workspace) throw new Error('未选择存储空间')
+          if (!path.startsWith('file/browse/') && !this.uploadSpace()) throw new Error('此空间仅供浏览')
           fields['workspace_id'] = this.workspace
         }
       }
@@ -214,6 +234,7 @@ export class WebDisk {
       if (before) before()
       const reply = await client.fetch(request)
       this.ensureActive()
+      if (connection !== this.connection) throw new Error('存储空间已变更，请刷新目录')
       if (reply.statusCode === 401) throw new Error('登录已过期，请重新登录')
       if (reply.statusCode !== 200) throw new Error('请求未完成，请回到官网核对')
       const text = reply.toString() ?? ''
@@ -225,6 +246,9 @@ export class WebDisk {
         if (Number(data['code']) !== 200) throw new Error('城通请求失败，请检查登录与空间权限')
         const content = data['data'] as Fields
         if (before) checkCtPacket(data, content)
+        else if (path === 'workspace/manage/list' && (!webReply(data) || (content && !webReply(content)))) {
+          throw new Error('城通存储空间列表异常')
+        }
         if (content) for (const k of Object.keys(content)) data[k] = content[k]
         if (data['success'] === false) throw new Error('城通操作失败，请刷新文件列表')
       } else if (data['zt'] === 9 || data['zt'] === '9') {
@@ -235,14 +259,14 @@ export class WebDisk {
       }
       return data
     } finally {
-      this.client = undefined
+      if (this.client === client) this.client = undefined
       client.close()
     }
   }
 
   async identify(): Promise<string> {
     this.ensureActive()
-    if (this.ct) return this.user
+    if (this.ct) return this.readSpace() ? this.user : ''
     const cookie = await accountCookie(this.endpoint, this.pinned, this.binding)
     this.ensureActive()
     if (!this.cookie || this.cookie !== cookie || this.closed) throw new Error('登录状态已变更')
@@ -283,7 +307,7 @@ export class WebDisk {
     }
   }
 
-  async connect(checkPresence: boolean = false): Promise<void> {
+  async connect(checkPresence: boolean = false, workspace?: string): Promise<void> {
     this.ensureActive()
     if (!this.ct) {
       // Opening a drive already verifies its root. A background status
@@ -299,32 +323,59 @@ export class WebDisk {
       if (await this.identify() !== expected) throw new Error('暂时无法确认蓝奏云登录状态')
       return
     }
-    const auth = await this.call('user/auth/exchange-token', { 'rotate_token': false })
-    this.token = field(auth, 'token')
-    if (!/^[!-~]+$/.test(this.token) || !(field(auth, 'userid') || field((auth['user'] as Fields) ?? {}, 'userid'))) {
-      throw new Error('未能确认城通身份')
-    }
-    const data = await this.call('workspace/manage/list', { 'start': 0, 'pagesize': 100 })
-    const spaces = data['workspaces'] as Fields[]
-    if (!Array.isArray(spaces) || !spaces.length) throw new Error('未找到可用存储空间')
-    const selected = spaces.find((s: Fields) => s['is_default'] === true || Number(s['is_default']) === 1) ?? spaces[0]
+    // Clear the previous selection before any await. A failed reopen must
+    // never leave a stale workspace available as a write destination.
+    const connection = ++this.connection
+    this.issued = undefined
+    this.workspace = ''
+    this.available = []
     this.ownsWorkspace = false
-    this.workspace = field(selected, 'id')
-    if (!/^[1-9]\d{0,31}$/.test(this.workspace)) throw new Error('城通空间标识无效')
-    this.name = field(selected, 'name') || '城通网盘'
+    this.token = ''
+    this.used = 0
+    this.total = 0
+    this.name = '城通网盘'
+    if (workspace !== undefined && !/^[1-9]\d{0,31}$/.test(workspace)) throw new Error('城通空间标识无效')
+    const auth = await this.call('user/auth/exchange-token', { 'rotate_token': false })
+    this.ensureActive()
+    if (connection !== this.connection) throw new Error('存储空间已变更，请刷新目录')
+    const token = field(auth, 'token')
     const top = field(auth, 'userid')
     const nested = field((auth['user'] as Fields) ?? {}, 'userid')
-    if (top && nested && top !== nested) throw new Error('城通账号已变更')
     const user = top || nested
+    if (!/^[!-~]+$/.test(token) || !user) throw new Error('未能确认城通身份')
+    if ((top && nested && top !== nested) || (this.user && this.user !== user)) throw new Error('城通账号已变更')
+    this.token = token
+    const spaces = await this.workspaces()
+    this.ensureActive()
+    if (connection !== this.connection) throw new Error('存储空间已变更，请刷新目录')
+    const selected = workspace === undefined ? spaces[0] : spaces.find((row: Fields) => field(row, 'id') === workspace)
+    if (!selected) throw new Error('城通存储空间不可用，请重新选择')
     this.user = user
-    this.ownsWorkspace = field(selected, 'owner_id') === user &&
-      !['1', 'true'].includes(String(selected['read_only'])) && !['0', 'false'].includes(String(selected['can_write']))
+    this.available = spaces
+    this.workspace = field(selected, 'id')
+    this.name = ctSpaceName(selected)
+    this.ownsWorkspace = ctWritable(selected, user)
     const owned = spaces.filter((space: Fields) => field(space, 'owner_id') === user)
-    if (!data['has_more'] && owned.length && owned.every((space: Fields) =>
+    if (owned.length && owned.every((space: Fields) =>
       /^\d+$/.test(field(space, 'space_used')) && /^\d+$/.test(field(space, 'space_quota')))) {
       this.used = owned.reduce((sum: number, space: Fields) => sum + Number(space['space_used']), 0)
       this.total = owned.reduce((sum: number, space: Fields) => sum + Number(space['space_quota']), 0)
     }
+  }
+
+  async spaces(): Promise<DriveFile[]> {
+    this.ensureActive()
+    if (!this.ct) return []
+    const connection = this.connection
+    const cookie = await accountCookie(this.endpoint, this.pinned, this.binding)
+    this.ensureActive()
+    if (!cookie || this.cookie !== cookie) throw new Error(SHARE_ACCOUNT)
+    if (connection !== this.connection || !this.readSpace()) throw new Error('请重新选择城通存储空间')
+    return this.available.map((row: Fields): DriveFile => {
+      const id = field(row, 'id')
+      return { id: '@ctfile:' + id, spaceId: id, space: true, folder: true, bytes: 0, download: '',
+        name: ctSpaceName(row), readOnly: !ctWritable(row, this.user) }
+    })
   }
 
   readSpace(): string {
@@ -357,6 +408,7 @@ export class WebDisk {
 
   private async readList(parent: string, before?: () => void): Promise<DriveFile[]> {
     const folder = folderId(parent, this.ct)
+    const connection = this.connection
     const rows: DriveFile[] = []
     const seen = new Set<string>()
     for (let page = this.ct ? 1 : 0; page <= 100; page++) {
@@ -364,10 +416,13 @@ export class WebDisk {
         'folder_id': folder, 'start': rows.length, 'pagesize': 100, 'orderby': 'old'
       }, before) : page === 0 ? await this.call('', { 'task': 47, 'folder_id': folder }, before) :
         await this.call('', { 'task': 5, 'folder_id': folder, 'pg': page }, before)
+      if (connection !== this.connection) throw new Error(SHARE_STALE)
+      if (this.ct && result['workspace_id'] !== undefined && field(result, 'workspace_id') !== this.workspace) {
+        throw new Error(SHARE_STALE)
+      }
       if (before) {
         before()
         if ((result['folder_id'] !== undefined && field(result, 'folder_id') !== folder) ||
-          (this.ct && result['workspace_id'] !== undefined && field(result, 'workspace_id') !== this.workspace) ||
           (!this.ct && !['1', '2'].includes(field(result, 'zt')))) throw new Error(SHARE_STALE)
       }
       const entries = result[this.ct ? 'results' : 'text'] as Fields[]
@@ -381,12 +436,15 @@ export class WebDisk {
       for (const row of entries) {
         const id = this.ct ? field(row, 'fid') || field(row, 'key') :
           (page === 0 ? 'd:' + (field(row, 'fol_id') || field(row, 'id')) : 'f:' + field(row, 'id'))
-        if (before && this.ct && ((row['key'] !== undefined && field(row, 'key') !== id) ||
+        if (this.ct && ((before && row['key'] !== undefined && field(row, 'key') !== id) ||
           (row['workspace_id'] !== undefined && field(row, 'workspace_id') !== this.workspace))) throw new Error(SHARE_STALE)
         const name = (!this.ct && page > 0 ? field(row, 'name_all') : '') || field(row, 'name')
         const item: DriveFile = { id, name, folder: id.startsWith('d'), download: '', bytes: sizeOf(field(row, 'size')),
           modified: fileTime(field(row, 'mtime') || field(row, 'time')) }
-        if (this.ct) item.spaceId = this.workspace
+        if (this.ct) {
+          item.spaceId = this.workspace
+          if (!this.ownsWorkspace) item.readOnly = true
+        }
         if (!item.folder && (!this.ct || !/^\d+$/.test(field(row, 'size')))) item.exactBytes = false
         if (!item.folder) item.thumbnail = thumbnailUrl(this.ct ? 'ctfile' : 'lanzou',
           [field(row, 'imgsrc'), field(row, 'thumbnail'), field(row, 'thumb_url'), field(row, 'thumb')])
@@ -407,7 +465,14 @@ export class WebDisk {
     throw new Error('目录过大，请分目录浏览')
   }
 
+  private writableId(item: DriveFile): string {
+    if (!this.uploadSpace() || item.readOnly) throw new Error('此空间仅供浏览')
+    if (item.space || item.id === '0' || item.spaceId !== this.workspace) throw new Error(SHARE_STALE)
+    return fileId(item, true)
+  }
+
   private async change(op: string, body: Fields): Promise<void> {
+    const connection = this.connection
     const reply = await this.call('file/manage/' + op, body)
     const job = field(reply, 'job_id')
     if (!job) {
@@ -415,6 +480,7 @@ export class WebDisk {
       return
     }
     for (let i = 0; i < 24; i++) {
+      if (connection !== this.connection) throw new Error(SHARE_STALE)
       const status = await this.call('file/bulk/status', { 'job_id': job })
       const state = field(status, 'operation_status') || field(status, 'status')
       if (state === 'completed' && (!status['errors'] ||
@@ -426,7 +492,7 @@ export class WebDisk {
   }
 
   async createFolder(parent: string, name: string): Promise<string> {
-    if (this.ct && this.binding && !this.uploadSpace()) throw new Error('space')
+    if (this.ct && !this.uploadSpace()) throw new Error(this.binding ? 'space' : '此空间仅供浏览')
     const id = folderId(parent, this.ct)
     const data = this.ct ? await this.call('file/manage/create-folder', { 'folder_id': id, 'name': name }) :
       await this.call('', { 'task': 2, 'parent_id': id, 'folder_name': name, 'folder_description': '' })
@@ -440,8 +506,8 @@ export class WebDisk {
       await this.createFolder(parent, name)
       return
     }
-    const id = fileId(item, this.ct)
-    if (this.ct) return this.change('rename', { 'id': id, 'name': name, 'is_rename': 1 })
+    if (this.ct) return this.change('rename', { 'id': this.writableId(item), 'name': name, 'is_rename': 1 })
+    const id = fileId(item, false)
     if (item.folder) {
       const info = await this.call('', { 'task': 18, 'folder_id': id })
       await this.call('', { 'task': 4, 'folder_id': id, 'folder_name': name, 'folder_description': field(info['info'] as Fields, 'des') })
@@ -451,7 +517,7 @@ export class WebDisk {
   async move(items: DriveFile[], parent: string): Promise<void> {
     const dest = folderId(parent, this.ct)
     if (this.ct) {
-      const ids = items.map((item: DriveFile) => fileId(item, true)).join(',')
+      const ids = items.map((item: DriveFile) => this.writableId(item)).join(',')
       return this.change('move', { 'ids': ids, 'target_folder_id': dest })
     }
     if (items.length !== 1 || items[0].folder) throw new Error('蓝奏云仅支持逐个移动文件')
@@ -459,7 +525,7 @@ export class WebDisk {
   }
 
   async remove(items: DriveFile[]): Promise<void> {
-    if (this.ct) return this.change('delete', { 'ids': items.map((item: DriveFile) => fileId(item, true)).join(',') })
+    if (this.ct) return this.change('delete', { 'ids': items.map((item: DriveFile) => this.writableId(item)).join(',') })
     if (items.length !== 1) throw new Error('蓝奏云仅支持逐项删除')
     const item = items[0]
     const id = fileId(item, false)
@@ -469,31 +535,47 @@ export class WebDisk {
     } else await this.call('', { 'task': 6, 'file_id': id })
   }
 
-  private async checkShareSpace(space: string, guard: () => void): Promise<void> {
+  private async workspaces(guard?: () => void): Promise<Fields[]> {
+    const connection = this.connection
+    const rows: Fields[] = []
     const seen = new Set<string>()
     let start = 0
     for (let page = 0; page < 1000; page++) {
       const data = await this.call('workspace/manage/list', { 'start': start, 'pagesize': 100 }, guard)
-      guard()
+      if (guard) guard()
+      if (connection !== this.connection) throw new Error(SHARE_STALE)
       const spaces = data['workspaces'] as Fields[]
-      if (!Array.isArray(spaces) || spaces.length > 100) throw new Error(SHARE_SPACE)
+      if (!Array.isArray(spaces) || spaces.length > 100) throw new Error('城通存储空间列表异常')
       for (const row of spaces) {
+        if (!row || typeof row !== 'object' || Array.isArray(row)) throw new Error('城通存储空间列表异常')
         const id = field(row, 'id')
-        if (!/^[1-9]\d{0,31}$/.test(id) || seen.has(id)) throw new Error(SHARE_SPACE)
+        if (!/^[1-9]\d{0,31}$/.test(id) || seen.has(id)) throw new Error('城通存储空间列表异常')
         seen.add(id)
-        if (id === space && (field(row, 'owner_id') !== this.user ||
-          (row['read_only'] !== undefined && !ctFlag(row['read_only'], false)) ||
-          (row['can_write'] !== undefined && !ctFlag(row['can_write'], true)))) throw new Error(SHARE_SPACE)
+        rows.push(row)
       }
       if (data['has_more'] === undefined || ctFlag(data['has_more'], false)) {
-        if (!seen.has(space)) throw new Error(SHARE_SPACE)
-        return
+        return rows.sort((a: Fields, b: Fields) => ctSpaceOrder(a) - ctSpaceOrder(b))
       }
       const next = data['next_start'] === undefined ? start + spaces.length : exactLength(data['next_start'])
-      if (!ctFlag(data['has_more'], true) || !spaces.length || next === undefined || next <= start) throw new Error(SHARE_SPACE)
+      if (!ctFlag(data['has_more'], true) || !spaces.length || next === undefined || next <= start) {
+        throw new Error('城通存储空间分页未前进')
+      }
       start = next
     }
-    throw new Error(SHARE_SPACE)
+    throw new Error('城通存储空间过多，请稍后重试')
+  }
+
+  private async checkShareSpace(space: string, guard: () => void): Promise<void> {
+    const rows = await this.workspaces(guard)
+    guard()
+    const selected = rows.find((row: Fields) => field(row, 'id') === space)
+    if (!selected || !ctWritable(selected, this.user)) {
+      // A live denial also invalidates the cached write grant for later actions.
+      this.ownsWorkspace = false
+      this.available = rows
+      if (!selected) this.workspace = ''
+      throw new Error(SHARE_SPACE)
+    }
   }
 
   // Unlike fixed-expiry sharing, CTFile creates one link with the user's
@@ -518,13 +600,15 @@ export class WebDisk {
     const modified = item.modified
     const space = item.spaceId || ''
     const user = this.user
+    const connection = this.connection
     if (this.ct ? !space || this.uploadSpace() !== space : !!space || !/^[1-9]\d{0,23}$/.test(id)) {
       throw new Error(this.ct ? SHARE_SPACE : SHARE_STALE)
     }
     const current = AccountStore.watching(this.ct ? 'ctfile' : 'lanzou')
     const guard = (): void => {
       this.ensureActive()
-      if (!current() || (this.ct && (this.uploadSpace() !== space || this.user !== user))) throw new Error(SHARE_ACCOUNT)
+      if (!current() || connection !== this.connection ||
+        (this.ct && (this.uploadSpace() !== space || this.user !== user))) throw new Error(SHARE_ACCOUNT)
     }
     // Record dispatch only after the last cookie and account checks. Once
     // submitted, no response, parse or identity failure may replay a write.

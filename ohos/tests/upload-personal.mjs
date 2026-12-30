@@ -1,5 +1,6 @@
 // Native picker, file descriptors, account binding, directory reads and every
 // RCP exchange are in-memory fixtures. No file grants or network are used.
+import { emptyCopyRecovery } from './support/drive.mjs'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createHash } from 'node:crypto'
@@ -12,8 +13,8 @@ const modules = ['media/MediaFormat.ts', 'cloud/AccountCookies.ets',
 const code = modules.map(path => readFileSync(new URL('../entry/src/main/ets/' + path, import.meta.url), 'utf8'))
   .join('\n').replace(/^(?:import .+|export \{.+\})$/gm, '').replace(/^export /gm, '')
 const load = new Function('fs', 'hash', 'util', 'picker', 'AccountStore', 'accountCookie', 'Personal', 'rcp', 'netdiskAgent',
-  'deviceInfo', 'canIUse', 'fileUri',
-  stripTypeScriptTypes(code, { mode: 'transform' }) + '\nreturn { pcsOrigin, ossOrigin, UploadQueue }')
+  'deviceInfo', 'canIUse', 'fileUri', 'CopyRecovery',
+  stripTypeScriptTypes(code, { mode: 'transform' }) + '\nreturn { pcsOrigin, ossOrigin, UploadQueue, UploadSession }')
 const md5 = data => createHash('md5').update(data).digest('hex')
 const quarkCookie = '__pus=fixture; __puus=fixture2'
 const baiduCookie = 'BDUSS=fixture; STOKEN=fixture2'
@@ -122,7 +123,7 @@ function fixture(platform = 'quark', bytes = src) {
   state.fs = fs
   state.device = { sdkApiVersion: 26 }
   state.api = load(fs, hash, util, picker, accountStore, async () => state.cookie, Personal, rcp, 'app',
-    state.device, () => true, { FileUri: class { isRemoteUri() { return false } } })
+    state.device, () => true, { FileUri: class { isRemoteUri() { return false } } }, emptyCopyRecovery)
   state.context = { getApplicationContext: () => app }
   const queue = state.api.UploadQueue
   state.queue = queue
@@ -581,6 +582,33 @@ test('Quark and UC reject simultaneous preflight replies reusing a live server t
     assert.ok((await settled(s))[0].finished)
     assert.deepEqual(s.history, ['save a.txt'])
     released(s)
+  }
+})
+
+test('duplicate hash tasks journal both targets and a late negative reply cannot clear their receipts', () => {
+  for (const platform of ['quark', 'uc']) for (const full of [false, true]) {
+    const { UploadSession } = fixture(platform).api
+    const events = []
+    const create = name => Object.assign(Object.create(UploadSession.prototype), {
+      platform, binding: {ownerId: 'local'}, current: () => true, sent: false,
+      beforeSubmit() {
+        events.push(name)
+        if (name === 'b' && full) throw new Error('copy-history')
+      },
+      afterDecline() {events.push('declined')},
+      client: {cancel() {events.push('cancel')}}
+    })
+    const a = create('a'), b = create('b')
+    a.bindQuarkTask('shared')
+    a.submitted = true
+    assert.throws(() => b.bindQuarkTask('shared'), full ? /copy-history/ : /receipt/)
+    a.submitted = false
+    b.submitted = false
+    assert.deepEqual(events, ['a', 'cancel', 'b'])
+    for (const session of [a, b]) {
+      assert.equal(session.submitted, true)
+      assert.throws(() => session.check(), /receipt/)
+    }
   }
 })
 

@@ -3,7 +3,7 @@
 // or local checkpoint is retained between attempts.
 import { common } from '@kit.AbilityKit'
 import { fileIo as fs, hash } from '@kit.CoreFileKit'
-import { CopySource, ReuseFile } from './CopySource'
+import { CopyOrigin, CopySource, ReuseFile } from './CopySource'
 import { CopyCache } from './CopyCache'
 import { checkCopyContent, checkCopyTarget, copyable, copyRateLimited } from './CopyPolicy'
 import { DriveFile, DriveSource, contentMd5, gcidPartBytes, hasPikpakRevision, pikpakBlockSize, pikpakRevision } from '../Files'
@@ -98,6 +98,14 @@ export class DriveCopy implements CopySource {
 
   get bytes(): number { return this.length }
   get pendingLength(): boolean { return this.selected && this.length === 0 }
+
+  origin(): CopyOrigin | undefined {
+    if (this.share || !this.target || !this.owner) return undefined
+    return { platform: this.platform, ownerId: this.owner, parent: this.parent, wifi: this.wifi,
+      item: { id: this.id, name: this.name, folder: false, bytes: this.listedBytes, download: '',
+        exactBytes: this.exact, modified: this.modified, spaceId: this.space, grant: this.baiduId,
+        md5: this.originalMd5, contentRevision: this.contentRevision } }
+  }
 
   valid(): boolean {
     try {
@@ -218,7 +226,11 @@ export class DriveCopy implements CopySource {
         if (!drive) throw new Error('account')
         this.drive = drive
         this.guard(check)
-        await this.network(drive.connect())
+        if (this.platform === 'ctfile' && (this.target || this.space !== undefined)) {
+          if (!this.space || !/^[1-9]\d{0,31}$/.test(this.space)) throw new Error('copy-changed')
+          await this.network(drive.connect(false, this.space))
+          if (drive.readWorkspace() !== this.space) throw new Error('copy-changed')
+        } else await this.network(drive.connect())
         current = await this.verify(drive, check)
         if (probe && reuse) {
           // Metadata is only used from this fresh, account-bound selection.

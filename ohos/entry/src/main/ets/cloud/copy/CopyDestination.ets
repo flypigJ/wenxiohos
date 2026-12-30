@@ -8,6 +8,7 @@ import { Link } from '../../core/Links'
 import { createShareCopy } from './ShareCopy'
 import { AccountStore, CopyBinding } from '../AccountStore'
 import { Destination } from '../Destination'
+import { SpaceChooser } from '../SpaceChooser'
 import { DriveLogin } from '../DriveLogin'
 import { FileAction, selectionSize } from '../FileControls'
 import { DriveFile } from '../Files'
@@ -41,6 +42,7 @@ export struct CopyDestination {
   @State private entries: TargetAccount[] = []
   @State private opening: string = ''
   @State private browsing: boolean = false
+  @State private choosingSpace: boolean = false
   private owner?: Personal
   private target?: TargetAccount
   private binding?: CopyBinding
@@ -86,6 +88,7 @@ export struct CopyDestination {
     this.target = undefined
     this.binding = undefined
     this.browsing = false
+    this.choosingSpace = false
   }
 
   private notify(message: string): void {
@@ -104,6 +107,16 @@ export struct CopyDestination {
         throw new Error('account')
       }
       if (!owner) throw new Error('login')
+      if (target.platform === 'ctfile') {
+        try {
+          await owner.connect()
+          if (this.disposed || !this.source() || !target.current() || !binding.valid()) throw new Error('account')
+        } catch (err) {
+          owner.close()
+          throw err as Error
+        }
+        this.choosingSpace = true
+      }
       this.owner = owner
       this.binding = binding
       this.target = target
@@ -112,6 +125,35 @@ export struct CopyDestination {
       this.notify('请重新登录网盘后再复制')
     } finally {
       if (!this.disposed) this.opening = ''
+    }
+  }
+
+  private async selectSpace(space: DriveFile): Promise<void> {
+    const owner = this.owner
+    const binding = this.binding
+    const id = space.spaceId
+    if (this.submitting || !this.choosingSpace || this.disposed || !owner || binding?.platform !== 'ctfile') return
+    if (!space.space || !space.folder || space.readOnly || !id || space.id !== '@ctfile:' + id) {
+      this.notify('请选择本人可写的网盘空间')
+      return
+    }
+    this.submitting = true
+    this.onPending(true)
+    try {
+      if (!this.source() || !binding.valid() || !this.target?.current()) throw new Error('account')
+      await owner.connect(false, id)
+      if (owner.uploadSpace() !== id) throw new Error('space')
+      await this.verify(owner)
+      if (!this.disposed && this.owner === owner && this.source() && this.target?.current() && binding.valid()) {
+        this.choosingSpace = false
+      }
+    } catch {
+      this.notify('未能确认目标空间，请重新选择网盘')
+      this.submitting = false
+      this.reset()
+    } finally {
+      this.submitting = false
+      if (!this.disposed) this.onPending(false)
     }
   }
 
@@ -165,7 +207,11 @@ export struct CopyDestination {
   }
 
   build() {
-    if (this.browsing && this.owner && this.target) {
+    if (this.browsing && this.owner && this.target && this.choosingSpace) {
+      SpaceChooser({ owner: this.owner, platform: this.target.platform,
+        onSelect: (row: DriveFile) => { this.selectSpace(row) },
+        close: () => this.reset(), onError: () => this.notify('未能读取目标空间') })
+    } else if (this.browsing && this.owner && this.target) {
       Destination({ owner: this.owner, platform: this.target.platform, copying: true, selection: this.selection,
         verifyTarget: (owner: Personal) => this.verify(owner),
         title: this.target.label + (this.target.name ? ' · ' + this.target.name : ''),

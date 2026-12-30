@@ -1,6 +1,7 @@
 import { AccountStore } from '../cloud/AccountStore'
 import { Batch, BatchResult } from './Folder'
 import { configureRanges, DownloadSource } from './DownloadSource'
+import { DownloadDestination } from './DownloadDestination'
 import { DownloadPlayback, MediaRefresh } from '../media/MediaFormat'
 import { Hls } from './Hls'
 import { DriveRanges } from './DriveRanges'
@@ -11,11 +12,12 @@ import { request } from '@kit.BasicServicesKit'
 import { util } from '@kit.ArkTS'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { fileIo as fs, picker } from '@kit.CoreFileKit'
-import { connectionChoices, limitsFor, driveLimits, active, isMedia, canPause, canResume, checkedUrl, Download, Options, Phase, safeName, resetRate, sample, terminal } from './TransferModel'
+import { connectionChoices, limitsFor, driveLimits, active, isMedia, canPause, canResume, checkedUrl, Download, Options, Phase, safeName, resetRate, sample, terminal, SaveFolder, assignFolder, recoverDelivery, Delivery } from './TransferModel'
 
 class Index {
   options: Options = new Options()
   items: Download[] = []
+  folders: SaveFolder[] = []
 }
 
 // request.agent holds the URL, cookies and range-resume state. The app-owned index
@@ -33,6 +35,11 @@ export class Queue {
   private static sources: Map<string, DownloadSource> = new Map()
   private static renewing: Map<string, boolean> = new Map()
   private static initialized: boolean = false
+  private static changingFolder: boolean = false
+  private static copying: boolean = false
+  private static copyRequested: boolean = false
+  private static releasing?: Promise<void>
+  static folderWarning: string = ''
   static warning: string = ''
   private static observer?: (items: Download[]) => void
   private static damaged: boolean = false
@@ -82,6 +89,10 @@ export class Queue {
           clean.options.connectionPolicy = 5
           clean.options.byDrive = driveLimits(restored.options.byDrive)
         }
+        if (restored.folders?.length) clean.folders = DownloadDestination.restore(restored.folders)
+        if (!clean.folders.some((row: SaveFolder) => row.id === clean.options.downloadFolder)) {
+          clean.options.downloadFolder = undefined
+        }
         for (let item of restored.items) {
           if (typeof item.file !== 'string' || typeof item.tid !== 'string' ||
             !/^[A-Za-z0-9-]+_[^/\\]+$/.test(item.file)) continue
@@ -107,6 +118,7 @@ export class Queue {
             item.phase = Phase.Lost
             item.detail = '请重新添加播放列表'
           }
+          recoverDelivery(item, clean.folders)
           clean.items.push(item)
         }
         Queue.index = clean
@@ -151,6 +163,8 @@ export class Queue {
     }
     Queue.initialized = true
     await Queue.tick(true)
+    Queue.checkFolder()
+    Queue.scheduleDelivery()
   }
 
   private static allowed(item: Download): boolean {
@@ -229,7 +243,11 @@ export class Queue {
   // notification while this process is suspended. Reconcile on panel entry too.
   static async reconcile(): Promise<void> {
     await WifiAccess.recover()
-    if (Queue.initialized) await Queue.tick(true)
+    if (Queue.initialized) {
+      await Queue.tick(true)
+      Queue.checkFolder()
+      Queue.scheduleDelivery()
+    }
   }
 
   static all(): Download[] {
@@ -238,6 +256,124 @@ export class Queue {
 
   static options(): Options {
     return Queue.index.options
+  }
+
+  private static currentFolder(): SaveFolder | undefined {
+    const id = Queue.options().downloadFolder
+    return id ? Queue.index.folders.find((folder: SaveFolder) => folder.id === id) : undefined
+  }
+
+  private static checkFolder(): void {
+    const folder = Queue.currentFolder()
+    if (folder && !Queue.changingFolder) DownloadDestination.check(Queue.ctx, folder)
+  }
+
+  static folderLabel(): string {
+    const folder = Queue.currentFolder()
+    return folder ? DownloadDestination.label(folder) : ''
+  }
+
+  static unfinished(): Download[] {
+    return Queue.index.items.filter((row: Download) => !terminal(row.phase))
+  }
+
+  // The caller captured this exact set when showing the scope prompt. New
+  // jobs and jobs that finished during the picker cannot be silently retargeted.
+  static async changeFolder(reset: boolean, include: Download[], current: () => boolean): Promise<boolean> {
+    if (!Queue.initialized || Queue.changingFolder || !current()) return false
+    Queue.changingFolder = true
+    let choice: SaveFolder | undefined
+    try {
+      if (Queue.releasing) await Queue.releasing
+      if (!current()) return false
+      if (!reset) {
+        choice = await DownloadDestination.choose(Queue.ctx, current)
+        if (!choice || !current()) return false
+      }
+      const selected = new Set<Download>(include)
+      const items = Queue.unfinished().filter((item: Download) => selected.has(item))
+      const previous = Queue.options().downloadFolder
+      const oldIds = items.map((item: Download) => item.folderId)
+      if (choice) Queue.index.folders.push(choice)
+      Queue.options().downloadFolder = choice?.id
+      for (const item of items) assignFolder(item, choice?.id)
+      if (!Queue.save()) {
+        Queue.options().downloadFolder = previous
+        if (choice) Queue.index.folders.pop()
+        for (let i = 0; i < items.length; i++) assignFolder(items[i], oldIds[i])
+        throw new Error('index')
+      }
+      return true
+    } finally {
+      if (choice && !Queue.index.folders.includes(choice)) await Queue.releaseFolder(choice)
+      Queue.changingFolder = false
+      Queue.scheduleDelivery()
+    }
+  }
+
+  private static async releaseFolder(folder: SaveFolder): Promise<void> {
+    try { await DownloadDestination.release(folder, Queue.index.folders) }
+    catch { Queue.folderWarning = '未能撤销旧目录授权，请在系统设置中检查' }
+  }
+
+  private static async retireFolders(): Promise<void> {
+    const previous = Queue.index.folders
+    const used = new Set<string>()
+    const id = Queue.options().downloadFolder
+    if (id) used.add(id)
+    for (const row of Queue.index.items) {
+      if (row.folderId && row.delivery === Delivery.Pending &&
+        row.phase !== Phase.Lost && row.phase !== Phase.Invalid) used.add(row.folderId)
+    }
+    const retired = previous.filter((row: SaveFolder) => !used.has(row.id))
+    if (!retired.length) return
+    Queue.index.folders = previous.filter((row: SaveFolder) => used.has(row.id))
+    if (!Queue.save()) { Queue.index.folders = previous; return }
+    for (const row of retired) await Queue.releaseFolder(row)
+  }
+
+  private static scheduleDelivery(): void {
+    if (!Queue.initialized || !Queue.index.folders?.length) return
+    if (Queue.copying) { Queue.copyRequested = true; return }
+    Queue.copyRequested = false
+    Queue.copying = true
+    // Defer until the caller has finished updating the sandbox reservation.
+    Promise.resolve().then(async (): Promise<void> => {
+      for (;;) {
+        const item = Queue.index.items.find((row: Download) => row.phase === Phase.Done &&
+          row.delivery === Delivery.Pending && !row.busy)
+        if (!item) break
+        const folder = Queue.index.folders.find((row: SaveFolder) => row.id === item.folderId)
+        const current = (): boolean => item.phase === Phase.Done && !item.busy && Queue.allowed(item) &&
+          Queue.index.items.includes(item) && item.folderId === folder?.id
+        try {
+          if (!folder || !current()) throw new Error('folder')
+          await DownloadDestination.save(Queue.ctx, folder, item, current, (name: string): void => {
+            // Persist intent BEFORE the non-overwriting move. After a crash
+            // a possibly committed copy is never exported a second time.
+            item.savedName = name
+            item.delivery = Delivery.Saving
+            if (!Queue.save()) { item.delivery = Delivery.Pending; throw new Error('index') }
+          })
+          item.delivery = Delivery.Saved
+        } catch {
+          item.delivery = item.delivery === Delivery.Saving ? Delivery.Review : Delivery.Failed
+        }
+        item.folderId = undefined
+        if (!Queue.save()) return
+      }
+      if (!Queue.changingFolder) {
+        Queue.releasing = Queue.retireFolders()
+        await Queue.releasing
+      }
+    }).catch(() => {
+      Queue.folderWarning = '未能保存到所选目录，下载仍保留在应用内'
+    }).finally(() => {
+      Queue.releasing = undefined
+      Queue.copying = false
+      // A completion or a settings change can land during permission release.
+      if (Queue.copyRequested) Queue.scheduleDelivery()
+    })
   }
 
   static configure(max: number, wifi: boolean, limit: number, parallel: boolean, lanes: number = 0,
@@ -311,6 +447,7 @@ export class Queue {
       if (!Queue.damaged) {
         try { Queue.observer?.(Queue.index.items) } catch {}
       }
+      Queue.scheduleDelivery()
       return true
     } catch (_) {
       Queue.warning = '无法保存传输记录，请检查剩余空间'
@@ -362,6 +499,7 @@ export class Queue {
       (/\.m3u8$/i.test(source.split('?')[0]) || /\.m3u8$/i.test(item.name))) {
       item.tid = 'hls-' + util.generateRandomUUID(true)
       const job = new Hls(source, item)
+      assignFolder(item, Queue.options().downloadFolder)
       Queue.index.items.push(item)
       if (!Queue.save()) {
         Queue.index.items.pop()
@@ -383,6 +521,7 @@ export class Queue {
       throw new Error('账号已变更或下载已停止')
     }
     if (platform) configureRanges(item, source, configured)
+    assignFolder(item, Queue.options().downloadFolder)
     Queue.index.items.push(item)
     if (!Queue.save()) {
       Queue.index.items.pop()
@@ -926,6 +1065,7 @@ export class Queue {
   static async remove(item: Download): Promise<void> {
     Queue.interrupt(item)
     if (item.busy) await Queue.waitUntilIdle(item)
+    if (item.delivery === Delivery.Saving) throw new Error('文件正在保存，请稍后再试')
     item.busy = true
     try {
       const fast = Queue.fast.get(item.tid)
@@ -961,6 +1101,7 @@ export class Queue {
   }
 
   static async exportFile(item: Download): Promise<boolean> {
+    if (item.delivery === Delivery.Pending || item.delivery === Delivery.Saving) throw new Error('正在保存到下载目录')
     if (item.busy) throw new Error('文件正在使用')
     if (!Queue.verify(item)) throw new Error('文件缺失或大小不正确')
     item.busy = true

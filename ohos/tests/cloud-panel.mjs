@@ -36,7 +36,7 @@ test('multi-select download follows the selected rows, independent of unselected
 function panel() {
   const names = ['showWeb','mutate','expired','loadDrive','loginContext','parent','presentSheet','closeSheet','finishSheet','clearSelection','clearFavorites','continueExpiry','restorePath',
     'load','previous','setDirection','folderFrame','refreshFolder','folderAction','liveFile','reloadHit','openHit','searchBatch',
-    'destination','beginSelection','submitDestination','chooseSpace']
+    'destination','beginSelection','submitDestination','chooseSpace','switchWorkspace','spaceId','readOnly']
   const owner = { close() {}, async list() { throw new Error('expired') } }
   const events = []
   const store = {
@@ -377,6 +377,48 @@ test('resuming a share after login rejects a different Baidu folder or original 
     await model.resumeShare([file],undefined,[])
     assert.deepEqual(events,['refresh',change === 'same-id-folder' ? 'download:fresh':'notice'])
   }
+})
+
+test('CTFile switches at the true root and never replaces the previous page with stale space replies',async()=>{
+  for (const mode of ['ok','readonly','changed','mixed','closed']) {
+    const {model,owner}=panel()
+    model.link.platform='ctfile'
+    model.terms=new Map()
+    model.listingCurrent=()=>!model.stale
+    model.accountInfo=()=> 'space'
+    model.failure=()=>{}
+    const events=[]
+    const next={
+      async connect(quota,workspace){assert.equal(quota,false);assert.equal(workspace,'29')},
+      readWorkspace(){return mode==='changed'?'30':'29'},
+      uploadSpace(){return mode==='readonly'?'':'29'},
+      async list(id){assert.equal(id,'0');if(mode==='closed')model.stale=true
+        return [{id:'d3',spaceId:mode==='mixed'?'30':'29'}]},
+      close(){events.push('next')}
+    }
+    owner.forkReader=()=>next
+    owner.close=()=>events.push('old')
+    const opened=await model.switchWorkspace('29')
+    const ok=mode==='ok'||mode==='readonly'
+    assert.equal(opened,ok)
+    assert.equal(model.account,ok?next:owner)
+    assert.deepEqual(model.stack,ok?[]:[{id:'here'}])
+    assert.equal(model.items[0].id,ok?'d3':'old')
+    assert.deepEqual(events,[ok?'old':'next'])
+    if(ok) {
+      assert.equal(model.spaceId(),'@ctfile:29')
+      assert.equal(model.readOnly(),mode==='readonly')
+    }
+  }
+})
+
+test('grouped search login resumes from the root even if the previously viewed sibling vanished',async()=>{
+  const {model,file,events}=sharedPanel()
+  const group={path:[{id:'other',folder:true}],files:[file]}
+  model.load=async (path,login)=>{assert.deepEqual(path,[]);assert.equal(login,true);model.session={}}
+  model.downloadBatch=async (files,after,groups)=>{assert.equal(after,true);assert.deepEqual(groups,[group]);events.push('resume')}
+  await model.resumeShare([file],undefined,[],[group])
+  assert.deepEqual(events,['clear','resume'])
 })
 
 test('space selection loads the requested root during dismissal, never a second stale selection', async () => {

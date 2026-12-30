@@ -1,5 +1,6 @@
 // Exercise selection, fresh listing, ShareDownload, the relay, tree and
 // upload queue together. Storage, HTTP and cloud accounts stay in memory.
+import { emptyCopyRecovery } from './support/drive.mjs'
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -89,7 +90,7 @@ function setup(platform = 'quark', owner = 'source-user', serialize = false) {
     close() {this.closed = true}
   }
   const env = {
-    AccountStore:account, DriveLogin:{open:async () => drive, expired:err => /登录已过期/.test(err.message)},
+    CopyRecovery:emptyCopyRecovery, AccountStore:account, DriveLogin:{open:async () => drive, expired:err => /登录已过期/.test(err.message)},
     ShareSession, CopyCache, OnlineReader, UploadSession, UploadRow:null, UploadSelection:class {},
     temporarySubject:async () => 'subject', TemporaryCopies:{async create() {
       s.leases++

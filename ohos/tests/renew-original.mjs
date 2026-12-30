@@ -136,7 +136,8 @@ function download({platform='quark', personal=false, account=true, selected=file
     cancel(){record('cancel')}
   }
   class Drive {
-    async connect(){record('connect')}
+    async connect(_quota,space){state.space=space;record('connect')}
+    readWorkspace(){return state.reopened??state.space}
     async list(parent){record('list:'+parent);await state.wait;return state.rows.get(parent)}
     async direct(row){record('direct');assert.equal(row,state.fresh);return state.source}
     async download(row,fast,current,create){
@@ -413,9 +414,24 @@ test('Baidu personal and shared paths are tied to the original exact fs_ids',asy
   }
 })
 
+test('CTFile link renewal re-opens only the selected workspace, including at the root', async()=>{
+  const task=download({platform:'ctfile',personal:true,selected:{...file,spaceId:'987'},path:[]})
+  const renew=task.create()
+  assert.ok(await renew(task.valid))
+  assert.equal(task.space,'987')
+  task.reopened='123'
+  await assert.rejects(renew(task.valid),/无法确认原文件或登录状态/)
+  assert.equal(task.calls.filter(step=>step==='direct').length,1)
+  for (const spaceId of [undefined,'0','bad']) {
+    assert.equal(download({platform:'ctfile',personal:true,selected:{...file,spaceId},path:[]}).create(),undefined)
+  }
+})
+
 test('a rounded entry is renewable only with two matching byte probes on the same listing',async()=>{
   for (const platform of ['ilanzou','feijipan','ctfile','lanzou']) {
-    const task=download({platform,personal:true,selected:{...file,exactBytes:false,bytes:4096}})
+    const spaceId=platform==='ctfile'?'9001':undefined
+    const task=download({platform,personal:true,selected:{...file,exactBytes:false,bytes:4096,spaceId},
+      path:[{...folder,spaceId}]})
     assert.equal(task.create(),undefined)
     const measured={bytes:4011,wifi:true}
     const renew=task.create(undefined,undefined,measured)

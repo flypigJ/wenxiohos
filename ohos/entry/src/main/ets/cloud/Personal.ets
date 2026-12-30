@@ -116,6 +116,7 @@ export class Personal {
   private readonly extra?: Adapter
   private readonly other?: CookieDrive
   private readonly disk?: WebDisk
+  private workspace?: string
   private readonly quark: boolean
   private readonly base: string
   private readonly origin: string
@@ -162,7 +163,9 @@ export class Personal {
       (this.login ? !AccountStore.valid(this.login) : !this.pinned)) {
       throw new Error('登录状态已变更，请重新打开网盘')
     }
-    return new Personal(this.platform, this.login, this.pinned)
+    const reader = new Personal(this.platform, this.login, this.pinned)
+    if (this.platform === 'ctfile') reader.workspace = this.readWorkspace() || this.workspace
+    return reader
   }
 
   async downloadSelection(path: DriveFile[], selected: DriveFile[], current: () => boolean): Promise<DriveFile[]> {
@@ -340,13 +343,20 @@ export class Personal {
     return typeof id === 'string' || typeof id === 'number' && Number.isSafeInteger(id) ? String(id) : ''
   }
 
-  async connect(includeQuota: boolean = false): Promise<void> {
+  async connect(includeQuota: boolean = false, workspace?: string): Promise<void> {
     if (this.bound && !this.bound()) throw new Error('登录状态已变更，请重新打开网盘')
     if (this.extra || (this.platform === 'baidu' && !includeQuota)) return
     const adapter = this.disk ?? this.other
     if (adapter) {
-      if (this.disk) await this.disk.connect(includeQuota)
-      else await adapter.connect()
+      if (this.disk) {
+        if (this.platform === 'ctfile') {
+          // A refreshed reader must either re-open its chosen space or
+          // fail closed. A default-space change cannot redirect the job.
+          const target = workspace ?? this.workspace
+          await this.disk.connect(includeQuota, target)
+          this.workspace = this.disk.readSpace()
+        } else await this.disk.connect(includeQuota)
+      } else await adapter.connect()
       this.name = adapter.name
       this.used = adapter.used
       this.total = adapter.total
@@ -361,7 +371,10 @@ export class Personal {
   async list(parent: string, firstPageOnly: boolean = false): Promise<DriveFile[]> {
     if (this.bound && !this.bound()) throw new Error('登录状态已变更，请重新打开网盘')
     if (this.extra) return this.extra.list(parent)
-    if (this.disk) return this.disk.list(parent)
+    if (this.disk) {
+      if (this.platform === 'ctfile' && parent === '@spaces') return this.disk.spaces()
+      return this.disk.list(parent)
+    }
     if (this.other) return this.other.list(parent, firstPageOnly)
     const files: DriveFile[] = []
     const ids = new Set<string>()

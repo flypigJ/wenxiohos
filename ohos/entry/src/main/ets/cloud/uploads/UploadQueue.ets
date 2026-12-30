@@ -1,4 +1,5 @@
-// A foreground queue scoped to this process, independent of any ArkUI page.
+// Foreground transfers are independent of any ArkUI page. Verified personal
+// copies can be reopened manually after rechecking both drives.
 // No URI, credential, upload ticket or file content enters transfer history.
 import { ApplicationStateChangeCallback, common } from '@kit.AbilityKit'
 import { picker } from '@kit.CoreFileKit'
@@ -10,6 +11,7 @@ import { copyByteLimit, MAX_COPY_SELECTION, uploadSupported, validName, validPar
 import { UploadSelection } from './UploadSelection'
 import { uploadError } from './PersonalUpload'
 import { UploadRow, UploadSlots, UploadTask, uploadKey, copyCurrent } from './UploadTask'
+import { CopyRecovery } from './CopyRecovery'
 
 export { UploadRow }
 
@@ -38,11 +40,16 @@ export class UploadQueue {
   private static draining: Set<number> = new Set()
   private static pumping: boolean = false
   private static foreground: boolean = true
+  private static recovery?: CopyRecovery
+  private static opening?: Promise<CopyRecovery>
+  private static clearPending: boolean = false
+  private static context?: common.UIAbilityContext
   private static app?: common.ApplicationContext
   private static timer: number = -1
   private static lifecycle: ApplicationStateChangeCallback = {
     onApplicationBackground: () => {
       UploadQueue.foreground = false
+      UploadQueue.recovery?.pause()
       for (const task of UploadQueue.jobs) {
         if (task.running) task.stop('background')
       }
@@ -54,6 +61,46 @@ export class UploadQueue {
       UploadQueue.publish()
       UploadQueue.pump()
     }
+  }
+
+  static async restore(context: common.UIAbilityContext): Promise<void> {
+    UploadQueue.context = context
+    if (!UploadQueue.recovery) {
+      const opening = UploadQueue.opening ?? CopyRecovery.open(context, UploadQueue.unconfirmed)
+      UploadQueue.opening = opening
+      try {
+        const recovery = await opening
+        if (UploadQueue.clearPending) {
+          recovery.forget()
+          UploadQueue.clearPending = false
+        }
+        UploadQueue.recovery = recovery
+      }
+      finally { UploadQueue.opening = undefined }
+    }
+    UploadQueue.publish()
+  }
+
+  static refreshCopies(): void {
+    for (const task of UploadQueue.jobs) {
+      if (task.journal && task.revoked()) {
+        task.stop('account')
+        UploadQueue.stopGroup(task, 'account')
+      }
+    }
+    UploadQueue.collect()
+    UploadQueue.publish()
+  }
+
+  static forgetCopies(): void {
+    for (const task of UploadQueue.jobs) {
+      if (task.copying) task.stop('remove')
+    }
+    // A sign-out can race the asynchronous database open during startup.
+    if (UploadQueue.recovery) UploadQueue.recovery.forget()
+    else UploadQueue.clearPending = true
+    UploadQueue.refreshCopies()
+    UploadQueue.pump()
   }
 
   static supports(platform: string): boolean {
@@ -71,8 +118,8 @@ export class UploadQueue {
   }
 
   static rows(): UploadRow[] {
-    return UploadQueue.jobs.filter((task: UploadTask) => !task.removed)
-      .map((task: UploadTask) => task.snapshot()).reverse()
+    return UploadQueue.jobs.filter((task: UploadTask) => !task.removed && UploadQueue.recovery?.shows(task) !== false)
+      .map((task: UploadTask) => task.snapshot()).reverse().concat(UploadQueue.recovery?.rows() ?? [])
   }
 
   static watch(handler: Changed): () => void {
@@ -101,8 +148,14 @@ export class UploadQueue {
   }
 
   private static collect(): void {
-    UploadQueue.jobs = UploadQueue.jobs.filter((item: UploadTask) => !item.removed || item.running)
-    if (UploadQueue.picking || UploadQueue.jobs.some((item: UploadTask) => item.pending())) return
+    UploadQueue.jobs = UploadQueue.jobs.filter((item: UploadTask) => {
+      if (item.journal && !item.running && !item.pending()) {
+        try { if (UploadQueue.recovery?.retire(item)) return false }
+        catch { return true } // Keep the receipt until the database is available again.
+      }
+      return !item.removed || item.running
+    })
+    if (UploadQueue.picking || UploadQueue.recovery?.busy() || UploadQueue.jobs.some((item: UploadTask) => item.pending())) return
     if (UploadQueue.timer !== -1) clearInterval(UploadQueue.timer)
     UploadQueue.timer = -1
     if (!UploadQueue.foreground) return
@@ -178,6 +231,13 @@ export class UploadQueue {
     try {
       UploadQueue.observe(context)
       guard()
+      // Local files and public shares can collide with an earlier private
+      // copy as well. Wait for its receipts before opening any picker.
+      if (!UploadQueue.recovery) {
+        try { await UploadQueue.restore(context) }
+        catch { throw new Error('copy-read') }
+        guard()
+      }
       const secret = await uploadAccess(platform, undefined, target)
       guard()
       if (!secret) throw new Error('login')
@@ -196,7 +256,7 @@ export class UploadQueue {
         const task = new UploadTask(id, platform, destination, selection, binding, current, UploadQueue.unconfirmed,
           scope, workspace, target, group)
         if (UploadQueue.unconfirmed.has(task.target)) throw new Error('pending')
-        if (targets.has(task.target) || UploadQueue.jobs.some((item: UploadTask) =>
+        if (targets.has(task.target) || UploadQueue.recovery?.hasTarget(task.target) || UploadQueue.jobs.some((item: UploadTask) =>
           item.target === task.target && (item.pending() || item.running))) throw new Error('repeat')
         targets.add(task.target)
         pending.push(task)
@@ -223,11 +283,14 @@ export class UploadQueue {
       guard()
       if (await uploadAccess(platform, secret, target) !== secret) throw new Error('account')
       guard()
+      if (sources && target) UploadQueue.recovery?.register(sources, pending, workspace)
       UploadQueue.jobs = UploadQueue.jobs.concat(pending)
       UploadQueue.publish()
       UploadQueue.pump()
       return pending.length
     } catch (err) {
+      if ((err as Error).message === 'copy-read') throw new Error('无法读取复制进度，请先检查设备存储空间')
+      if ((err as Error).message === 'copy-history') throw new Error('无法保存复制进度，请检查设备存储空间')
       throw new Error(uploadError(current() ? (err as Error).message : 'account', false))
     } finally {
       UploadQueue.picking = false
@@ -237,7 +300,8 @@ export class UploadQueue {
 
   static pause(id: string): void {
     const task = UploadQueue.jobs.find((item: UploadTask) => item.id === id)
-    if (!task || (!task.running && !task.queued)) return
+    if (!task) { UploadQueue.recovery?.pause(id); return }
+    if (!task.running && !task.queued) return
     task.stop('pause')
     UploadQueue.publish()
     UploadQueue.pump()
@@ -245,16 +309,43 @@ export class UploadQueue {
 
   static start(id: string): void {
     const task = UploadQueue.jobs.find((item: UploadTask) => item.id === id)
-    if (!task || !UploadQueue.foreground) return
+    if (!UploadQueue.foreground) return
+    if (!task) {
+      const recovery = UploadQueue.recovery
+      const context = UploadQueue.context
+      if (recovery && context) UploadQueue.reopen(id, context, recovery)
+      return
+    }
     task.start()
     UploadQueue.collect()
     UploadQueue.publish()
     UploadQueue.pump()
   }
 
+  private static async reopen(id: string, context: common.UIAbilityContext, recovery: CopyRecovery): Promise<void> {
+    UploadQueue.observe(context)
+    try {
+      const opening = recovery.reopen(id, context, UploadQueue.unconfirmed, ++UploadQueue.serial, (task: UploadTask) => {
+        if (!UploadQueue.foreground) throw new Error('background')
+        if (UploadQueue.jobs.some((item: UploadTask) => item.target === task.target &&
+          (item.pending() || item.running))) throw new Error('repeat')
+        UploadQueue.jobs.push(task)
+      })
+      UploadQueue.publish()
+      await opening
+    } finally {
+      UploadQueue.refreshCopies()
+      UploadQueue.pump()
+    }
+  }
+
   static remove(id: string): void {
     const task = UploadQueue.jobs.find((item: UploadTask) => item.id === id)
-    if (!task) return
+    if (!task) {
+      try { UploadQueue.recovery?.remove(id) } catch {}
+      UploadQueue.refreshCopies()
+      return
+    }
     task.stop('remove')
     UploadQueue.collect()
     UploadQueue.publish()

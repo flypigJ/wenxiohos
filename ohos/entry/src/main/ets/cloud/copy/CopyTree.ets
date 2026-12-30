@@ -9,7 +9,7 @@ import { DriveFile, contentMd5, copyEntryKey } from '../Files'
 import { Personal } from '../Personal'
 import { validName, validParent } from '../uploads/UploadFile'
 import { WifiAccess } from '../../transfers/WifiAccess'
-import { CopyNode, CopyPlan, CopySource } from './CopySource'
+import { CopyNode, CopyOrigin, CopyPlan, CopySource } from './CopySource'
 import { copyRateLimited, copySelection } from './CopyPolicy'
 import { DriveCopy } from './DriveCopy'
 import { ShareOrigin, ShareReader, shareIdentity } from './ShareOrigin'
@@ -95,7 +95,7 @@ class TreeReader {
     return result
   }
 
-  async start(wifi: boolean, check: () => void): Promise<void> {
+  async start(wifi: boolean, check: () => void, workspace?: string): Promise<void> {
     this.guard(check)
     if (this.drive || this.sharedReader) return
     if (wifi) {
@@ -118,7 +118,11 @@ class TreeReader {
     }), check)
     this.guard(check)
     if (!drive) throw new Error('account')
-    await this.network(drive.connect(), check)
+    if (this.platform === 'ctfile' && (this.target || workspace !== undefined)) {
+      if (!workspace || !/^[1-9]\d{0,31}$/.test(workspace)) throw new Error('copy-changed')
+      await this.network(drive.connect(false, workspace), check)
+      if (drive.readWorkspace() !== workspace) throw new Error('copy-changed')
+    } else await this.network(drive.connect(), check)
   }
 
   async list(id: string, check: () => void, relative: DriveFile[] = []): Promise<DriveFile[]> {
@@ -159,7 +163,7 @@ class SourceFolder {
     this.row = row
     this.parent = parent
     this.depth = parent ? parent.depth + 1 : 0
-    this.node = { name: row.name, parent: parent?.node, identity: '', remote: '',
+    this.node = { name: row.name, parent: parent?.node, identity: '', remote: '', directory: row,
       verify: (check: () => void): Promise<void> => verify(this, check) }
   }
 }
@@ -219,6 +223,11 @@ export class CopyTree implements CopySource {
       return (this.share ? this.share.valid() : !!this.owner) && this.current() && this.requested() && (!this.target || this.target.valid()) &&
         this.owner === AccountStore.ownerId(this.platform)
     } catch { return false }
+  }
+
+  origin(): CopyOrigin | undefined {
+    if (this.share || !this.target || !this.owner) return undefined
+    return { platform: this.platform, ownerId: this.owner, parent: this.parent, wifi: this.wifi, item: this.root }
   }
 
   checkNetwork(): void { this.reader?.checkNetwork() }
@@ -411,7 +420,7 @@ export class CopyTree implements CopySource {
       if ((!this.share && (!personalDownload(this.platform) || !validParent(this.platform, this.parent))) ||
         !this.root.folder || this.root.id === this.parent) throw new Error('copy-reply')
       this.validate(this.root, this.parent)
-      await reader.start(this.wifi, check)
+      await reader.start(this.wifi, check, this.root.spaceId)
       await this.locate(reader, undefined, this.root, check)
       if (this.snapshot) {
         // Match by source identity, independent of list order. Never replace

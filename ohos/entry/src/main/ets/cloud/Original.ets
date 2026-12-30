@@ -138,6 +138,8 @@ export function downloadRefresh(link: Link, file: DriveFile, stack: DriveFile[],
   const verified = measured?.bytes
   const wifi = measured?.wifi === true
   const baidu = platform === 'baidu'
+  if (personal && platform === 'ctfile' && (!file.spaceId || !/^[1-9]\d{0,31}$/.test(file.spaceId) ||
+    stack.some((dir: DriveFile) => dir.spaceId !== file.spaceId))) return undefined
   // Only a 123 public playlist can have an unrelated signed-in viewer.
   // Preserve guest verification and revoke the resolver on any profile change.
   if (publicViewer && (platform !== 'pan123' || personal || authenticated || owner ||
@@ -189,7 +191,10 @@ export function downloadRefresh(link: Link, file: DriveFile, stack: DriveFile[],
         // before checking so even that late handle is closed in finally.
         release = (): void => drive.close()
         check()
-        await drive.connect()
+        if (platform === 'ctfile') {
+          await drive.connect(false, selected.spaceId)
+          if (drive.readWorkspace() !== selected.spaceId) throw new Error('存储空间已变更，请重新选择')
+        } else await drive.connect()
         check()
         let rows = await drive.list(path[0]?.space ? '@spaces' : '0')
         check()

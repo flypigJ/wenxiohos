@@ -329,30 +329,45 @@ test('CTFile changes of default workspace cannot reuse IDs from a different read
   assert.equal(state.tasks.length, 1)
   assert.ok(calls.at(-1).endsWith('workspace/manage/list'))
   const other = model.account.forkReader()
-  await other.connect()
+  await assert.rejects(other.connect(), /存储空间不可用/)
+  assert.equal(other.readWorkspace(), '')
+  await other.connect(false, '2')
   const [after] = await other.list('0')
   assert.equal(after.spaceId, '2')
   await assert.rejects(other.direct(before), /空间/)
   assert.equal(calls.filter(path => path.endsWith('fetch-url')).length, 1)
 
+  // Old favorites predate the read-only flag and the workspace column.
+  const owned = {...before,readOnly:false}
   let raw = JSON.stringify([{ id: '11111111-1111-1111-1111-111111111111', path: [],
-    file: { ...before, spaceId: undefined }, note: 'legacy', createdAt: 1 }])
+    file: { ...owned, spaceId: undefined }, note: 'legacy', createdAt: 1 }])
   const shelf = new FileFavorites('ctfile', { valid: () => true, records: async change => {
     if (change) raw = change(raw)
     return raw
   } })
-  const savedFiles = await shelf.save([], before)
+  assert.equal(before.readOnly,true)
+  await assert.rejects(shelf.save([],before),/无法收藏/)
+  const savedFiles = await shelf.save([], owned)
   assert.equal(savedFiles.length, 2)
   assert.equal(savedFiles[1].note, 'legacy')
-  assert.equal(shelf.locate(savedFiles[0], [before]), before)
+  assert.equal(shelf.locate(savedFiles[0], [owned]), owned)
+  assert.equal(shelf.locate(savedFiles[0], [before]), undefined)
   assert.equal(shelf.locate(savedFiles[0], [after]), undefined)
   assert.equal(shelf.locate(savedFiles[1], [after]), undefined)
   Object.assign(model, { mode: '收藏', sheetVisible: true, shelf, savedFiles, favoritesReady: true, readOnly: () => false, parent: () => '0' })
   assert.deepEqual(model.savedKeys(), ['f:' + before.id])
   model.account = other
   assert.deepEqual(model.savedKeys(), [])
-  for (const saved of savedFiles) await model.locateFavorite(saved.id)
-  assert.equal(model.mode, '收藏')
+  const tried=[]
+  model.closeSheet=()=>{model.sheetVisible=false}
+  model.switchWorkspace=async id=>{tried.push(id);return false}
+  for (const saved of savedFiles) {
+    model.sheetVisible=true
+    await model.locateFavorite(saved.id)
+  }
+  assert.deepEqual(tried,['1'])
+  assert.equal(model.account.readWorkspace(),'2')
+  assert.equal(state.tasks.length,1)
 })
 
 test('a KiB directory estimate never enters the transfer queue as a byte count',async()=>{

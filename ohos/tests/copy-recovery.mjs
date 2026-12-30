@@ -1,0 +1,340 @@
+// Cold restarts share only an in-memory SQLite database. Exercise metadata
+// and rapid receipts without reading or creating file content or any account.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { randomUUID, createHash } from 'node:crypto'
+import { DatabaseSync } from 'node:sqlite'
+import { loadDrive } from './support/drive.mjs'
+
+const tick = () => new Promise(resolve => setImmediate(resolve))
+const modules = ['Capabilities.ts', 'copy/CopyPolicy.ets', 'copy/CopySource.ets', 'copy/DriveCopy.ets',
+  'copy/CopyTree.ets', 'uploads/UploadFile.ets', 'uploads/UploadTask.ets', 'uploads/CopyCheckpoint.ets',
+  'uploads/CopyRecovery.ets', 'uploads/UploadQueue.ets']
+
+function setup(t, from = 'uc') {
+  const sqlite = new DatabaseSync(':memory:')
+  t.after(() => sqlite.close())
+  const owner = randomUUID(), target = randomUUID()
+  const context = {getApplicationContext: () => ({on(_, cb) {s.lifecycle = cb}, off() {}})}
+  const root = {id:'d10', folder:true, bytes:0, name:'root', download:'private-url', grant:'private-grant'}
+  const entries = ['a','b'].map((name, i) => ({name, id:'source-' + name, folder:false, bytes:10 + i, modified:1,
+    md5:(i + 1).toString().repeat(32), download:'private-url', grant:'private-grant'}))
+  if (from === 'ctfile') for (const row of [root, ...entries]) row.spaceId = '7'
+  const s = {owner, root, entries, writes:[], verified:[], checks:[], workspaces:[], phase:'before',
+    sourceSubject: 'source', targetSubject: 'destination', verifiedOwners:true}
+  const db = {
+    executeSql(sql) {sqlite.exec(sql)},
+    querySql(sql) {
+      const rows = sqlite.prepare(sql).all().map(Object.values)
+      let i = -1
+      return {goToNextRow: () => ++i < rows.length, getString: n => rows[i][n], close() {}}
+    },
+    executeSync(sql, args = []) {
+      if (s.storageFailure && sql.startsWith('INSERT OR REPLACE INTO receipts')) throw new Error('disk')
+      sqlite.prepare(sql).run(...args)
+    },
+    beginTransaction() {sqlite.exec('BEGIN')}, commit() {sqlite.exec('COMMIT')}, rollBack() {sqlite.exec('ROLLBACK')}
+  }
+  s.saved = () => ['copies', 'receipts'].flatMap(table => sqlite.prepare('SELECT * FROM ' + table).all())
+  const binding = {ownerId:target, platform:'pan123', valid:() => s.owner === owner}
+  const env = {
+    relationalStore:{SecurityLevel:{S4:4}, getRdbStore(_, config) {
+      assert.equal(config.encrypt, true)
+      assert.equal(config.allowRebuild, false)
+      if (s.readFailure) throw new Error('disk')
+      if (s.waitForStorage) return s.waitForStorage.then(() => db)
+      return db
+    }},
+    UploadRow:null, UploadSelection:class {}, deviceInfo:{sdkApiVersion:26},
+    setInterval: () => 1, clearInterval() {}, Queue:{options: () => ({wifi:false})},
+    hash:{createHash(kind) {
+      const hash = createHash(kind)
+      return {update(bytes) {hash.update(Buffer.from(bytes))}, digest:() => hash.digest('hex')}
+    }},
+    AccountStore:{
+      ownerId: id => id === from ? s.owner : target, ownerAvailable: (_, id) => id === target,
+      watching: () => binding.valid, watchCopy: b => b.valid, canRelogin: () => s.verifiedOwners,
+      active: () => ({subject:'source'}), verifyCopy: (b, subject) => b === binding && subject === 'destination',
+      bindCopy(platform, id, source) {
+        assert.deepEqual([platform, id, source], ['pan123', target, from])
+        return binding
+      }
+    },
+    DriveLogin:{async open(platform, selected) {
+      assert.equal(selected, platform === from ? undefined : binding)
+      return {
+        async connect(_, space) { if (platform === 'ctfile') s.workspaces.push(space) },
+        readWorkspace: () => s.space ?? '7',
+        async list(parent) {
+          if (s.wait) await s.wait
+          return platform === from ? (parent === '0' ? [root] : entries) : []
+        },
+        async identify() {
+          s.checks.push(platform)
+          return platform === from ? s.sourceSubject : s.targetSubject
+        },
+        close() {}
+      }
+    }},
+    uploadAccess: async () => 'private-credential', uploadParent: async (_, parent) => parent, uploadError: reason => reason,
+    UploadSession:class {
+      constructor(_, parent) {this.parent = parent}
+      set submitted(value) {
+        if (value && !this.sent) this.beforeSubmit?.()
+        if (!value && this.sent && !this.reservation) this.afterDecline?.()
+        this.sent = value
+      }
+      get submitted() {return this.sent}
+      check() {}
+      async checkAccount() {}
+      close() {}
+      async copyVacancy() {return true}
+      async directory(name, previous) {
+        if (!previous) {
+          this.submitted = true
+          s.writes.push(name)
+        } else if (previous !== '31' || s.replacedDirectory) throw new Error('replaced')
+        return {id:'31'}
+      }
+      async verifyCompleted(name, size, identity, digest) {
+        s.verified.push([name,size,identity,digest])
+        if (s.replacedFile) throw new Error('replaced')
+      }
+    },
+    supportsRapid: () => true,
+    async reuseOriginal(session, file) {
+      if (file.name === 'b' && s.phase === 'before') throw new Error('network')
+      session.submitted = true
+      if (file.name === 'b' && s.phase === 'declined') {
+        session.submitted = false
+        throw new Error('network')
+      }
+      if (s.phase === 'crash-at-confirm') s.storageFailure = true
+      s.writes.push(file.name)
+      if (file.name === 'b' && s.phase === 'during') throw new Error('network')
+      return 'remote-' + file.name
+    }
+  }
+  s.restart = async () => {
+    const {UploadQueue:q, DriveCopy, CopyTree} = loadDrive(modules, ['UploadQueue','DriveCopy','CopyTree'], env)
+    DriveCopy.prototype.prepare = async function (check, _, reuse) {
+      check()
+      await reuse('1'.repeat(32))
+    }
+    if (s.cleanupFailure) DriveCopy.prototype.dispose = async () => {throw new Error('cleanup')}
+    s.pick = () => q.pick(context, 'pan123', '0')
+    s.share = () => q.copy(context, 'pan123', '0', [{...entries[1],valid:binding.valid}], '', binding)
+    await q.restore(context)
+    q.setConcurrency(1)
+    s.q = q
+    s.enqueue = () => q.copy(context, 'pan123', '0', [new CopyTree(context, from, '0', root, false, binding.valid, binding)], '', binding)
+    s.single = () => q.copy(context, 'pan123', '0',
+      [new DriveCopy(context, from, root.id, entries[1], false, binding.valid, binding)], '', binding)
+    s.resume = async () => {
+      const id = q.rows()[0].id
+      q.start(id)
+      q.start(id)
+      await tick()
+    }
+  }
+  return s
+}
+
+async function interrupted(t, from) {
+  const s = setup(t, from)
+  await s.restart()
+  await s.enqueue()
+  await tick()
+  assert.deepEqual(s.writes, ['root','a'])
+  assert.equal(s.q.rows()[0].completed, 1)
+  assert.doesNotMatch(JSON.stringify(s.saved()), /private-|source-[ab]|11111111111111111111111111111111/)
+  s.phase = 'ok'
+  await s.restart()
+  assert.equal(s.q.rows()[0].active, false)
+  assert.equal(s.q.rows()[0].done, 10)
+  assert.deepEqual(s.checks, [])
+  return s
+}
+
+test('cold restore is inert, rebinds both owners and skips confirmed files regardless of list order', async t => {
+  const s = await interrupted(t)
+  await assert.rejects(s.enqueue(), /repeat/)
+  s.entries.reverse()
+  await s.resume()
+  assert.deepEqual(s.checks, ['uc','pan123'])
+  assert.deepEqual(s.verified, [['a',10,'remote-a','1'.repeat(32)]])
+  assert.deepEqual(s.writes, ['root','a','b'])
+  assert.equal(s.q.rows()[0].finished, true)
+  assert.deepEqual(s.saved(), [])
+})
+
+test('local uploads and share copies wait for recovery and respect previous unconfirmed names after read errors', async t => {
+  const s = setup(t)
+  await s.restart()
+  s.phase = 'during'
+  await s.single()
+  await tick()
+  assert.deepEqual(s.writes, ['b'])
+  s.readFailure = true
+  await assert.rejects(s.restart(), /disk/)
+  await assert.rejects(s.pick(), /无法读取复制进度/)
+  await assert.rejects(s.share(), /无法读取复制进度/)
+  s.readFailure = false
+  let read
+  s.waitForStorage = new Promise(resolve => { read = resolve })
+  let ended = false
+  const pending = assert.rejects(s.share().finally(() => { ended = true }), /pending/)
+  await tick()
+  assert.equal(ended, false)
+  read()
+  await pending
+  assert.deepEqual(s.writes, ['b'])
+})
+
+test('a lost receipt keeps the root locked and never resubmits after a restart', async t => {
+  const s = setup(t)
+  await s.restart()
+  s.phase = 'during'
+  await s.enqueue()
+  await tick()
+  assert.deepEqual(s.writes, ['root','a','b'])
+  await s.restart()
+  assert.equal(s.q.rows()[0].retryable, false)
+  assert.equal(s.q.rows()[0].uncertain, true)
+  await s.resume()
+  await assert.rejects(s.enqueue(), /pending/)
+  assert.deepEqual(s.checks, [])
+  assert.deepEqual(s.writes, ['root','a','b'])
+})
+
+test('an explicit miss releases only a provisional marker and a single file can continue manually', async t => {
+  const s = setup(t)
+  s.phase = 'declined'
+  await s.restart()
+  await s.single()
+  await tick()
+  assert.equal(s.saved().length, 1)
+  await s.restart()
+  assert.equal(s.q.rows()[0].retryable, true)
+  assert.deepEqual(s.writes, [])
+  s.phase = 'ok'
+  await s.resume()
+  assert.deepEqual(s.writes, ['b'])
+  assert.deepEqual(s.saved(), [])
+})
+
+test('a lost database acknowledgement after a write cannot unlock or resubmit the single file', async t => {
+  const s = setup(t)
+  s.phase = 'crash-at-confirm'
+  await s.restart()
+  await s.single()
+  await tick()
+  s.storageFailure = false
+  await s.restart()
+  assert.equal(s.q.rows()[0].uncertain, true)
+  await s.resume()
+  assert.deepEqual(s.writes, ['b'])
+  assert.deepEqual(s.checks, [])
+})
+
+test('a confirmed single file with a cleanup error keeps the warning and cannot be sent twice', async t => {
+  const s = setup(t)
+  s.phase = 'ok'
+  s.cleanupFailure = true
+  await s.restart()
+  await s.single()
+  await tick()
+  assert.equal(s.q.rows()[0].error, 'copy-cleanup')
+  assert.equal(s.q.rows()[0].retryable, false)
+  assert.deepEqual(s.saved(), [])
+  await s.resume()
+  assert.deepEqual(s.writes, ['b'])
+})
+
+test('changed accounts, changed source content and replaced target receipts all stop before a new write', async t => {
+  const s = await interrupted(t)
+  const owner = s.owner
+  s.owner = randomUUID()
+  assert.deepEqual(s.q.rows(), [])
+  s.owner = owner
+  for (const field of ['sourceSubject', 'targetSubject', 'replacedDirectory', 'replacedFile']) {
+    const original = s[field]
+    s[field] = 'changed'
+    await s.resume()
+    assert.ok(s.q.rows()[0].error, field)
+    assert.deepEqual(s.writes, ['root','a'], field)
+    s[field] = original
+  }
+  s.entries[0].md5 = '3'.repeat(32)
+  await s.resume()
+  assert.equal(s.q.rows()[0].error, 'copy-changed')
+  assert.deepEqual(s.writes, ['root','a'])
+})
+
+test('switching the source hides a live interrupted job and the finished row from other users', async t => {
+  const s = setup(t)
+  const original = s.owner
+  await s.restart()
+  await s.enqueue()
+  await tick()
+  s.owner = randomUUID()
+  s.q.refreshCopies()
+  assert.deepEqual(s.q.rows(), [])
+  s.owner = original
+  s.phase = 'ok'
+  s.q.refreshCopies()
+  assert.equal(s.q.rows()[0].retryable, true)
+  await s.resume()
+  assert.equal(s.q.rows()[0].finished, true)
+  s.owner = randomUUID()
+  assert.deepEqual(s.q.rows(), [])
+})
+
+test('non-default CTFile source space survives a restart and a redirected space is refused', async t => {
+  const s = await interrupted(t, 'ctfile')
+  s.space = '8'
+  await s.resume()
+  assert.equal(s.q.rows()[0].error, 'space')
+  assert.deepEqual(s.writes, ['root','a'])
+  s.space = '7'
+  await s.resume()
+  assert.deepEqual(s.writes, ['root','a','b'])
+  assert.deepEqual(s.workspaces, ['7','7','7','7'])
+})
+
+test('removing a pending recheck cannot resurrect it, and clearing the queue erases the encrypted book', async t => {
+  const s = await interrupted(t)
+  let settle
+  s.wait = new Promise(resolve => {settle = resolve})
+  await s.resume()
+  assert.equal(s.q.rows()[0].active, true)
+  s.q.remove(s.q.rows()[0].id)
+  settle()
+  await tick()
+  assert.deepEqual(s.q.rows(), [])
+  assert.deepEqual(s.saved(), [])
+  assert.deepEqual(s.writes, ['root','a'])
+  s.phase = 'before'
+  await s.enqueue()
+  await tick()
+  assert.ok(s.saved().length)
+  s.q.forgetCopies()
+  assert.deepEqual(s.saved(), [])
+  assert.deepEqual(s.q.rows(), [])
+})
+
+test('failure to commit the submitting marker blocks the write, unverified owners leave no archive', async t => {
+  const s = setup(t)
+  await s.restart()
+  s.storageFailure = true
+  await s.enqueue()
+  await tick()
+  assert.deepEqual(s.writes, [])
+  assert.match(s.q.rows()[0].error, /保存复制进度/)
+  s.q.remove(s.q.rows()[0].id)
+  s.verifiedOwners = false
+  await s.enqueue()
+  await tick()
+  assert.deepEqual(s.saved(), [])
+  assert.deepEqual(s.writes, ['root','a'])
+})

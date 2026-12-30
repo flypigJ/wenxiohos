@@ -53,6 +53,7 @@ import { MAX_COPY_SELECTION } from './uploads/UploadFile'
 import { TemporaryCopies } from './TemporaryCopies'
 import { driveLength, MeasuredFile } from '../transfers/DriveLength'
 import { downloadRefresh, mediaRefresh, originalFile } from './Original'
+import { canCopyDownload, copyableOriginal } from './DownloadLink'
 import { UcQuality, ucLabel, ucVideo } from './UcContent'
 import { UcPlayable } from './UcPlayable'
 
@@ -77,13 +78,14 @@ export struct CloudPanel {
   private preparing: boolean = false
   private resumeOwner: string = ''
   private resumeStack: DriveFile[] = []
+  private resumeWorkspace: string = ''
   @Prop web: boolean = false
   onClose: () => void = () => {}
   onPresence: (id: string, state: Presence) => void = () => {}
   onDownload: (url: string, name: string) => void = () => {}
   onMedia: (url: string, name: string, preview: boolean, headers: Record<string, string>, bytes: number,
     valid: () => boolean, refresh?: MediaRefresh, folder?: FolderPlaylist, release?: () => void) => void = () => {}
-  onCopy: (value: string) => Promise<boolean> = () => Promise.resolve(false)
+  onCopy: (value: string, local?: boolean) => Promise<boolean> = () => Promise.resolve(false)
   @State private picking: boolean = false
   @State private chosen: string[] = []
   private pendingDownload: DriveFile[] = []
@@ -431,7 +433,10 @@ export struct CloudPanel {
 
   private nativeDrive(): boolean { return nativeManagement(this.link.platform) }
 
-  private readOnly(): boolean { return this.drive && this.stack.some((f: DriveFile) => f.readOnly === true) }
+  private readOnly(): boolean {
+    return this.drive && (this.stack.some((f: DriveFile) => f.readOnly === true) ||
+      (this.link.platform === 'ctfile' && !this.account?.uploadSpace()))
+  }
 
   private canShare(): boolean {
     if (!this.drive) return shareRestore(this.link.platform)
@@ -447,12 +452,66 @@ export struct CloudPanel {
   }
 
   private spaceId(): string {
+    if (this.link.platform === 'ctfile' && this.account?.readWorkspace()) return '@ctfile:' + this.account.readWorkspace()
     if (this.stack.length && this.stack[0].spaceId) return this.stack[0].spaceId
     return this.items.some((item: DriveFile) => item.space) ? '' : this.items[0]?.spaceId ?? '0'
   }
 
+  // A CTFile space has its own root. Do not put its virtual chooser ID
+  // in the breadcrumb or hand it to the server as a directory.
+  private async switchWorkspace(id: string): Promise<boolean> {
+    const current = this.account
+    if (!this.drive || this.disposed || this.busy || this.scanning || this.web || this.pending || !current ||
+      this.link.platform !== 'ctfile' || !/^[1-9]\d{0,31}$/.test(id) || !this.listingCurrent?.()) return false
+    const read = ++this.driveRead
+    const active = (): boolean => !this.disposed && !this.web && read === this.driveRead &&
+      this.account === current && this.listingCurrent?.() === true
+    let next: Personal | undefined
+    this.busy = true
+    try {
+      next = current.forkReader()
+      await next.connect(false, id)
+      if (!active() || next.readWorkspace() !== id) return false
+      const rows = await next.list('0')
+      if (!active()) return false
+      if (rows.some((row: DriveFile) => row.spaceId !== id)) throw new Error('存储空间已变更，请刷新目录')
+      this.history.clear()
+      this.terms.clear()
+      this.clearSelection()
+      this.stopSearch()
+      this.setDirection(changeDirection(this.stack.length, 0))
+      this.folderStamp++
+      this.scrollOffset = 0
+      this.highlight = ''
+      this.pendingDownload = []
+      this.batchMessage = ''
+      this.error = ''
+      this.stack = []
+      this.items = rows
+      this.info = this.accountInfo(next)
+      this.account = next
+      next = undefined
+      current.close()
+      this.bindFavorites()
+      return true
+    } catch (err) {
+      if (active()) this.failure(err as Error)
+      return false
+    } finally {
+      next?.close()
+      if (read === this.driveRead && !this.disposed) this.busy = false
+    }
+  }
+
   private chooseSpace(space: DriveFile): void {
     if (!this.drive || !this.account || this.disposed || !this.sheetVisible || this.mode !== '空间' || !space.space || !space.id) return
+    if (this.link.platform === 'ctfile') {
+      if (!space.spaceId || space.id !== '@ctfile:' + space.spaceId) return
+      this.closeSheet()
+      this.switchWorkspace(space.spaceId)
+      touchFeedback()
+      return
+    }
     this.closeSheet()
     this.history.clear()
     this.terms.clear()
@@ -571,13 +630,18 @@ export struct CloudPanel {
     if (!shelf?.valid() || !this.drive || this.disposed || !this.sheetVisible || this.mode !== '收藏' || this.busy || this.pending) return
     const saved = this.savedFiles.find((row: FileFavorite) => row.id === id)
     if (!saved || !shelf.find(this.savedFiles, saved.path, saved.file)) return
-    if (this.link.platform === 'ctfile' && (!saved.file.spaceId || saved.file.spaceId !== this.account?.readWorkspace())) {
-      this.toast('原存储空间无法确认，请在对应空间重新收藏')
-      return
+    this.closeSheet()
+    if (this.link.platform === 'ctfile') {
+      const id = saved.file.spaceId
+      if (!id || saved.path.some((folder: DriveFile) => folder.spaceId !== id)) {
+        this.toast('原存储空间无法确认，请在对应空间重新收藏')
+        return
+      }
+      if (id !== this.account?.readWorkspace() && !await this.switchWorkspace(id)) return
+      if (this.shelf !== shelf || !shelf.valid() || this.account?.readWorkspace() !== id) return
     }
     const account = this.account
     if (!account) return
-    this.closeSheet()
     const read = ++this.driveRead
     const active = (): boolean => !this.disposed && !this.web && read === this.driveRead &&
       this.shelf === shelf && this.account === account && shelf.valid()
@@ -834,6 +898,7 @@ export struct CloudPanel {
     this.history.clear()
     this.resumeOwner = AccountStore.ownerId(id)
     this.resumeStack = this.resumeOwner ? this.stack.slice() : []
+    this.resumeWorkspace = id === 'ctfile' && this.resumeOwner ? account.readWorkspace() : ''
     this.onPresence(id, Presence.Check)
     this.clearFavorites()
     this.closeSheet()
@@ -913,7 +978,13 @@ export struct CloudPanel {
       this.resumeStack = []
       const same = this.resumeOwner && this.resumeOwner === AccountStore.ownerId(this.link.platform)
       this.resumeOwner = ''
-      if (same && previous.length) this.restorePath(account, previous)
+      const workspace = this.resumeWorkspace
+      this.resumeWorkspace = ''
+      if (same && workspace && this.link.platform === 'ctfile' && account.readWorkspace() !== workspace) {
+        this.switchWorkspace(workspace).then((ok: boolean) => {
+          if (ok && this.account?.readWorkspace() === workspace && previous.length) this.restorePath(this.account, previous)
+        })
+      } else if (same && previous.length) this.restorePath(account, previous)
       else if (account.loginPageSize > 0 && files.length >= account.loginPageSize) this.loadDrive([])
       else this.capacity(account)
     }, needsPage(this.link.platform) ? () => this.pageLogin() : undefined, this.isolated, (available: boolean, reason?: string) => {
@@ -1861,6 +1932,41 @@ export struct CloudPanel {
     if (choice && current()) this.confirmUc(video, choice, current)
   }
 
+  private async copyDownload(file: DriveFile): Promise<void> {
+    const owner = this.account
+    const parent = this.session
+    const platform = this.link.platform
+    if (this.busy || this.web || this.disposed || this.pending || this.scanning ||
+      this.drive !== !!owner || (!owner && !parent) || !canCopyDownload(platform, !!owner, file)) return
+    const current = this.liveFile(file)
+    if (!current || !this.listingCurrent?.()) { this.toast('请刷新目录后重试'); return }
+    const job = new FolderJob()
+    const stamp = this.folderStamp
+    const valid = (): boolean => this.job === job && !this.disposed && !this.web && stamp === this.folderStamp &&
+      this.account === owner && this.session === parent && this.listingCurrent?.() === true
+    this.job = job
+    this.scanning = true
+    this.batchMessage = '正在获取下载链接…'
+    try {
+      const session = parent?.fork() ?? new ShareSession(this.link)
+      this.scanSession = session
+      this.scanDrive = owner?.forkReader()
+      const address = await copyableOriginal(platform, current, this.stack.slice(), session, this.scanDrive, valid)
+      if (valid()) await this.onCopy(address, true)
+    } catch (err) {
+      if (valid()) {
+        if (owner && DriveLogin.expired(err as Error)) this.failure(err as Error)
+        else if (this.scanSession?.loginRequired && this.nativeDrive()) this.requestLogin([], undefined, DriveLogin.expired(err as Error))
+        else this.toast('该网盘未提供可单独使用的下载链接')
+      }
+    } finally {
+      if (this.job === job) {
+        this.batchMessage = ''
+        this.finishScan(job)
+      }
+    }
+  }
+
   private copyNames(items: DriveFile[]): void {
     this.onCopy(items.map((f: DriveFile) => f.name).join('\n'))
   }
@@ -1894,6 +2000,7 @@ export struct CloudPanel {
       this.presentSheet(name)
     } else if (name === '移动' || name === '转存') this.destination(items)
     else if (name === '下载') this.downloadBatch(items)
+    else if (name === '复制下载链接' && items.length === 1) this.copyDownload(item)
     else if (name === '下载可播放版本') {
       if (this.link.platform !== 'uc' || !this.drive || items.length !== 1 || !ucVideo(item)) return
       try { this.downloadUc(new UcPlayable(item, this.stack)) } catch (err) { this.failure(err as Error) }
@@ -2286,7 +2393,7 @@ export struct CloudPanel {
       if (this.favoritesReady) {
         MenuItem({ content: '文件收藏' }).enabled(!this.busy).onClick(() => { this.showFavorites() })
       }
-      if (['aliyun', 'c139', 'tianyi', 'wopan'].includes(this.link.platform)) {
+      if (['aliyun', 'c139', 'tianyi', 'wopan', 'ctfile'].includes(this.link.platform)) {
         MenuItem({ content: '切换空间' }).enabled(!this.busy).onClick(() => { this.presentSheet('空间') })
       }
       MenuItem({ content: '刷新' }).onClick(() => { this.load(this.stack) })

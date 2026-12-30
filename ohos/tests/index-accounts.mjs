@@ -12,7 +12,7 @@ const methods = ['makeGroups', 'refreshAccounts', 'noteLogin', 'setCapacity', 'u
   assert.ok(start >= 0, name)
   return page.slice(start, page.indexOf('\n  }', start) + 4)
 })
-const jobs = 'const TemporaryCopies = { schedule() {} };'
+const jobs = 'const TemporaryCopies = { schedule() {} }; const UploadQueue = { refreshCopies() {} };'
 const source = [jobs, read('cloud/AccountGroups.ts'), read('cloud/DriveLayout.ts'),
   'class Index {', ...methods, '}'].join('\n').replace(/^import .+$/gm, '').replace(/^export /gm, '')
 const load = new Function('providers', 'DriveLogin', 'nativeManagement', 'displaySize',

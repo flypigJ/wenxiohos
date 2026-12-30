@@ -4,7 +4,7 @@ import { fileIo as fs, hash } from '@kit.CoreFileKit'
 import { deviceInfo } from '@kit.BasicServicesKit'
 import { util } from '@kit.ArkTS'
 import { CopyBinding } from '../AccountStore'
-import { CopySource, CopyNode, CopyPlan } from '../copy/CopySource'
+import { CopyJournal, CopySource, CopyNode, CopyPlan } from '../copy/CopySource'
 import { copyByteLimit, UploadFile, UploadProgress, validName } from './UploadFile'
 import { UploadNode, UploadSelection } from './UploadSelection'
 import { sendFile, uploadError, reuseOriginal, supportsRapid } from './PersonalUpload'
@@ -69,6 +69,7 @@ export class UploadTask {
   readonly copying: boolean
   readonly target: string
   readonly ownerId: string
+  journal?: CopyJournal
   private account?: CopyBinding
   running: boolean = false
   queued: boolean = true
@@ -168,6 +169,16 @@ export class UploadTask {
 
   pending(): boolean { return !!this.selection || !!this.source }
 
+  restoreProgress(journal: CopyJournal, total: number, files: number): void {
+    this.journal = journal
+    if (!this.folder) return
+    this.total = total
+    this.files = files
+    this.verified = journal.done
+    this.done = journal.done
+    this.completed = journal.completed
+  }
+
   revoked(): boolean { return this.pending() && !this.owner() && this.stopped !== 'account' }
 
   networkInterrupted(): boolean {
@@ -259,10 +270,12 @@ export class UploadTask {
 
   private openSession(node: UploadNode | CopyNode, cookie: string): UploadSession {
     return this.openTarget(node.parent?.remote ?? this.parent, node.name, cookie,
-      this.platform === 'baidu' && node.parent ? node.parent.identity : this.workspace)
+      this.platform === 'baidu' && node.parent ? node.parent.identity : this.workspace,
+      this.journal ? node as CopyNode : undefined)
   }
 
-  private openTarget(parent: string, name: string, cookie: string, workspace: string = this.workspace): UploadSession {
+  private openTarget(parent: string, name: string, cookie: string, workspace: string = this.workspace,
+    node?: CopyNode): UploadSession {
     this.check()
     if (!parent) throw new Error('replaced')
     this.activeTarget = this.targetKey(parent, name)
@@ -270,6 +283,12 @@ export class UploadTask {
     this.session?.close()
     const session = new UploadSession(this.platform, parent, cookie, this.owner, workspace,
       this.source ? (): boolean => !this.networkInterrupted() : undefined, this.account)
+    const journal = this.journal
+    const address = this.activeTarget
+    if (journal) {
+      session.beforeSubmit = (): void => journal.submitting(node, address)
+      session.afterDecline = (): void => journal.declined(node, address)
+    }
     session.reservation = this.reservations.get(this.activeTarget) ?? ''
     this.session = session
     return session
@@ -403,6 +422,7 @@ export class UploadTask {
         identity = await this.send(session, handle, stat, await this.credentials(), publish)
       } else if (!identity || handle || !session.submitted) throw new Error('copy-reply')
       if (!identity) throw new Error('receipt')
+      this.journal?.confirmed(node, this.activeTarget, identity, source.bytes)
       if (node) node.identity = identity
       session.submitted = false
       this.completed++
@@ -432,6 +452,7 @@ export class UploadTask {
     if (!identity || destinations.has(identity) || (dir.remote && dir.remote !== result.id)) throw new Error('replaced')
     destinations.add(identity)
     const created = session.submitted
+    this.journal?.confirmed(dir as CopyNode, this.activeTarget, identity, 0)
     dir.remote = result.id
     dir.identity = identity
     session.submitted = false
@@ -531,6 +552,7 @@ export class UploadTask {
           worker = child
           child.queued = false
           child.running = true
+          child.journal = this.journal
           child.reservations = this.reservations
           child.interruptBatch = this.interruptBatch
           this.workers.add(child)
@@ -603,12 +625,20 @@ export class UploadTask {
       publish()
       await this.credentials()
       const plan = await source.scan(guard)
+      if (this.journal) {
+        this.journal.apply(plan)
+        this.verified = this.journal.done
+        this.completed = this.journal.completed
+        this.done = this.verified
+      }
       this.preflight(plan)
       const cookie = await this.credentials()
       this.phase = '检查目标目录'
       publish()
       const destinations = this.destinationIds()
+      // Recheck every previous receipt before creating any missing siblings.
       for (const dir of plan.directories) {
+        if (!dir.identity) continue
         await dir.verify(guard)
         await this.bindDirectory(dir, cookie, saved, destinations)
       }
@@ -620,7 +650,12 @@ export class UploadTask {
           verifier = this.openSession(node, cookie)
           prior = node.parent
         }
-        await verifier.verifyCompleted(node.name, node.source.bytes, node.identity)
+        await verifier.verifyCompleted(node.name, node.source.bytes, node.identity, node.source.origin?.()?.item.md5 ?? '')
+      }
+      for (const dir of plan.directories) {
+        if (dir.identity) continue
+        await dir.verify(guard)
+        await this.bindDirectory(dir, cookie, saved, destinations)
       }
       const pending = plan.files.filter((node: CopyNode) => !node.identity && !node.skipped)
       await this.folderFiles(pending, cookie, slots, publish, saved)
@@ -717,7 +752,7 @@ export class UploadTask {
       } else {
         this.phase = this.copying ? '复制失败' : '上传失败'
         this.done = this.verified
-        this.error = uploadError(reason, false)
+        this.error = reason === 'copy-history' ? '无法保存复制进度，请检查设备存储空间' : uploadError(reason, false)
         if (!FILE_FAILURES.includes(reason) && !['quota', 'flow', 'rate-limit', 'copy-space', 'copy-wifi'].includes(reason)) {
           this.forget()
         }

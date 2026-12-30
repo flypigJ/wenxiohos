@@ -203,6 +203,7 @@ struct Index {
       await Queue.init(this.context())
       TemporaryCopies.init(this.context())
       UploadQueue.setConcurrency(Queue.options().crossTransferConcurrent)
+      try { await UploadQueue.restore(this.context()) } catch { this.toast('未能读取中断的跨盘复制任务') }
       this.ready = true
     } catch { this.toast('传输服务启动失败，其他页面仍可使用') }
   }
@@ -353,9 +354,14 @@ struct Index {
     this.getUIContext().getPromptAction().showToast({ message, duration: 2300 })
   }
 
-  private async copy(text: string): Promise<boolean> {
+  private async copy(text: string, local: boolean = false): Promise<boolean> {
     try {
       const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text)
+      if (local) {
+        const property = data.getProperty()
+        property.shareOption = pasteboard.ShareOption.LOCALDEVICE
+        data.setProperty(property)
+      }
       await pasteboard.getSystemPasteboard().setData(data)
       this.toast('已复制')
       return true
@@ -651,11 +657,13 @@ struct Index {
 
   private clearAccounts(): void {
     this.getUIContext().showAlertDialog({
-      title: '退出所有网盘账号？', message: '将移除本机网盘账号、网页登录数据和账号内的文件收藏。收藏的分享链接和已下载文件会保留。',
+      title: '退出所有网盘账号？', message: '将移除本机网盘账号、网页登录数据、跨盘复制恢复记录和账号内的文件收藏。收藏的分享链接和已下载文件会保留。',
       primaryButton: { value: '取消', action: () => {} },
       secondaryButton: { value: '全部退出', fontColor: $r('app.color.danger'), action: async () => {
         try {
           await AccountStore.clear()
+          let copyCleared = true
+          try { UploadQueue.forgetCopies() } catch { copyCleared = false }
           this.quotas.clear()
           this.loginState.reset()
           this.makeGroups()
@@ -664,7 +672,7 @@ struct Index {
           webview.WebStorage.deleteAllData()
           webview.WebCookieManager.clearAllCookiesSync(true)
           webview.WebStorage.deleteAllData(true)
-          this.toast('已退出所有网盘账号')
+          this.toast(copyCleared ? '已退出所有网盘账号' : '已退出账号，部分复制记录未能清除')
         } catch { this.toast('未能清除全部网页登录数据') }
       } }
     })
@@ -889,6 +897,7 @@ struct Index {
 
   private noteLogin(id: string, status: Presence): void {
     TemporaryCopies.schedule()
+    UploadQueue.refreshCopies()
     if (!nativeManagement(id)) return
     if (status !== Presence.Active) this.quotas.delete(id)
     this.loginState.update(id, status)
@@ -1161,7 +1170,7 @@ struct Index {
             onCapacity: (id: string, used: number, total: number) => this.setCapacity(id, used, total),
             onPresence: (id: string, state: Presence) => this.noteLogin(id, state),
             onBackReady: (handler: (() => boolean) | undefined) => { this.cloudBack = handler },
-            onCopy: (value: string) => this.copy(value),
+            onCopy: (value: string, local?: boolean) => this.copy(value, local === true),
             onDownload: (url: string, title: string) => { this.add(url, title) },
             onMedia: (url: string, title: string, preview: boolean, headers: Record<string, string>, bytes: number,
               valid: () => boolean, refresh?: MediaRefresh, folder?: FolderPlaylist, release?: () => void) =>

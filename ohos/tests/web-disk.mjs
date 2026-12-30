@@ -153,6 +153,7 @@ test('only explicit Lanzou rejection 9 expires the account; throttling and permi
 })
 
 const ctOk=data=>({code:200,data})
+const ctAuth=ctOk({token:'synthetic-bearer',userid:'123'})
 const owned={id:'45',owner_id:'123',is_default:1,can_write:true}
 const object={fid:'f7',name:'one.bin',size:7,mtime:'1770000000'}
 const ctPage=(...results)=>ctOk({results,totalNum:results.length})
@@ -161,7 +162,7 @@ const linkReply={id:'f7',url:ctLink}
 const createRoute='/v4/file/share/create-individual-links'
 async function ctShare({initial=object,space=owned,spaces=ctOk({workspaces:[owned]}),
   listing=ctPage(initial),reply=ctOk({share_links:[linkReply]})}={}){
-  const s=open('ctfile',[ctOk({token:'synthetic-bearer',userid:'123'}),ctOk({workspaces:[space]}),
+  const s=open('ctfile',[ctAuth,ctOk({workspaces:[space]}),
     ctPage(initial),...(Array.isArray(spaces)?spaces:[spaces]),listing,reply])
   await s.drive.connect()
   const [item]=await s.drive.list('d4')
@@ -169,6 +170,105 @@ async function ctShare({initial=object,space=owned,spaces=ctOk({workspaces:[owne
   s.writes=()=>s.calls.filter(req=>req.url.pathname===createRoute)
   return s
 }
+
+test('CTFile resolves the default across pages, orders public then private and counts only owned quota',async()=>{
+  const first=ctOk({workspaces:[
+    {id:3,owner_id:'999',is_private:1,can_write:true,space_used:20,space_quota:30},
+    {id:'2',owner_id:'123',is_private:0,read_only:'1',space_used:5,space_quota:12}
+  ],has_more:'1',next_start:'7'})
+  const last=ctOk({workspaces:[{...owned,name:'Default',is_private:1,space_used:7,space_quota:10}],has_more:'false'})
+  const s=open('ctfile',[ctAuth,first,last])
+  await s.drive.connect()
+  assert.equal(s.drive.readSpace(),'45')
+  assert.equal(s.drive.uploadSpace(),'45')
+  assert.deepEqual([s.drive.used,s.drive.total],[12,22])
+  const spaces=await s.drive.spaces()
+  assert.ok(spaces.every(row=>row.space&&row.folder&&row.id==='@ctfile:'+row.spaceId))
+  assert.deepEqual(spaces.map(row=>[row.spaceId,row.name,row.readOnly]),[
+    ['45','Default',false],['2','公开空间',true],['3','私有空间',true]
+  ])
+  spaces[1].readOnly=false
+  assert.equal((await s.drive.spaces())[1].readOnly,true)
+  assert.deepEqual(s.calls.slice(1).map(req=>req.body),[{start:0,pagesize:100},{start:7,pagesize:100}])
+  s.drive.close()
+  await assert.rejects(s.drive.spaces())
+})
+
+test('CTFile binds every request to the selected nondefault space, including share revalidation',async()=>{
+  const first=ctOk({workspaces:[{...owned,id:'1'}],has_more:true})
+  const last=ctOk({workspaces:[{...owned,is_default:false}]})
+  const s=open('ctfile',[ctAuth,first,last,ctPage(object),first,last,ctPage(object),ctOk({share_links:[linkReply]})])
+  await s.drive.connect(false,'45')
+  assert.deepEqual(s.calls[2].body,{start:1,pagesize:100})
+  const [item]=await s.drive.list('0')
+  assert.equal(item.spaceId,'45')
+  assert.equal(await s.drive.shareLink('0',item,'',false),ctLink)
+  assert.ok(s.calls.filter(r=>r.url.pathname.startsWith('/v4/file/')).every(r=>r.body.workspace_id==='45'))
+})
+
+test('CTFile preserves long space IDs and stops pending writes and old listings when changing space',async()=>{
+  const id='9007199254740993'
+  const page='{"code":200,"data":{"workspaces":[{"id":45,"owner_id":"123","is_private":1},'+
+    '{"id":'+id+',"owner_id":"123","is_private":0}]}}'
+  const s=open('ctfile',[ctAuth,page,ctPage(object),ctAuth,page,
+    ctPage({...object,workspace_id:id}),ctOk({workspace_id:id,results:[],totalNum:0})])
+  await s.drive.connect()
+  assert.equal(s.drive.readSpace(),id)
+  const [item]=await s.drive.list('0')
+  const oldWrite=assert.rejects(s.drive.remove([item]),/空间/)
+  await s.drive.connect(false,'45')
+  await oldWrite
+  assert.equal(s.drive.uploadSpace(),'45')
+  assert.ok(!s.calls.some(r=>r.url.pathname.endsWith('/delete')))
+  await assert.rejects(s.drive.list('0'),/刷新/)
+  await assert.rejects(s.drive.list('0'),/刷新/)
+  s.cookie='ctfile_session=other'
+  await assert.rejects(s.drive.spaces(),/登录/)
+})
+
+test('CTFile rejects ambiguous, stalled or unavailable workspaces and clears prior write authority',async()=>{
+  const page=ctOk({workspaces:[owned]})
+  for(const [id,reply] of [
+    ['45',[ctOk({workspaces:[owned],has_more:true}),page]],
+    ['45',[ctOk({workspaces:[owned],has_more:true,next_start:0})]],
+    ['45',[ctOk({workspaces:[],has_more:true,next_start:7})]],
+    ['45',[ctOk({workspaces:[owned,{id:'0'}]})]],
+    ['45',[ctOk({workspaces:[owned],has_more:'unknown'})]],
+    ['99',[page]],['',[page]],['@ctfile:45',[page]]
+  ]){
+    const s=open('ctfile',[ctAuth,page,ctAuth,...reply])
+    await s.drive.connect()
+    await assert.rejects(s.drive.connect(false,id))
+    assert.equal(s.drive.readSpace(),'')
+    assert.equal(s.drive.uploadSpace(),'')
+    await assert.rejects(s.drive.spaces())
+    await assert.rejects(s.drive.createFolder('0','new'))
+    assert.ok(!s.calls.some(req=>req.url.pathname.startsWith('/v4/file/')))
+  }
+})
+
+test('CTFile permits read-only browsing but blocks all writes and stale selections before dispatch',async()=>{
+  for(const restriction of [{owner_id:'999'},{read_only:'true'},{can_write:'0'},{can_write:[1]}]){
+    const page=ctOk({workspaces:[owned,{...owned,id:'2',is_default:false,...restriction}]})
+    const s=open('ctfile',[ctAuth,page,ctPage(object),ctAuth,page])
+    await s.drive.connect(false,'2')
+    const [item]=await s.drive.list('0')
+    assert.equal(item.readOnly,true)
+    assert.equal(s.drive.uploadSpace(),'')
+    await assert.rejects(s.drive.createFolder('0','new'))
+    await assert.rejects(s.drive.prepareUpload('2','0',item.name,item.bytes,'0'.repeat(32)),/space/)
+    await assert.rejects(s.drive.shareLink('0',item,'',false))
+    item.readOnly=false
+    for(const expected of ['2','45']){
+      if(expected==='45')await s.drive.connect(false,expected)
+      assert.equal(s.drive.readSpace(),expected)
+      await assert.rejects(s.drive.writeName('0','new',item))
+      await assert.rejects(s.drive.move([item],'d4'))
+      await assert.rejects(s.drive.remove([item]))
+    }
+    assert.equal(s.calls.length,5)
+  }
+})
 
 test('CTFile shares exactly one current file or folder with account defaults in its own workspace',async()=>{
   for(const [initial,receipt,expected] of [
@@ -196,6 +296,9 @@ test('CTFile rejects nondefault options, foreign space, changed ownership and re
       const s=await ctShare(opts)
       await assert.rejects(s.run())
       assert.equal(s.writes().length,0)
+      assert.equal(s.drive.uploadSpace(),'')
+      await assert.rejects(s.drive.createFolder('0','new'))
+      assert.ok(!s.calls.some(req=>req.url.pathname.endsWith('/create-folder')))
     }
   }
   for(const listing of [ctPage(),ctPage(object,object),ctPage({...object,fid:'f8'}),ctPage({...object,name:'changed'}),
