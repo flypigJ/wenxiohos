@@ -24,6 +24,9 @@ export function browseOnlyEntry(platform: string, drive: boolean, item: DriveFil
   return platform === 'baidu' && (drive || item.folder) && !item.grant
 }
 
+// Three shortcuts share the same compact width in lists, search and favorites.
+export const FILE_MENU_WIDTH: number = 224
+
 // The system captures the touched row or grid tile in its own render context.
 // Deferring a free @Builder through an options callback loses that context.
 export function fileMenuOptions(): ContextMenuOptions {

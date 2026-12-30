@@ -11,7 +11,7 @@ import { namePinyin } from './NameTransliterator'
 import { kind } from '../core/Links'
 import { ucVideo } from './UcContent'
 import { canCopyDownload } from './DownloadLink'
-import { ActionTile, FileAction, fileCommandIcon, fileMaterial, fileMenuOptions, fileSummary } from './FileControls'
+import { ActionTile, FileAction, FILE_MENU_WIDTH, fileCommandIcon, fileMaterial, fileMenuOptions, fileSummary } from './FileControls'
 import { canSelectFolder } from '../transfers/FolderWriter'
 import { FileGlyph } from './FileIcons'
 import { ThumbnailSession } from './ThumbnailSession'
@@ -422,7 +422,7 @@ export struct DirectoryFinder {
 
   @Builder
   private command(name: string, icon: Resource, hit: DirectoryHit) {
-    MenuItem({ content: name, symbolEndIcon: fileCommandIcon(name, icon) })
+    MenuItem({ content: name === '定位' ? '打开所在目录' : name, symbolEndIcon: fileCommandIcon(name, icon) })
       .contentFontColor(name === '删除' ? $r('app.color.danger') : $r('app.color.ink'))
       .onClick(() => this.open(name, hit))
   }
@@ -440,7 +440,7 @@ export struct DirectoryFinder {
       else if (this.eligible(hit)) { this.shortcut('下载', $r('sys.symbol.arrow_down_circle'), hit) }
       if (this.restorable(hit)) { this.shortcut('转存', $r('sys.symbol.folder_badge_plus'), hit) }
       if (this.manageAction('移动', hit.path, hit.file)) { this.shortcut('移动', $r('sys.symbol.arrow_right_folder_circle'), hit) }
-      this.shortcut('定位', $r('sys.symbol.folder'), hit)
+      else { this.shortcut('定位', $r('sys.symbol.folder'), hit) }
     }.width('100%').height(54)
   }
 
@@ -462,6 +462,7 @@ export struct DirectoryFinder {
             this.command(kind(hit.file.name) === 'media' ? '播放' : '预览', $r('sys.symbol.eye'), hit)
           }
         }
+        if (this.manageAction('移动', hit.path, hit.file)) { this.command('定位', $r('sys.symbol.folder'), hit) }
         if (this.favoriteAction(hit.path, hit.file) === '收藏') {
           this.command('收藏', $r('sys.symbol.star'), hit)
         } else if (this.favoriteAction(hit.path, hit.file) === '取消收藏') {
@@ -474,11 +475,13 @@ export struct DirectoryFinder {
         this.command('复制名称', $r('sys.symbol.doc_text_on_doc_text'), hit)
         if (this.manageAction('重命名', hit.path, hit.file)) { this.command('重命名', $r('sys.symbol.rename'), hit) }
       }
-      MenuItemGroup() {
-        if (this.identified(hit)) { this.command('详情', $r('sys.symbol.doc_text'), hit) }
-        if (this.manageAction('删除', hit.path, hit.file)) { this.command('删除', $r('sys.symbol.trash'), hit) }
+      if (this.identified(hit)) {
+        MenuItemGroup() {
+          this.command('详情', $r('sys.symbol.doc_text'), hit)
+          if (this.manageAction('删除', hit.path, hit.file)) { this.command('删除', $r('sys.symbol.trash'), hit) }
+        }
       }
-    }
+    }.width(FILE_MENU_WIDTH)
   }
 
   @Builder

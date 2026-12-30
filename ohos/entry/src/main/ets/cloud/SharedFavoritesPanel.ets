@@ -2,7 +2,7 @@ import { EmptyList } from '../core/Controls'
 import { driveIcon } from '../core/DriveIcons'
 import { pressLight } from '../core/TouchLight'
 import { DirectoryRows } from './DirectoryRows'
-import { FileAction, fileCommandIcon } from './FileControls'
+import { FileAction, FILE_MENU_WIDTH, fileCommandIcon, fileMenuOptions } from './FileControls'
 import { FavoriteChange, FavoriteCollection, FavoriteEntry, FavoriteFolder, FavoriteSort, FileFavorite, FileFavorites } from './FileFavorites'
 import { FileGlyph } from './FileIcons'
 import { SavedFiles } from './SavedFiles'
@@ -256,7 +256,7 @@ export struct SharedFavoritesPanel {
         .onClick(() => this.organize(item))
       MenuItem({ content: '取消收藏', symbolEndIcon: fileCommandIcon('取消收藏', $r('sys.symbol.star')) })
         .onClick(() => this.confirmRemoval(item))
-    }
+    }.width(FILE_MENU_WIDTH)
   }
 
   @Builder
@@ -284,8 +284,7 @@ export struct SharedFavoritesPanel {
     .borderRadius(14).attributeModifier(pressLight).accessibilityGroup(true)
     .accessibilityDescription('点按打开，长按可整理或取消收藏')
     .onClick(() => { if (this.current(item)) this.use(item) })
-    .bindContextMenu(this.menu(item), ResponseType.LongPress,
-      { preview: MenuPreviewMode.IMAGE, hapticFeedbackMode: HapticFeedbackMode.AUTO })
+    .bindContextMenu(this.menu(item), ResponseType.LongPress, fileMenuOptions())
   }
 
   private categoryLabel(name?: string): string {

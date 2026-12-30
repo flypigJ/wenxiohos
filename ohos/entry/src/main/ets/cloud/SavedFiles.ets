@@ -1,6 +1,6 @@
 import { pressLight } from '../core/TouchLight'
 import { EmptyList } from '../core/Controls'
-import { FileAction, fileCommandIcon, fileMenuOptions } from './FileControls'
+import { FileAction, FILE_MENU_WIDTH, fileCommandIcon, fileMenuOptions } from './FileControls'
 import { DriveFile } from './Files'
 import { FavoriteChange, FavoriteFolder, FavoriteSort, FileFavorite, moveFavorite, visibleFavorites } from './FileFavorites'
 import { FileGlyph } from './FileIcons'
@@ -185,7 +185,7 @@ export struct SavedFiles {
         .onClick(() => this.copyName(item.id))
       MenuItem({ content: '取消收藏', symbolEndIcon: fileCommandIcon('取消收藏', $r('sys.symbol.star')) })
         .onClick(() => this.remove(item))
-    }
+    }.width(FILE_MENU_WIDTH)
   }
 
   @Builder

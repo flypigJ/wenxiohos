@@ -1988,6 +1988,14 @@ export struct CloudPanel {
     this.chosen = this.chosen.length === rows.length ? [] : rows.map((item: DriveFile) => fileKey(item))
   }
 
+  // Some workspaces are read-only even when individual rows omit that flag.
+  private selectedWritable(): boolean {
+    if (!this.drive || !this.account || this.readOnly()) return false
+    const items = this.selected()
+    return items.length === this.chosen.length && items.every((file: DriveFile) =>
+      !file.readOnly && !file.space && !browseOnlyEntry(this.link.platform, true, file))
+  }
+
   private movable(items: DriveFile[], path: DriveFile[] = this.stack): boolean {
     return this.drive && !!items.length && !this.readOnly(path) && !items.some((item: DriveFile) =>
       item.readOnly || item.space || (this.link.platform === 'lanzou' && item.folder))
@@ -3320,7 +3328,7 @@ export struct CloudPanel {
   @Builder
   private moreMenu() {
     Menu() {
-      if (this.movable(this.selected())) {
+      if (this.selectedWritable() && this.movable(this.selected())) {
         this.moreCommand('移动', $r('sys.symbol.arrow_right_folder_circle'))
       }
       if (this.selectedCopyable() && this.selectedDownloadable()) {
@@ -3329,12 +3337,12 @@ export struct CloudPanel {
       if (canSelectFolder() && this.selectedDownloadable()) {
         this.moreCommand('下载到…', $r('sys.symbol.folder'))
       }
-      if (this.link.platform === 'uc' && this.chosen.length === 1 && this.selected().length === 1 &&
+      if (this.link.platform === 'uc' && this.chosen.length === 1 && this.selectedDownloadable() &&
         (this.drive || (this.canUcShare() && !this.selected()[0].restoreBlocked)) && ucVideo(this.selected()[0])) {
         this.moreCommand('下载可播放版本', $r('sys.symbol.film'))
       }
       this.moreCommand('复制名称', $r('sys.symbol.doc_text_on_doc_text'))
-      if (this.drive && !this.readOnly() && this.chosen.length === 1) {
+      if (this.chosen.length === 1 && this.selectedWritable()) {
         this.moreCommand('重命名', $r('sys.symbol.rename'))
       }
       this.moreCommand('详情', $r('sys.symbol.doc_text'))
@@ -3351,7 +3359,7 @@ export struct CloudPanel {
   private multiTools() {
     Row() {
       if (this.canShare() && (this.drive ? this.chosen.length <= BATCH_SHARE_LIMIT &&
-        !this.selected().some((file: DriveFile) => file.space || file.readOnly) :
+        this.selectedWritable() :
         !this.selected().some((file: DriveFile) => file.restoreBlocked))) {
         this.multiButton(this.drive ? '分享' : '转存', this.drive ? $r('sys.symbol.share') : $r('sys.symbol.folder_badge_plus'))
       }
@@ -3360,7 +3368,7 @@ export struct CloudPanel {
       } else if (this.selectedCopyable()) {
         this.multiButton('复制到', $r('sys.symbol.plus_square_on_square'))
       }
-      if (this.drive && !this.readOnly()) {
+      if (this.selectedWritable()) {
         this.multiButton('删除', $r('sys.symbol.trash'))
       }
       Column({ space: 2 }) {
@@ -3458,6 +3466,7 @@ export struct CloudPanel {
         DirectoryList({ rows: $visible, current: () => frame.stamp === this.folderStamp, grid: this.grid,
             pageState: this.pageState, loadPage: (automatic: boolean) => { this.nextPage(frame.stamp, automatic) },
           picking: this.picking, chosen: this.chosen, drive: this.drive,
+          writable: this.drive && !!this.account && !this.readOnly(),
           restoreOffset: this.scrollOffset, onOffset: (value: number) => {
             if (frame.stamp === this.folderStamp) this.scrollOffset = value
           },

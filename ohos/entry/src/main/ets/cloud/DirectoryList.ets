@@ -5,7 +5,7 @@ import { shareCopySelection } from './copy/ShareCopy'
 import { DirectoryRows } from './DirectoryRows'
 import { FileGlyph } from './FileIcons'
 import { ThumbnailSession } from './ThumbnailSession'
-import { ActionTile, browseOnlyEntry, fileCommandIcon, fileMenuOptions, fileSummary } from './FileControls'
+import { ActionTile, browseOnlyEntry, FILE_MENU_WIDTH, fileCommandIcon, fileMenuOptions, fileSummary } from './FileControls'
 import { canSelectFolder } from '../transfers/FolderWriter'
 import { kind } from '../core/Links'
 import { EmptyList } from '../core/Controls'
@@ -47,6 +47,7 @@ export struct DirectoryList {
   @Prop picking: boolean
   @Prop chosen: string[]
   @Prop drive: boolean
+  @Prop writable: boolean = false
   @Prop platform: string
   @Prop downloadable: boolean
   @Prop share: boolean
@@ -78,8 +79,7 @@ export struct DirectoryList {
   }
 
   private editable(file: DriveFile): boolean {
-    return this.drive && !file.readOnly && !file.space && !browseOnlyEntry(this.platform, true, file) &&
-      !this.familyPath.some((dir: DriveFile) => !!dir.readOnly || browseOnlyEntry(this.platform, true, dir))
+    return this.drive && this.writable && !file.readOnly && !file.space && !browseOnlyEntry(this.platform, true, file)
   }
 
   private movable(file: DriveFile): boolean {
@@ -103,7 +103,7 @@ export struct DirectoryList {
       else if (this.direct(item)) { this.quick('下载', $r('sys.symbol.arrow_down_circle'), item) }
       if (!this.drive && this.share && !item.restoreBlocked) { this.quick('转存', $r('sys.symbol.folder_badge_plus'), item) }
       if (this.movable(item)) { this.quick('移动', $r('sys.symbol.arrow_right_folder_circle'), item) }
-      if (!this.share || !this.drive || item.readOnly || item.space) {
+      if (!this.share || !this.editable(item)) {
         this.quick('复制名称', $r('sys.symbol.doc_text_on_doc_text'), item)
       }
     }.width('100%').height(54)
@@ -161,7 +161,7 @@ export struct DirectoryList {
         this.command('详情', $r('sys.symbol.doc_text'), item)
         if (this.editable(item)) { this.command('删除', $r('sys.symbol.trash'), item) }
       }
-    }.width(224)
+    }.width(FILE_MENU_WIDTH)
   }
 
   @Builder

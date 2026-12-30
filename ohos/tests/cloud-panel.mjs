@@ -36,7 +36,7 @@ test('multi-select download follows the selected rows, independent of unselected
 function panel() {
   const names = ['showWeb','beginAccounts','changeAccount','finishAccounts','chooseAccount','mutate','expired','loadDrive','loginContext','parent','presentSheet','closeSheet','finishSheet','clearSelection','clearFavorites','continueExpiry','restorePath',
     'load','nextPage','previous','stopSearch','finishVisit','returnToSearch','setDirection','folderFrame','refreshFolder','folderAction','liveFile','reloadHit','canShare','canManageHit','openHit','searchBatch',
-    'action','copyNames','selectable','selectionRows','selectAll','favoriteLocation','hitFavorite','showFavorites','updateFavorite','showFavoriteRows',
+    'action','copyNames','selected','selectedWritable','selectable','selectionRows','selectAll','favoriteLocation','hitFavorite','showFavorites','updateFavorite','showFavoriteRows',
     'destination','beginSelection','submitDestination','chooseSpace','switchWorkspace','spaceId','readOnly','remove','movable','webEdit']
   const owner = { close() {}, async list() { throw new Error('expired') } }
   const events = []
@@ -1351,5 +1351,33 @@ test('a transfer may revoke the expired owner under a covering route but sign-in
     resume(mode!=='lost')
     await exit
     assert.deepEqual(events,mode==='return'?['login']:[])
+  }
+})
+
+test('long press and multiselect deny edits in a read-only workspace even for a row with no readOnly flag', () => {
+  const source = readFileSync(new URL('../entry/src/main/ets/cloud/DirectoryList.ets',import.meta.url),'utf8')
+  const editable = source.match(/^  private editable\(file: DriveFile\)[^]*?\n  }/m)[0]
+  const only = readFileSync(new URL('../entry/src/main/ets/cloud/FileControls.ets',import.meta.url),'utf8')
+    .match(/function browseOnlyEntry\([^]*?\n\}/)[0]
+  const List = new Function(stripTypeScriptTypes(only+'\nclass List {\n'+editable+'\n}',{mode:'transform'})+';return List')()
+  const {model,owner}=panel()
+  model.stack=[]
+  model.link.platform='ctfile'
+  const writable={id:'1',name:'entry',folder:true}, other={id:'2',name:'docs',folder:true}
+  const locked={...other,readOnly:true}
+  for(const space of ['', 'personal']){
+    owner.uploadSpace=()=>space
+    const list=Object.assign(new List(),{drive:true,platform:'ctfile',familyPath:[],writable:!model.readOnly()})
+    assert.equal(list.editable(writable),!!space)
+    assert.equal(list.editable(locked),false)
+    model.visible=[writable,locked]
+    model.beginSelection([writable])
+    assert.equal(model.selectedWritable(),!!space)
+    model.beginSelection([writable,locked])
+    assert.equal(model.selectedWritable(),false)
+    model.visible=[writable,other]
+    assert.equal(model.selectedWritable(),!!space)
+    model.visible=[writable]
+    assert.equal(model.selectedWritable(),false,'a partial match cannot act on a subset')
   }
 })
