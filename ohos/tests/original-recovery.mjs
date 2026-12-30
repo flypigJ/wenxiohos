@@ -156,6 +156,7 @@ test('Quark self-transfer preference and legacy owners keep the original route; 
   const q=s.Queue
   q.options().quarkFast=true
   assert.equal(await s.add(),false)
+  s.finish(0,true)
   q.options().quarkFast=false
   s.legacy=true
   assert.equal(await s.add(),false)
@@ -171,6 +172,41 @@ test('Quark self-transfer preference and legacy owners keep the original route; 
   await tick()
   assert.deepEqual(s.grants,[false])
   assert.equal(s.item.fast,false)
+})
+
+test('Quark checks a verified original before a live batch can send, and releases abandoned grants',async()=>{
+  const s=await personalBatch()
+  const q=s.Queue
+  q.options().quarkFast=true
+  q.tick=async()=>{}
+  const folder={id:'chosen',uri:'selected'}
+  q.index.folders.push(folder)
+  q.selections.set('selection',{folder,current:()=>true})
+  assert.equal(await s.add(),false)
+  await assert.rejects(selectOriginal(s),/下载列表/)
+  s.finish(0,true)
+  await assert.rejects(s.add('first','gone'),/目录/)
+  assert.equal(await s.add('first','selection'),false)
+  const file={id:'first',name:'first.pdf',bytes:32*1024*1024}
+  await q.add('https://cdn.quark.cn/first',file.name,{},
+    {id:'group',title:'Folder',path:file.name,safePath:[file.name]},file.bytes,'quark',owner,()=>true,
+    async()=>{},true,'','',{file,path:[{id:'private-folder'}]},'selection')
+  s.finish()
+  const row=q.all()[0]
+  assert.equal(row.folderId,'chosen')
+  await assert.rejects(s.add(),/下载列表/)
+  await assert.rejects(selectOriginal(s),/下载列表/)
+  assert.equal(await s.add('second',undefined,{name:file.name}),false)
+  assert.equal(await s.add('unknown'),false)
+  s.finish(0,true)
+  assert.equal(s.configs.size,1)
+  s.complete(row)
+  q.checkFile(row)
+  assert.equal(row.phase,s.Phase.Done)
+  assert.equal(await s.add(),false)
+  s.finish(0,true)
+  assert.equal(await selectOriginal(s),true)
+  await assert.rejects(s.add(),/下载列表/)
 })
 
 test('personal folders commit together, preserve the selected folder and prepare only the next available slot',async()=>{

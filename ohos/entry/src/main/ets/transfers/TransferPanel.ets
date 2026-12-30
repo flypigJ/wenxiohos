@@ -17,7 +17,7 @@ import { Queue } from './Queue'
 import { WifiAccess } from './WifiAccess'
 import { UploadList } from './UploadList'
 import { Provider, providers } from '../core/Providers'
-import { SYSTEM_DOWNLOAD_LABEL, limitsFor, active, canPause, canResume, displaySize, Download, DownloadFilter, downloadFilters, matchesDownload, isMedia, Phase, Delivery, deliveryNote, terminal } from './TransferModel'
+import { SYSTEM_DOWNLOAD_LABEL, limitsFor, active, canPause, canResume, displaySize, Download, DownloadFilter, downloadFilters, matchesDownload, isMedia, Phase, Delivery, deliveryNote, savingDownload, terminal } from './TransferModel'
 
 interface TaskView { item: Download }
 interface GroupView { group: TransferSection }
@@ -484,6 +484,10 @@ export struct TransferPanel {
 
   private askRemove(items: Download[]): void {
     if (this.operating || !items.length) return
+    if (items.some(savingDownload)) {
+      this.toast('文件正在保存，请稍后再试')
+      return
+    }
     const tab = this.tab
     const filter = this.statusFilter
     const targets = new Map<string, string>()
@@ -499,7 +503,7 @@ export struct TransferPanel {
         // A queued original may have obtained a new system id, or a job
         // may have left the filtered list while confirmation was open.
         const current = Queue.all().filter((row: Download) =>
-          targets.get(row.tid) === row.file && matchesDownload(row, tab, filter))
+          targets.get(row.tid) === row.file && !savingDownload(row) && matchesDownload(row, tab, filter))
         if (this.tab !== tab || this.statusFilter !== filter || targets.size !== items.length ||
           current.length !== items.length) {
           this.refresh()
@@ -921,7 +925,11 @@ export struct TransferPanel {
             Row({ space: 6 }) {
               if (view.item.phase === Phase.Done) {
                 Text(displaySize(view.item.received)).fontSize(12).fontColor($r('app.color.muted')).maxLines(1)
-                SymbolGlyph($r('sys.symbol.checkmark')).fontColor([$r('app.color.done')]).fontSize(14)
+                if (savingDownload(view.item)) {
+                  LoadingProgress().width(16).height(16).color($r('app.color.link')).accessibilityText('正在保存到下载目录')
+                } else if (!view.item.delivery || view.item.delivery === Delivery.Saved) {
+                  SymbolGlyph($r('sys.symbol.checkmark')).fontColor([$r('app.color.done')]).fontSize(14)
+                }
               }
               if (view.item.owner) {
                 Text(Queue.ownerTitle(view.item)).fontSize(12).fontColor($r('app.color.muted')).layoutWeight(1)

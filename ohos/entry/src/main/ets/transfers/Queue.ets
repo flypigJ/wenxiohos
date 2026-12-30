@@ -15,7 +15,7 @@ import { request } from '@kit.BasicServicesKit'
 import { util } from '@kit.ArkTS'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { fileIo as fs, picker } from '@kit.CoreFileKit'
-import { connectionChoices, limitsFor, driveLimits, active, isMedia, canPause, canResume, checkedUrl, Download, Options, Phase, safeName, resetRate, sample, terminal, SaveFolder, assignFolder, recoverDelivery, Delivery } from './TransferModel'
+import { connectionChoices, limitsFor, driveLimits, active, isMedia, canPause, canResume, checkedUrl, Download, Options, Phase, safeName, resetRate, sample, terminal, SaveFolder, assignFolder, recoverDelivery, Delivery, savingDownload } from './TransferModel'
 
 class Index {
   options: Options = new Options()
@@ -74,6 +74,7 @@ export class Queue {
   private static documents: WeakMap<Download, LocalDocument> = new WeakMap<Download, LocalDocument>()
   private static drafts: Map<string, OriginalBatch> = new Map()
   private static draftKeys: Set<string> = new Set()
+  private static liveBatchKeys: Map<string, string[]> = new Map()
   private static preparing: Map<Download, SourceRequest> = new Map()
   // Bound to the clicked object, never serialized or rearmed by a retry.
   private static firstSelf: WeakMap<Download, FirstSelfTransfer> = new WeakMap()
@@ -608,6 +609,23 @@ export class Queue {
     }
   }
 
+  static async saveEmptyFolders(paths: string[][], current: () => boolean,
+    destination?: string, defaultId?: string): Promise<void> {
+    const selection = destination === undefined ? undefined : Queue.selections.get(destination)
+    const folder = selection ? selection.folder : Queue.currentFolder()
+    const valid = (): boolean => {
+      if (!Queue.initialized || Queue.changingFolder || !current() ||
+        folder && !Queue.index.folders.includes(folder)) return false
+      if (destination !== undefined) {
+        return !!selection && selection.current() && Queue.selections.get(destination) === selection
+      }
+      return defaultId === Queue.options().downloadFolder && folder?.id === defaultId &&
+        (!!folder || Queue.foreground || DownloadDestination.systemReady)
+    }
+    if (!valid()) throw new Error('目录选择已失效，请重新选择')
+    await DownloadDestination.saveEmptyFolders(Queue.ctx, folder, paths, valid)
+  }
+
   static async closeFolder(id?: string): Promise<void> {
     if (!id || !Queue.selections.delete(id)) return
     // Never wait for an unrelated export, or revoke its permission while
@@ -950,11 +968,10 @@ export class Queue {
       draft.items[0].platform !== platform || draft.items[0].owner !== owner || !batch || Queue.drafts.get(batch.id) !== draft)) {
       throw new Error('账号已变更或下载已停止')
     }
-    // Legacy accounts and explicit Quark folder transfers use the live path.
+    // A legacy account has no independently verified original binding.
     if (!AccountStore.ownerId(platform)) return false
     if (!Queue.selectedOwner(platform, owner)) throw new Error('账号已变更或下载已停止')
     const self = platform === 'quark' && Queue.options().quarkFast
-    if (batch && self) return false
     const selection = destination === undefined ? undefined : Queue.selections.get(destination)
     if (destination !== undefined && (!selection || !selection.current() ||
       !Queue.index.folders.includes(selection.folder))) throw new Error('目录选择已失效，请重新选择')
@@ -982,6 +999,15 @@ export class Queue {
     const key = item.original.split('#')[0] + '#'
     if (Queue.draftKeys.has(key) || Queue.index.items.some((other: Download) =>
       !terminal(other.phase) && !!other.original?.startsWith(key))) throw new Error('文件已在下载列表')
+    if (batch && self) {
+      // Keep Quark's live path, but reserve the verified original before
+      // the caller can send to self. finishBatch also runs on cancellation.
+      const keys = Queue.liveBatchKeys.get(batch.id)
+      if (keys) keys.push(key)
+      else Queue.liveBatchKeys.set(batch.id, [key])
+      Queue.draftKeys.add(key)
+      return false
+    }
     assignFolder(item, selection ? selection.folder.id : Queue.options().downloadFolder)
     if (batch) {
       if (draft) draft.items.push(item)
@@ -1112,6 +1138,11 @@ export class Queue {
   }
 
   static finishBatch(id: string, result: BatchResult): boolean {
+    const keys = Queue.liveBatchKeys.get(id)
+    if (keys) {
+      for (const key of keys) Queue.draftKeys.delete(key)
+      Queue.liveBatchKeys.delete(id)
+    }
     const batch = Queue.drafts.get(id)
     const count = Queue.index.items.length
     if (batch) {
@@ -2189,7 +2220,7 @@ export class Queue {
   }
 
   private static async removeOne(item: Download): Promise<void> {
-    if (item.delivery === Delivery.Saving) throw new Error('文件正在保存，请稍后再试')
+    if (savingDownload(item)) throw new Error('文件正在保存，请稍后再试')
     item.busy = true
     try {
       Queue.checks.delete(item)

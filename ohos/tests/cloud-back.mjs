@@ -21,7 +21,7 @@ const code = [trail, 'class Index {',
   'navBack(name: string){ return (' + back + ')() }', 'binding(){ return ' + binding + ' }', '}',
   'class Panel {', methods(cloud, 'aboutToAppear aboutToDisappear previous closeWeb enterDrive load loadDrive parent ' +
     'setDirection clearSelection beginSelection presentSheet closeSheet finishSheet stopSearch'), '}',
-  'class Finder {', methods(finder,'aboutToAppear endSelection'), '}'].join('\n')
+  'class Finder {', methods(finder,'aboutToAppear endSelection readHistory changeHistory showHistory'), '}'].join('\n')
 const load = new Function('changeDirection','fileKey','DriveLogin','ShareSession','AccountStore','Presence','hostOf',
   'UploadQueue','touchFeedback','nativeManagement','libraryLink','canList','DirectoryCache',
   stripTypeScriptTypes(code,{ mode:'transform' }) + '\nreturn {Index,Panel,DirectoryTrail,Finder}')
@@ -118,10 +118,12 @@ test('sheet subpages, selection and search consume back before the directory cha
   assert.equal(page.navBack('cloud'),true)
   assert.equal(view.picking,false)
   assert.deepEqual(view.chosen,[])
-  const search=Object.assign(new Finder(),{recent:{isEnabled:()=>false,list:()=>[]},filter(){},
+  const search=Object.assign(new Finder(),{recent:{open:async()=>{},mode:()=>'关闭',list:()=>[]},historyRound:0,filter(){},
     onBackReady:handler=>view.searchBack=handler,issuesOpen:true,picking:true,chosen:[1]})
   view.searching=true
   search.aboutToAppear()
+  await search.historyPending
+  assert.equal(search.historyBusy,false)
   assert.equal(page.onBackPress(),true)
   assert.equal(search.issuesOpen,false)
   assert.equal(search.picking,true)

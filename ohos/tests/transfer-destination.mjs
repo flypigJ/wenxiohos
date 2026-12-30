@@ -359,3 +359,23 @@ test('ambiguous system grants and replaced destinations fail closed and allow fr
   assert.notEqual(await Klass.prepareSystem(ctx), grant)
   assert.deepEqual(events,[1,1,1,1])
 })
+
+test('empty folders use only the original active destination and stop on selection or account changes', async()=>{
+  const {Queue,boundary}=state()
+  const paths=[['books','notes']]
+  let selected=true, touched=0
+  boundary.saveEmptyFolders=async (_ctx,target,rows,current)=>{
+    assert.equal(current(),true)
+    assert.equal(target.id,'first')
+    assert.deepEqual(rows,paths)
+    selected=false
+    assert.equal(current(),false)
+    touched++
+  }
+  await Queue.saveEmptyFolders(paths,()=>selected,undefined,'first')
+  selected=true
+  await assert.rejects(Queue.saveEmptyFolders(paths,()=>true,'missing'))
+  await assert.rejects(Queue.saveEmptyFolders(paths,()=>true,undefined,'other'))
+  await assert.rejects(Queue.saveEmptyFolders(paths,()=>false,undefined,'first'))
+  assert.equal(touched,1)
+})

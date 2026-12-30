@@ -169,6 +169,12 @@ export function recoverDelivery(item: Download, folders: SaveFolder[]): void {
   }
 }
 
+// The task is local before its system copy is published. Pending also
+// labels future destinations, so it only protects the finished original.
+export function savingDownload(item: Download): boolean {
+  return item.delivery === Delivery.Saving || item.phase === Phase.Done && item.delivery === Delivery.Pending
+}
+
 export function deliveryNote(item: Download): string {
   if (item.phase !== Phase.Done) return ''
   if (item.delivery === Delivery.Review) return '请核对下载目录，应用内已保留原件'
@@ -208,6 +214,9 @@ export function downloadFilters(tab: number): DownloadFilter[] {
 // Local availability is checked after transfer. A failed export still
 // has a usable sandbox original; it is distinct from a missing original.
 export function matchesDownload(item: Download, tab: number = 0, filter: DownloadFilter = DownloadFilter.All): boolean {
+  if (savingDownload(item)) {
+    return tab !== 2 && (filter === DownloadFilter.All || filter === DownloadFilter.Active)
+  }
   const finished = item.phase === Phase.Done || item.phase === Phase.Invalid
   if (tab === 1 && finished || tab === 2 && !finished) return false
   if (filter === DownloadFilter.All) return true

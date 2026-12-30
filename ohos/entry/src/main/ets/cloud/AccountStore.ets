@@ -2,6 +2,8 @@ import { preferences, relationalStore } from '@kit.ArkData'
 import { common } from '@kit.AbilityKit'
 import { webview } from '@kit.ArkWeb'
 import { util } from '@kit.ArkTS'
+import { hash } from '@kit.CoreFileKit'
+import { DirectoryStorage } from './DirectorySearchModel'
 import { providers, Provider } from '../core/Providers'
 import { accountFields, browserCookie, checkFor, cookieOwner, forgetWeb } from './AccountCookies'
 import { cookieSignal, loginSites } from './drives/Session'
@@ -149,6 +151,8 @@ export class AccountStore {
     await db.executeSql('CREATE TABLE IF NOT EXISTS sessions (provider TEXT PRIMARY KEY, state TEXT NOT NULL)')
     await db.executeSql('CREATE TABLE IF NOT EXISTS file_favorites (provider TEXT NOT NULL, owner TEXT NOT NULL, ' +
       'items TEXT NOT NULL, PRIMARY KEY(provider, owner))')
+    await db.executeSql('CREATE TABLE IF NOT EXISTS directory_history (provider TEXT NOT NULL, owner TEXT NOT NULL, ' +
+      'scope TEXT NOT NULL, revision TEXT NOT NULL, items TEXT NOT NULL, PRIMARY KEY(provider,owner,scope))')
     await db.executeSql('CREATE TABLE IF NOT EXISTS shared_favorites (provider TEXT NOT NULL, owner TEXT NOT NULL, ' +
       'source TEXT NOT NULL, address TEXT NOT NULL, code TEXT NOT NULL, items TEXT NOT NULL, changed INTEGER NOT NULL, ' +
       'PRIMARY KEY(provider,owner,source))')
@@ -421,6 +425,59 @@ export class AccountStore {
     return { valid, records }
   }
 
+  // A row exists only after explicit opt-in. An empty array keeps that choice,
+  // whereas deleting the row turns recording off even on the next launch.
+  static directoryHistory(platform: string, scope: string): DirectoryStorage | undefined {
+    const owner = AccountStore.ownerId(platform)
+    if (!scope || !owner || !AccountStore.canRelogin(platform, owner)) return undefined
+    const current = AccountStore.watching(platform)
+    const valid = (): boolean => current() && AccountStore.ownerId(platform) === owner &&
+      AccountStore.canRelogin(platform, owner)
+    // Some directory IDs contain names or paths. Store only a fingerprint of the root.
+    const digest = hash.createHash('sha256')
+    digest.update(new util.TextEncoder().encodeInto(JSON.stringify([platform, owner, scope])).buffer as ArrayBuffer)
+    const keys = [platform, owner, digest.digest().toLowerCase()]
+    const where = 'WHERE provider=? AND owner=? AND scope=?'
+    // Different finder instances may overlap while a page is closing. A stale
+    // editor must not repopulate cleared terms, even after a new opt-in.
+    let revision: string | undefined
+    const records = (next?: string): Promise<string> => {
+      const result = AccountStore.queue.then(async (): Promise<string> => {
+        const db = AccountStore.db
+        if (!db || !valid()) throw new Error('登录状态已变更')
+        const rows = await db.querySql('SELECT revision,items FROM directory_history ' + where, keys)
+        let seen = ''
+        let items = ''
+        try {
+          if (rows.goToNextRow()) {
+            seen = rows.getString(0)
+            items = rows.getString(1)
+          }
+        } finally { rows.close() }
+        if (!valid()) throw new Error('登录状态已变更')
+        if (next === undefined) {
+          revision = seen
+          return items
+        }
+        if (revision !== seen || (!seen && next !== '[]')) throw new Error('搜索记录已变更')
+        if (!next) {
+          await db.executeSql('DELETE FROM directory_history ' + where, keys)
+          revision = ''
+        } else {
+          if (next.length > 10000) throw new Error('记录过长')
+          const stamp = util.generateRandomUUID(true)
+          await db.executeSql('INSERT OR REPLACE INTO directory_history (provider,owner,scope,revision,items) VALUES (?,?,?,?,?)',
+            keys.concat([stamp, next]))
+          revision = stamp
+        }
+        return next
+      })
+      AccountStore.queue = result.then(() => {}, () => {})
+      return result
+    }
+    return { valid, records }
+  }
+
   // Forget credentials and their private file locations in one transaction.
   private static async signOut(db: relationalStore.RdbStore, sql: string, values: string[],
     platform: string = '', owner: string = ''): Promise<void> {
@@ -431,6 +488,8 @@ export class AccountStore {
       else await tx.execute('DELETE FROM file_favorites')
       if (owner) await tx.execute('DELETE FROM shared_favorites WHERE provider=? AND owner=?', [platform, owner])
       else await tx.execute('DELETE FROM shared_favorites')
+      if (owner) await tx.execute('DELETE FROM directory_history WHERE provider=? AND owner=?', [platform, owner])
+      else await tx.execute('DELETE FROM directory_history')
       await CloudMarks.erase(tx, platform, owner)
       await tx.commit()
     } catch {

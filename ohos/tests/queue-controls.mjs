@@ -393,3 +393,48 @@ test('partial bulk deletion retires a confirmation, preserves failures and retri
   assert.deepEqual(view.selected,[])
   assert.deepEqual(log,['remove a','remove b','remove b'])
 })
+
+test('a completed sandbox file stays active and cannot be deleted while staging or publishing', async()=>{
+  for(const stage of ['Pending','Saving']){
+    const {Queue,Phase,add,view,log,Delivery,DownloadFilter:F,matchesDownload}=fixture()
+    const item=add('local',Phase.Done)
+    Object.assign(item,{batchId:'docs',delivery:Delivery[stage],systemFolder:true})
+    const result=await Queue.batch([item],'remove')
+    assert.deepEqual(log,[])
+    assert.equal(result.applied,0)
+    assert.deepEqual(result.retained,[item.tid])
+    assert.equal(matchesDownload(item,1,F.Active),true)
+    assert.equal(matchesDownload(item,2),false)
+    assert.equal(matchesDownload(item,0,F.Normal),false)
+    view.getUIContext=()=>({showAlertDialog:()=>assert.fail('no delete confirmation for a protected file')})
+    view.askRemove([item])
+    assert.match(view.messages.at(-1),/保存/)
+    item.delivery=Delivery.Saved
+    assert.equal(matchesDownload(item,2,F.Normal),true)
+    await Queue.remove(item)
+    assert.deepEqual(log,['remove local'])
+  }
+})
+
+test('a completed transfer entering delivery while the deletion dialog is open is kept',async()=>{
+  const {Phase,add,view,log,Delivery}=fixture()
+  const row=add('finished')
+  row.delivery=Delivery.Pending
+  let dialog
+  view.getUIContext=()=>({showAlertDialog:v=>{dialog=v}})
+  view.askRemove([row])
+  assert.ok(dialog)
+  row.phase=Phase.Done
+  dialog.secondaryButton.action()
+  await turn()
+  assert.deepEqual(log,[])
+  assert.match(view.messages.at(-1),/已变化|保存/)
+})
+
+test('a transfer still marked for future delivery remains deletable before it finishes',async()=>{
+  const {Queue,Phase,add,log,Delivery}=fixture()
+  const row=add('active',Phase.Paused)
+  row.delivery=Delivery.Pending
+  await Queue.remove(row)
+  assert.deepEqual(log,['remove active'])
+})

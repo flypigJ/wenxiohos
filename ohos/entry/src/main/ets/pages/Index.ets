@@ -113,6 +113,7 @@ struct Index {
   private favoriteRevision: number = 0
   private favoriteDialog?: CustomDialogController
   private openRevision: number = 0
+  private shareScroller: Scroller = new Scroller()
   @State private history: Link[] = []
   @State @Watch('makeGroups') private filter: string = ''
   @State private driveGroups: DriveGroup[] = []
@@ -822,6 +823,21 @@ struct Index {
     if (this.managing) { this.accounts(p); return }
     const status = this.loginState.state(p.id)
     if (status === Presence.Active || AccountStore.expired(p.id)) { this.drive(p, true); return }
+    if (p.id === 'lanzou') {
+      const opened = ++this.openRevision
+      const current = (): boolean => opened === this.openRevision && this.tab === 1 && !this.page &&
+        !this.mediaUrl && !this.managing && !this.accountSheet && !this.routes.size()
+      this.getUIContext().showAlertDialog({
+        title: '登录' + p.label + '？',
+        message: '登录后可管理网盘文件。解析分享链接无需登录。',
+        buttons: [
+          { value: '确认', action: () => { if (current()) this.drive(p, true) } },
+          { value: '解析分享链接', action: () => { if (current()) this.openShareInput() } },
+          { value: '取消', action: () => {} }
+        ]
+      })
+      return
+    }
     this.getUIContext().showAlertDialog({
       title: '登录' + p.label + '？',
       message: status === Presence.Check ? '将打开官网验证登录状态。' : '登录后可以浏览和管理网盘文件。',
@@ -830,6 +846,17 @@ struct Index {
         if (!this.page && !this.mediaUrl && this.tab === 1) this.drive(p, true)
       } }
     })
+  }
+
+  private openShareInput(): void {
+    this.switchTab(0)
+    const revision = this.openRevision
+    // Let the dialog close and the tab transition finish before requesting keyboard focus.
+    this.getUIContext().postDelayedFrameCallback({ onIdle: () => {}, onFrame: () => {
+      if (!this.inputCurrent(revision)) return
+      try { this.shareScroller.scrollEdge(Edge.Top) } catch {}
+      try { this.getUIContext().getFocusController().requestFocus('share-link-input') } catch {}
+    } }, 240)
   }
 
   private accounts(provider: Provider): void {
@@ -1068,6 +1095,7 @@ struct Index {
   private shareInput() {
     Column({ space: 12 }) {
       TextArea({ text: this.raw, placeholder: '输入或粘贴分享链接、提取码或口令' })
+        .id('share-link-input')
         .height(this.wide ? Math.max(88, Math.min(this.screenHeight - 224, 208)) : 120).backgroundColor(Color.Transparent).fontSize(16).fontColor(ink)
         .maxLength(32768).padding(4).onChange((v: string) => this.fill(v, true))
       Row({ space: 8 }) {
@@ -1138,7 +1166,7 @@ struct Index {
   private parsePage() {
     if (this.wide) {
       Row({ space: 16 }) {
-        Scroll() {
+        Scroll(this.shareScroller) {
           Column({ space: 12 }) {
             this.title('解析')
             this.shareInput()
@@ -1151,7 +1179,7 @@ struct Index {
         }.layoutWeight(1).height('100%').align(Alignment.Top)
       }.width('100%').height('100%').constraintSize({ maxWidth: 1080 }).padding({ left: 16, right: 16 })
     } else {
-      Scroll() {
+      Scroll(this.shareScroller) {
         Column({ space: 12 }) {
           this.title('解析')
           this.shareInput()

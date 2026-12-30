@@ -13,6 +13,11 @@ function inspectPrefix(data: ArrayBuffer, download: boolean): void {
   if (/^(?:<[!?/a-z]|[{\[])/i.test(body)) throw new Error('format')
 }
 
+interface PlaybackRange {
+  start: number
+  block: MediaBlock
+}
+
 class StreamHandle {
   request: media.MediaSourceLoadingRequest
   reader?: OnlineReader
@@ -21,8 +26,7 @@ class StreamHandle {
   announced: boolean = false
   offset: number = 0
   remaining: number = 0
-  cached?: MediaBlock
-  cacheStart: number = 0
+  cached?: PlaybackRange
 
   constructor(request: media.MediaSourceLoadingRequest, reader?: OnlineReader) {
     this.request = request
@@ -45,6 +49,7 @@ export class CloudPlayback {
   private headers: Record<string, string>
   private total: number
   private version: string = ''
+  private recent: PlaybackRange[] = []
   private serial: number = 0
   private handles: Map<number, StreamHandle> = new Map()
   private closed: boolean = false
@@ -131,6 +136,7 @@ export class CloudPlayback {
   close(): void {
     this.closed = true
     this.prefix = undefined
+    this.recent = []
     this.handles.forEach((_handle: StreamHandle, id: number) => { this.release(id) })
     this.url = ''
     this.headers = {}
@@ -233,6 +239,36 @@ export class CloudPlayback {
     return { data, total: this.total, type: this.mime, version: '' }
   }
 
+  // A decoder can alternate between distant audio and video tracks and
+  // reopen handles at either offset. Only validated strong ETags permit
+  // sharing up to four 1 MiB windows, strictly within this playback.
+  private cachedRange(handle: StreamHandle, offset: number): PlaybackRange | undefined {
+    const covers = (entry: PlaybackRange): boolean => entry.start <= offset &&
+      offset - entry.start < entry.block.data.byteLength &&
+      entry.block.version === this.version && entry.block.total === this.total
+    if (handle.cached && covers(handle.cached)) return handle.cached
+    const index = this.recent.findIndex(covers)
+    if (index < 0) return undefined
+    const hit = this.recent[index]
+    if (index > 0) {
+      this.recent.splice(index, 1)
+      this.recent.unshift(hit)
+    }
+    return hit
+  }
+
+  private remember(handle: StreamHandle, entry: PlaybackRange): void {
+    if (this.download || !entry.block.version.startsWith('"')) {
+      handle.cached = entry
+      return
+    }
+    handle.cached = undefined
+    const index = this.recent.findIndex((known: PlaybackRange) => known.start === entry.start)
+    if (index >= 0) this.recent.splice(index, 1)
+    this.recent.unshift(entry)
+    if (this.recent.length > 4) this.recent.pop()
+  }
+
   private async push(handle: StreamHandle, generation: number, id: number, start: number, size: number): Promise<void> {
     await Promise.resolve()
     if (generation !== handle.generation) return
@@ -242,9 +278,9 @@ export class CloudPlayback {
     if (!Number.isSafeInteger(limit)) throw new Error('range')
     while (offset < limit && (!this.total || offset < this.total)) {
       if (!this.authorized()) throw new Error('denied')
-      let block = handle.cached
-      if (!block || offset < handle.cacheStart || offset >= handle.cacheStart + block.data.byteLength) {
-        block = await this.block(handle, generation, offset, limit)
+      let range = this.cachedRange(handle, offset)
+      if (!range) {
+        const block = await this.block(handle, generation, offset, limit)
         if (handle.generation !== generation) return
         if (!this.authorized()) throw new Error('denied')
         if ((this.total && block.total !== this.total) || (this.version && block.version !== this.version)) {
@@ -257,9 +293,10 @@ export class CloudPlayback {
         if (!offset && !this.download) inspectPrefix(block.data, false)
         this.total = block.total
         this.version = block.version
-        handle.cached = block
-        handle.cacheStart = offset
+        range = { start: offset, block }
+        this.remember(handle, range)
       }
+      const block = range.block
       if (!handle.announced) {
         const end = Math.min(limit, this.total)
         const response: Record<string, string> = {
@@ -271,15 +308,16 @@ export class CloudPlayback {
         if (handle.generation !== generation) return
         handle.announced = true
       }
-      while (offset < limit && offset < handle.cacheStart + block.data.byteLength) {
+      while (offset < limit && offset < range.start + block.data.byteLength) {
         if (handle.generation !== generation) return
-        if (this.download && !this.authorized()) throw new Error('cancelled')
-        const pos = offset - handle.cacheStart
+        if (!this.authorized()) throw new Error(this.download ? 'cancelled' : 'denied')
+        const pos = offset - range.start
         const data = block.data.slice(pos, pos + Math.min(64 * 1024, limit - offset))
         const accepted = handle.request.respondData(id, offset, data)
         if (handle.generation !== generation) return
         // No longer needed, or backpressure: let the next read use the cache.
         if (accepted === -2 || accepted === -3) {
+          if (!this.authorized()) throw new Error(this.download ? 'cancelled' : 'denied')
           handle.pending = false
           return
         }
@@ -290,7 +328,7 @@ export class CloudPlayback {
       }
     }
     if (handle.generation === generation) {
-      if (this.download && !this.authorized()) throw new Error('cancelled')
+      if (!this.authorized()) throw new Error(this.download ? 'cancelled' : 'denied')
       handle.pending = false
       handle.request.finishLoading(id, media.LoadingRequestError.LOADING_ERROR_SUCCESS)
     }

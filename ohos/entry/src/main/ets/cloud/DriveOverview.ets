@@ -1,6 +1,28 @@
 import { AccountRow, AccountStore } from './AccountStore'
 import { Presence } from './AccountGroups'
 
+function nicknameHint(name: string): string {
+  if (name.includes('@')) return /^[a-z0-9].+@/i.test(name) ? name[0] + '***' : ''
+  const digits = name.replace(/\D/g, '')
+  if (digits.length >= 7) return '尾号 ' + digits.slice(-4)
+  return /^账号\s*\d+/.test(name) ? '' : name
+}
+
+// Only account management shows this second line. A service-supplied
+// nickname never gains the visibility of an explicitly entered note.
+export function profileNickname(row: AccountRow): string {
+  const raw = row.nickname
+  if (row.id === 'web' || row.custom !== true || typeof row.title !== 'string' || !row.title.trim() ||
+    typeof raw !== 'string' || raw.length > 60 ||
+    /[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/.test(raw)) return ''
+  const name = raw.normalize('NFKC').trim()
+  if (!name || name === row.title.normalize('NFKC').trim() || /^(?:null|undefined|nan)$/i.test(name) ||
+    /[:/\\=<>]|^bearer\s|^[a-z0-9_-]{24,}$/i.test(name)) return ''
+  const hint = nicknameHint(name)
+  if (hint === name && !/^[\p{L}\p{M}\p{So}0-9_. ·-]+$/u.test(name)) return ''
+  return hint
+}
+
 // Service nicknames may be phone numbers or email addresses. Only a note
 // explicitly set by the user belongs on a single-account home card.
 export function profileName(row: AccountRow, index: number, count: number): string {
@@ -8,10 +30,8 @@ export function profileName(row: AccountRow, index: number, count: number): stri
   if (row.custom && row.title) return row.title
   const label = '账号 ' + (index + 1)
   if (count <= 1 || !row.title) return label
-  if (row.title.includes('@')) return /^[a-z0-9].+@/i.test(row.title) ? label + '（' + row.title[0] + '***）' : label
-  const digits = row.title.replace(/\D/g, '')
-  if (digits.length >= 7) return label + '（尾号 ' + digits.slice(-4) + '）'
-  return /^账号\s*\d+/.test(row.title) ? label : label + '（' + row.title + '）'
+  const hint = nicknameHint(row.title)
+  return hint ? label + '（' + hint + '）' : label
 }
 
 export function profileCaption(rows: AccountRow[]): string {

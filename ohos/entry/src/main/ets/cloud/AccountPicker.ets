@@ -3,7 +3,7 @@ import { pressLight } from '../core/TouchLight'
 import { touchFeedback } from '../core/Feedback'
 import { Presence } from './AccountGroups'
 import { AccountRow, AccountStore } from './AccountStore'
-import { profileName } from './DriveOverview'
+import { profileName, profileNickname } from './DriveOverview'
 import { fileCommandIcon } from './FileControls'
 
 @Component
@@ -46,7 +46,20 @@ export struct AccountPicker {
 
   private displayed(row: AccountRow): boolean {
     return this.profiles.some((entry: AccountRow) => entry.id === row.id && entry.selected === row.selected &&
-      entry.expired === row.expired && entry.title === row.title && entry.custom === row.custom)
+      entry.expired === row.expired && entry.title === row.title && entry.custom === row.custom &&
+      profileNickname(entry) === profileNickname(row))
+  }
+
+  private rowKey(row: AccountRow, index: number, count: number): string {
+    return JSON.stringify([row.id, profileName(row, index, count), profileNickname(row), row.selected, row.expired, row.custom])
+  }
+
+  private rowHeight(row: AccountRow): number {
+    return (row.expired || row.selected || this.embedded) && profileNickname(row) ? 80 : 64
+  }
+
+  private listHeight(): number {
+    return this.rows.slice(0, 4).reduce((height: number, row: AccountRow) => height + this.rowHeight(row), 4)
   }
 
   private close(): void {
@@ -207,6 +220,10 @@ export struct AccountPicker {
               Text(profileName(row, index, count))
                 .fontSize(16).fontColor($r('app.color.ink')).maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
+              if (profileNickname(row)) {
+                Text('网盘昵称 ' + profileNickname(row)).fontSize(13).fontColor($r('app.color.muted'))
+                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
               if (row.expired || row.selected || this.embedded) {
                 Text(row.expired ? '已过期，点按重新登录' : row.selected ? '当前账号' : '点按切换')
                   .fontColor(row.expired ? $r('app.color.warning') : row.selected ? $r('app.color.link') : $r('app.color.muted'))
@@ -221,7 +238,7 @@ export struct AccountPicker {
         }.attributeModifier(pressLight).width(40).height(40).backgroundColor(Color.Transparent)
           .accessibilityText(profileName(row, index, count) + '的更多操作').bindMenu(this.accountMenu(row))
       }
-    }.width('100%').constraintSize({ minHeight: 64 }).enabled(!this.working)
+    }.width('100%').constraintSize({ minHeight: this.rowHeight(row) }).enabled(!this.working)
   }
 
   @Builder
@@ -238,8 +255,8 @@ export struct AccountPicker {
         List() {
           ForEach(this.rows, (row: AccountRow, index: number) => {
             ListItem() { this.account(row, index, this.rows.length) }
-          }, (row: AccountRow, index: number) => row.id + profileName(row, index, this.rows.length) + row.selected + row.expired + row.custom)
-        }.width('100%').height(Math.min(this.rows.length, 4) * 64 + 4)
+          }, (row: AccountRow, index: number) => this.rowKey(row, index, this.rows.length))
+        }.width('100%').height(this.listHeight())
           .divider({ strokeWidth: 0.5, color: $r('app.color.files_divider'), startMargin: 38 })
       } else if (!this.error) {
         Text('未登录').fontColor($r('app.color.muted')).fontSize(15).padding(12)
@@ -263,7 +280,7 @@ export struct AccountPicker {
         ForEach(this.profiles, (row: AccountRow, index: number) => {
           Divider().strokeWidth(0.5).color($r('app.color.files_divider'))
           this.account(row, index, this.profiles.length)
-        }, (row: AccountRow, index: number) => row.id + profileName(row, index, this.profiles.length) + row.selected + row.expired + row.custom)
+        }, (row: AccountRow, index: number) => this.rowKey(row, index, this.profiles.length))
       }.width('100%').padding({ left: 24, right: 8 })
     } else {
       this.sheet()

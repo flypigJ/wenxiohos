@@ -180,6 +180,35 @@ export class DownloadDestination {
     return dir
   }
 
+  // These are real, empty directories from the completed listing. Never
+  // manufacture a zero-byte transfer or rely on a display path as a grant.
+  static async saveEmptyFolders(context: common.UIAbilityContext, folder: SaveFolder | undefined,
+    paths: string[][], current: () => boolean): Promise<void> {
+    if (!paths.length || paths.length > 10000) throw new Error('export-path')
+    for (const parts of paths) checkParts(parts)
+    const guard = (): void => { if (!current()) throw new Error('cancelled') }
+    guard()
+    const root = folder ? await DownloadDestination.open(context, folder) :
+      await DownloadDestination.prepareSystem(context)
+    const seen = new Map<string, ExportDirectory>()
+    for (const parts of paths) {
+      let parent = root
+      let key = ''
+      for (const part of parts) {
+        guard()
+        key += '/' + part
+        const previous = seen.get(key)
+        if (previous) parent = previous
+        else {
+          parent = await parent.child(part, guard)
+          seen.set(key, parent)
+        }
+      }
+      await parent.check()
+      guard()
+    }
+  }
+
   static async save(context: common.UIAbilityContext, folder: SaveFolder | undefined, item: Download,
     current: () => boolean, commit: (name: string) => void): Promise<void> {
     const guard = (): void => { if (!current()) throw new Error('cancelled') }

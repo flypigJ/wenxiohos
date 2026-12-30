@@ -161,15 +161,45 @@ export function matchesDirectory(file: DriveFile, keyword: string, type: string 
   return (type === '全部' || category(file) === type) && file.name.toLowerCase().includes(keyword.trim().toLowerCase())
 }
 
-// Each CloudPanel owns a separate, opt-in history. It is deliberately never
-// serialized or mixed with the resource search history sent to public sites.
+// Personal-drive history stays in the encrypted account store. Public resource
+// search and share sessions never receive that storage handle or its terms.
+export interface DirectoryStorage {
+  valid: () => boolean
+  records: (next?: string) => Promise<string>
+}
+
+// Keep the same traversal root as DirectorySearch.start. A family, album or
+// drive selector at the head of the path is itself the "all files" root.
+function historyRoot(space: string, path: DriveFile[], all: boolean): string {
+  if (!space || path.length > 64) return ''
+  const physical = space.startsWith('@ctfile:') ? space.slice(8) : space
+  const ids: string[] = []
+  for (let i = 0; i < path.length; i++) {
+    const dir = path[i]
+    if (!dir.folder || !dir.id || dir.id.length > 4096 || (dir.spaceId ?? '0') !== physical ||
+      (dir.space && (i !== 0 || dir.id !== space)) || /[\u0000-\u001f\u007f]/.test(dir.id)) return ''
+    if (!dir.space && !all) ids.push(dir.id)
+  }
+  return JSON.stringify([space, ids])
+}
+
 export class DirectoryHistory {
   private enabled: boolean = false
   private terms: string[] = []
   private current?: () => boolean
   private scope: string = ''
+  private space: string = ''
+  private root: string = ''
+  private storage?: DirectoryStorage
+  private resolve?: (root: string) => DirectoryStorage | undefined
+  private local: boolean = false
+  private version: number = 0
 
   bind(current: () => boolean): void {
+    this.version++
+    this.storage = undefined
+    this.resolve = undefined
+    this.root = ''
     this.setEnabled(false)
     this.current = current
     this.scope = ''
@@ -177,24 +207,90 @@ export class DirectoryHistory {
 
   // An exiting finder can still deliver menu callbacks. Retire its handle
   // instead of rebinding it to another account, space or personal/share mode.
-  forScope(platform: string, personal: boolean, space: string, current: () => boolean): DirectoryHistory {
-    const key = JSON.stringify([platform, personal ? 'personal' : 'share', personal ? space : ''])
+  forScope(platform: string, personal: boolean, space: string, current: () => boolean,
+    resolve?: (root: string) => DirectoryStorage | undefined): DirectoryHistory {
+    const key = JSON.stringify([platform, personal ? 'personal' : 'share', personal ? space : '', !!resolve])
     if (key === this.scope && this.current?.() && current()) return this
     this.bind(() => false)
     const next = new DirectoryHistory()
     next.bind(current)
     next.scope = key
+    next.space = space
+    if (personal && space) next.resolve = resolve
     return next
   }
 
+  async open(path: DriveFile[], all: boolean): Promise<void> {
+    if (!this.resolve || !this.current?.()) return
+    const root = historyRoot(this.space, path, all)
+    if (root === this.root && this.enabled && !this.local) return
+    const version = ++this.version
+    this.setEnabled(false)
+    this.root = root
+    this.storage = undefined
+    if (!root) return
+    const storage = this.resolve(root)
+    if (!storage) return
+    const saved = await storage.records()
+    if (version !== this.version || !this.current() || !storage.valid()) return
+    this.storage = storage
+    if (!saved) return
+    const items: string[] = JSON.parse(saved) as string[]
+    if (!Array.isArray(items) || items.length > 12 || items.some((value: string) =>
+      typeof value !== 'string' || !value.trim() || value.length > 120 || /[\u0000-\u001f\u007f]/.test(value))) {
+      throw new Error('无法读取搜索记录')
+    }
+    this.local = true
+    this.enabled = true
+    this.terms = items
+  }
+
+  canSave(): boolean {
+    return !!this.current?.() && !!this.storage?.valid()
+  }
+
+  mode(): string {
+    return this.isEnabled() ? (this.local ? '保存在本机' : '仅本次') : '关闭'
+  }
+
+  async choose(mode: string): Promise<void> {
+    if (!['关闭', '仅本次', '保存在本机'].includes(mode) || mode === this.mode() ||
+      (this.current && !this.current())) return
+    const local = mode === '保存在本机'
+    const storage = this.storage
+    if (local || this.local) {
+      if (!storage || !this.canSave()) return
+      const version = ++this.version
+      // Stop immediately, including for a finder reopened before the write
+      // completes. Never migrate session-only terms when opting in.
+      this.setEnabled(false)
+      try { await storage.records(local ? '[]' : '') }
+      catch {
+        if (version === this.version) this.storage = undefined
+        throw new Error('无法确认搜索记录设置')
+      }
+      if (version !== this.version || !this.canSave()) return
+    }
+    this.clear()
+    this.setEnabled(mode === '仅本次' || local)
+    this.local = local
+  }
+
+  async save(): Promise<void> {
+    if (this.local && this.canSave()) await this.storage?.records(JSON.stringify(this.terms))
+  }
+
   isEnabled(): boolean {
-    if (this.current && !this.current()) this.setEnabled(false)
+    if (this.current && !this.current() || this.local && !this.storage?.valid()) this.setEnabled(false)
     return this.enabled
   }
 
   setEnabled(on: boolean): void {
     this.enabled = on && (!this.current || this.current())
-    if (!this.enabled) this.clear()
+    if (!this.enabled) {
+      this.local = false
+      this.clear()
+    }
   }
 
   list(): string[] {

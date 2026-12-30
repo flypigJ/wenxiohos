@@ -1153,3 +1153,91 @@ test('a document reopened during a queue commit waits for its receipt or stops o
     doc.aboutToDisappear()
   }
 })
+
+test('eight alternating decoder reads reuse the same two verified ranges for one media source',async()=>{
+  const mib = 1024 * 1024
+  const data = new Uint8Array(Buffer.alloc(3*mib, source).buffer)
+  let transferred=0
+  const f=fixture(req=>{
+    const response=range(req,data)
+    transferred+=Number(response.headers['content-length'])
+    return response
+  })
+  const p=mediaTarget(f,data.length)
+  for(let step=0; step<4; step++){
+    for (const offset of [0, 1.5*mib]) {
+      const at=offset+step*4096
+      p.loader.read(p.id,at,4096)
+      await flush()
+      assert.deepEqual(p.output.at(-1),[at,Buffer.from(data.subarray(at,at+4096))])
+    }
+  }
+  assert.equal(p.results.length,8)
+  assert.deepEqual(p.errors,[])
+  p.stream.close()
+  assert.deepEqual({requests:f.requests.length,transferred},{requests:2,transferred:1.25*mib})
+})
+
+test('only strong versions share recent blocks between decoder handles, and each playback expires its own data',async()=>{
+  const data = new Uint8Array(Buffer.alloc(6*1024*1024,source).buffer)
+  for(const version of ['"one"','W/"weak"','', 'time']){
+    const f=fixture(req=>{
+      const reply=range(req,data,version)
+      if (version==='time')reply.headers['last-modified']='Wed, 13 Jan 2021 00:00:00 GMT'
+      return reply
+    })
+    const p=mediaTarget(f,data.byteLength)
+    p.loader.read(p.id,0,2)
+    await flush()
+    p.loader.close(p.id)
+    const seen=[]
+    const next=p.loader.open({url:p.stream.local,
+      respondHeader(){},respondData(_,pos,chunk){seen.push([pos,Buffer.from(chunk)]);return chunk.byteLength},
+      finishLoading(_,status){assert.equal(status,0)}})
+    p.loader.read(next,100,5)
+    await flush()
+    assert.deepEqual(seen,[[100,Buffer.from(data.subarray(100,105))]])
+    assert.equal(f.requests.length,version==='"one"'?1:2)
+    p.stream.close()
+    const renewed=mediaTarget(f,data.byteLength)
+    renewed.loader.read(renewed.id,0,16)
+    await flush()
+    assert.equal(f.requests.length,version==='"one"'?2:3)
+    renewed.stream.close()
+  }
+})
+
+test('oldest ranges are evicted after four distinct regions but a revisited region stays hot',async()=>{
+  const mib=1024*1024
+  const data=new Uint8Array(Buffer.alloc(6*mib,source).buffer)
+  const f=fixture(req=>range(req,data))
+  const p=mediaTarget(f,data.length)
+  for(const region of [0,1,2,3,0,4,0,1]){
+    p.loader.read(p.id,region*mib,4)
+    await flush()
+  }
+  assert.deepEqual(f.requests.map(req=>Number(req.headers.Range.slice(6).split('-')[0])/mib),[0,1,2,3,4,1])
+  assert.equal(p.output.length,8)
+  p.stream.close()
+})
+
+test('revocation inside the header or data callback stops before any further decoded data',async()=>{
+  for(const when of ['head','data']){
+    const data=new Uint8Array(Buffer.alloc(300000,source).buffer)
+    const f=fixture(req=>range(req,data))
+    let active=true
+    const p=mediaTarget(f,data.length,undefined,()=>active)
+    p.loader.read(p.id,0,2)
+    await flush()
+    let delivered=0,exit=-1
+    const id=p.loader.open({url:p.stream.local,respondHeader(){if(when==='head')active=false},
+      respondData(_,offset,chunk){delivered+=chunk.byteLength; active=false;return chunk.byteLength},
+      finishLoading(_,status){exit=status}})
+    p.loader.read(id,0,150000)
+    await flush()
+    assert.equal(delivered,when==='head'?0:65536)
+    assert.equal(exit,4)
+    assert.equal(f.requests.length,1)
+    assert.equal(f.closed(),2)
+  }
+})

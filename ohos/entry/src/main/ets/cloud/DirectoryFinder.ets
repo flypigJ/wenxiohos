@@ -59,7 +59,11 @@ export struct DirectoryFinder {
   @State private refreshLocal: boolean = false
   @State private status: string = ''
   @State private terms: string[] = []
-  @State private remember: boolean = false
+  @State private historyMode: string = '关闭'
+  @State private historyBusy: boolean = false
+  @State private allowLocal: boolean = false
+  private historyPending?: Promise<void>
+  private historyRound: number = 0
   private data: DirectoryRows<DirectoryHit> = new DirectoryRows<DirectoryHit>()
   private task?: DirectorySearch
   private cache?: DirectoryCache
@@ -80,13 +84,14 @@ export struct DirectoryFinder {
       if (this.issuesOpen) { this.issuesOpen = false; return true }
       return this.endSelection()
     })
-    this.remember = this.recent.isEnabled()
-    this.terms = this.recent.list()
+    this.readHistory()
     this.filter()
   }
 
   aboutToDisappear(): void {
     this.closed = true
+    this.historyRound++
+    this.terms = []
     this.issuesOpen = false
     this.issues = []
     this.previews?.close()
@@ -158,10 +163,7 @@ export struct DirectoryFinder {
     this.stop()
     if (refresh) this.cache?.clear()
     this.refreshLocal = false
-    if (!localOnly) {
-      this.recent.add(this.word)
-      this.terms = this.recent.list()
-    }
+    if (!localOnly && this.word.trim()) this.rememberTerm(this.word)
     const task = new DirectorySearch(this.platform, this.owner, this.session, this.cache)
     this.task = task
     this.running = true
@@ -307,21 +309,72 @@ export struct DirectoryFinder {
     this.choose(name, hit.path, hit.file)
   }
 
-  private useTerm(term: string): void {
-    if (this.closed || this.picking) return
+  private showHistory(): void {
     this.terms = this.recent.list()
-    this.remember = this.recent.isEnabled()
+    this.historyMode = this.recent.mode()
+    this.allowLocal = !!this.owner && !this.session && this.recent.canSave()
+  }
+
+  private async changeHistory(task: Promise<void>, failure: string): Promise<void> {
+    const round = ++this.historyRound
+    this.historyBusy = true
+    this.historyPending = task
+    this.terms = []
+    try { await task }
+    catch {
+      if (!this.closed && round === this.historyRound) this.getUIContext().getPromptAction().showToast({ message: failure })
+    } finally {
+      if (!this.closed && round === this.historyRound) {
+        this.historyPending = undefined
+        this.historyBusy = false
+        this.showHistory()
+      }
+    }
+  }
+
+  private readHistory(): void {
+    this.changeHistory(this.recent.open(this.path, this.everywhere), '未能读取本机搜索记录')
+  }
+
+  private chooseHistory(mode: string): void {
+    if (this.closed || this.picking || this.historyBusy || (mode === '保存在本机' && !this.allowLocal)) return
+    this.changeHistory(this.recent.choose(mode), '本机保存设置未确认，已暂停记录，请重新打开搜索')
+  }
+
+  private saveHistory(): void {
+    this.showHistory()
+    const round = this.historyRound
+    this.recent.save().catch(() => {
+      if (this.closed || this.historyRound !== round) return
+      this.getUIContext().getPromptAction().showToast({ message: '未能更新本机搜索记录' })
+      this.readHistory()
+    })
+  }
+
+  private async rememberTerm(word: string): Promise<void> {
+    const round = this.historyRound
+    if (this.historyPending) {
+      try { await this.historyPending } catch { return }
+    }
+    if (this.closed || round !== this.historyRound || !this.recent.isEnabled()) return
+    this.recent.add(word)
+    this.saveHistory()
+  }
+
+  private useTerm(term: string): void {
+    if (this.closed || this.picking || this.historyBusy) return
+    this.showHistory()
     if (!this.terms.includes(term)) return
     this.word = term
     this.filter()
     this.submit()
   }
 
-  private removeTerm(term: string): void {
-    if (this.closed || this.picking) return
-    this.recent.remove(term)
-    this.terms = this.recent.list()
-    this.remember = this.recent.isEnabled()
+  private removeTerm(term: string = ''): void {
+    if (this.closed || this.picking || this.historyBusy) return
+    if (term) this.recent.remove(term)
+    else this.recent.clear()
+    this.saveHistory()
   }
 
   @Builder
@@ -335,14 +388,19 @@ export struct DirectoryFinder {
   @Builder
   private historyMenu() {
     Menu() {
-      MenuItem({ content: this.remember ? '停用本次搜索记录' : '记住本次搜索' }).onClick(() => {
-        if (this.closed) return
-        this.recent.setEnabled(!this.remember)
-        this.remember = this.recent.isEnabled()
-        this.terms = this.recent.list()
-      })
+      MenuItem({ content: '关闭' }).selected(this.historyMode === '关闭').selectIcon(true)
+        .onClick(() => this.chooseHistory('关闭'))
+      MenuItem({ content: '仅本次' }).selected(this.historyMode === '仅本次').selectIcon(true)
+        .onClick(() => this.chooseHistory('仅本次'))
+      if (this.allowLocal) {
+        MenuItem({ content: '保存在本机' }).selected(this.historyMode === '保存在本机').selectIcon(true)
+          .onClick(() => this.chooseHistory('保存在本机'))
+      }
       if (this.terms.length) {
-        MenuItem({ content: '清空记录' }).onClick(() => { this.recent.clear(); this.terms = [] })
+        MenuItemGroup() {
+          MenuItem({ content: '清空记录', symbolEndIcon: fileCommandIcon('删除', $r('sys.symbol.trash')) })
+            .contentFontColor($r('app.color.danger')).onClick(() => this.removeTerm())
+        }
       }
     }
   }
@@ -451,9 +509,10 @@ export struct DirectoryFinder {
   }
 
   private scope(all: boolean): void {
-    if (this.everywhere === all) return
+    if (this.closed || this.everywhere === all) return
     this.cache?.clear()
     this.everywhere = all
+    this.readHistory()
     this.filter()
     this.submit()
   }
@@ -567,7 +626,7 @@ export struct DirectoryFinder {
       Button({ type: ButtonType.Circle }) {
         SymbolGlyph($r('sys.symbol.clock')).fontSize(22).fontColor([$r('app.color.ink')])
       }.attributeModifier(pressLight).width(40).height(40).backgroundColor($r('app.color.files_glass'))
-        .accessibilityText('搜索记录').bindMenu(this.historyMenu())
+        .enabled(!this.historyBusy).accessibilityText('搜索记录，' + this.historyMode).bindMenu(this.historyMenu())
     }.height(56).padding({ left: 16, right: 16 }).width('100%')
     Scroll() {
       Row({ space: 8 }) {
@@ -646,7 +705,10 @@ export struct DirectoryFinder {
       else { this.searchHeader() }
       List({ scroller: this.scroller }) {
         if (!this.running && !this.total) {
-          ListItem() { EmptyList({ label: this.refreshLocal ? '刷新后可查看当前目录' : '没有匹配的文件' }) }
+          ListItem() {
+            EmptyList({ label: this.refreshLocal ? '刷新后可查看当前目录' :
+              !this.word.trim() && this.type === '全部' && !this.status ? '目录为空' : '没有匹配的文件' })
+          }
         }
         LazyForEach(this.data, (hit: DirectoryHit, index: number) => {
           ListItem() {

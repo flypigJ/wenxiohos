@@ -100,9 +100,11 @@ test('scope changes and account replacement retire old search data, including ca
   assert.equal(calls.length,3)
 })
 
-function finderView(platform,rows,reader,path=[],session) {
+function finderView(platform,rows,reader,path=[],session,recent=new DirectoryHistory()) {
   const finder=readFileSync(new URL('../entry/src/main/ets/cloud/DirectoryFinder.ets',import.meta.url),'utf8')
   const methods=['aboutToAppear','private stop','private filter','private showRows','private sortBy','private display','private async submit',
+    'private readHistory','private showHistory','private saveHistory','private chooseHistory','private async changeHistory',
+    'private async rememberTerm','private scope','private removeTerm','private useTerm',
     'private eligible','private restorable','private copyable','private splitSelection','private selectFor','private allowed',
     'private endSelection','private begin','private open','private apply','aboutToDisappear'].map(prefix=>{
     const start=finder.indexOf('  '+prefix+'(')
@@ -113,7 +115,7 @@ function finderView(platform,rows,reader,path=[],session) {
     stripTypeScriptTypes('class Finder {\n'+methods.join('\n')+'\n}',{mode:'transform'})+
     '\nreturn Finder')(DirectorySearch,DirectoryCache,matchesDirectory,class {close(){}},()=>{},directorySelection,restorableHit,copySelection,shareCopySelection,compareFiles,undefined)
   const ui=Object.assign(new Finder(),{platform,rows,path,word:'name',type:'全部',everywhere:true,order:'名称',reverse:false,scroller:{scrollToIndex(){}},
-    owner:reader,session,errors:[],actions:[],hits:[],recent:new DirectoryHistory(),onBackReady(){},
+    owner:reader,session,errors:[],actions:[],hits:[],recent,historyRound:0,onBackReady(){},
     data:{replace(hits){ui.hits=hits},getData(i){return ui.hits[i]},totalCount(){return ui.hits.length}},
     choose:name=>ui.actions.push(name),batch:name=>ui.actions.push(name),onError:err=>ui.errors.push(err),
     getUIContext:()=>({getFocusController:()=>({clearFocus(){}})})})
@@ -465,7 +467,7 @@ test('a finder may reuse terms within a drive, never across an album, family, ac
 
 test('the search chip removes one term without re-running it, and obsolete chips cannot run after deletion or sign-out',()=>{
   const finder=readFileSync(new URL('../entry/src/main/ets/cloud/DirectoryFinder.ets',import.meta.url),'utf8')
-  const methods=['useTerm','removeTerm'].map(name=>{
+  const methods=['useTerm','removeTerm','showHistory','saveHistory'].map(name=>{
     const start=finder.indexOf('  private '+name+'(')
     assert.ok(start>=0,name)
     return finder.slice(start,finder.indexOf('\n  }',start)+4)
@@ -530,6 +532,145 @@ test('opening search after a breadcrumb return, favorite jump or workspace switc
   ui.startSearch()
   assert.equal(ui.terms.isEnabled(),false)
   assert.deepEqual(ui.terms.list(),[])
+})
+
+test('drive history requires opt-in for each space and root and never promotes one-session terms',async()=>{
+  const db=new Map(),keys=[],writes=[]
+  const bind=(space='0',personal=true)=>new DirectoryHistory().forScope('quark',personal,space,store.watching('quark'),key=>{
+    keys.push(key)
+    return {valid:store.watching('quark'),records:async next=>{
+      if(next!==undefined) {
+        writes.push(next)
+        if(next) db.set(key,next)
+        else db.delete(key)
+      }
+      return db.get(key)??''
+    }}
+  })
+  const ui=finderView('quark',[],query(),[],undefined,bind())
+  await ui.historyPending
+  assert.equal(ui.historyMode,'关闭')
+  assert.equal(ui.allowLocal,true)
+  await ui.rememberTerm('not retained')
+  ui.chooseHistory('仅本次')
+  await ui.historyPending
+  await ui.rememberTerm('only this time')
+  assert.deepEqual(ui.terms,['only this time'])
+  assert.equal(writes.length,0)
+  ui.chooseHistory('保存在本机')
+  await ui.historyPending
+  assert.deepEqual(writes,['[]'])
+  for(let i=0;i<15;i++) await ui.rememberTerm('Item'+i)
+  await ui.rememberTerm(' item10 ')
+  ui.aboutToDisappear()
+  const child=[folder('a')]
+  const reopened=finderView('quark',[],query(),child,undefined,bind())
+  await reopened.historyPending
+  assert.equal(reopened.historyMode,'保存在本机')
+  assert.equal(reopened.terms.length,12)
+  assert.deepEqual(reopened.terms.slice(0,2),['item10','Item14'])
+  assert.equal(reopened.terms.includes('Item10'),false)
+  reopened.removeTerm('Item12')
+  assert.equal(JSON.parse(db.get(keys[0])).length,11)
+  reopened.word=''
+  reopened.scope(false)
+  await reopened.historyPending
+  assert.equal(reopened.historyMode,'关闭')
+  assert.deepEqual(reopened.terms,[])
+  reopened.chooseHistory('保存在本机')
+  await reopened.historyPending
+  await reopened.rememberTerm('folder')
+  assert.equal(db.size,2)
+  const nested=bind()
+  await nested.open([folder('another'),folder('a')],false)
+  assert.deepEqual(nested.list(),[])
+  reopened.scope(true)
+  await reopened.historyPending
+  assert.equal(reopened.terms.length,11)
+  reopened.removeTerm()
+  assert.equal(db.get(keys[0]),'[]')
+  reopened.chooseHistory('关闭')
+  await reopened.historyPending
+  assert.equal(db.has(keys[0]),false)
+  reopened.scope(false)
+  await reopened.historyPending
+  assert.deepEqual(reopened.terms,['folder'])
+  reopened.chooseHistory('仅本次')
+  await reopened.historyPending
+  assert.equal(db.size,0)
+  const album=bind('album:root')
+  const root={...folder('album:root'),space:true,spaceId:'album:root'}
+  await album.open([root],true)
+  await album.choose('保存在本机')
+  album.add('albums')
+  await album.save()
+  const other=bind('drive:root')
+  await other.open([],true)
+  assert.deepEqual(other.list(),[])
+  await other.open([root],true)
+  assert.equal(other.canSave(),false)
+  const before=keys.length
+  const share=bind('0',false)
+  await share.open([],true)
+  await share.choose('保存在本机')
+  assert.equal(share.mode(),'关闭')
+  assert.equal(keys.length,before)
+  assert.ok(writes.every(value=>!value.includes('only this time')&&!value.includes('not retained')))
+})
+
+test('a rapid return during opt-in reloads the explicit choice and a failed opt-out suspends recording',async()=>{
+  const writes=[]
+  let value='',complete
+  const root=new DirectoryHistory().forScope('quark',true,'0',store.watching('quark'),()=>({
+    valid:store.watching('quark'),records:async next=>{
+      if(next===undefined) return value
+      if(next==='') throw Error('unavailable')
+      writes.push(next)
+      value=next
+      if(writes.length===1)await new Promise(done=>complete=done)
+      return value
+    }
+  }))
+  await root.open([],true)
+  await root.choose('仅本次')
+  root.add('session')
+  const changing=root.choose('保存在本机')
+  await root.open([],true)
+  assert.equal(root.mode(),'保存在本机')
+  complete()
+  await changing
+  assert.deepEqual(root.list(),[])
+  root.add('saved')
+  await root.save()
+  await assert.rejects(root.choose('关闭'))
+  assert.equal(root.isEnabled(),false)
+  root.add('after')
+  await root.save()
+  assert.deepEqual(writes,['[]','["saved"]'])
+})
+
+test('late search history reads cannot repopulate another root, write to it or follow a switched account',async()=>{
+  const pending=[],writes=[]
+  const scope=new DirectoryHistory().forScope('quark',true,'0',store.watching('quark'),()=>({
+    valid:store.watching('quark'), records:next=>next===undefined?new Promise(done=>pending.push(done)):writes.push(next)
+  }))
+  const ui=finderView('quark',[],query(),[folder('a')],undefined,scope)
+  const first=ui.rememberTerm('first')
+  ui.word=''
+  ui.scope(false)
+  pending[1]('["folder"]')
+  await ui.historyPending
+  pending[0]('["wrong"]')
+  await first
+  assert.deepEqual(ui.terms,['folder'])
+  assert.deepEqual(writes,[])
+  ui.scope(true)
+  const last=ui.rememberTerm('late')
+  store.version++
+  pending[2]('["wrong"]')
+  await last
+  assert.deepEqual(ui.terms,[])
+  assert.deepEqual(writes,[])
 })
 
 test('a file and a folder with the same numeric ID are independent in either order', async () => {

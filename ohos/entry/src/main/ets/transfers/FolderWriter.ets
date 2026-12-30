@@ -1,6 +1,7 @@
 // AGPL-3.0-only. Shared by explicit folder export and the selected download directory.
 // Never use a display path or a provider URL to open a file.
 import { common } from '@kit.AbilityKit'
+import { BusinessError } from '@kit.BasicServicesKit'
 import { util } from '@kit.ArkTS'
 import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit'
 import { batchName } from './Folder'
@@ -52,7 +53,15 @@ export class ExportDirectory {
   async child(name: string, guard: () => void): Promise<ExportDirectory> {
     const path = this.path + '/' + name
     await this.check()
-    if (!await fs.access(path)) return this.create(name, guard)
+    guard()
+    if (!await fs.access(path)) {
+      try { return await this.create(name, guard) } catch (error) {
+        // A file and an empty sibling may need the same parent at once.
+        if ((error as BusinessError).code !== 13900015) throw error as Error
+        guard()
+        await this.check()
+      }
+    }
     const child = new ExportDirectory(path, await fs.lstat(path), this)
     await child.check()
     return child

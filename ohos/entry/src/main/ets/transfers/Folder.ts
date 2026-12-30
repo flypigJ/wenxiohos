@@ -1,5 +1,5 @@
 import { DriveFile } from '../cloud/Files'
-import { Download, Phase } from './TransferModel'
+import { Download, Phase, savingDownload } from './TransferModel'
 
 export interface Batch {
   id: string
@@ -218,7 +218,7 @@ export function sections(rows: Download[], all: Download[] = rows): TransferSect
       if (Number.isSafeInteger(failed) && failed > group.notAdded) group.notAdded = failed
       if (Array.isArray(row.batchEmptyPaths) && row.batchEmptyPaths.length) group.emptyPaths = row.batchEmptyPaths
     }
-    if (row.phase === Phase.Done) group.done++
+    if (row.phase === Phase.Done && !savingDownload(row)) group.done++
     if (row.phase === Phase.Failed || row.phase === Phase.Invalid || row.phase === Phase.Lost) group.failed++
     group.received += row.received
     group.total += Math.max(0, row.total)

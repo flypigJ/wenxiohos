@@ -4,11 +4,11 @@ import { stripTypeScriptTypes } from 'node:module'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-const source = ['TransferModel.ts', 'Folder.ts', 'FolderWriter.ets', 'FolderExport.ets'].map(name =>
+const source = ['TransferModel.ts', 'Folder.ts', 'FolderWriter.ets', 'FolderExport.ets', 'DownloadDestination.ets'].map(name =>
   readFileSync(new URL('../entry/src/main/ets/transfers/' + name, import.meta.url), 'utf8'))
   .join('\n').replace(/^import .+$/gm, '').replace(/^export /gm, '')
 const build = new Function('Queue', 'fs', 'fileUri', 'picker', 'util', 'canIUse',
-  stripTypeScriptTypes(source, { mode: 'transform' }) + '\nreturn {FolderExport,sections,Phase,Download}')
+  stripTypeScriptTypes(source, { mode: 'transform' }) + '\nreturn {FolderExport,sections,Phase,Download,DownloadDestination,ExportDirectory}')
 const context = { filesDir: '/app/files', cacheDir: '/app/cache' }
 const downloads = context.filesDir + '/transfers'
 const dest = '/storage/Users/currentUser/Download'
@@ -49,6 +49,7 @@ function fixture() {
     },
     async close(file) { if (!handles.delete(file.fd)) throw new Error('double close') },
     async mkdir(path) {
+      state.onCreate?.(path, put)
       if (!path.startsWith(dest + '/') || files.has(path)) throw new Error('outside or exists')
       put(path, 'dir')
     },
@@ -82,7 +83,7 @@ function fixture() {
       }
     }
   }
-  const { FolderExport, sections, Phase, Download } = build(Queue, fs,
+  const { FolderExport, sections, Phase, Download, DownloadDestination, ExportDirectory } = build(Queue, fs,
     { FileUri: class { isRemoteUri() { return !!state.remote } } }, picker,
     { generateRandomUUID: () => String(++seq).padStart(32, '0') }, () => state.capability)
   for (const dir of ['A', 'B']) {
@@ -101,7 +102,9 @@ function fixture() {
     assert.equal([...files.keys()].filter(path => path.startsWith(context.cacheDir + '/')).length, 0)
     assert.ok(rows.every(row => !row.busy))
   }
-  return { state, put, rows, files, group, output, writes, save, clean, Phase, path: Queue.path }
+  DownloadDestination.prepareSystem=async()=>new ExportDirectory(dest,await fs.lstat(dest))
+  const saveDirs=paths=>DownloadDestination.saveEmptyFolders(context,undefined,paths,()=>state.current)
+  return { state, put, rows, files, group, output, writes, save, saveDirs, clean, Phase, path: Queue.path }
 }
 
 test('export once into a fresh sibling, retain empty directories and distinct files with the same name', async () => {
@@ -199,4 +202,32 @@ test('a second export is locked out; interrupted work keeps the first public fil
   assert.equal(f.output.length, 1)
   assert.equal(f.files.get(f.output[0]).contents, 'AAA')
   f.clean()
+})
+
+test('automatic delivery keeps only genuine empty subdirectories, including a shared parent created concurrently',async()=>{
+  for(const kind of ['ordinary','dir','link','file','cancelled','bad-component']){
+    const f=fixture()
+    if(['dir','link','file'].includes(kind)){
+      f.state.onCreate=(name,put)=>{
+        if(name===dest+'/Videos'){
+          put(name,kind)
+          throw Object.assign(new Error('already exists'),{code:13900015})
+        }
+      }
+    }
+    if(kind==='cancelled')f.state.onCreate=()=>{f.state.current=false}
+    const paths=[['Videos','empty'],['Videos','More','empty']]
+    if(kind==='bad-component')paths.push(['More','..'])
+    if(kind==='ordinary'||kind==='dir'){
+      await f.saveDirs(paths)
+      await f.saveDirs(paths)
+      for(const row of paths)assert.equal(f.files.get(dest+'/'+row.join('/')).type,'dir')
+    }else {
+      await assert.rejects(f.saveDirs(paths))
+      assert.equal(f.files.has(dest+'/Videos/empty'),false)
+      if(kind==='bad-component')assert.equal(f.files.has(dest+'/Videos'),false)
+    }
+    assert.equal(f.output.length+f.writes.length,0)
+    f.clean()
+  }
 })

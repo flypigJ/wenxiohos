@@ -22,12 +22,14 @@ const picker = read('cloud/AccountPicker.ets')
 test('the real picker list distinguishes a user note from an automatic nickname, including an old nameless profile',async()=>{
   const book = {webRemoved:true,active:'a',entries:[
     {id:'a',label:'出差',custom:true,login:{}},
-    {id:'b',label:'自动名称',nickname:'自动名称',login:{}}
+    {id:'b',label:'自动名称',nickname:'自动名称',login:{}},
+    {id:'c',label:'备用',custom:true,nickname:'Jerry@example.invalid',login:{}}
   ]}
-  const {AccountStore}=compile('class AccountStore { static book(){return book}\n'+
-    methods(store,['list'])+'\n}',{book},'AccountStore')
+  const {AccountStore,profileNickname}=compile(read('cloud/DriveOverview.ets')+
+    '\nclass AccountStore { static book(){return book}\n'+methods(store,['list'])+'\n}',{book},'AccountStore,profileNickname')
   const rows = await AccountStore.list('quark')
-  assert.deepEqual(rows.map(row=>row.custom),[true,false])
+  assert.deepEqual(rows.map(row=>row.custom),[true,false,true])
+  assert.deepEqual(rows.map(profileNickname),['','','J***'])
   assert.ok(!rows.some(row=>'login' in row))
 })
 
@@ -74,6 +76,27 @@ test('only notes identify a lone account on the home page and labels distinguish
   assert.doesNotMatch(first+second,/12345678901|@|example/)
   assert.match(profileCaption([{...one,expired:true}]),/过期/)
   assert.match(profileCaption([{...one,selected:false},two]),/选择/)
+})
+
+test('only account management pairs a user note with a sanitized service nickname',()=>{
+  const {profileName,profileNickname,profileCaption}=compile(read('cloud/DriveOverview.ets'),{},
+    'profileName,profileNickname,profileCaption')
+  const row={id:'local',title:'家人',selected:true,custom:true,expired:false}
+  for(const [nickname,expected] of [
+    [' 小清风 ','小清风'],['Test_7','Test_7'],['+86 138-0000-1234','尾号 1234'],
+    ['１３８００００１２３４','尾号 1234'],['Jerry@example.invalid','J***'],['Test＠example.invalid','T***'],
+    [undefined,''],[null,''],[123,''],['家人',''],['账号 2',''],['  ',''],['a@example.invalid',''],
+    ['https://example.invalid/id',''],['invalid\u202Etxt',''],['name\n123',''],['x'.repeat(61),''],
+    ['null',''],['undefined',''],['Bearer example.not.a.nickname',''],['a'.repeat(24),'']
+  ]){
+    const entry={...row,nickname}
+    assert.equal(profileNickname(entry),expected,String(nickname))
+    assert.equal(profileName(entry,0,2),'家人')
+    assert.equal(profileCaption([entry]),'家人')
+    assert.equal(profileCaption([entry,{id:'other',title:'李',selected:false}]),'家人 · 共 2 个账号')
+    assert.equal(profileNickname({...entry,id:'web'}),'')
+    assert.equal(profileNickname({...entry,custom:false}),'')
+  }
 })
 
 test('single drive retry suppresses duplicate touches, keeps other probes and discards its superseded quota',async()=>{
@@ -196,7 +219,8 @@ function management(){
     {id:'b',title:'学习',custom:true,selected:false,expired:false}]
   const source=[read('cloud/DriveOverview.ets'),'class Home {',
     methods(page,['manageOpen','manageLogin','driveProfiles','chooseDrive','accounts']),
-    '}\nclass Picker {',methods(picker,['current','displayed','refresh','select','relogin','forget','rename','confirm']),'}'].join('\n')
+    '}\nclass Picker {',methods(picker,['current','displayed','rowKey','rowHeight','listHeight','refresh',
+      'select','relogin','forget','rename','confirm']),'}'].join('\n')
   const {Home,Picker}=compile(source,{
     AccountPicker:value=>{input=value},nativeManagement:()=>true,touchFeedback(){},$r:String,
     Presence:{Active:'active',Check:'check',Off:'off'},
@@ -217,6 +241,26 @@ function management(){
   const list=Object.assign(new Picker(),input,{closed:false,working:false,getUIContext:view.getUIContext})
   return {view,p,rows,list,actions,release,dialog:()=>dialog}
 }
+
+test('nickname changes update account rows only when the masked value changes and leave room for account state',()=>{
+  const {list,rows}=management()
+  const row={...rows[1],nickname:'Jerry@example.invalid'}
+  Object.assign(rows[1],row)
+  const key=list.rowKey(row,1,2)
+  assert.doesNotMatch(key,/Jerry|@|example/)
+  assert.equal(list.rowHeight(row),80)
+  rows[1].nickname='Jack@example.invalid'
+  assert.equal(list.rowKey(rows[1],1,2),key)
+  assert.equal(list.displayed(row),true)
+  rows[1].nickname='Other@example.invalid'
+  assert.notEqual(list.rowKey(rows[1],1,2),key)
+  assert.equal(list.displayed(row),false)
+  list.embedded=false
+  list.rows=rows
+  assert.equal(list.listHeight(),64+64+4)
+  rows[1].expired=true
+  assert.equal(list.listHeight(),64+80+4)
+})
 
 test('an inline switch stays in management, refreshes only the chosen platform and rejects old buttons',async()=>{
   const {view,rows,list,actions,release}=management()
@@ -271,6 +315,85 @@ test('an unsigned provider still asks before opening login, and the management p
   view.chooseDrive(p)
   assert.equal(view.accountSheet,true)
   assert.equal(view.accountProvider,p)
+})
+
+function launchShare(status='off',expired=false) {
+  const dialogs=[],actions=[],frames=[]
+  const {Home}=compile('class Home {\n'+methods(page,['chooseDrive','openShareInput','inputCurrent','switchTab'])+'\n}',{
+    Edge:{Top:'top'},nativeManagement:()=>true,Presence:{Active:'active',Check:'check'},
+    AccountStore:{expired:()=>expired}
+  },'Home')
+  const ui={
+    showAlertDialog:dialog=>dialogs.push(dialog),postDelayedFrameCallback:frame=>frames.push(frame),
+    getFocusController:()=>({requestFocus:id=>actions.push(['focus',id])})
+  }
+  const view=Object.assign(new Home(),{
+    openRevision:1,tab:1,page:'',managing:false,accountSheet:false,mediaUrl:'',routes:{size:()=>0},
+    raw:'草稿',links:[{url:'draft'}],parseRevision:2,loginState:{state:()=>status},
+    drive:(p,login)=>actions.push(['drive',p.id,login]),getUIContext:()=>ui,
+    shareScroller:{scrollEdge:edge=>actions.push(['scroll',edge])},
+    stopCommand(){},refreshAccounts(){},paste:assert.fail,fill:assert.fail
+  })
+  const choose=(id='lanzou')=>view.chooseDrive({id,label:id})
+  const select=value=>dialogs.at(-1).buttons.find(button=>button.value===value).action()
+  return {view,dialogs,actions,choose,select,frames}
+}
+
+test('ordinary Lanzou offers parsing before login without overwriting or reading a draft',()=>{
+  for(const status of ['off','check']){
+    const {view,dialogs,actions,choose,select,frames}=launchShare(status)
+    if(status==='off')view.raw=''
+    const {raw,links,parseRevision}=view
+    choose()
+    assert.deepEqual(dialogs[0].buttons?.map(b=>b.value),['确认','解析分享链接','取消'])
+    assert.deepEqual(actions,[])
+    select('解析分享链接')
+    assert.equal(view.tab,0)
+    frames.shift().onFrame()
+    assert.deepEqual(actions,[['scroll','top'],['focus','share-link-input']])
+    assert.equal(view.raw,raw)
+    assert.equal(view.links,links)
+    assert.equal(view.parseRevision,parseRevision)
+  }
+})
+
+test('Lanzou preserves confirm, cancel and direct entry for active or expired accounts, not other providers',()=>{
+  for(const choice of ['确认','取消']){
+    const {view,actions,choose,select}=launchShare()
+    choose()
+    select(choice)
+    assert.equal(view.tab,1)
+    assert.deepEqual(actions,choice==='取消'?[]:[['drive','lanzou',true]])
+  }
+  for(const state of [['active',false],['check',true]]){
+    const {actions,dialogs,choose}=launchShare(...state)
+    choose()
+    assert.equal(dialogs.length,0)
+    assert.deepEqual(actions,[['drive','lanzou',true]])
+  }
+  const {dialogs,actions,choose}=launchShare()
+  choose('ilanzou')
+  assert.equal(dialogs[0].buttons,undefined)
+  dialogs[0].secondaryButton.action()
+  assert.deepEqual(actions,[['drive','ilanzou',true]])
+})
+
+test('a stale Lanzou dialog or pending focus cannot take over a new tab or a newer edit',()=>{
+  for(const change of ['oldDialog','tab','edit']){
+    const {view,actions,choose,select,frames}=launchShare()
+    choose()
+    if(change==='oldDialog'){view.switchTab(2);view.switchTab(1)}
+    select('解析分享链接')
+    if(change==='oldDialog'){
+      assert.equal(view.tab,1)
+      assert.equal(frames.length,0)
+    }else{
+      if(change==='tab')view.switchTab(2)
+      else view.openRevision++
+      frames.shift().onFrame()
+    }
+    assert.deepEqual(actions,[])
+  }
 })
 
 test('real login check distinguishes network failure, explicit expiry and a replaced web account',async()=>{

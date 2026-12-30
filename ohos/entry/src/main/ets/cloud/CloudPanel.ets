@@ -653,10 +653,15 @@ export struct CloudPanel {
   }
 
   private startSearch(): void {
-    const current = AccountStore.watching(this.link.platform)
+    const platform = this.link.platform
+    const current = AccountStore.watching(platform)
     const listing = this.listingCurrent
-    this.terms = this.terms.forScope(this.link.platform, this.drive, this.drive ? this.spaceId() : '',
-      (): boolean => current() && (!listing || listing()))
+    const space = this.drive ? this.spaceId() : ''
+    const personal = this.drive && !!this.account && !this.session && !!listing && !this.web &&
+      (platform !== 'ctfile' || space.startsWith('@ctfile:')) && (platform !== 'aliyun' || space !== '0')
+    this.terms = this.terms.forScope(platform, this.drive, space,
+      (): boolean => !this.disposed && current() && (!listing || listing()),
+      personal ? (root: string) => AccountStore.directoryHistory(platform, root) : undefined)
     this.setDirection(0)
     this.getUIContext().animateTo({ duration: 190, curve: Curve.EaseOut }, () => { this.searching = true })
   }
@@ -1646,6 +1651,8 @@ export struct CloudPanel {
     let promptLogin = false
     let expired = false
     const title = roots.length === 1 ? roots[0].name : this.link.label + ' · ' + roots.length + ' 项'
+    const defaultId = listing && !chooseFolder ? Queue.options().downloadFolder : undefined
+    let emptySaved = false
     let destination: string | undefined = undefined
     if (receipt) {
       receipt.pending = true
@@ -1754,7 +1761,17 @@ export struct CloudPanel {
       }
       if (!valid()) return false
       expired = expired || (!!result.reason && DriveLogin.expired(new Error(result.reason)))
-      if (result.added && !result.failed && !result.stopped) {
+      if (result.emptyPaths.length && !result.failed && !result.stopped && !expired && !session.loginRequired) {
+        this.batchMessage = ''
+        try {
+          await Queue.saveEmptyFolders(result.emptyPaths, valid, destination, defaultId)
+          if (!valid()) return false
+          emptySaved = true
+        } catch {
+          if (!valid()) return false
+          this.batchMessage = '空文件夹未全部保存，请检查下载目录'
+        }
+      } else if (result.added && !result.failed && !result.stopped) {
         this.batchMessage = ''
       } else if (single) {
         this.batchMessage = result.reason || '未能加入下载，请检查网络或打开原网页'
@@ -1794,9 +1811,11 @@ export struct CloudPanel {
         this.batchMessage = '已加入 ' + result.added + ' 个文件，部分任务未能保存，请检查剩余空间'
       }
       this.finishScan(job)
-      if (active && signed() && result.added) {
+      if (active && signed() && (result.added || emptySaved)) {
         touchFeedback()
-        if (!this.batchMessage && !result.failed && !result.stopped) this.toast('已加入下载列表')
+        if (!this.batchMessage && !result.failed && !result.stopped) {
+          this.toast(result.added ? '已加入下载列表' : '已保存 ' + result.empty + ' 个空文件夹')
+        }
       }
       if (active && signed() && expired && account) this.expired(account)
       else if (active && signed() && promptLogin && !result.added) {
@@ -1804,7 +1823,7 @@ export struct CloudPanel {
         this.requestLogin(sent ? [] : permitted, undefined, expired, [], sent ? [] : groups, { chooseFolder })
       }
     }
-    return result.added > 0
+    return result.added > 0 || emptySaved
   }
 
   private toast(message: string): void {
@@ -2618,7 +2637,7 @@ export struct CloudPanel {
       this.account === owner && this.session === parent && this.listingCurrent?.() === true
     this.job = job
     this.scanning = true
-    this.batchMessage = '正在获取下载链接…'
+    this.batchMessage = ''
     try {
       const session = parent?.fork() ?? new ShareSession(this.link)
       this.scanSession = session

@@ -66,6 +66,11 @@ function fixture(platform = 'xunlei', share = false, transport = {}) {
   }
   const queue = {
     options: () => ({ quarkGuest: true, temporaryShares: true, quarkFast: false }),
+    async saveEmptyFolders(paths,valid,destination) {
+      assert.equal(valid(),true)
+      if (state.createDirectories) return state.createDirectories(paths,valid,destination)
+      state.folders=paths
+    },
     async pickFolder(valid) { state.picks = (state.picks ?? 0) + 1; return state.pick?.(valid) },
     async closeFolder(id) { (state.closedFolders ??= []).push(id) },
     async planOriginal(...args) {
@@ -581,4 +586,32 @@ test('a verified personal selection commits before a ticket request and falls ba
   assert.equal(await model.downloadBatch([file]),true)
   assert.equal(state.tasks.length,1)
   assert.equal(called,2)
+})
+
+test('empty selected folders follow the verified destination without placeholder jobs or a second toast', async()=>{
+  for (const mode of ['empty','mixed','stop','denied','changed']){
+    const {state,model}=fixture()
+    state.list=async (_drive,id)=>id===dir.id ?
+      [{...dir,id:'empty',name:'empty'},...(mode==='mixed'?[file]:[])] : []
+    state.pick=()=> 'selected'
+    let created=0
+    state.createDirectories=async(paths,current,choice)=>{
+      assert.deepEqual(paths,[['D','empty']])
+      assert.equal(choice,'selected')
+      assert.equal(state.closedFolders,undefined)
+      assert.ok(current())
+      if(mode==='stop')model.stopBatch()
+      if(mode==='changed')state.version++
+      if(mode==='denied'||!current())throw Error('stopped')
+      created++
+    }
+    await model.downloadBatch([dir],false,[],true)
+    assert.deepEqual(state.closedFolders,['selected'])
+    assert.equal(state.tasks.length,mode==='mixed'?1:0)
+    assert.equal(created,['empty','mixed'].includes(mode)?1:0)
+    if(mode==='mixed')assert.deepEqual(state.effects,['haptic','已加入下载列表'])
+    else if(mode==='empty')assert.deepEqual(state.effects,['haptic','已保存 1 个空文件夹'])
+    else assert.deepEqual(state.effects,[])
+    if(mode==='denied')assert.match(model.batchMessage,/空文件夹/)
+  }
 })
