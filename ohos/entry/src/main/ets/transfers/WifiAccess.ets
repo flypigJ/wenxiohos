@@ -19,13 +19,15 @@ export class WifiAccess {
     if (!net?.netId) return 'wifi-default'
     const caps = connection.getNetCapabilitiesSync(net)
     if (caps.bearerTypes.length !== 1 || caps.bearerTypes[0] !== connection.NetBearType.BEARER_WIFI) return 'wifi-type'
-    if (caps.networkCap !== undefined) {
-      return caps.networkCap.includes(connection.NetCap.NET_CAPABILITY_NOT_METERED) ? '' : 'wifi-metered'
-    }
-    // Some versions omit networkCap. The cost API describes only the
-    // default network, so check the handle on both sides of that call.
+    if (caps.networkCap?.includes(connection.NetCap.NET_CAPABILITY_NOT_METERED)) return ''
+    // The optional list can contain only reachability flags. A missing
+    // NOT_METERED flag is inconclusive. Query cost for this same default
+    // Wi-Fi handle, failing closed if the query fails or the route changes.
     if (connection.getDefaultNetSync().netId !== net.netId) return 'wifi-default'
-    if (connection.isDefaultNetMeteredSync() !== false) return 'wifi-metered'
+    try {
+      const metered = connection.isDefaultNetMeteredSync()
+      if (metered !== false) return metered === true ? 'wifi-metered' : 'wifi-cost'
+    } catch { return 'wifi-cost' }
     return connection.getDefaultNetSync().netId === net.netId ? '' : 'wifi-default'
   }
 

@@ -452,31 +452,32 @@ test('Wi-Fi binding belongs to the pool, excludes metered links and VPNs, and re
   assert.deepEqual(net.state.pins,[9,0])
 })
 
-test('strict Wi-Fi can use an omitted optional capability only on a confirmed unmetered default route',async()=>{
-  for(const mode of ['unmetered','metered','changed','unknown','error','vpn','pinned','cell','explicit']) {
+test('strict Wi-Fi checks cost on the same default route when the capability flag is absent',async()=>{
+  for(const mode of ['unmetered','metered','changed','unknown','error','vpn','pinned','cell','empty','partial','paid']) {
     const net=wifiNetwork()
     net.state.vpn=mode==='vpn'
     if(mode==='pinned') net.state.id=83
     net.getNetCapabilitiesSync=({netId})=>({
       bearerTypes:[netId===11?3:mode==='cell'?0:1],
-      networkCap:mode==='explicit'?[]:undefined
+      networkCap:mode==='empty'?[]:['partial','paid'].includes(mode)?[12,16]:undefined
     })
     net.isDefaultNetMeteredSync=()=>{
       if(mode==='changed')net.state.wifi++
       if(mode==='error')throw Error('unavailable')
       if(mode==='unknown')return undefined
-      return mode==='metered'
+      return ['metered','paid'].includes(mode)
     }
+    const ready=['unmetered','empty','partial'].includes(mode)
     const {WifiAccess}=load(null,null,null,{},net)
-    assert.equal(WifiAccess.unmetered(),mode==='unmetered',mode)
-    assert.equal(await WifiAccess.acquire(),mode==='unmetered',mode)
-    if(mode==='unmetered'){
+    assert.equal(WifiAccess.unmetered(),ready,mode)
+    assert.equal(await WifiAccess.acquire(),ready,mode)
+    if(ready){
       assert.equal(WifiAccess.valid(),true)
       net.isDefaultNetMeteredSync=()=>true
       assert.equal(WifiAccess.valid(),false)
       await WifiAccess.release()
     }
-    assert.deepEqual(net.state.pins,mode==='unmetered'?[9,0]:[],mode)
+    assert.deepEqual(net.state.pins,ready?[9,0]:[],mode)
   }
 })
 
