@@ -284,3 +284,39 @@ test('checking the displayed code is passive and notices expired, replaced or co
   assert.equal(qr.scrolled,undefined)
   assert.equal(button.clicked,0)
 })
+
+test('a refreshed inline QR changes its stamp without exposing any SVG data',()=>{
+  for(const wrapped of [false,true]){
+    const qr=element('svg',{class:'login-qrcode',outerHTML:'<svg><path d="M10 10H20"/></svg>'})
+    const wrap=element('DIV',{class:'login-qrcode',contains:e=>e===qr,
+      querySelectorAll:selector=>selector==='svg'?[qr]:[]})
+    const page={images:wrapped?[wrap]:[qr]}
+    const initial=run(page)
+    const check=()=>run(page,false,false,true)
+    assert.ok(initial.stamp)
+    assert.equal(check().stamp,initial.stamp)
+    qr.outerHTML='<svg><path d="M70 10H20"/></svg>'
+    const replaced=check()
+    assert.ok(replaced.stamp)
+    assert.notEqual(replaced.stamp,initial.stamp)
+    assert.doesNotMatch(JSON.stringify(replaced),/M70|path|svg/i)
+    qr.querySelector=()=>({tagName:'animate'})
+    assert.deepEqual(check(),{})
+    delete qr.querySelector
+    qr.outerHTML='x'.repeat(800001)
+    assert.deepEqual(check(),{})
+    delete qr.outerHTML
+    assert.deepEqual(check(),{})
+  }
+})
+
+test('a nested login drawing wins over a better labeled wrapper and siblings are ambiguous',()=>{
+  const wrap=element('DIV',{class:'login-qrcode',contains:e=>e===canvas||e===other,
+    closest:s=>s.startsWith('[role=dialog]')?wrap:null})
+  const canvas=element('CANVAS',{closest:s=>s.startsWith('[role=dialog]')?wrap:null})
+  const other=element('CANVAS',{closest:s=>s.startsWith('[role=dialog]')?wrap:null})
+  const scene={images:[wrap,canvas]}
+  assert.ok(run(scene).png)
+  assert.notEqual(run({...scene,png:'data:image/png;base64,bmV3'},false,false,true).stamp,run(scene).stamp)
+  assert.deepEqual(run({images:[wrap,canvas,other]}),{})
+})

@@ -140,7 +140,21 @@ export function loginQrScript(origin: string, canOpen: boolean, canScan: boolean
   const finished = /二维码(?:已|已经)?(?:失效|过期|超时|被扫描)|已扫码|扫码成功|qr[-_ ]?code[-_ ]?(?:expired|invalid|used|scanned|success)/i;
   // A change marker for the visible source, never the source URL itself.
   const stamp=(el,png='')=>{
-    const input=[el.tagName,el.getAttribute('src'),el.currentSrc,window.getComputedStyle(el).backgroundImage,png].join('|');
+    // A provider can redraw a path in the same SVG without changing any URL.
+    // Inspect only the drawing, never the surrounding form or its fields.
+    let drawing='';
+    if(!png && el.tagName!=='IFRAME'){
+      const roots=el.tagName.toLowerCase()==='svg' ? [el] :
+        Array.from(el.querySelectorAll?.('svg')||[]).filter(s=>!s.ownerSVGElement && visible(s));
+      if(roots.length>1) return '';
+      if(roots.length){
+        const svg=roots[0];
+        if(svg.querySelector?.('foreignObject,script,animate,animateMotion,animateTransform,set'))return '';
+        drawing=svg.outerHTML;
+        if(!drawing || drawing.length>800000)return '';
+      }
+    }
+    const input=[el.tagName,el.getAttribute('src'),el.currentSrc,window.getComputedStyle(el).backgroundImage,png,drawing].join('|');
     let mark=0;
     for(let i=0;i<input.length;i++)mark=(Math.imul(mark,31)+input.charCodeAt(i))>>>0;
     return input.length+'-'+mark;
@@ -242,8 +256,10 @@ export function loginQrScript(origin: string, canOpen: boolean, canScan: boolean
       selected.push({el,score:(precise?4:0)+(context?3:0)+(el.tagName==='CANVAS'?2:el.tagName==='IMG'?1:0)});
     }
     selected.sort((a,b)=>b.score-a.score);
-    const candidate=selected[0];
-    if(candidate && selected.slice(1).some(other=>!(
+    // A container may also match by class. Bind checks to the picture itself,
+    // and keep rejecting separate pictures even when one parent encloses both.
+    const candidate=selected.find(item=>/^(?:img|canvas|svg)$/i.test(item.el.tagName))||selected[0];
+    if(candidate && selected.some(other=>other!==candidate && !(
         (other.el.contains && other.el.contains(candidate.el)) ||
         (candidate.el.contains && candidate.el.contains(other.el))))) return {};
     if(frames.length) {
@@ -295,7 +311,8 @@ export function loginQrScript(origin: string, canOpen: boolean, canScan: boolean
         el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
         return {action:'focus'};
       }
-      return {box,png:checking?undefined:png,stamp:stamp(el,png)};
+      const marker=stamp(el,png);
+      return marker?{box,png:checking?undefined:png,stamp:marker}:{};
     }
     if(checking) return {};
     const controls=all('button,a,[role=tab],[role=button],span,[title],[aria-label],[class*=switch],[class*=scan],[class*=qr],[class*=login]');

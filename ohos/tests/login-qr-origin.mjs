@@ -10,7 +10,7 @@ const source=name=>readFileSync(new URL('../entry/src/main/ets/cloud/'+name,impo
 const web=source('WebCode.ets')
 const code=source('LoginQr.ts')+'\n'+web.slice(0,web.indexOf('@Component'))+
   'class WebCode {\n'+web.slice(web.indexOf('  aboutToDisappear('),web.indexOf('  @Builder'))+'\n}'
-const load=new Function('detectBarcode','scanCore','image','cropCode','grayFrame','photoAccessHelper','fs','setTimeout','clearTimeout',
+const load=new Function('detectBarcode','scanCore','image','cropCode','grayFrame','photoAccessHelper','setTimeout','clearTimeout',
   stripTypeScriptTypes(code,{mode:'transform'})+'\nreturn WebCode')
 const page='https://pan.quark.cn'
 const short='https://su.quark.cn/4_eMHBJ?token=fixture&client_id=532'
@@ -20,12 +20,25 @@ function fixture(platform='quark') {
     state.count++
     return {scanResults:[{originalValue:state.raw,scanCodeRect:{left:20,top:20,right:60,bottom:60}}]}
   }}
+  const encode=async()=>{
+    await state.onEncode?.()
+    return state.bytes ?? new Uint8Array([137,80,78,71]).buffer
+  }
   const kit={PixelMapFormat:{},createPixelMap:async()=>({release:async()=>{state.released++}}),
-    createImagePacker:()=>({packToFile:async()=>{state.saved++},release:async()=>{}})}
-  const photo={PhotoType:{},getPhotoAccessHelper:()=>({async createAsset(){state.created++;return 'fixture'}})}
-  const fs={OpenMode:{},open:async()=>({fd:1}),close:async()=>{}}
+    createImagePacker:()=>({packToData:encode,
+      release:async()=>{state.encoderReleased=(state.encoderReleased??0)+1}})}
+  const photo={PhotoType:{IMAGE:1},ResourceType:{IMAGE_RESOURCE:2},
+    MediaAssetChangeRequest:{createAssetRequest(ctx,type,extension){
+      state.created++
+      return {type,extension,addResource(kind,data){this.kind=kind;this.data=data}}
+    }},
+    getPhotoAccessHelper:()=>({async applyChanges(change){
+      state.request=change
+      if(state.failCommit)throw new Error('album')
+      state.saved++
+    }})}
   let timer=0
-  const WebCode=load(scanner,{ScanType:{}},kit,()=>({side:64,rgba:null}),()=>null,photo,fs,
+  const WebCode=load(scanner,{ScanType:{}},kit,()=>({side:64,rgba:null}),()=>null,photo,
     (action,delay)=>{state.timers.set(++timer,{action,delay});return timer},id=>state.timers.delete(id))
   const model=Object.assign(new WebCode(),{platform,reading:false,visible:false,saving:false,closed:false,codes:[],
     index:0,revision:1,expiry:-1,controller:{
@@ -120,4 +133,54 @@ test('opaque login frames keep a shorter deadline and never outlive the web comp
   assert.equal(state.released,1)
   await model.save()
   assert.equal(state.created,0)
+})
+
+test('the album receives nothing if PNG encoding fails or the login changes during encoding',async()=>{
+  for(const event of ['failure','empty','rotated','closed','expired','changed']){
+    const {model,state}=fixture()
+    state.raw=short
+    await model.extract()
+    state.onEncode=()=>{
+      if(event==='failure')throw new Error('encoder')
+      if(event==='empty')state.bytes=new ArrayBuffer(0)
+      if(event==='rotated')state.stamp='second'
+      if(event==='closed')model.aboutToDisappear()
+      if(event==='expired')model.frame.deadline=Date.now()-1
+      if(event==='changed')model.revision++
+    }
+    await model.save()
+    assert.equal(state.created,0,event)
+    assert.equal(state.saved,0,event)
+    assert.equal(state.encoderReleased,1,event)
+    assert.equal(model.saving,false,event)
+    if(event==='failure'||event==='empty'){
+      assert.equal(model.visible,true)
+      model.dismiss()
+    }
+    assert.equal(model.visible,false,event)
+    assert.equal(state.released,1,event)
+    assert.equal(state.timers.size,0,event)
+  }
+})
+
+test('a rejected album commit can be retried and a double tap only submits once',async()=>{
+  const {model,state}=fixture()
+  state.raw=short
+  state.bytes=new Uint8Array([137,80,78,71,13,10,26,10]).buffer
+  await model.extract()
+  state.failCommit=true
+  await model.save()
+  assert.equal(model.visible,true)
+  assert.equal(state.released,0)
+  assert.equal(state.saved,0)
+  state.failCommit=false
+  await Promise.all([model.save(),model.save()])
+  assert.equal(state.saved,1)
+  assert.equal(state.created,2)
+  assert.equal(state.request.type,1)
+  assert.equal(state.request.kind,2)
+  assert.equal(state.request.extension,'png')
+  assert.equal(state.request.data,state.bytes)
+  assert.equal(state.released,1)
+  assert.equal(model.visible,false)
 })

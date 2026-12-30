@@ -7,7 +7,6 @@ import { window } from '@kit.ArkUI'
 import { image } from '@kit.ImageKit'
 import { detectBarcode, scanCore, scanBarcode } from '@kit.ScanKit'
 import { photoAccessHelper } from '@kit.MediaLibraryKit'
-import { fileIo as fs } from '@kit.CoreFileKit'
 import { Bounds, cropCode, grayFrame } from './CodePixels'
 
 function bounds(code: scanBarcode.ScanResult): Bounds | undefined {
@@ -221,21 +220,25 @@ export struct WebCode {
     if (!code || !frame || this.saving || !this.visible || this.closed) return
     this.saving = true
     try {
+      if (!this.current(frame)) { this.dismiss(); return }
+      const packer = image.createImagePacker()
+      let png: ArrayBuffer
+      try {
+        png = await packer.packToData(code, { format: 'image/png', quality: 100 })
+      } finally { await packer.release() }
+      // Do not reserve an album entry until the whole image is ready and the
+      // login page still shows the same code. A failed encode leaves no file.
       if (!await this.verify(frame) || !this.visible) { this.dismiss(); return }
+      if (!png.byteLength) throw new Error('empty PNG')
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext
       const library = photoAccessHelper.getPhotoAccessHelper(ctx)
-      const uri = await library.createAsset(photoAccessHelper.PhotoType.IMAGE, 'png')
-      const file = await fs.open(uri, fs.OpenMode.WRITE_ONLY)
-      try {
-        if (!this.visible || !this.current(frame)) { this.dismiss(); return }
-        const packer = image.createImagePacker()
-        try {
-          await packer.packToFile(code, file.fd, { format: 'image/png', quality: 100 })
-        } finally { await packer.release() }
-      } finally { await fs.close(file) }
+      const request = photoAccessHelper.MediaAssetChangeRequest.createAssetRequest(
+        ctx, photoAccessHelper.PhotoType.IMAGE, 'png')
+      request.addResource(photoAccessHelper.ResourceType.IMAGE_RESOURCE, png)
+      await library.applyChanges(request)
       this.dismiss()
     } catch {
-      if (!this.closed) this.getUIContext().getPromptAction().showToast({ message: '未能保存二维码' })
+      if (!this.closed && this.visible) this.getUIContext().getPromptAction().showToast({ message: '未能保存二维码' })
     } finally {
       this.saving = false
       if (!this.visible) this.releaseCodes()
