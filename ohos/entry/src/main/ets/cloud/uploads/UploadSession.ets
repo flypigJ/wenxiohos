@@ -35,6 +35,11 @@ export type UploadFields = Record<string, string>
 export type UploadReply = Record<string, Object>
 export interface UploadResponse extends ObjectResponse {}
 
+export interface UploadMeter {
+  sample: (total: number, sent: number) => void
+  close: () => void
+}
+
 export function replyValue(data: UploadReply, key: string): string {
   const value = data[key]
   return typeof value === 'string' || typeof value === 'number' ? String(value) : ''
@@ -239,6 +244,7 @@ export class UploadSession implements UploadState {
   private sent: boolean = false
   beforeSubmit?: () => void
   afterDecline?: () => void
+  openMeter?: () => UploadMeter
   reservation: string = ''
 
   get submitted(): boolean { return this.sent }
@@ -732,19 +738,23 @@ export class UploadSession implements UploadState {
     if ((this.platform === 'lanzou' || this.disk115 && object) && deviceInfo.sdkApiVersion >= 26) {
       transfer.httpVersionSelectCallback = (_url: rcp.URL): rcp.HttpVersion => '1.1'
     }
+    let meter: UploadMeter | undefined
     const session: rcp.Session = rcp.createSession({ requestConfiguration: {
       transfer,
       tracing: { httpEventsHandler: {
         onUploadProgress: (total: number, sent: number) => {
-          if (this.client === session && !this.stopped && this.current() && progress && total > 0 && sent >= 0) {
-            progress(Math.min(1, sent / total))
-          }
+          if (!progress || this.stopped || (!meter && this.client !== session) || !this.current()) return
+          meter?.sample(total, sent)
+          if (this.client === session && total > 0 && sent >= 0) progress(Math.min(1, sent / total))
         }
       } }
     } })
     this.client = session
     try {
       const request = new rcp.Request(url, method, requestHeaders, body)
+      // Only byte-carrying requests have file progress. Never measure
+      // metadata POSTs or derive wire bytes from provider progress ratios.
+      if (progress && body !== undefined) meter = this.openMeter?.()
       let length = 0
       const chunks: ArrayBuffer[] = []
       request.destination = (chunk: ArrayBuffer): void => {
@@ -787,7 +797,9 @@ export class UploadSession implements UploadState {
       }
       return { raw, etag: header(response.headers, 'etag'), date: header(response.headers, 'date') }
     } finally {
-      this.client = undefined
+      meter?.close()
+      meter = undefined
+      if (this.client === session) this.client = undefined
       try { session.close() } catch {}
     }
   }

@@ -19,13 +19,14 @@ function setup() {
   }
   const context = {getApplicationContext: () => ({on(_, callback) {s.lifecycle = callback}, off() {}})}
   const modules = ['UploadFile', 'UploadSelection', 'UploadTask', 'UploadQueue'].map(name => 'uploads/' + name + '.ets')
+  modules.push('uploads/UploadLocation.ts')
   const {UploadQueue: q} = loadDrive(modules, ['UploadQueue'], {
     UploadRow: null, deviceInfo: {sdkApiVersion: 26}, setInterval(fn) {s.watch = fn; return 1}, clearInterval() {},
     hash: {createHash(kind) {
       const hash = createHash(kind)
       return {update(bytes) {hash.update(Buffer.from(bytes))}, digest: () => hash.digest('hex')}
     }},
-    AccountStore: {watching: platform => () => !s.revoked.has(platform), ownerId: () => 'account'},
+    AccountStore: {watching: platform => () => !s.revoked.has(platform), ownerId: () => s.owner ?? 'account'},
     uploadError: reason => reason, uploadAccess: async () => 'binding', uploadParent: async (_, parent) => parent,
     extension: () => 'bin', mimeOf: () => 'application/octet-stream', supportsRapid: () => false,
     pickedUri: uri => uri.startsWith('file://docs/'), fileUri: {FileUri: class { isRemoteUri() {return false} }},
@@ -66,6 +67,7 @@ function setup() {
     }
   })
   s.q = q
+  s.context = context
   s.pick = async (platform, ...names) => {
     s.selected = names
     return q.pick(context, platform, '0', false, platform === 'ctfile' ? '1' : '')
@@ -305,4 +307,65 @@ test('a delayed free-space snapshot cannot count bytes already written by a conc
   await second.create(18 * mib)
   second.release()
   assert.equal(folders, 2)
+})
+
+test('local and copy destinations stay bound to their selected account and vanish on removal',async()=>{
+  for(const copying of [false,true]){
+    const s=setup()
+    const path=[{id:'65',name:'Docs',folder:true,grant:'do not retain',download:'private',thumbnail:'untrusted'}]
+    const title='chosen.bin'
+    s.selected=[title]
+    if(copying)await s.q.copy(s.context,'quark','65',[s.source(title)],'',undefined,path)
+    else await s.q.pick(s.context,'quark','65',false,'',path)
+    await tick()
+    const row=s.q.rows()[0]
+    const target=s.q.location(row.id)
+    assert.equal(row.ownerId,'account')
+    assert.equal(target.path[0].id,'65')
+    assert.ok(!/private|retain|untrusted/.test(JSON.stringify(target)))
+    path[0].name='changed'
+    assert.equal(target.path[0].name,'Docs')
+    await s.release(title)
+    assert.equal(s.q.location(row.id),target)
+    s.owner='other'
+    assert.equal(s.q.location(row.id),undefined)
+    s.owner='account'
+    s.q.remove(row.id)
+    assert.equal(s.q.location(row.id),undefined)
+  }
+})
+
+test('resume all queues only the chosen pending items once and never replays uncertain receipts',async()=>{
+  const s=setup()
+  s.q.setConcurrency(4)
+  s.failures.set('bad','network')
+  s.uncertain.add('unknown')
+  await s.pick('quark','bad','no','done','unknown')
+  await tick()
+  const id=name=>s.q.rows().find(r=>r.name===name).id
+  s.q.pause(id('no'))
+  await s.release('bad','done','unknown')
+  assert.equal(s.q.rows().find(r=>r.name==='unknown').uncertain,true)
+  const ids=['bad','unknown','done','bad'].map(id)
+  await s.q.resumeAll(ids,()=>false)
+  await s.q.resumeAll(ids,()=>true)
+  await tick()
+  assert.deepEqual([...s.running.keys()],['bad'])
+  await s.release('bad')
+  assert.equal(s.started.length,5)
+  assert.equal(s.q.rows().find(r=>r.name==='bad').retryable,true)
+})
+
+test('batch retry rechecks foreground and serializes dormant copies before each reopening',async()=>{
+  const s=setup(),calls=[]
+  const q=s.q
+  q.context=s.context
+  q.recovery={rows:()=>['x','y','z'].map(id=>({id,retryable:true}))}
+  let valid=true
+  q.reopen=async id=>{calls.push(id);await tick();valid=false}
+  await Promise.all([q.resumeAll(['x','y'],()=>valid),q.resumeAll(['x','z'],()=>valid)])
+  assert.deepEqual(calls,['x'])
+  valid=true
+  await q.resumeAll(['y'],()=>valid)
+  assert.deepEqual(calls,['x','y'])
 })

@@ -39,6 +39,7 @@ import { util } from '@kit.ArkTS'
 import { Personal } from './Personal'
 import { WebEdit } from './WebDisk'
 import { UploadQueue } from './uploads/UploadQueue'
+import { uploadTrail } from './uploads/UploadLocation'
 import { webview } from '@kit.ArkWeb'
 import { picker } from '@kit.CoreFileKit'
 import { common } from '@kit.AbilityKit'
@@ -81,6 +82,7 @@ export struct CloudPanel {
   @Prop adding: boolean = false
   reloginId: string = ''
   temporaryId: string = ''
+  uploadId: string = ''
   sharedTarget: string = ''
   @Prop shareStored: boolean = false
   @Prop storedCode: string = ''
@@ -958,6 +960,10 @@ export struct CloudPanel {
       this.error = '未能读取本机账号，请重试'
       return
     } finally { this.busy = false }
+    if (this.uploadId && account) {
+      await this.openUpload(account, current)
+      return
+    }
     let path: DriveFile[] = []
     if (this.temporaryId && account) {
       const id = this.temporaryId
@@ -976,6 +982,35 @@ export struct CloudPanel {
       } finally { this.busy = false }
     }
     await this.loadDrive(path)
+  }
+
+  private async openUpload(account: Personal, current: () => boolean): Promise<void> {
+    const id = this.uploadId
+    this.uploadId = ''
+    const target = UploadQueue.location(id)
+    const read = ++this.driveRead
+    const active = (): boolean => !this.disposed && this.account === account && !this.web && read === this.driveRead
+    const valid = (): boolean => active() && current() && UploadQueue.location(id) === target
+    this.busy = true
+    let path: DriveFile[] = []
+    try {
+      if (!target || target.platform !== this.link.platform || !valid()) throw new Error('目标账号已变化')
+      const workspace = target.platform === 'ctfile' ? target.workspace : undefined
+      await account.connect(false, workspace)
+      if (!valid() || workspace && account.readWorkspace() !== workspace) throw new Error('目标空间已变化')
+      path = await uploadTrail(target, (parent: string) => account.list(parent), valid)
+      if (!valid()) throw new Error('目标目录已变化')
+      this.info = this.accountInfo(account)
+    } catch (err) {
+      if (active()) {
+        this.toast('无法确认原账号或目标目录，请重新打开网盘')
+        this.onClose()
+      }
+      return
+    } finally {
+      if (active()) this.busy = false
+    }
+    if (valid()) await this.loadDrive(path)
   }
 
   private async capacity(account: Personal): Promise<void> {
@@ -1594,6 +1629,7 @@ export struct CloudPanel {
     this.history.clear()
     this.sharedTarget = ''
     this.temporaryId = ''
+    this.uploadId = ''
     this.stack = []
     this.items = []
     this.error = ''
@@ -1763,7 +1799,7 @@ export struct CloudPanel {
     this.pending = true
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext
-      const count = await UploadQueue.pick(context, this.link.platform, this.parent(), folder, owner.uploadSpace(this.stack[this.stack.length - 1]))
+      const count = await UploadQueue.pick(context, this.link.platform, this.parent(), folder, owner.uploadSpace(this.stack[this.stack.length - 1]), this.stack.slice())
       if (count && !this.disposed && this.account === owner) {
         this.toast('已加入 ' + count + ' 项上传任务')
         touchFeedback()

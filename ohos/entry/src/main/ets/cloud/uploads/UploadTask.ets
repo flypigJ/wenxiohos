@@ -8,7 +8,7 @@ import { CopyJournal, CopySource, CopyNode, CopyPlan } from '../copy/CopySource'
 import { copyByteLimit, UploadFile, UploadProgress, validName } from './UploadFile'
 import { UploadNode, UploadSelection } from './UploadSelection'
 import { sendFile, uploadError, reuseOriginal, supportsRapid } from './PersonalUpload'
-import { UploadSession, uploadAccess } from './UploadSession'
+import { UploadMeter, UploadSession, uploadAccess } from './UploadSession'
 
 export interface UploadSlots {
   acquire: () => Promise<boolean>
@@ -48,6 +48,45 @@ export interface UploadRow {
   finished: boolean
   retryable: boolean
   uncertain: boolean
+  uploadRate?: number
+  downloadRate?: number
+}
+
+// A counter belongs to one RCP request or one verified source read.
+// Never seed it from file progress: that includes rapid and resumed bytes.
+class StreamRate {
+  private total: number = 0
+  private last: number = -1
+  private changed: number = 0
+  private start: number = 0
+  private base: number = 0
+  private rate: number = 0
+  private closed: boolean = false
+
+  sample(total: number, bytes: number): void {
+    if (this.closed || (!this.total && total === 0 && bytes === 0)) return
+    const now = Date.now()
+    if (!Number.isSafeInteger(total) || total <= 0 || !Number.isSafeInteger(bytes) || bytes < 0 ||
+      bytes >= total || bytes < this.last || (this.total !== 0 && total !== this.total) || now < this.changed) {
+      this.closed = true
+      return
+    }
+    if (bytes === this.last) return
+    if (this.last < 0 || now - this.start >= 500) {
+      this.rate = this.last < 0 ? 0 : Math.floor((bytes - this.base) * 1000 / (now - this.start))
+      this.base = bytes
+      this.start = now
+    }
+    this.total = total
+    this.changed = now
+    this.last = bytes
+  }
+
+  read(now: number): number {
+    if (now < this.changed) this.closed = true
+    if (this.closed || now - this.changed >= 2000 || !Number.isSafeInteger(this.rate)) return 0
+    return this.rate
+  }
 }
 
 export function copyCurrent(source: CopySource): boolean {
@@ -94,6 +133,8 @@ export class UploadTask {
   private activeTarget: string = ''
   private reservations: Map<string, string> = new Map()
   private workers: Set<UploadTask> = new Set()
+  private uploads: Set<StreamRate> = new Set()
+  private incoming?: StreamRate
   private cancelWaiting?: () => void
   private interruptBatch?: (reason: string) => void
   private owner: () => boolean
@@ -106,10 +147,10 @@ export class UploadTask {
 
   constructor(id: string, platform: string, parent: string, selection: UploadSelection | CopySource,
     binding: string, owner: () => boolean, blocked: Set<string>, scope: string, workspace: string = '',
-    account?: CopyBinding, group: number = 0) {
+    account?: CopyBinding, group: number = 0, ownerId: string = '') {
     this.group = group
     this.account = account
-    this.ownerId = account?.ownerId ?? ''
+    this.ownerId = account?.ownerId ?? ownerId
     this.scope = scope
     this.workspace = workspace
     this.id = id
@@ -157,14 +198,30 @@ export class UploadTask {
     return this.platform === 'lanzou'
   }
 
+  private addRates(row: UploadRow, now: number): void {
+    if (!this.running || this.stopped || this.removed || (!this.incoming && !this.uploads.size) || !this.owner()) return
+    const down = this.incoming?.read(now) ?? 0
+    if (down) row.downloadRate = (row.downloadRate ?? 0) + down
+    for (const meter of this.uploads) {
+      const up = meter.read(now)
+      if (up) row.uploadRate = (row.uploadRate ?? 0) + up
+    }
+  }
+
   snapshot(): UploadRow {
     let progress = this.done
     for (const worker of this.workers) progress += worker.done
-    return { id: this.id, platform: this.platform, parent: this.parent, name: this.name, folder: this.folder,
+    const row: UploadRow = { id: this.id, platform: this.platform, parent: this.parent, name: this.name, folder: this.folder,
       copying: this.copying, ownerId: this.ownerId,
       phase: this.phase, error: this.error, done: progress, total: this.total, files: this.files,
       completed: this.completed, skipped: this.skipped, active: this.running || this.queued, finished: this.finished,
       retryable: this.pending() && !this.queued && !this.running && !this.uncertain, uncertain: this.uncertain }
+    if (this.running && !this.stopped && !this.removed) {
+      const now = Date.now()
+      this.addRates(row, now)
+      for (const worker of this.workers) worker.addRates(row, now)
+    }
+    return row
   }
 
   pending(): boolean { return !!this.selection || !!this.source }
@@ -320,15 +377,30 @@ export class UploadTask {
   private async send(session: UploadSession, handle: fs.File, stat: fs.Stat,
     cookie: string, publish: () => void): Promise<string> {
     this.check()
+    let sending = true
     const file = new UploadFile(handle, stat, () => this.check(), (p: UploadProgress) => {
-      if (this.stopped || !this.owner()) return
+      if (!sending || this.session !== session || this.stopped || !this.owner()) return
+      if (p.phase !== '正在上传') this.uploads.clear()
       this.phase = p.phase
       const hashing = p.phase === '检查文件'
       if (hashing && p.total > 0) this.phase += ' ' + Math.floor(100 * p.done / p.total) + '%'
       this.done = this.verified + (hashing ? 0 : p.done)
       publish()
     }, this.leaf?.name)
-    return sendFile(session, file, cookie)
+    session.openMeter = (): UploadMeter => {
+      const meter = new StreamRate()
+      if (sending && this.session === session && !this.stopped) this.uploads.add(meter)
+      return {
+        sample: (total: number, sent: number): void => meter.sample(total, sent),
+        close: (): void => { this.uploads.delete(meter) }
+      }
+    }
+    try { return await sendFile(session, file, cookie) }
+    finally {
+      sending = false
+      session.openMeter = undefined
+      this.uploads.clear()
+    }
   }
 
   private async download(source: CopySource, session: UploadSession, publish: () => void): Promise<fs.File | undefined> {
@@ -359,10 +431,13 @@ export class UploadTask {
         throw new Error(targetError)
       }
     }
+    const meter = new StreamRate()
+    this.incoming = meter
     try {
       return await source.prepare(() => this.check(), (received: number) => {
-        if (this.session !== session || this.stopped || this.phase !== '正在下载' || !this.owner() ||
-          !Number.isSafeInteger(received) || received <= this.done - this.verified || received > source.bytes) return
+        if (this.incoming !== meter || this.session !== session || this.stopped || this.phase !== '正在下载' || !this.owner()) return
+        meter.sample(source.bytes, received)
+        if (!Number.isSafeInteger(received) || received <= this.done - this.verified || received > source.bytes) return
         const now = Date.now()
         if (received !== source.bytes && now - last < 150) return
         last = now
@@ -389,6 +464,8 @@ export class UploadTask {
         'account', 'rate-limit', 'stopped']
         .includes(reason)) throw new Error(reason)
       throw new Error('copy-network')
+    } finally {
+      if (this.incoming === meter) this.incoming = undefined
     }
   }
 
@@ -549,7 +626,7 @@ export class UploadTask {
           const item = selection ?? (node as CopyNode).source
           if (!item) throw new Error('copy-changed')
           const child = new UploadTask(this.id, this.platform, this.parent, item, this.binding,
-            this.owner, this.blocked, this.scope, this.workspace, this.account)
+            this.owner, this.blocked, this.scope, this.workspace, this.account, this.group, this.ownerId)
           worker = child
           child.queued = false
           child.running = true

@@ -76,6 +76,7 @@ struct Index {
   @State private selected: Link = emptyLink
   @State private personal: boolean = false
   private temporaryId: string = ''
+  private uploadId: string = ''
   private sharedTarget: string = ''
   private sharedSelection?: SharedFavorite
   @State private sharedSheet: boolean = false
@@ -709,6 +710,7 @@ struct Index {
     this.selected = target
     this.sharedTarget = sharedTarget
     this.temporaryId = ''
+    this.uploadId = ''
     this.personal = false
     this.adding = false
     this.reloginId = ''
@@ -762,8 +764,9 @@ struct Index {
   }
 
   private drive(provider: Provider, manage: boolean = false, adding: boolean = false, reloginId: string = '',
-    temporaryId: string = ''): void {
+    temporaryId: string = '', uploadId: string = ''): void {
     this.temporaryId = temporaryId
+    this.uploadId = uploadId
     this.sharedTarget = ''
     this.adding = adding
     this.reloginId = reloginId
@@ -1306,6 +1309,16 @@ struct Index {
           tint: this.tint(), frosted: this.frosted(),
           bottomInset: this.floating() ? 92 + this.edgeBottom : 8,
           onPlay: (url: string, name: string) => this.play(url, name, false),
+          onCopy: (name: string) => this.copy(name, true),
+          onOpen: (platform: string, id: string) => {
+            if (this.page || this.mediaUrl || this.tab !== 2) return
+            const provider = providers.find((p: Provider) => p.id === platform)
+            if (!provider || UploadQueue.location(id)?.platform !== platform) {
+              this.toast('请先切换到该任务的目标账号')
+              return
+            }
+            this.drive(provider, true, false, '', '', id)
+          },
           onTemporary: (platform: string, id: string) => {
             const p = providers.find((entry: Provider) => entry.id === platform)
             if (p && !this.page && !this.mediaUrl && this.tab === 2) this.drive(p, true, false, '', id)
@@ -1356,7 +1369,8 @@ struct Index {
       Column() {
         if (name === 'cloud') {
           CloudPanel({ link: this.selected, web: this.web, personal: this.personal, adding: this.adding,
-            reloginId: this.reloginId, temporaryId: this.temporaryId, sharedTarget: this.sharedTarget, onClose: () => this.routeBack('cloud'),
+            reloginId: this.reloginId, temporaryId: this.temporaryId, uploadId: this.uploadId,
+            sharedTarget: this.sharedTarget, onClose: () => this.routeBack('cloud'),
             shareStored: !!this.saved(this.selected), storedCode: this.saved(this.selected)?.code ?? '',
             onStarShare: (link: Link) => { this.star(link) },
             onShareOpened: (link: Link, count: number) => this.shareOpened(link, count),

@@ -194,7 +194,7 @@ export struct CopyDestination {
       ({ id: '', name: file.name, bytes: file.bytes, folder: false, download: '' }))
   }
 
-  private async submit(destination: string, directory?: DriveFile): Promise<void> {
+  private async submit(destination: string, directory?: DriveFile, trail?: DriveFile[]): Promise<void> {
     const owner = this.owner
     const target = this.target
     const binding = this.binding
@@ -225,7 +225,7 @@ export struct CopyDestination {
         return file.folder ? new CopyTree(context, this.platform, parent, file, wifi, this.source, binding) :
           new DriveCopy(context, this.platform, parent, file, wifi, this.source, binding)
       })
-      const count = await UploadQueue.copy(context, target.platform, destination, sources, owner.uploadSpace(directory), binding)
+      const count = await UploadQueue.copy(context, target.platform, destination, sources, owner.uploadSpace(directory), binding, trail)
       if (count && !this.disposed) {
         touchFeedback()
         this.onQueued(count)
@@ -247,7 +247,7 @@ export struct CopyDestination {
       Destination({ owner: this.owner, platform: this.target.platform, copying: true, selection: this.destinationNames(),
         verifyTarget: (owner: Personal) => this.verify(owner),
         title: this.target.label + (this.target.name ? ' · ' + this.target.name : ''),
-        close: () => this.reset(), commit: (id: string, directory?: DriveFile) => this.submit(id, directory),
+        close: () => this.reset(), commit: (id: string, directory?: DriveFile, path?: DriveFile[]) => this.submit(id, directory, path),
         onError: (err: Error) => {
           if (err.message === 'space') {
             this.notify('请选择本人可写的网盘空间')

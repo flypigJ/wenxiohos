@@ -12,6 +12,8 @@ import { UploadSelection } from './UploadSelection'
 import { uploadError } from './PersonalUpload'
 import { UploadRow, UploadSlots, UploadTask, uploadKey, copyCurrent } from './UploadTask'
 import { CopyRecovery } from './CopyRecovery'
+import { DriveFile } from '../Files'
+import { UploadLocation, uploadLocation } from './UploadLocation'
 
 export { UploadRow }
 
@@ -26,6 +28,9 @@ interface FileWaiter {
 
 export class UploadQueue {
   private static jobs: UploadTask[] = []
+  private static locations: WeakMap<UploadTask, UploadLocation> = new WeakMap()
+  private static ratesVisible: boolean = false
+  private static resuming: boolean = false
   private static changes: Set<Changed> = new Set()
   private static saved: Set<Saved> = new Set()
   private static unconfirmed: Set<string> = new Set()
@@ -122,9 +127,24 @@ export class UploadQueue {
       .map((task: UploadTask) => task.snapshot()).reverse().concat(UploadQueue.recovery?.rows() ?? [])
   }
 
+  static location(id: string): UploadLocation | undefined {
+    const task = UploadQueue.jobs.find((item: UploadTask) => item.id === id && !item.removed)
+    if (!task || UploadQueue.recovery?.shows(task) === false) return undefined
+    const target = UploadQueue.locations.get(task)
+    if (!target || !target.owner || AccountStore.ownerId(target.platform) !== target.owner) return undefined
+    return target
+  }
+
+  private static sampleRows(): UploadRow[] {
+    const rows = UploadQueue.rows()
+    UploadQueue.ratesVisible = rows.some((row: UploadRow) =>
+      row.active && ((row.uploadRate ?? 0) > 0 || (row.downloadRate ?? 0) > 0))
+    return rows
+  }
+
   static watch(handler: Changed): () => void {
     UploadQueue.changes.add(handler)
-    handler(UploadQueue.rows())
+    handler(UploadQueue.sampleRows())
     return (): void => { UploadQueue.changes.delete(handler) }
   }
 
@@ -134,9 +154,10 @@ export class UploadQueue {
   }
 
   private static publish(): void {
-    if (!UploadQueue.foreground) return
+    if (!UploadQueue.foreground || !UploadQueue.changes.size) return
+    const rows = UploadQueue.sampleRows()
     UploadQueue.changes.forEach((handler: Changed) => {
-      try { handler(UploadQueue.rows()) } catch {}
+      try { handler(rows) } catch {}
     })
   }
 
@@ -187,17 +208,21 @@ export class UploadQueue {
         UploadQueue.collect()
         UploadQueue.publish()
         UploadQueue.pump()
+      } else if (UploadQueue.ratesVisible) {
+        // A stalled network emits no progress events. Let the last displayed
+        // rate expire without keeping an idle queue rendering.
+        UploadQueue.publish()
       }
     }, 400)
   }
 
   static async pick(context: common.UIAbilityContext, platform: string, parent: string,
-    folder: boolean = false, workspace: string = ''): Promise<number> {
-    return UploadQueue.enqueue(context, platform, parent, folder, workspace)
+    folder: boolean = false, workspace: string = '', path?: DriveFile[]): Promise<number> {
+    return UploadQueue.enqueue(context, platform, parent, folder, workspace, undefined, undefined, path)
   }
 
   static async copy(context: common.UIAbilityContext, platform: string, parent: string,
-    sources: CopySource[], workspace: string = '', target?: CopyBinding): Promise<number> {
+    sources: CopySource[], workspace: string = '', target?: CopyBinding, path?: DriveFile[]): Promise<number> {
     if (!sources.length) return 0
     if (sources.length > MAX_COPY_SELECTION) throw new Error(uploadError('copy-limit', false))
     // Check the known target limits before spending bandwidth or local space.
@@ -210,11 +235,11 @@ export class UploadQueue {
       }
       if (source.bytes > limit) throw new Error(uploadError('large', false))
     }
-    return UploadQueue.enqueue(context, platform, parent, false, workspace, sources.slice(), target)
+    return UploadQueue.enqueue(context, platform, parent, false, workspace, sources.slice(), target, path)
   }
 
   private static async enqueue(context: common.UIAbilityContext, platform: string, parent: string,
-    folder: boolean, workspace: string, sources?: CopySource[], target?: CopyBinding): Promise<number> {
+    folder: boolean, workspace: string, sources?: CopySource[], target?: CopyBinding, path?: DriveFile[]): Promise<number> {
     if (platform === 'ctfile' && !/^[1-9]\d{0,31}$/.test(workspace)) throw new Error(uploadError('space', false))
     if (!UploadQueue.supports(platform) || !validParent(platform, parent)) throw new Error('请重新进入个人网盘')
     if (platform === 'baidu' && parent !== '0' && parent !== '/' && !/^[1-9]\d{0,31}$/.test(workspace)) {
@@ -246,6 +271,7 @@ export class UploadQueue {
       // A refreshed login must not unlock an uncertain write by the same
       // person. The original web profile has no stable local account id.
       const ownerId = target ? target.ownerId : AccountStore.ownerId(platform)
+      const location = path ? uploadLocation(platform, ownerId, destination, workspace, path) : undefined
       const scope = uploadKey(platform + '\n' + (ownerId || 'web-profile'))
       const binding = uploadKey(platform + '\n' + secret)
       const pending: UploadTask[] = []
@@ -254,7 +280,8 @@ export class UploadQueue {
       const add = (selection: UploadSelection | CopySource): void => {
         const id = 'upload-' + (++UploadQueue.serial)
         const task = new UploadTask(id, platform, destination, selection, binding, current, UploadQueue.unconfirmed,
-          scope, workspace, target, group)
+          scope, workspace, target, group, ownerId)
+        if (location) UploadQueue.locations.set(task, location)
         if (UploadQueue.unconfirmed.has(task.target)) throw new Error('pending')
         if (targets.has(task.target) || UploadQueue.recovery?.hasTarget(task.target) || UploadQueue.jobs.some((item: UploadTask) =>
           item.target === task.target && (item.pending() || item.running))) throw new Error('repeat')
@@ -305,6 +332,38 @@ export class UploadQueue {
     task.stop('pause')
     UploadQueue.publish()
     UploadQueue.pump()
+  }
+
+  // Capture this user action once. A failure occurring during a retry must
+  // wait for another tap. Never replay an item with an uncertain receipt.
+  static async resumeAll(ids: string[], current: () => boolean): Promise<void> {
+    if (UploadQueue.resuming || !UploadQueue.foreground || !current() || !ids.length) return
+    UploadQueue.resuming = true
+    try {
+      const selected = new Set<string>(ids)
+      const rows = UploadQueue.rows().filter((row: UploadRow) =>
+        selected.has(row.id) && row.retryable && !row.active && !row.finished && !row.uncertain)
+      const live = new Map<string, UploadTask>()
+      for (const task of UploadQueue.jobs) live.set(task.id, task)
+      const recovery = UploadQueue.recovery
+      const context = UploadQueue.context
+      const dormant: string[] = []
+      for (const row of rows) {
+        const task = live.get(row.id)
+        if (task) task.start()
+        else dormant.push(row.id)
+      }
+      if (live.size && rows.length > dormant.length) {
+        UploadQueue.collect()
+        UploadQueue.publish()
+        UploadQueue.pump()
+      }
+      if (!recovery || !context) return
+      for (const id of dormant) {
+        if (!UploadQueue.foreground || !current() || recovery !== UploadQueue.recovery) break
+        await UploadQueue.reopen(id, context, recovery)
+      }
+    } finally { UploadQueue.resuming = false }
   }
 
   static start(id: string): void {

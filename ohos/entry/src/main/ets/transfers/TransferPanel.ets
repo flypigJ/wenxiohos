@@ -236,12 +236,15 @@ export struct TransferPanel {
   @State private reviews: TemporaryReview[] = []
   private viewCopy?: TemporaryReview
   onTemporary: (platform: string, id: string) => void = () => {}
+  onOpen: (platform: string, id: string) => void = () => {}
+  onCopy: (value: string) => Promise<boolean> = () => Promise.resolve(false)
   @State private inspecting: boolean = false
   @State private facts: TransferFact[] = []
   private inspectedId: string = ''
   private inspectedRoute: string = ''
   @State @Watch('groupDownloads') private tab: number = 0
   @State private uploads: boolean = false
+  @State private uploadFilter: number = 0
   @State private concurrent: number = 3
   @State private crossConcurrent: number = 3
   @State private limit: number = 0
@@ -968,7 +971,6 @@ export struct TransferPanel {
             .padding({ left: 14, right: 14 }).margin({ right: this.uploads ? 0 : 8 })
             .onClick(() => {
               this.getUIContext().animateTo({ duration: 190, curve: Curve.EaseOut }, () => {
-                this.tab = 0
                 this.uploads = !this.uploads
               })
             })
@@ -992,11 +994,15 @@ export struct TransferPanel {
           Blank()
           this.transferActions(() => this.group())
         }.width('100%')
+      } else if (this.uploads) {
+        Sections({ labels: ['全部', '进行中', '已完成', '待处理'], selected: this.uploadFilter,
+          choose: (i: number) => { this.uploadFilter = i } })
       } else {
         Sections({ labels: ['全部', '未完成', '已完成'], selected: this.tab, choose: (i: number) => { this.tab = i } })
       }
       if (this.uploads) {
-        UploadList({ tint: this.tint, frosted: this.frosted, active: this.activeTab, filter: this.tab, inset: this.bottomInset }).layoutWeight(1)
+        UploadList({ tint: this.tint, frosted: this.frosted, active: this.activeTab, filter: this.uploadFilter,
+          inset: this.bottomInset, onOpen: this.onOpen, onCopy: this.onCopy }).layoutWeight(1)
       } else {
         this.downloads()
       }
