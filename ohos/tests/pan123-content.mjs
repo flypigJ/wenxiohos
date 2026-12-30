@@ -80,11 +80,153 @@ test('123 file and directory metadata use distinct keys even when their IDs coll
     const selected=listed.find(f=>!f.folder)
     const directory=listed.find(f=>f.folder)
     await assert.rejects(drive.direct(directory))
+    await assert.rejects(drive.writeName('0','other.txt',selected),/刷新/)
+    await assert.rejects(drive.change([directory],'9'),/刷新/)
+    await assert.rejects(drive.share([selected],'Ab12',7),/刷新/)
+    assert.equal(calls.length,1)
     assert.equal(await drive.direct(selected),last)
     assert.equal(calls[1].payload.s3keyFlag,'s')
     assert.equal(calls[1].payload.etag,row.Etag)
     await drive.change([directory])
     assert.equal(calls[2].payload.fileTrashInfoList[0].S3KeyFlag,'dir')
+  }
+})
+
+const original={...row,Size:25,Etag:'a'.repeat(32),S3KeyFlag:'a'}
+const replacement={...original,Etag:'b'.repeat(32),S3KeyFlag:'b'}
+const page=(...InfoList)=>({code:0,data:{InfoList}})
+const personal=(...replies)=>{
+  const {Pan123}=loadDrive(['drives/Pan123.ets'],['Pan123'])
+  return driveFixture(Pan123,'pan123',replies)
+}
+const actions=[
+  (drive,item)=>drive.change([item]),
+  (drive,item)=>drive.change([item],'7'),
+  (drive,item)=>drive.writeName('0','next.txt',item),
+  (drive,item)=>drive.share([item],'Ab12',7),
+  (drive,item)=>drive.direct(item)
+]
+
+test('123 never sends the latest trash metadata on behalf of an older same-name selection',async()=>{
+  const {drive,calls}=personal(page(original),page(replacement),{code:0})
+  const [old]=await drive.list('0')
+  const [fresh]=await drive.list('0')
+  const result=await drive.change([{...old}]).catch(err=>err)
+  assert.equal(calls[2]?.payload.fileTrashInfoList,undefined)
+  assert.match(result.message,/刷新/)
+  for(const act of actions.slice(1)) await assert.rejects(act(drive,old),/刷新/)
+  assert.equal(calls.length,2)
+  await drive.change([{...fresh}])
+  assert.deepEqual(calls[2].payload.fileTrashInfoList,[replacement])
+  await assert.rejects(drive.change([fresh]),/刷新/)
+  assert.equal(calls.length,3)
+})
+
+test('123 keeps exact listing versions through cloned rows, isolated readers and directory refreshes',async()=>{
+  const sibling={...original,FileId:43}
+  const {drive}=personal(page(original,sibling))
+  const [item]=await drive.list('0')
+  assert.equal(item.listedParent,'0')
+  assert.match(item.listedVersion,/^[a-f0-9]{64}$/)
+  for(const [parent,rows] of [['0',[]],['0',[{...original,Type:1}]],['9',[original]],
+    ...[{S3KeyFlag:'new'},{Etag:'not-md5'},{Size:26},{UpdateAt:'2026-12-22'}].map(p=>['0',[{...original,...p}]])]){
+    const f=personal(page(original,sibling),page(...rows))
+    const [old,valid]=await f.drive.list('0')
+    await f.drive.list(parent)
+    for(const act of actions) await assert.rejects(act(f.drive,{...old}),/刷新/)
+    await assert.rejects(f.drive.change([valid,old]),/刷新/)
+    assert.equal(f.calls.length,2)
+  }
+  const f=personal(page(original,sibling),{code:0})
+  await f.drive.list('0')
+  for(const patch of [{listedParent:'2'},{listedVersion:undefined},{name:'copy'},{id:'43'},{folder:true},
+    {md5:undefined},{modified:1},{bytes:26},{exactBytes:false}]){
+    await assert.rejects(f.drive.change([{...item,...patch}]),/刷新/)
+  }
+  await assert.rejects(f.drive.writeName('2','next.txt',item),/刷新/)
+  await f.drive.writeName('0','next.txt',{...item})
+  assert.equal(f.calls.length,2)
+  assert.equal(f.calls[1].payload.fileId,42)
+  await assert.rejects(f.drive.share([item],'Ab12',7),/刷新/)
+})
+
+test('123 a personal writer can share verified cloned selections but rejects a replaced storage object',async()=>{
+  const first=personal(page(original))
+  const valid=personal(page(original),{code:0,data:{ShareKey:'created'}})
+  const changed=personal(page({...original,S3KeyFlag:'updated'}))
+  const replaced=personal(page({...original,S3KeyFlag:'updated'}))
+  const unchanged=personal(page(original))
+  const readers=[first,valid,changed,replaced,unchanged]
+  const {Personal,Pan123,refreshSearchGroup}=loadDrive(['drives/Pan123.ets','Personal.ets','DirectorySearchModel.ts'],
+    ['Personal','Pan123','refreshSearchGroup'],{
+      AccountStore:{valid:login=>login===first.login},
+      createAdapter:login=>new Pan123(login,readers.shift().drive.http)
+    })
+  const owner=new Personal('pan123',first.login)
+  const [item]=await owner.list('0')
+  const share=async()=>{
+    const writer=owner.forkReader()
+    try {
+      const group={parent:'0',path:[],files:[{...item}],relative:''}
+      const checked=await refreshSearchGroup('pan123',group,true,id=>writer.list(id),()=>true,true)
+      return await writer.shareBatch(checked.files,'Ab12',7)
+    } finally { writer.close() }
+  }
+  assert.equal(await share(),'https://www.123pan.com/s/created 提取码：Ab12')
+  await assert.rejects(share(),/变化/)
+  assert.equal(first.calls.length,1)
+  assert.equal(valid.calls[1].payload.fileIdList,42)
+  assert.equal(changed.calls.length,1)
+  const download=async()=>{
+    const reader=owner.forkReader()
+    try { return await reader.downloadSelection([],[{...item}],()=>true) } finally { reader.close() }
+  }
+  await assert.rejects(download(),/变化/)
+  assert.deepEqual(await download(),[item])
+  owner.close()
+})
+
+test('123 refuses late receipts when selection metadata changed during the request',async()=>{
+  for(const act of actions){
+    let finish
+    const pending=new Promise(done=>{finish=done})
+    const {drive,calls}=personal(page(original),pending,page(replacement),{code:0})
+    const [item]=await drive.list('0')
+    const request=act(drive,item)
+    assert.equal(calls.length,2)
+    const [fresh]=await drive.list('0')
+    finish({code:0,data:{ShareKey:'created',DownloadUrl:last}})
+    await assert.rejects(request,/刷新|重新打开/)
+    assert.equal(calls.length,3)
+    await drive.change([fresh])
+    assert.deepEqual(calls[3].payload.fileTrashInfoList,[replacement])
+  }
+})
+
+test('123 an older multipage list cannot restore rows superseded by a later listing',async()=>{
+  for (const parent of ['0','3']) {
+    const firstPage={code:0,data:{InfoList:[original],Next:'two'}}
+    const {drive,calls}=personal(firstPage,page(replacement),...(parent==='0'?[]:[page()]),{code:0})
+    const stale=drive.list('0')
+    const current=drive.list(parent)
+    await assert.rejects(stale,/刷新/)
+    const [fresh]=await current
+    await drive.change([fresh])
+    assert.deepEqual(calls.at(-1).payload.fileTrashInfoList,[replacement])
+    assert.equal(calls[1].params.get('parentFileId'),parent)
+  }
+})
+
+test('123 a lost mutation receipt retires its row, leaving unrelated and newer rows usable',async()=>{
+  const sibling={...original,FileId:43}
+  for(const act of actions.slice(0,3)){
+    const {drive,calls}=personal(page(original,sibling),new Error('lost'),{code:0})
+    const [item,other]=await drive.list('0')
+    await assert.rejects(act(drive,item),/lost/)
+    await assert.rejects(drive.change([item]),/刷新/)
+    await drive.change([other])
+    assert.equal(calls.length,3)
+    assert.equal(calls[2].payload.fileTrashInfoList[0].FileId,43)
   }
 })
 
@@ -203,7 +345,7 @@ test('123 explicit download denials remain binding across pages, a copied select
 
 test('123 rejects failed or mismatched original-ticket replies before contacting the content server',async()=>{
   for(const patch of [{success:false},{error:'denied'},{code:403},{FileId:50},{fileId:'other'},
-    {FileName:'another.txt'},{Size:12},{Etag:'changed'},{Type:1}]) {
+    {FileName:'another.txt'},{Size:12},{Etag:'changed'},{Type:1},{ParentFileId:4},{S3KeyFlag:'changed'}]) {
     const {drive,requests}=fixture([file],[row],{code:0,data:{DownloadUrl:first,...patch}})
     await assert.rejects(drive.direct((await drive.list('0'))[0]))
     assert.equal(requests.length,0)

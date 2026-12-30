@@ -1,4 +1,5 @@
 import { util } from '@kit.ArkTS'
+import { hash } from '@kit.CoreFileKit'
 import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { contentMd5, DriveFile, fileKey } from '../Files'
 import { publicAllowed } from '../ContentLinks'
@@ -46,7 +47,32 @@ function unpack(wrapped: string): string {
   } catch { throw new Error('无法识别下载地址') }
 }
 
-interface Location { name: string, etag: string, s3: string, blocked: boolean }
+interface Location {
+  parent: string
+  generation: number
+  version: string
+  name: string
+  folder: boolean
+  bytes: number
+  modified?: number
+  md5?: string
+  etag: string
+  s3: string
+  blocked: boolean
+}
+
+interface PanDirectory {
+  generation: number
+  keys: string[]
+}
+
+// Keep opaque service fields on this adapter. ArkUI may clone the selected
+// row, and a fresh account reader must be able to verify the same version.
+function panVersion(values: string[]): string {
+  const key = hash.createHash('sha256')
+  key.update(new util.TextEncoder().encodeInto(JSON.stringify(values)).buffer as ArrayBuffer)
+  return key.digest().toLowerCase()
+}
 
 // Only the original 123 Etag can supply a content digest. An alias may
 // invalidate a conflicting response, but cannot promote an absent Etag.
@@ -167,6 +193,8 @@ export class Pan123 extends Adapter {
   close(): void {
     this.retired = true
     this.restoreSubject = ''
+    this.metadata.clear()
+    this.children.clear()
     this.pages?.close()
     this.restoring?.close()
     this.content?.cancel()
@@ -239,9 +267,11 @@ export class Pan123 extends Adapter {
   }
 
   private metadata: Map<string, Location> = new Map()
+  private children: Map<string, PanDirectory> = new Map()
+  private generation: number = 0
   private uuid: string = util.generateRandomUUID(true)
 
-  private async call(route: string, body?: Json, params?: Fields): Promise<Json> {
+  private async call(route: string, body?: Json, params?: Fields, beforeSend?: () => void): Promise<Json> {
     const bytes = cryptoFramework.createRandom().generateRandomSync(4).data
     const nonce = (bytes[0] * 16777216 + bytes[1] * 65536 + bytes[2] * 256 + bytes[3]) % 10000000
     const headers = webChecksum(route, Math.floor(Date.now() / 1000), nonce)
@@ -250,7 +280,7 @@ export class Pan123 extends Adapter {
     headers['app-version'] = '3'
     headers['loginuuid'] = this.uuid
     const response = await this.http.send({ method: body ? 'POST' : 'GET', path: route + (params ? '?' + query(params) : ''),
-      headers, body: body ? JSON.stringify(body) : undefined })
+      headers, body: body ? JSON.stringify(body) : undefined, beforeSend })
     const code = field(response, ['code'])
     if (route === '/b/api/file/list/new' && !body && (code === '429' || code === '100011')) throw Pan123Listing.limited
     if (code === '401' || code === '20101') throw new Error('123 登录已失效，请重新登录')
@@ -280,7 +310,9 @@ export class Pan123 extends Adapter {
       'expiration': expiry, 'shareName': shareName(items, options?.title), 'event': 'shareCreate', 'fileNum': ids.length,
       'shareModality': 4, 'trafficLimitSwitch': 1, 'trafficLimit': 0, 'trafficSwitch': 1, 'fillPwdSwitch': 0 }
     if (pass) body['sharePwd'] = pass
-    const result = await this.call('/b/api/share/create', body)
+    const check = this.selection(items)
+    const result = await this.call('/b/api/share/create', body, undefined, check)
+    check()
     const links: Json = result['shareLinkList'] ? record(result['shareLinkList']) : {}
     const list = links['list']
     const first = Array.isArray(list) && list.length ? (list as Object[])[0] : ''
@@ -319,6 +351,9 @@ export class Pan123 extends Adapter {
     const pages = this.pages
     const result = new Listing()
     const locations: Location[] = []
+    const generation = ++this.generation
+    const directory: PanDirectory = { generation, keys: this.children.get(parent)?.keys ?? [] }
+    this.children.set(parent, directory)
     let restricted = false
     let cursor = '0'
     do {
@@ -332,29 +367,49 @@ export class Pan123 extends Adapter {
       }
       const data = await pages.page(() => this.call('/b/api/file/list/new', undefined, params))
       if (this.retired) throw new Error('已停止')
+      if (this.children.get(parent)?.generation !== generation) throw new Error('目录已变更，请刷新')
       if (!publicAllowed(data)) restricted = true
       const raw = data['InfoList'] ?? data['infoList']
       const rows = dataRows(Array.isArray(raw) ? raw : record(raw)['list'])
       for (const row of rows) {
         const id = field(row, ['FileId'])
         const name = field(row, ['FileName'])
-        const owner = field(row, ['ParentFileId'])
-        if (owner && owner !== parent) throw new Error('123 网盘返回了其他目录')
-        result.add(id, name, Number(row['Type']) === 1, field(row, ['Size']), field(row, ['UpdateAt']), thumbnail(this.login.platform, row))
+        if (['ParentFileId', 'parentFileId', 'parent_id', 'parent_file_id'].some((key: string) =>
+          row[key] !== undefined && field(row, [key]) !== parent)) throw new Error('123 网盘返回了其他目录')
+        const type = field(row, ['Type'])
+        const size = field(row, ['Size'])
+        const updated = field(row, ['UpdateAt'])
+        result.add(id, name, type === '1', size, updated, thumbnail(this.login.platform, row))
         const etag = field(row, ['Etag'])
+        const s3 = field(row, ['S3KeyFlag'])
         const file = result.files[result.files.length - 1]
-        locations.push({ name, etag, s3: field(row, ['S3KeyFlag']), blocked: !publicAllowed(row) })
         const md5 = contentMd5(etag)
         if (panFileMatches(row, parent, file.id, file.bytes, md5)) file.md5 = md5
+        const version = type === '0' || type === '1' ? panVersion([this.login.platform, this.login.subject ?? '',
+          parent, id, name, type, size, updated, etag, s3]) : ''
+        file.listedParent = parent
+        file.listedVersion = version
+        locations.push({ parent, generation, version, name, folder: file.folder, bytes: file.bytes, modified: file.modified,
+          md5: file.md5, etag, s3, blocked: !publicAllowed(row) })
       }
       cursor = field(data, ['Next'])
       if (!rows.length || data['Next'] === undefined || data['Next'] === null || cursor === '-1') {
+        // Publish only a complete listing. Retire disappeared rows without
+        // dropping an ID already seen in a different directory.
+        const keys = result.files.map((file: DriveFile) => fileKey(file))
+        if (keys.some((key: string) => (this.metadata.get(key)?.generation ?? 0) > generation)) {
+          throw new Error('文件所在目录已变更，请刷新')
+        }
+        for (const key of directory.keys) {
+          if (this.metadata.get(key)?.parent === parent) this.metadata.delete(key)
+        }
         result.files.forEach((file: DriveFile, index: number) => {
           const meta = locations[index]
           if (restricted) meta.blocked = true
           if (meta.blocked) file.downloadBlocked = true
-          this.metadata.set(fileKey(file), meta)
+          this.metadata.set(keys[index], meta)
         })
+        directory.keys = keys
         return result.files
       }
       if (!cursor && data['Next'] !== '') throw new Error('123 网盘分页异常，请刷新')
@@ -388,9 +443,11 @@ export class Pan123 extends Adapter {
   }
 
   async writeName(parent: string, name: string, target?: DriveFile, created?: (id: string) => void): Promise<void> {
-    if (target) await this.call('/b/api/file/rename', { 'driveId': 0, 'fileId': idNumber(target.id),
-      'fileName': name, 'duplicate': 1, 'event': 'fileRename', 'operatePlace': 'right' })
-    else {
+    if (target) {
+      if (target.listedParent !== parent) throw new Error('文件位置已变更，请刷新目录')
+      await this.writeSelection('/b/api/file/rename', { 'driveId': 0, 'fileId': idNumber(target.id),
+        'fileName': name, 'duplicate': 1, 'event': 'fileRename', 'operatePlace': 'right' }, [target])
+    } else {
       const result = await this.call('/b/api/file/upload_request', { 'driveId': 0,
         'parentFileId': idNumber(parent), 'fileName': name, 'size': 0, 'type': 1, 'etag': '',
         'duplicate': 1, 'NotReuse': true })
@@ -402,23 +459,60 @@ export class Pan123 extends Adapter {
 
   private location(item: DriveFile): Location {
     const data = this.metadata.get(fileKey(item))
-    if (!data || data.name !== item.name) throw new Error('文件已变更，请刷新目录')
+    if (this.retired || !data?.version || data.version !== item.listedVersion || data.parent !== item.listedParent ||
+      data.name !== item.name || data.folder !== item.folder || data.bytes !== item.bytes || item.exactBytes === false ||
+      data.modified !== item.modified || data.md5 !== item.md5 || !/^[1-9]\d*$/.test(item.id)) {
+      throw new Error('文件已变更，请刷新目录')
+    }
     return data
+  }
+
+  // Freeze the exact rows for the account check and receipt. ID-only
+  // operations cannot disambiguate a file and folder sharing a numeric ID.
+  private selection(items: DriveFile[], typed: boolean = false): () => void {
+    const selected = items.map((item: DriveFile) => this.location(item))
+    const check = (): void => {
+      if (!selected.length || selected.length !== items.length || selected.some((meta: Location, i: number) =>
+        this.location(items[i]) !== meta || (!typed && this.metadata.has((meta.folder ? 'f:' : 'd:') + items[i].id)))) {
+        throw new Error('文件信息不明确，请刷新目录核对')
+      }
+    }
+    check()
+    return check
+  }
+
+  private async writeSelection(route: string, body: Json, items: DriveFile[], typed: boolean = false): Promise<void> {
+    const check = this.selection(items, typed)
+    const submitted = new Map<string, Location>()
+    for (const item of items) submitted.set(fileKey(item), this.location(item))
+    try {
+      await this.call(route, body, undefined, check)
+      check()
+    } finally {
+      // The server may have applied a write even if the reply never arrives.
+      // Invalidate only its original rows, never a newer listing.
+      submitted.forEach((row: Location, key: string) => {
+        if (this.metadata.get(key) !== row) return
+        this.metadata.delete(key)
+        const directory = this.children.get(row.parent)
+        if (directory) directory.generation = ++this.generation
+      })
+    }
   }
 
   async change(items: DriveFile[], destination?: string): Promise<void> {
     if (destination) {
       const ids = items.map((f: DriveFile): Json => ({ 'FileId': idNumber(f.id) }))
-      await this.call('/b/api/file/mod_pid', { 'fileIdList': ids, 'parentFileId': idNumber(destination),
-        'event': 'fileMove', 'operatePlace': 1 })
+      await this.writeSelection('/b/api/file/mod_pid', { 'fileIdList': ids, 'parentFileId': idNumber(destination),
+        'event': 'fileMove', 'operatePlace': 1 }, items)
     } else {
       const trash = items.map((f: DriveFile): Json => {
         const meta = this.location(f)
         return { 'FileId': idNumber(f.id), 'FileName': f.name, 'Type': f.folder ? 1 : 0, 'Size': f.bytes,
           'S3KeyFlag': meta.s3, 'Etag': meta.etag }
       })
-      await this.call('/b/api/file/trash', { 'driveId': 0, 'fileTrashInfoList': trash,
-        'operation': true, 'event': 'intoRecycle', 'operatePlace': 1, 'safeBox': false })
+      await this.writeSelection('/b/api/file/trash', { 'driveId': 0, 'fileTrashInfoList': trash,
+        'operation': true, 'event': 'intoRecycle', 'operatePlace': 1, 'safeBox': false }, items, true)
     }
   }
 
@@ -427,9 +521,12 @@ export class Pan123 extends Adapter {
     const meta = this.location(item)
     if (meta.blocked) throw new Error('网盘不允许下载此文件')
     const data = await this.call('/api/file/download_info', { 'driveId': 0, 'type': 0, 'etag': meta.etag,
-      'fileId': idNumber(item.id), 's3keyFlag': meta.s3, 'fileName': item.name, 'size': item.bytes })
+      'fileId': idNumber(item.id), 's3keyFlag': meta.s3, 'fileName': item.name, 'size': item.bytes },
+      undefined, this.selection([item], true))
     if (this.retired || this.content || this.location(item) !== meta) throw new Error('请重新打开文件')
     if (['FileId', 'fileId'].some((key: string) => data[key] !== undefined && field(data, [key]) !== item.id) ||
+      ['ParentFileId', 'parentFileId'].some((key: string) => data[key] !== undefined && field(data, [key]) !== meta.parent) ||
+      ['S3KeyFlag', 's3keyFlag'].some((key: string) => data[key] !== undefined && field(data, [key]) !== meta.s3) ||
       (data['FileName'] !== undefined && field(data, ['FileName']) !== item.name) ||
       (data['Type'] !== undefined && field(data, ['Type']) !== '0') ||
       (item.bytes > 0 && data['Size'] !== undefined && field(data, ['Size']) !== String(item.bytes)) ||

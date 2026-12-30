@@ -71,6 +71,7 @@ export function directorySelection(hits: DirectoryHit[]): DirectoryGroup[] {
     if (other) {
       if (other.name !== row.name || other.bytes !== row.bytes || other.modified !== row.modified ||
         other.contentRevision !== row.contentRevision || other.md5 !== row.md5 || other.grant !== row.grant ||
+        other.listedParent !== row.listedParent || other.listedVersion !== row.listedVersion ||
         other.downloadBlocked !== row.downloadBlocked || other.restoreBlocked !== row.restoreBlocked ||
         other.readOnly !== row.readOnly) throw new Error('文件已变化，请重新搜索')
       continue
@@ -91,9 +92,8 @@ export function directorySelection(hits: DirectoryHit[]): DirectoryGroup[] {
 // the selected root and reject any replaced parent before reading its child.
 export async function refreshSearchGroup(platform: string, group: DirectoryGroup, personal: boolean,
   list: (parent: string, path: DriveFile[]) => Promise<DriveFile[]>, current: () => boolean,
-  inspecting: boolean = false): Promise<DirectoryGroup> {
+  inspecting: boolean = false, changed: string = '搜索结果已变化，请重新搜索'): Promise<DirectoryGroup> {
   const path: DriveFile[] = []
-  const changed = '搜索结果已变化，请重新搜索'
   let parent = personal ? (group.path[0]?.space ? '@spaces' : '0') : ''
   const read = async (): Promise<Map<string, DriveFile>> => {
     if (!current()) throw new Error('已停止')
@@ -114,7 +114,9 @@ export async function refreshSearchGroup(platform: string, group: DirectoryGroup
       (platform === 'baidu' && (personal || file.folder) && (!file.grant || row.grant !== file.grant)) ||
       // A selected folder must still match the displayed row before a
       // reader is adopted. Ancestors may have changed unrelated siblings.
+      (file.listedParent !== undefined && row.listedParent !== file.listedParent) ||
       ((target || !file.folder) && (row.bytes !== file.bytes || row.modified !== file.modified || row.md5 !== file.md5 ||
+        row.listedVersion !== file.listedVersion ||
         row.contentRevision !== file.contentRevision || (file.exactBytes !== false && row.exactBytes === false)))) {
       throw new Error(changed)
     }

@@ -202,10 +202,11 @@ export class Personal {
         rows.set(id, file)
       }
     }
-    const confirm = (before: DriveFile): DriveFile => {
+    const confirm = (before: DriveFile, target: boolean = false): DriveFile => {
       const fresh = rows.get(key(before))
       if (!fresh || !before.id || fresh.name !== before.name || fresh.downloadBlocked ||
         fresh.spaceId !== before.spaceId || !!fresh.space !== !!before.space || !!fresh.readOnly !== !!before.readOnly ||
+        fresh.listedParent !== before.listedParent || (target && fresh.listedVersion !== before.listedVersion) ||
         (!before.folder && (fresh.bytes !== before.bytes || fresh.modified !== before.modified ||
           fresh.contentRevision !== before.contentRevision || fresh.md5 !== before.md5 ||
           (before.exactBytes !== false && fresh.exactBytes === false)))) {
@@ -217,7 +218,7 @@ export class Personal {
     if (scoped) {
       for (const folder of path) await read(confirm(folder).id)
     }
-    return selected.map((row: DriveFile) => row.downloadBlocked ? row : confirm(row))
+    return selected.map((row: DriveFile) => row.downloadBlocked ? row : confirm(row, true))
   }
 
   close(): void {

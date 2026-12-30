@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
+import { driveFixture, loadDrive } from './support/drive.mjs'
 
 const code = readFileSync(new URL('../entry/src/main/ets/cloud/CloudPanel.ets', import.meta.url), 'utf8')
 const method = name => {
@@ -34,7 +35,7 @@ test('multi-select download follows the selected rows, independent of unselected
   }
 })
 function panel() {
-  const names = ['showWeb','beginAccounts','changeAccount','finishAccounts','chooseAccount','mutate','expired','loadDrive','loginContext','parent','presentSheet','closeSheet','finishSheet','clearSelection','clearFavorites','continueExpiry','restorePath',
+  const names = ['showWeb','beginAccounts','changeAccount','finishAccounts','chooseAccount','mutate','expired','loadDrive','loginContext','parent','presentSheet','closeSheet','checkedWrite<T>','finishSheet','clearSelection','clearFavorites','continueExpiry','restorePath',
     'load','nextPage','previous','stopSearch','finishVisit','returnToSearch','setDirection','folderFrame','refreshFolder','folderAction','liveFile','reloadHit','canShare','canManageHit','openHit','searchBatch',
     'action','copyNames','selected','selectedWritable','selectable','selectionRows','selectAll','favoriteLocation','hitFavorite','showFavorites','updateFavorite','showFavoriteRows',
     'destination','beginSelection','submitDestination','chooseSpace','switchWorkspace','spaceId','readOnly','remove','movable','webEdit']
@@ -1379,5 +1380,148 @@ test('long press and multiselect deny edits in a read-only workspace even for a 
     assert.equal(model.selectedWritable(),!!space)
     model.visible=[writable]
     assert.equal(model.selectedWritable(),false,'a partial match cannot act on a subset')
+  }
+})
+
+test('cancelled metadata reads cannot replace the active reader, even if the provider finishes after Back',async()=>{
+  for(const platform of ['weiyun','pan123','wopan']) for(const mode of ['cancel','reject','changed']){
+    const {model,owner,tree,initial,rows,parent,file,events}=searchVisit()
+    const state=[]
+    let late
+    const original=owner.list
+    const reader={list:async id=>{
+      if(id==='0')return tree['0']
+      if(mode==='reject')throw Error('unavailable')
+      if(mode==='changed')return [{...file,listedVersion:'other'}]
+      return new Promise(resolve=>{late=()=>resolve(tree.p)})
+    },close:()=>state.push('closed')}
+    owner.forkReader=()=>reader
+    owner.list=async id=>{state.push('changed-active');return original(id)}
+    model.link.platform=platform
+    if(mode==='changed')file.listedVersion='v1'
+    const result=model.openHit('详情',[parent],file)
+    if(mode==='cancel'){
+      await new Promise(resolve=>setImmediate(resolve))
+      model.previous(false)
+      assert.deepEqual(state,['closed'])
+      model.previous(false)
+      late()
+    }
+    await result
+    assert.deepEqual(state,['closed'])
+    assert.equal(model.account,owner)
+    assert.equal(model.stack,initial)
+    assert.equal(model.items,rows)
+    assert.equal(events.some(event=>Array.isArray(event)),false)
+  }
+})
+
+test('a successful search visit owns the exact reader that issued its rows and restores the original on Back',async()=>{
+  for(const platform of ['weiyun','pan123','wopan']){
+    const {model,owner,tree,parent,file,initial}=searchVisit()
+    const closed=[]
+    let count=0
+    const fork=()=>{
+      const id=++count
+      return {id,forkReader:fork,close:()=>closed.push(id),list:async key=>tree[key]}
+    }
+    Object.assign(owner,{id:0,close:()=>closed.push(0),forkReader:fork})
+    model.link.platform=platform
+    await model.openHit('详情',[parent],file)
+    assert.equal(model.account.id,1)
+    assert.deepEqual(closed,[])
+    await model.openHit('定位',[parent],file)
+    assert.equal(model.account.id,2)
+    assert.deepEqual(closed,[1])
+    model.previous(false)
+    assert.equal(model.stack,initial)
+    assert.equal(model.account,owner)
+    assert.deepEqual(closed,[1,2])
+    await model.openHit('详情',[parent],file)
+    model.stopSearch()
+    assert.equal(model.account.id,3)
+    assert.deepEqual(closed,[1,2,0])
+  }
+})
+
+test('a previously confirmed delete cannot follow a moved object or remove a replacement following search',async()=>{
+  for(const platform of ['weiyun','pan123'])for(const mode of ['ok','moved','version','renamed','exit','back']){
+    const {model,owner,parent,file,events}=searchVisit()
+    const row={...file,listedParent:parent.id,listedVersion:platform==='pan123'?'a':undefined}
+    const fresh={...row}
+    if(mode==='version'){
+      if(platform==='pan123')fresh.listedVersion='b'
+      else fresh.modified=112233
+    }
+    if(mode==='renamed')fresh.name='replacement'
+    const writes=[],requests=[]
+    let dialog,closed=0
+    const move=()=>{model.stack=[{...parent,id:'different'}];model.folderStamp++}
+    const writer={close(){closed++},async list(id){
+      requests.push(id)
+      if(id==='0')return [parent]
+      if(mode==='exit')model.disposed=true
+      return mode==='moved'?[]:[fresh]
+    },async remove(rows){writes.push(rows)}}
+    Object.assign(owner,{forkReader:()=>writer,remove:async rows=>writes.push('stale')})
+    Object.assign(model,{stack:[parent],searching:false,link:{platform},items:[row],loadDrive:async()=>{},
+      getUIContext:()=>({showAlertDialog:options=>{dialog=options}})})
+    model.remove([{...row}])
+    if(mode==='back')move()
+    dialog.secondaryButton.action()
+    await new Promise(resolve=>setImmediate(resolve))
+    if(mode==='ok'){
+      assert.equal(writes.length,1)
+      assert.equal(writes[0][0],fresh)
+    }else assert.deepEqual(writes,[],platform+' '+mode)
+    assert.deepEqual(requests,mode==='back'?[]:['0',parent.id])
+    assert.equal(closed,mode==='back'?0:1)
+    dialog.secondaryButton.action()
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(writes.length,mode==='ok'?1:0)
+  }
+})
+
+test('Weiyun cancelled search and deletion use different readers and never submit the other parent',async()=>{
+  const {Weiyun}=loadDrive(['drives/Session.ets','drives/Weiyun.ets'],['Weiyun'])
+  const reply=body=>({ret:0,data:{rsp_header:'{"retcode":0}',rsp_body:JSON.stringify({RspMsg_body:body})}})
+  const profile=reply({uin:'19',main_dir_key:'ROOT'})
+  const root=reply({dir_list:[{dir_key:'start',dir_name:'Start'},{dir_key:'p',dir_name:'Photos'}],finish_flag:true})
+  const listed=reply({file_list:[{file_id:'id',filename:'name.pdf',file_size:'130'}],finish_flag:true})
+  const path=reply({items:[{dir_key:'start',pdir_key:'ROOT'}]})
+  const reader=(...pages)=>{
+    const {drive,calls}=driveFixture(Weiyun,'weiyun',[profile,...pages],{cookie:true})
+    return {calls,close(){},list:id=>drive.list(id),remove:rows=>drive.change(rows)}
+  }
+  for(const moved of [false,true]){
+    const {model,owner,parent,file,events}=searchVisit()
+    const active=reader(listed)
+    const started=Promise.withResolvers(), delayed=Promise.withResolvers()
+    const visit=reader(root,()=>{started.resolve();return delayed.promise})
+    const writer=reader(root,moved?reply({finish_flag:true}):listed,path,reply({}))
+    const forks=[visit,writer]
+    Object.assign(owner,active,{forkReader:()=>forks.shift()})
+    let dialog
+    Object.assign(model,{link:{platform:'weiyun'},items:await owner.list('start'),loadDrive:async()=>{},
+      getUIContext:()=>({showAlertDialog:options=>{dialog=options}})})
+    const hit=model.openHit('详情',[parent],{...file,listedParent:'p'})
+    await started.promise
+    model.previous(false)
+    model.previous(false)
+    delayed.resolve(listed)
+    await hit
+    assert.equal(model.account,owner)
+    model.remove(model.items)
+    dialog.secondaryButton.action()
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(active.calls.length,2)
+    assert.equal(visit.calls.length,3)
+    assert.equal(writer.calls.length,moved?3:5)
+    if(moved){
+      assert.match(events.join(' '),/已变化，请刷新/)
+    }else{
+      const args=JSON.parse(writer.calls.at(-1).payload.req_body).ReqMsg_body['.weiyun.DiskDirFileBatchDeleteExMsgReq_body']
+      assert.equal(args.file_list[0].pdir_key,'start')
+    }
   }
 })

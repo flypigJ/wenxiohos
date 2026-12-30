@@ -12,7 +12,7 @@ const method = name => {
   assert.ok(pos >= 0, name)
   return page.slice(pos, page.indexOf('\n  }', pos) + 4)
 }
-const methods = ['action','sendShare','shareReady','chooseSharePeriod','shareChoiceLabels','shareButtonLabel',
+const methods = ['action','checkedWrite<T>','sendShare','shareReady','chooseSharePeriod','shareChoiceLabels','shareButtonLabel',
   'startIndividual','stopIndividual','copyIndividual','canShare','readOnly',
   'parent','presentSheet','closeSheet','finishSheet','clearSelection'].map(method).join('\n')
 const expiry = source('DriveLogin.ets').match(/  static expired\(err: Error\)[^]*?\n  }/)[0]
@@ -230,7 +230,7 @@ test('stopping interrupts only the isolated request, retains existing receipts a
 
 test('no requests for stale, malformed, unsupported or mixed selections, no writes after authority changes', async () => {
   for (const reason of ['tooMany','unsupported','directory','listing','duplicate','readonly','moved','space','grant',
-    'duplicateId','badCode','before','after','copy','webSetting']) {
+    'duplicateId','badCode','before','after','copy','webSetting','parent','version']) {
     const platform = reason==='unsupported'?'wopan':reason==='space'?'ctfile':reason==='webSetting'?'lanzou':'quark'
     const {panel,state,files} = fixture(platform, reason==='tooMany'?101:3)
     panel.separateShares=true
@@ -239,6 +239,8 @@ test('no requests for stale, malformed, unsupported or mixed selections, no writ
     if (reason==='duplicate') state.live.push({...state.live[0],folder:!state.live[0].folder})
     if (reason==='readonly') files[1].readOnly=true
     if (reason==='moved') state.live[0].name='changed'
+    if (reason==='parent') { files[0].listedParent='a'; state.live[0].listedParent='b' }
+    if (reason==='version') { files[0].listedVersion='a'; state.live[0].listedVersion='b' }
     if (reason==='space') state.space='17'
     if (reason==='grant') state.live[1].readOnly=true
     if (reason==='duplicateId') files[1].id=files[0].id

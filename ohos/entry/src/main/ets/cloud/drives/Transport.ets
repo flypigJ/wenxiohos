@@ -203,6 +203,7 @@ export class DriveTransport implements Transport {
         ['/user/disk/quota/detail', '/user/disk/getPersonalDiskInfo'].includes(call.path)) {
         origin = 'https://user-njs.yun.139.com'
       }
+      call.beforeSend?.()
       const response = v1Original(this.login, call) ? await this.original(client, origin + call.path, headers) :
         await client.fetch(new rcp.Request(origin + call.path, call.method, headers, call.body))
       if (this.closed) throw new Error('已关闭网盘')

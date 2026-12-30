@@ -70,6 +70,7 @@ function verified(files: DriveFile[], rows: DriveFile[]): DriveFile[] {
     const row = found.get(file.id)
     if (!row || row.space || row.readOnly || row.spaceId !== file.spaceId ||
       row.folder !== file.folder || row.name !== file.name || row.modified !== file.modified ||
+      row.listedParent !== file.listedParent || row.listedVersion !== file.listedVersion ||
       row.contentRevision !== file.contentRevision || row.md5 !== file.md5 || row.grant !== file.grant ||
       (!file.folder && (row.bytes !== file.bytes || (file.exactBytes !== false && row.exactBytes === false)))) {
       throw new Error(changed)

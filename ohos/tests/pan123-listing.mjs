@@ -43,7 +43,7 @@ function fixture(replies) {
   }
   const api = loadDrive(['drives/Transport.ets','drives/Pan123.ets'],['Pan123','DriveTransport','Pan123Listing','panFileMatches','util'], {
     rcp, Date:Clock, setTimeout:delay, clearTimeout:id=>s.timers.delete(id),
-    AccountStore:{confirm:async()=>true,valid:()=>true}
+    AccountStore:{confirm:async()=>{await s.confirm?.();return true},valid:()=>true}
   })
   const { ExtraShares, parseLinks } = build(api.Pan123Listing, api.panFileMatches, rcp, api.util, delay)
   const login = {platform:'pan123',access:'fixture',cookie:false}
@@ -126,18 +126,36 @@ test('123 close wakes a cooldown immediately, cancels queued pages and retains t
 
 test('123 never replays writes, profile calls, authorization errors or generic server failures', async () => {
   for (const response of [throttle, {http:429}]) {
-    const s = fixture([response,response])
+    const s = fixture([page(1),response,response])
     const drive = s.personal()
-    await assert.rejects(drive.change([{id:'1'}],'4'))
+    const [item] = await drive.list('0')
+    await assert.rejects(drive.change([item],'4'))
     await assert.rejects(drive.identify())
-    assert.equal(s.calls.length,2)
-    assert.equal(s.calls[0].method,'POST')
+    assert.equal(s.calls.length,3)
+    assert.equal(s.calls[1].method,'POST')
     assert.deepEqual(s.waits,[])
   }
   for (const response of [{code:'20101'}, {http:403}, {http:503}, {code:9001}]) {
     const s = fixture([response])
     await assert.rejects(s.personal().list('0'))
     assert.equal(s.calls.length,1)
+  }
+})
+
+test('123 rechecks listed versions after awaiting the account check, before sending a request',async()=>{
+  for(const action of [
+    (drive,item)=>drive.change([item]),
+    (drive,item)=>drive.change([item],'3'),
+    (drive,item)=>drive.writeName('0','new.txt',item),
+    (drive,item)=>drive.share([item],'Ab12',7),
+    (drive,item)=>drive.direct(item)
+  ]) {
+    const s = fixture([page(1),{code:0,data:{InfoList:[{...row(1),S3KeyFlag:'new'}]}}])
+    const drive = s.personal()
+    const [item] = await drive.list('0')
+    s.confirm = async()=>{s.confirm=undefined; await drive.list('0')}
+    await assert.rejects(action(drive,item),/刷新/)
+    assert.deepEqual(s.calls.map(c=>c.method),['GET','GET'])
   }
 })
 

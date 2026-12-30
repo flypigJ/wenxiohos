@@ -118,14 +118,15 @@ test('Aliyun, 123, Guangya and Feijipan map explicit long-lived and no-code requ
   assert.equal(ali.calls.at(-1).payload.expiration,'')
   await assert.rejects(ali.drive.share([item('11:a')],'',0,opts))
   const expiry='2099-12-12T08:00:00+08:00'
-  const pn=driveFixture(Pan123,'pan123',[{code:0,data:{ShareKey:'ok',expiration:expiry}},
+  const pn=driveFixture(Pan123,'pan123',[panListing(),{code:0,data:{ShareKey:'ok',expiration:expiry}},
     {code:0,data:{ShareKey:'bad',sharePwd:'a123'}},{code:0,data:{ShareKey:'bad',expiration:''}}])
-  assert.equal(await pn.drive.share(rows,'',0,opts),'https://www.123pan.com/s/ok')
-  assert.equal(pn.calls[0].payload.shareName,opts.title)
-  assert.equal(pn.calls[0].payload.expiration,expiry)
-  assert.equal('sharePwd' in pn.calls[0].payload,false)
-  await assert.rejects(pn.drive.share(rows,'',0,opts))
-  await assert.rejects(pn.drive.share(rows,'',0,opts))
+  const listed=await pn.drive.list('0')
+  assert.equal(await pn.drive.share(listed,'',0,opts),'https://www.123pan.com/s/ok')
+  assert.equal(pn.calls[1].payload.shareName,opts.title)
+  assert.equal(pn.calls[1].payload.expiration,expiry)
+  assert.equal('sharePwd' in pn.calls[1].payload,false)
+  await assert.rejects(pn.drive.share(listed,'',0,opts))
+  await assert.rejects(pn.drive.share(listed,'',0,opts))
   const gy=driveFixture(Guangya,'guangya',[{code:0,data:{shareId:'ok',shareType:0,validateDuration:0}},
     {code:0,data:{shareId:'bad',shareType:1}}])
   assert.equal(await gy.drive.share(rows,'',0,opts),'https://www.guangyapan.com/s/ok')
@@ -195,18 +196,24 @@ test('Aliyun uses one writable space, local file IDs and a bounded UTC expiry',a
   await assert.rejects(drive.share(targets,pass,7))
 })
 
+function panListing() {
+  return {code:0,data:{InfoList:rows.map(f=>({FileId:f.id,FileName:f.name,Size:f.bytes,Type:f.folder?1:0}))}}
+}
+
 test('123 keeps exact scalar and batch IDs, never rounds an ID or defaults to permanent',async()=>{
-  const {drive,calls}=driveFixture(Pan123,'pan123',[{code:0,data:{ShareKey:'created'}},
+  const {drive,calls}=driveFixture(Pan123,'pan123',[panListing(),{code:0,data:{ShareKey:'created'}},
     {code:0,data:{shareLinkList:{list:['https://www.123684.com/s/alt']}}},{code:0,data:{ShareKey:'new',sharePwd:'other'}}])
   await assert.rejects(drive.share([item('9223372036854775807')],pass,1))
   await assert.rejects(drive.share([item('0007')],pass,1))
   assert.equal(calls.length,0)
+  await assert.rejects(drive.share(rows,pass,1),/刷新/)
+  const listed=await drive.list('0')
   const before=Date.now()
-  assert.equal(await drive.share([rows[0]],pass,1),text('https://www.123pan.com/s/created'))
-  assert.equal(await drive.share(rows,pass,30),text('https://www.123684.com/s/alt'))
-  assert.equal(calls[0].payload.fileIdList,7)
-  assert.deepEqual(calls[1].payload.fileIdList,[7,12])
-  for(const [i,c] of calls.entries()){
+  assert.equal(await drive.share([listed[0]],pass,1),text('https://www.123pan.com/s/created'))
+  assert.equal(await drive.share(listed,pass,30),text('https://www.123684.com/s/alt'))
+  assert.equal(calls[1].payload.fileIdList,7)
+  assert.deepEqual(calls[2].payload.fileIdList,[7,12])
+  for(const [i,c] of calls.slice(1).entries()){
     assert.equal(c.path,'/b/api/share/create')
     assert.equal(c.payload.sharePwd,pass)
     assert.equal(c.payload.fillPwdSwitch,0)
@@ -214,7 +221,7 @@ test('123 keeps exact scalar and batch IDs, never rounds an ID or defaults to pe
     const sent=Date.parse(c.payload.expiration)-(i===0?1:30)*86400000
     assert.ok(sent>=before-1000 && sent<=Date.now())
   }
-  await assert.rejects(drive.share(rows,pass,7))
+  await assert.rejects(drive.share(listed,pass,7))
 })
 
 test('Guangya and Feijipan issue private links and reject unsupported scopes and public confirmations',async()=>{
@@ -317,7 +324,7 @@ test('receipts never expose off-site redirects, personal pages, embedded credent
 
 function shareSheet(platform, change = false) {
   const src=readFileSync(new URL('../entry/src/main/ets/cloud/CloudPanel.ets',import.meta.url),'utf8')
-  const methods=['sendShare','shareReady','closeSheet','finishSheet','clearSelection','parent','canShare','readOnly'].map(name=>{
+  const methods=['checkedWrite<T>','sendShare','shareReady','closeSheet','finishSheet','clearSelection','parent','canShare','readOnly'].map(name=>{
     const pos=src.search(new RegExp('^  private (?:async )?'+name+'\\(','m'))
     assert.ok(pos>=0,name)
     return src.slice(pos,src.indexOf('\n  }',pos)+4)

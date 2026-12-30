@@ -23,14 +23,28 @@ function identity(cookie: string): Json {
   return { 'token_type': 0, 'login_key_type': 27, 'login_key_value': cookieValue(cookie, 'p_skey'), 'openid': '' }
 }
 
+interface WeiyunPlacement {
+  generation: number
+  parent: string
+  name: string
+  bytes: number
+  modified?: number
+  exact?: boolean
+  blocked?: boolean
+}
+
 export class Weiyun extends Adapter {
   private root: string = ''
   private user: string = ''
-  private parents: Map<string, string> = new Map()
+  private placements: Map<string, WeiyunPlacement> = new Map()
+  private generation: number = 0
+  private reading: Map<string, number> = new Map()
+  private retired: boolean = false
   private currentUrl: string = ''
   private downloadCookie: string = ''
 
-  private async call(name: string, cmd: number, args: Json, protocol: string = 'weiyunQdiskClient'): Promise<Json> {
+  private async call(name: string, cmd: number, args: Json, protocol: string = 'weiyunQdiskClient',
+    beforeSend?: () => void): Promise<Json> {
     const info = identity(this.login.access)
     const params: Fields = { 'g_tk': cookieValue(this.login.access, 'wyctoken'), 'cmd': String(cmd) }
     const header: Json = { 'seq': Math.floor(Date.now() / 1000), 'cmd': cmd, 'wx_openid': info['openid'] ?? '',
@@ -44,7 +58,7 @@ export class Weiyun extends Adapter {
     const body: Json = { 'ReqMsg_body': req }
     const envelope: Json = { 'req_header': JSON.stringify(header), 'req_body': JSON.stringify(body) }
     const reply = await this.http.send({ method: 'POST', path: '/webapp/json/' + protocol + '/' + name + '?' + query(params),
-      headers: { 'Referer': 'https://www.weiyun.com/disk' }, body: JSON.stringify(envelope) })
+      headers: { 'Referer': 'https://www.weiyun.com/disk' }, body: JSON.stringify(envelope), beforeSend })
     const data = unpack(reply['data'] ?? reply['result'])
     const response = unpack(data['rsp_header'])
     if (reply['success'] === false || response['success'] === false ||
@@ -66,10 +80,40 @@ export class Weiyun extends Adapter {
     return id === '0' ? this.root : id
   }
 
+  private key(item: DriveFile): string {
+    return (item.folder ? 'd:' : 'f:') + item.id
+  }
+
+  // Never infer a selected file's parent from the last directory to finish.
+  // ArkUI may clone a row, so compare its original placement and metadata.
   private owner(item: DriveFile): string {
-    const parent = this.parents.get((item.folder ? 'd:' : 'f:') + item.id)
-    if (!parent || item.id === this.root) throw new Error('文件位置已变更，请刷新微云目录')
-    return parent
+    const row = this.placements.get(this.key(item))
+    if (!row || !item.listedParent || row.parent !== item.listedParent || item.id === this.root ||
+      row.name !== item.name || row.modified !== item.modified || row.bytes !== item.bytes ||
+      row.exact !== item.exactBytes || row.blocked !== item.downloadBlocked) {
+      throw new Error('文件位置或内容已变更，请刷新微云目录')
+    }
+    return this.folder(row.parent)
+  }
+
+  private async writeRows(name: string, cmd: number, args: Json, items: DriveFile[], parent: string): Promise<void> {
+    const check = (): void => {
+      if (items.some((item: DriveFile) => this.owner(item) !== parent)) throw new Error('微云文件位置已变更')
+    }
+    check()
+    const sources = items.map((item: DriveFile) => this.placements.get(this.key(item)))
+    try {
+      await this.call(name, cmd, args, 'weiyunQdiskClient', check)
+    } finally {
+      // A lost reply can follow a successful write. Require a fresh listing
+      // without dropping a newer confirmation that arrived in the meantime.
+      items.forEach((item: DriveFile, index: number) => {
+        const key = this.key(item)
+        const source = sources[index]
+        if (source) this.reading.delete(source.parent)
+        if (this.placements.get(key) === source) this.placements.delete(key)
+      })
+    }
   }
 
   async identify(): Promise<string> {
@@ -90,8 +134,28 @@ export class Weiyun extends Adapter {
     return capacityOf(field(user, ['used_space']), field(user, ['total_space']))
   }
 
+  close(): void {
+    this.retired = true
+    this.reading.clear()
+    this.placements.clear()
+    super.close()
+  }
+
   async list(parent: string): Promise<DriveFile[]> {
+    if (this.retired) throw new Error('已停止')
+    const generation = ++this.generation
+    this.reading.set(parent, generation)
+    try {
+      return await this.readDirectory(parent, generation)
+    } finally {
+      if (this.reading.get(parent) === generation) this.reading.delete(parent)
+    }
+  }
+
+  private async readDirectory(parent: string, generation: number): Promise<DriveFile[]> {
     if (!this.root) await this.capacity()
+    const changed = '微云目录已变更，请刷新'
+    if (this.reading.get(parent) !== generation) throw new Error(changed)
     const directory = this.folder(parent)
     const listing = new Listing()
     for (let page = 0; page < 100; page++) {
@@ -99,6 +163,7 @@ export class Weiyun extends Adapter {
       const data = await this.call('DiskDirList', 2208, { 'dir_key': directory, 'start': before,
         'count': 500, 'sort_field': 1, 'reverse_order': false, 'get_type': 0, 'get_abstract_url': false,
         'get_dir_detail_info': false }, 'weiyunQdisk')
+      if (this.reading.get(parent) !== generation) throw new Error(changed)
       let visible = 0
       for (const kind of ['dir', 'file']) {
         const folder = kind === 'dir'
@@ -119,9 +184,18 @@ export class Weiyun extends Adapter {
       }
       if (data['finish_flag'] === true || Number(data['finish_flag']) === 1) {
         if (listing.files.length < visible) throw new Error('微云目录尚未完整返回')
+        // A newer read can have confirmed a move to a different parent.
+        if (listing.files.some((file: DriveFile) =>
+          (this.placements.get(this.key(file))?.generation ?? 0) > generation)) throw new Error(changed)
         // Incomplete pages must never change the parent used for the next operation.
-        this.parents.forEach((owner: string, key: string) => { if (owner === directory) this.parents.delete(key) })
-        for (const item of listing.files) this.parents.set((item.folder ? 'd:' : 'f:') + item.id, directory)
+        this.placements.forEach((row: WeiyunPlacement, key: string) => {
+          if (row.parent === parent) this.placements.delete(key)
+        })
+        for (const item of listing.files) {
+          item.listedParent = parent
+          this.placements.set(this.key(item), { generation, parent, name: item.name, bytes: item.bytes, modified: item.modified,
+            exact: item.exactBytes, blocked: item.downloadBlocked })
+        }
         return listing.files
       }
       if (listing.files.length === before) break
@@ -182,13 +256,14 @@ export class Weiyun extends Adapter {
     data[target.folder ? 'dir_key' : 'file_id'] = target.id
     data[target.folder ? 'src_dir_name' : 'src_filename'] = target.name
     data[target.folder ? 'dst_dir_name' : 'filename'] = name
-    await this.call(target.folder ? 'DiskDirAttrModify' : 'DiskFileRename', target.folder ? 2615 : 2605, data)
+    await this.writeRows(target.folder ? 'DiskDirAttrModify' : 'DiskFileRename', target.folder ? 2615 : 2605, data, [target], dir)
   }
 
   async change(items: DriveFile[], destination?: string): Promise<void> {
     const parent = this.owner(items[0])
     if (!items.every((f: DriveFile) => this.owner(f) === parent)) throw new Error('请选择同一目录中的文件')
     const ancestor = await this.ancestor(parent)
+    if (items.some((f: DriveFile) => this.owner(f) !== parent)) throw new Error('微云文件位置已变更')
     const files: Json[] = []
     const dirs: Json[] = []
     for (const f of items) {
@@ -202,7 +277,7 @@ export class Weiyun extends Adapter {
     if (dirs.length) data['dir_list'] = dirs
     if (files.length) data['file_list'] = files
     if (!destination) {
-      await this.call('DiskDirFileBatchDeleteEx', 2509, data)
+      await this.writeRows('DiskDirFileBatchDeleteEx', 2509, data, items, parent)
       return
     }
     const dest = this.folder(destination)
@@ -210,7 +285,7 @@ export class Weiyun extends Adapter {
     data['src_pdir_key'] = parent
     data['dst_ppdir_key'] = await this.ancestor(dest, items.filter((f: DriveFile) => f.folder).map((f: DriveFile) => f.id))
     data['dst_pdir_key'] = dest
-    await this.call('DiskDirFileBatchMove', 2618, data)
+    await this.writeRows('DiskDirFileBatchMove', 2618, data, items, parent)
   }
 
   async direct(item: DriveFile): Promise<string> {
@@ -219,7 +294,10 @@ export class Weiyun extends Adapter {
     if (item.folder || item.downloadBlocked) throw new Error('微云未授权此文件下载')
     const parent = this.owner(item)
     const args: Json = { 'pdir_key': parent, 'file_id': item.id }
-    const result = await this.call('DiskFileBatchDownload', 2402, { 'file_list': [args], 'download_type': 0 })
+    const result = await this.call('DiskFileBatchDownload', 2402, { 'file_list': [args], 'download_type': 0 },
+      'weiyunQdiskClient', () => {
+        if (this.owner(item) !== parent) throw new Error('微云文件位置已变更')
+      })
     const rows = dataRows(result['file_list'])
     if (rows.length !== 1 || field(rows[0], ['retcode']) !== '0' || !publicAllowed(result) ||
       !publicAllowed(rows[0]) || rows[0]['success'] === false) throw new Error('微云未确认文件下载权限')

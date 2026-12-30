@@ -115,19 +115,26 @@ test('123 retains exact file metadata and rejects unsafe numbers or non-HTTPS UR
   const {drive,calls}=driveFixture(Pan123,'pan123',[
     {code:0,data:{InfoList:[dir],Next:'2'}}, {code:0,data:{InfoList:{list:[row]},Next:'-1'}},
     {code:0,data:{DownloadUrl:Buffer.from(fileUrl).toString('base64url')}},
-    ok,ok,ok,{code:0,data:{DownloadUrl:'http://example.org/plain'}}
+    {code:0,data:{DownloadUrl:'http://example.org/plain'}},
+    ok,{code:0,data:{InfoList:[{...row,FileName:'copy.txt'}]}},
+    ok,{code:0,data:{InfoList:[{...row,FileName:'copy.txt',ParentFileId:42}]}},ok
   ])
   const [folder,item]=await drive.list('0')
   assert.equal(calls[1].params.get('next'),'2')
   assert.equal(await drive.direct(item),fileUrl)
   assert.equal(calls[2].payload.s3keyFlag,'flag')
-  await drive.writeName('0','copy.txt',item)
-  await drive.change([item],folder.id)
-  await drive.change([item])
-  assert.equal(calls[4].payload.parentFileId,42)
-  assert.equal(calls[5].payload.fileTrashInfoList[0].Etag,'tag')
-  await assert.rejects(drive.change([{id:'9223372036854775807'}],'7'),/标识/)
   await assert.rejects(drive.direct(item),/HTTPS/)
+  await drive.writeName('0','copy.txt',item)
+  await assert.rejects(drive.change([item],folder.id),/刷新/)
+  const [renamed]=await drive.list('0')
+  await drive.change([renamed],folder.id)
+  await assert.rejects(drive.change([renamed]),/刷新/)
+  const [moved]=await drive.list(folder.id)
+  await drive.change([moved])
+  assert.equal(calls[6].payload.parentFileId,42)
+  assert.equal(calls[8].payload.fileTrashInfoList[0].Etag,'tag')
+  assert.equal(calls[8].payload.fileTrashInfoList[0].FileName,'copy.txt')
+  await assert.rejects(drive.change([{id:'9223372036854775807'}],'7'),/标识/)
   assert.match(webChecksum('/b/api/user/info',1700000000,17)['auth-value'],/^1700000000-17-[0-9a-f]+$/)
 })
 
@@ -524,4 +531,74 @@ test('a temporary directory cannot claim files reported under another parent by 
     await assert.rejects(duck({parentId:'new-folder',[key]:'other'}),/目录/)
   }
   assert.equal((await duck({parentId:'new-folder'}))[0].id,'file')
+})
+
+function weiyunListing() {
+  const {Weiyun}=loadDrive(['drives/Session.ets','drives/Weiyun.ets'],['Weiyun'])
+  const reply=body=>({ret:0,data:{rsp_header:'{"retcode":0}',rsp_body:JSON.stringify({RspMsg_body:body})}})
+  const rows=(size='45',extra={})=>reply({file_list:[{file_id:'42',filename:'work',file_size:size,...extra}],
+    dir_list:[{dir_key:'d',dir_name:'folder'}],total_file_count:1,total_dir_count:1,finish_flag:true})
+  const path=dir=>reply({items:[{dir_key:dir,pdir_key:'ROOT'}]})
+  const responses=[reply({uin:'192',main_dir_key:'ROOT'}),rows()]
+  const {drive,calls}=driveFixture(Weiyun,'weiyun',responses,{cookie:true})
+  return {drive,calls,rows,path,responses,reply}
+}
+
+test('Weiyun never reinterprets an earlier selection in another parent or under replacement file metadata',async()=>{
+  for(const conflict of ['move','replace','missing']){
+    const {drive,calls,rows,responses,reply}=weiyunListing()
+    const [folder,file]=await drive.list('A')
+    responses.push(conflict==='missing'?reply({finish_flag:true}):rows(conflict==='replace'?'46':'45'))
+    await drive.list(conflict==='move'?'B':'A')
+    const before=calls.length
+    for(const row of conflict==='replace'?[file]:[folder,file]){
+      await assert.rejects(drive.change([{...row}]),/微云|变更/)
+      await assert.rejects(drive.change([row],'Z'),/微云|变更/)
+      await assert.rejects(drive.writeName('A','new',row),/微云|变更/)
+    }
+    await assert.rejects(drive.direct(file),/微云|变更/)
+    assert.equal(calls.length,before)
+  }
+})
+
+test('Weiyun rechecks the selection after asynchronous ancestry reads and retires a submitted row',async()=>{
+  for(const op of ['delete','move','rename']){
+    const {drive,calls,rows,path,responses,reply}=weiyunListing()
+    const [,file]=await drive.list('A')
+    let late
+    responses.push(()=>new Promise(resolve=>{late=()=>resolve(path('A'))}),rows(),reply({}))
+    const pending=op==='rename'?drive.writeName('A','new',file):drive.change([file],op==='move'?'Z':undefined)
+    await new Promise(resolve=>setImmediate(resolve))
+    await drive.list('B')
+    late()
+    await assert.rejects(pending,/微云|变更/)
+    assert.equal(calls.length,4)
+  }
+  const {drive,calls,path,responses,reply}=weiyunListing()
+  const [folder,file]=await drive.list('A')
+  responses.push(path('A'),reply({}))
+  await drive.change([{...folder},{...file}])
+  const args=JSON.parse(calls.at(-1).payload.req_body).ReqMsg_body['.weiyun.DiskDirFileBatchDeleteExMsgReq_body']
+  assert.equal(args.dir_list[0].pdir_key,'A')
+  assert.equal(args.file_list[0].pdir_key,'A')
+  await assert.rejects(drive.change([file]),/微云|变更/)
+  assert.equal(calls.length,4)
+})
+
+test('Weiyun rejects stale pages and keeps newer source metadata for the same or a different parent',async()=>{
+  for(const parent of ['A','B']){
+    const {drive,calls,rows,path,responses,reply}=weiyunListing()
+    await drive.list('A')
+    const started=Promise.withResolvers()
+    const delayed=Promise.withResolvers()
+    responses.push(()=>{started.resolve();return delayed.promise},rows('46'),path(parent),reply({}))
+    const stale=drive.list('A')
+    await started.promise
+    const [,file]=await drive.list(parent)
+    delayed.resolve(rows('45'))
+    await assert.rejects(stale,/刷新|变更/)
+    await drive.change([file])
+    const req=JSON.parse(calls.at(-1).payload.req_body).ReqMsg_body['.weiyun.DiskDirFileBatchDeleteExMsgReq_body']
+    assert.equal(req.file_list[0].pdir_key,parent)
+  }
 })

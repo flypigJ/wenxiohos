@@ -12,6 +12,9 @@ export interface DriveFile {
   thumbnail?: string
   grant?: string
   contentRevision?: string
+  // Bound to a live listing. Never persist these hints as transfer credentials.
+  listedParent?: string
+  listedVersion?: string
   // Stable short-link identity for local bookmarks only. Never a download grant.
   bookmarkRevision?: string
   // An unmodified provider digest of the original, never a download token.

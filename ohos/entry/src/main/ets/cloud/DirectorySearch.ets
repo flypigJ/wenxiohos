@@ -22,6 +22,10 @@ function parentId(path: DriveFile[], root: string): string {
   return path.length ? path[path.length - 1].id : root
 }
 
+function personalWopan(row: DriveFile): boolean {
+  return !row.space && !row.readOnly && !row.id.startsWith('@') && (!row.spaceId || row.spaceId === '0')
+}
+
 function usable(row: DriveFile): boolean {
   return !!row && typeof row.id === 'string' && !!row.id && !/(^|[\/\\])\.\.?([\/\\]|$)/.test(row.id) &&
     row.id.length <= 4096 && !/[\x00-\x1f\x7f]/.test(row.id) && typeof row.name === 'string' &&
@@ -39,16 +43,22 @@ function stableId(id: string): boolean {
   return typeof id === 'string' && /^[a-zA-Z0-9_.@:-]{1,256}$/.test(id)
 }
 
-function cacheable(row: DriveFile): boolean {
+function cacheable(row: DriveFile, platform: string, parent: string): boolean {
+  if (row.listedParent !== undefined || row.listedVersion !== undefined) {
+    if (platform !== 'pan123' || row.listedParent !== parent || !/^\d{1,32}$/.test(parent) ||
+      !/^[a-f0-9]{64}$/i.test(row.listedVersion ?? '')) return false
+  }
   return usable(row) && stableId(row.id) && (!row.spaceId || stableId(row.spaceId)) &&
     !row.download && !row.grant && !row.contentRevision && (!row.md5 || /^[a-f0-9]{32}$/i.test(row.md5)) &&
     row.name.length <= 512 && !/[:\/\\]/.test(row.name)
 }
 
-// Never retain the original row, a thumbnail URL or a provider-specific field.
+// Retain the 123 parent and version for revalidation, never the original
+// row, thumbnail, download grant or storage metadata.
 function fileMetadata(row: DriveFile): DriveFile {
   return { id: row.id, name: row.name, folder: row.folder, bytes: row.bytes, exactBytes: row.exactBytes,
     modified: row.modified, md5: row.md5, space: row.space, spaceId: row.spaceId, readOnly: row.readOnly,
+    listedParent: row.listedParent, listedVersion: row.listedVersion,
     download: '', downloadBlocked: row.downloadBlocked, restoreBlocked: row.restoreBlocked }
 }
 
@@ -125,7 +135,7 @@ export class DirectoryCache {
   remember(parent: string, rows: DriveFile[]): void {
     if (!this.storesPages || !this.valid() || !stableId(parent)) return
     this.drop(parent)
-    if (rows.length > CACHE_ROWS || !rows.every(cacheable)) return
+    if (rows.length > CACHE_ROWS || !rows.every((row: DriveFile) => cacheable(row, this.platform, parent))) return
     while (this.pages.size >= CACHE_DIRECTORIES || this.count + rows.length > CACHE_ROWS) {
       this.drop(Array.from(this.pages.keys())[0])
     }
@@ -172,7 +182,7 @@ function snapshot(progress: DirectoryProgress): DirectoryProgress {
 export class DirectorySearch {
   private owner?: Personal
   private isolated?: Personal
-  private isolate: boolean
+  private readonly platform: string
   private source?: ShareSession
   private cache?: DirectoryCache
   private reader?: ShareSession
@@ -183,7 +193,7 @@ export class DirectorySearch {
 
   constructor(platform: string, owner?: Personal, share?: ShareSession, cache?: DirectoryCache) {
     this.owner = owner
-    this.isolate = platform === 'weiyun'
+    this.platform = platform
     this.source = share
     this.current = AccountStore.watching(platform)
     if (cache?.platform === platform) this.cache = cache
@@ -219,6 +229,23 @@ export class DirectorySearch {
     } finally { this.abortRead = undefined }
   }
 
+  // Wopan's scoped keys are issued by one reader. Rebuild the path on
+  // the fork before listing its children, never by falling back to "0".
+  private async bindWopan(path: DriveFile[]): Promise<void> {
+    let parent = '@spaces'
+    for (const expected of path) {
+      const rows = await this.children(parent)
+      this.check()
+      const matches = rows.filter((row: DriveFile) => row.folder && row.id === expected.id)
+      if (matches.length !== 1) throw new Error(SPACE_CHANGED)
+      const current = matches[0]
+      if (current.name !== expected.name || current.spaceId !== expected.spaceId ||
+        !!current.space !== !!expected.space || !!current.readOnly !== !!expected.readOnly ||
+        !!current.downloadBlocked !== !!expected.downloadBlocked) throw new Error(SPACE_CHANGED)
+      parent = current.id
+    }
+  }
+
   async start(stack: DriveFile[], items: DriveFile[], keyword: string, type: string = '全部',
     onProgress?: (progress: DirectoryProgress) => void, all: boolean = false,
     localOnly: boolean = false): Promise<DirectoryProgress> {
@@ -233,9 +260,6 @@ export class DirectorySearch {
     if (!term && type === '全部' && !localOnly) return state
     const root = this.owner ? '0' : ''
     const fromRoot = !localOnly && all && stack.length > 0
-    // A new root traversal can replace the visible folder even when the
-    // response carries short-lived metadata that cannot enter the cache.
-    if (fromRoot || localOnly) this.cache?.retireViewport()
     // An explicit drive or family space is the session root. Listing "0"
     // instead can enumerate sibling drives or the user's personal files.
     const scope = this.owner && stack[0]?.space ? stack[0] : undefined
@@ -243,6 +267,11 @@ export class DirectorySearch {
       stack.some((dir: DriveFile, index: number) => dir.spaceId !== scope.id || (index > 0 && !!dir.space)))) {
       throw new Error(SPACE_CHANGED)
     }
+    const wopan = !!this.owner && this.platform === 'wopan'
+    // A scoped Wopan reader also needs a fresh first page to issue child
+    // directory keys. The browser's viewport cannot authorize those reads.
+    const scopedWopan = wopan && !!scope
+    if (fromRoot || localOnly || scopedWopan) this.cache?.retireViewport()
     const first: DriveFile[] = fromRoot ? stack.slice(0, scope ? 1 : 0) : stack.slice()
     // Even a root search must validate the original breadcrumb before
     // dropping its tail. ID 0 is a space only in the first position.
@@ -251,18 +280,23 @@ export class DirectorySearch {
       const folder = stack[i]
       const personalRoot = i === 0 && !!scope && folder.id === '0' && !folder.readOnly
       if (!usable(folder) || !folder.folder || !personalRoot && selected.has(folder.id)) throw new Error('请重新打开目录')
+      if (wopan && !scope && !personalWopan(folder)) throw new Error(SPACE_CHANGED)
       selected.add(folder.id)
     }
     const known = new Set<string>(['', '0', '/'])
     for (const folder of first) known.add(folder.id)
     const queue: DriveFile[][] = [first]
-    const cache = this.owner && !this.isolate && this.cache?.begin(stack, items, all) ? this.cache : undefined
+    const cache = this.owner && !wopan && this.platform !== 'weiyun' &&
+      this.cache?.begin(stack, items, all) ? this.cache : undefined
     let failures = 0
     let updated = 0
     try {
-      // Weiyun caches parent IDs for move and delete. Late replies from a
-      // cancelled search must never change the browser's parent mapping.
-      if (this.isolate) this.isolated = this.owner?.forkReader()
+      // These adapters retain parent IDs, trash metadata or download grants.
+      // A failed or cancelled search must never update the browser's copy.
+      if (this.owner && ['weiyun', 'pan123', 'wopan'].includes(this.platform)) {
+        this.isolated = this.owner.forkReader()
+        if (scopedWopan) await this.bindWopan(first)
+      }
       this.reader = this.source?.fork()
       for (let cursor = 0; cursor < queue.length; cursor++) {
         this.check()
@@ -273,7 +307,7 @@ export class DirectorySearch {
         let rows: DriveFile[]
         let remember = false
         try {
-          const viewport = !localOnly && !cursor && !fromRoot && (!this.cache || this.cache.useViewport())
+          const viewport = !localOnly && !cursor && !fromRoot && !scopedWopan && (!this.cache || this.cache.useViewport())
           const saved = cache?.read(parent)
           rows = saved ?? (viewport ? items : await this.children(parent))
           this.check()
@@ -322,7 +356,8 @@ export class DirectorySearch {
             invalid = true
             continue
           }
-          if (scope && (file.space || file.spaceId !== scope.id)) {
+          if (scope && (file.space || file.spaceId !== scope.id || wopan && !!file.readOnly !== !!scope.readOnly) ||
+            wopan && !scope && !personalWopan(file)) {
             cache?.clear()
             throw new Error(SPACE_CHANGED)
           }

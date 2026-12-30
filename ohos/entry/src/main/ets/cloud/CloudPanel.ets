@@ -79,6 +79,7 @@ interface SearchOrigin {
   offset: number
   pageState: string
   owner?: Personal
+  visitor?: Personal
   session?: ShareSession
   current: () => boolean
   history: DirectoryTrail
@@ -152,6 +153,7 @@ export struct CloudPanel {
   @State private favoritesReady: boolean = false
   private reader?: ShareSession
   private previewDrive?: Personal
+  private writeReader?: Personal
   private stopUploads?: () => void
   private uploadRefresh: number = -1
   @State private loginPage: boolean = false
@@ -290,6 +292,7 @@ export struct CloudPanel {
     this.stopLogin()
     if (this.isolated && !this.leavingLogin) AccountStore.finishLogin()
     this.stopBatch()
+    this.writeReader?.close()
     this.reader?.cancel()
     this.previewShare?.close()
     this.previewDrive?.close()
@@ -684,10 +687,14 @@ export struct CloudPanel {
     // The original Lanzou page may have finished or failed while visiting
     // the result. Its reader owns the latest rows and retry state.
     const page = origin.session ? this.pages.get(origin.session) : undefined
-    if (!restore || this.disposed || this.web || this.account !== origin.owner || !origin.current() ||
+    if (!restore || this.disposed || this.web || this.account !== (origin.visitor ?? origin.owner) || !origin.current() ||
       !this.listingCurrent?.() || (page && !page.current())) {
       origin.history.clear()
       origin.session?.cancel()
+      if (origin.visitor) {
+        if (origin.owner !== this.account) origin.owner?.close()
+        if (origin.visitor !== this.account) origin.visitor.close()
+      }
       return false
     }
     this.driveRead++
@@ -697,6 +704,10 @@ export struct CloudPanel {
     this.setDirection(0)
     this.history.clear()
     this.history = origin.history
+    if (origin.visitor) {
+      this.account = origin.owner
+      origin.visitor.close()
+    }
     this.session?.cancel()
     this.session = origin.session
     this.listingCurrent = page?.current ?? origin.current
@@ -961,6 +972,7 @@ export struct CloudPanel {
     const current = rows[0]
     if (current.name !== selected.name || current.bytes !== selected.bytes || current.spaceId !== selected.spaceId ||
       current.modified !== selected.modified || current.contentRevision !== selected.contentRevision ||
+      current.listedParent !== selected.listedParent || current.listedVersion !== selected.listedVersion ||
       current.md5 !== selected.md5 || !!current.space !== !!selected.space || !!current.readOnly !== !!selected.readOnly ||
       (this.link.platform === 'baidu' && (this.drive || selected.folder) &&
         (!selected.grant || selected.grant !== current.grant))) return undefined
@@ -979,6 +991,7 @@ export struct CloudPanel {
     const valid = (): boolean => !this.disposed && !this.web && read === this.driveRead &&
       this.account === owner && this.session === previous && signed()
     let child: ShareSession | undefined
+    let visitor: Personal | undefined
     let rows: DriveFile[] = []
     // Cancel only this lookup. The finder and any adopted listing keep
     // separate readers, and an old finally must not detach a newer lookup.
@@ -988,15 +1001,21 @@ export struct CloudPanel {
       this.busy = false
       child?.cancel()
       child = undefined
+      visitor?.close()
+      visitor = undefined
     }
     this.cancelHit = cancel
     this.busy = true
     try {
       if (!owner) child = previous!.fork()
+      // These adapters bind file positions, versions or family permissions
+      // to a listing. A cancelled read must not change the visible reader.
+      else if (['weiyun', 'pan123', 'wopan'].includes(platform)) visitor = owner.forkReader()
+      const drive = visitor ?? owner
       const group: DirectoryGroup = { path, parent: '', files: [hit].concat(extra), relative: '' }
       const live = await refreshSearchGroup(platform, group, !!owner,
         async (id: string, parents: DriveFile[]): Promise<DriveFile[]> => {
-          rows = owner ? await owner.list(id) : await child!.list(id, parents)
+          rows = drive ? await drive.list(id) : await child!.list(id, parents)
           return rows
         }, valid, inspect)
       if (!valid()) return false
@@ -1009,6 +1028,13 @@ export struct CloudPanel {
         }
         this.history = new DirectoryTrail()
       } else this.history.clear()
+      if (visitor) {
+        const old = this.searchOrigin.visitor
+        this.searchOrigin.visitor = visitor
+        this.account = visitor
+        visitor = undefined
+        old?.close()
+      }
       this.setDirection(changeDirection(this.stack.length, live.path.length))
       this.folderStamp++
       this.scrollOffset = 0
@@ -1035,6 +1061,7 @@ export struct CloudPanel {
     } finally {
       if (this.cancelHit === cancel) this.cancelHit = undefined
       child?.cancel()
+      visitor?.close()
       if (read === this.driveRead && !this.disposed) this.busy = false
     }
   }
@@ -1093,9 +1120,10 @@ export struct CloudPanel {
       return
     }
     const keepResults = ['打开', '预览', '播放', '定位', '详情', '下载', '下载到…'].includes(name)
-    const owner = this.account
+    const owner = this.searchOrigin?.owner ?? this.account
     if (!await this.reloadHit(path, hit, inspect, extra) || !this.searching || this.disposed || this.busy || this.web || this.error ||
-      this.account !== owner || (this.listingCurrent && !this.listingCurrent())) return
+      (this.searchOrigin?.owner ?? this.account) !== owner || this.account !== (this.searchOrigin?.visitor ?? owner) ||
+      (this.listingCurrent && !this.listingCurrent())) return
     const current = this.liveFile(hit)
     if (!current) {
       this.toast('文件已变化，请重新搜索')
@@ -2138,6 +2166,42 @@ export struct CloudPanel {
     return { source: this.stack.slice(), destination: destination.slice(), submitted: 0, confirmed: 0, current }
   }
 
+  // These adapters submit parent IDs or object revisions from their own
+  // directory reads. Validate the visible selection on an isolated reader
+  // and submit through that very reader, never through a destination listing.
+  private async checkedWrite<T>(owner: Personal, items: DriveFile[],
+    send: (writer: Personal, rows: DriveFile[]) => Promise<T>): Promise<T> {
+    const platform = this.link.platform
+    if (platform !== 'weiyun' && platform !== 'pan123') return send(owner, items)
+    const changed = '文件或目录已变化，请刷新后重新选择'
+    const parent = this.parent()
+    const path = this.stack.slice()
+    const stamp = this.folderStamp
+    const signed = this.listingCurrent
+    const listing = this.items
+    const mode = this.mode
+    const valid = (): boolean => !this.disposed && !this.web && this.drive && this.account === owner &&
+      this.mode === mode && this.folderStamp === stamp && this.parent() === parent && this.items === listing &&
+      this.listingCurrent === signed && signed?.() === true
+    if (!valid() || this.writeReader || !items.length || this.readOnly() || items.some((file: DriveFile) =>
+      file.listedParent !== parent || file.space || file.readOnly || !this.liveFile(file))) {
+      throw new Error(changed)
+    }
+    const writer = owner.forkReader()
+    this.writeReader = writer
+    try {
+      const group: DirectoryGroup = { parent, path, files: items, relative: '' }
+      const checked = await refreshSearchGroup(platform, group, true, (id: string) => writer.list(id), valid, true, changed)
+      if (!valid() || checked.parent !== parent || checked.files.length !== items.length) {
+        throw new Error(changed)
+      }
+      return await send(writer, checked.files)
+    } finally {
+      if (this.writeReader === writer) this.writeReader = undefined
+      writer.close()
+    }
+  }
+
   private async mutate(operation: () => Promise<void>, success: string, edit?: WebEdit): Promise<void> {
     if (this.pending || this.disposed || edit?.consumed) return
     if (edit && !edit.current()) {
@@ -2235,13 +2299,17 @@ export struct CloudPanel {
     const owner = this.account
     if (!owner || this.pending || this.readOnly() || item?.readOnly || item?.space || this.items.some((f: DriveFile) => f.space)) return
     const parent = this.parent()
+    const stamp = this.folderStamp
     this.naming = new CustomDialogController({
       builder: NameDialog({ original: item?.name ?? '', folder: item?.folder ?? true,
         existing: this.items.map((entry: DriveFile) => entry.name),
         commit: (name: string) => {
-          if (this.account === owner && parent === this.parent()) {
-            this.mutate(() => owner.writeName(parent, name, item, this.stack[this.stack.length - 1]?.grant), item ? '已重命名' : '已新建文件夹')
-          }
+          if (this.account !== owner || stamp !== this.folderStamp || parent !== this.parent()) return
+          const grant = this.stack[this.stack.length - 1]?.grant
+          if (item) {
+            this.mutate(() => this.checkedWrite<void>(owner, [item], (writer: Personal, rows: DriveFile[]) =>
+              writer.writeName(parent, name, rows[0], grant)), '已重命名')
+          } else this.mutate(() => owner.writeName(parent, name, undefined, grant), '已新建文件夹')
         } }),
       alignment: DialogAlignment.Center
     })
@@ -2253,12 +2321,18 @@ export struct CloudPanel {
     if (!owner || !items.length || this.pending) return
     if (items.length > 100) { this.toast('每次最多选择 100 项'); return }
     const edit = this.webEdit(owner)
+    const stamp = this.folderStamp
+    const parent = this.parent()
+    let confirmed = false
     this.getUIContext().showAlertDialog({
       title: items.length === 1 ? '删除“' + items[0].name + '”？' : '删除所选的 ' + items.length + ' 项？',
       message: items.some((f: DriveFile) => f.folder) ? '将从网盘删除所选项目及文件夹内的全部内容。' : '将从网盘删除所选文件。',
       primaryButton: { value: '取消', action: () => {} },
       secondaryButton: { value: '删除', fontColor: $r('app.color.danger'), action: () => {
-        if (owner === this.account) this.mutate(() => owner.remove(items, edit), '已删除', edit)
+        if (confirmed || owner !== this.account || this.folderStamp !== stamp || this.parent() !== parent) return
+        confirmed = true
+        this.mutate(() => this.checkedWrite<void>(owner, items, (writer: Personal, rows: DriveFile[]) =>
+          writer.remove(rows, edit)), '已删除', edit)
       } }
     })
   }
@@ -2335,7 +2409,8 @@ export struct CloudPanel {
     if (!valid() || (manual && !manual.current(owner))) { this.closeSheet(); this.toast('账号已变更，请重新选择'); return }
     if (this.drive && owner === this.account) {
       const edit = this.webEdit(owner, path)
-      await this.mutate(() => owner.move(items, parent, directory?.grant, edit), '已移动', edit)
+      await this.mutate(() => this.checkedWrite<void>(owner, items, (writer: Personal, rows: DriveFile[]) =>
+        writer.move(rows, parent, directory?.grant, edit)), '已移动', edit)
     } else if (!this.drive && session && manual) {
       const task = new ShareRestore()
       const binding = manual.binding
@@ -2433,9 +2508,12 @@ export struct CloudPanel {
       if (!link) {
         const title = shareName(this.targets, platform === 'ctfile' ? '' : this.shareTitle)
         const access = shareChoice(platform, this.shareAlternative)
+        const pass = access === 'private' ? this.text : ''
+        const days = this.days
         const receipt = singleLink ?
           await account.shareLink(this.parent(), this.targets[0], this.text, this.changeShareCode) :
-          await account.shareBatch(this.targets, access === 'private' ? this.text : '', this.days, { access, title })
+          await this.checkedWrite<string>(account, this.targets, (writer: Personal, rows: DriveFile[]) =>
+            writer.shareBatch(rows, pass, days, { access, title }))
         link = shareText(title, receipt)
       }
       if (!active()) return

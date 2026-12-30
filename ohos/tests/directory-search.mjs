@@ -2,6 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
+import { driveFixture, loadDrive } from './support/drive.mjs'
+import { woHash } from './support/wopan-hash.mjs'
 
 const src=['../media/MediaFormat.ts','Files.ts','DirectorySearchModel.ts','DirectorySearch.ets',
   'uploads/UploadFile.ets','copy/CopyPolicy.ets','copy/ShareOrigin.ets','copy/ShareCopy.ets'].map(name=>
@@ -675,12 +677,42 @@ test('late search history reads cannot repopulate another root, write to it or f
 
 test('a file and a folder with the same numeric ID are independent in either order', async () => {
   const rows = [file('42','demo.txt'), folder('42','sub')]
+  const child = {...file('43','demo-child.txt'),listedParent:'42',listedVersion:'a'.repeat(64)}
   for (const root of [rows, rows.slice().reverse()]) {
-    const drive = {list: async id => {assert.equal(id, '42'); return [file('43', 'demo-child.txt')]}}
-    const state = await new DirectorySearch('pan123', drive).start([], root, 'demo')
+    const calls=[],cache=new DirectoryCache('pan123')
+    const drive = {forkReader:()=>({
+      list:async id=>{calls.push(id);return [{...child}]},close:()=>calls.push('closed')
+    })}
+    const run=word=>new DirectorySearch('pan123',drive,undefined,cache).start([],root,word)
+    const state = await run('demo')
     assert.equal(state.partial, false)
     assert.deepEqual(state.groups.map(group => group.files[0].name), ['demo.txt','demo-child.txt'])
+    state.groups[1].files[0].listedParent='other'
+    const group=(await run('child')).groups[0]
+    const cached=group.files[0]
+    assert.equal(cached.listedParent,'42')
+    assert.equal(cached.listedVersion,child.listedVersion)
+    assert.equal(cached.thumbnail,undefined)
+    assert.deepEqual(calls,['42','closed','closed'])
+    const verify=entry=>refreshSearchGroup('pan123',group,true,async id=>id==='0'?rows:[entry],()=>true)
+    assert.deepEqual((await verify(child)).files,[child])
+    await assert.rejects(verify({...child,listedVersion:'b'.repeat(64)}),/已变化/)
+    for(const change of [{listedParent:'5'},{listedVersion:child.thumbnail},{listedVersion:undefined}]){
+      cache.remember('42',[{...child,...change}])
+      assert.equal(cache.read('42'),undefined)
+    }
   }
+})
+
+test('the Weiyun result keeps its issuing parent after the search reader closes',async()=>{
+  const entry={...file('n','name.txt'),listedParent:'p'}
+  const cache=new DirectoryCache('weiyun')
+  const owner={forkReader:()=>({list:async()=>[entry],close(){}})}
+  const result=await new DirectorySearch('weiyun',owner,undefined,cache).start([],[folder('p')],'name')
+  assert.equal(result.groups[0].files[0].listedParent,'p')
+  assert.equal(cache.read('p'),undefined)
+  await assert.rejects(refreshSearchGroup('weiyun',result.groups[0],true,
+    async id=>id==='0'?[folder('p')]:[{...entry,listedParent:'other'}],()=>true),/已变化/)
 })
 
 test('searching all files from a subfolder visits sibling paths and uses the correct personal/share root',async()=>{
@@ -702,7 +734,7 @@ test('searching all files from a subfolder visits sibling paths and uses the cor
 })
 
 test('all-file search stays inside the chosen Aliyun drive or family root and retains it in every result path',async()=>{
-  for(const platform of ['aliyun','tianyi','c139','wopan']){
+  for(const platform of ['aliyun','tianyi','c139']){
     const id=platform==='aliyun'?'a:root':'@'+platform+':a'
     const scope={...folder(id),spaceId:id,space:true,readOnly:platform!=='aliyun'}
     const child={...folder('b'),spaceId:id}
@@ -723,6 +755,79 @@ test('all-file search stays inside the chosen Aliyun drive or family root and re
     }
     const local=await new DirectorySearch(platform,query()).start([scope,child],[second],'','图片')
     assert.deepEqual(local.groups[0].path,[scope,child])
+  }
+})
+
+test('Wopan reissues scoped directory keys on its own reader and never traverses a sibling space',async()=>{
+  const {Wopan}=loadDrive(['drives/Wopan.ets'],['Wopan'],{
+    woHash,woEnvelope:async raw=>raw,woHeader:async key=>({key})
+  })
+  const reply=DATA=>({STATUS:'200',RSP:{RSP_CODE:'0000',DATA}})
+  const spaces=()=>reply({defaultHomeId:'home',defaultHomeName:'家庭'})
+  const root=()=>reply({files:[{id:'parent',type:'0',name:'资料'}]})
+  const current=()=>reply({files:[{id:'42',fid:'data-id',type:'1',fileName:'same.jpg',size:37}]})
+  const browser=driveFixture(Wopan,'wopan',[spaces(),root()])
+  const [personal,home]=await browser.drive.list('@spaces')
+  const [child]=await browser.drive.list(home.id)
+  for(const mode of ['all','subtree','local','personal']){
+    const family=mode!=='personal'
+    const isolated=driveFixture(Wopan,'wopan',family?[spaces(),root(),current()]:[spaces(),current()])
+    const owner={list:id=>browser.drive.list(id),forkReader:()=>isolated.drive}
+    const path=family?[home,child]:[personal]
+    const result=await new DirectorySearch('wopan',owner).start(path,[],'same','全部',undefined,
+      mode==='all'||!family,mode==='local')
+    assert.equal(result.partial,false)
+    assert.equal(result.matches,1)
+    assert.deepEqual(result.groups[0].path.map(dir=>dir.id),path.map(dir=>dir.id))
+    const hit=result.groups[0].files[0]
+    assert.equal(hit.spaceId,path[0].id)
+    assert.equal(!!hit.readOnly,family)
+    assert.equal(isolated.calls[0].payload.header.key,'FamilyUserCurrentEncode')
+    const args=isolated.calls.slice(1).map(call=>JSON.parse(call.payload.body.param))
+    assert.deepEqual(args.map(p=>[p.spaceType,p.familyId,p.parentDirectoryId]),
+      family?[['1','home','0'],['1','home','parent']]:[['0',undefined,'0']])
+    assert.equal(isolated.drive.closed,true)
+  }
+  assert.equal(browser.calls.length,2)
+  assert.equal(browser.drive.closed,false)
+})
+
+test('an unverified Wopan breadcrumb cannot fall back to a personal or unrestricted directory',async()=>{
+  const id='@wopan:home'
+  const space={...folder(id),space:true,spaceId:id,readOnly:true}
+  const dir={...folder(id+':d:1'),spaceId:id,readOnly:true}
+  for(const patch of [{name:'other'},{spaceId:'0'},{readOnly:false},{downloadBlocked:true},{folder:false}]){
+    const calls=[]
+    const owner={forkReader:()=>({async list(parent){
+      calls.push(parent)
+      return parent==='@spaces'?[space]:[{...dir,...patch}]
+    },close(){calls.push('closed')}})}
+    await assert.rejects(new DirectorySearch('wopan',owner).start([space,dir],[],'name'),/空间|变化/)
+    assert.deepEqual(calls,['@spaces',id,'closed'])
+  }
+  const owner={forkReader:()=>({async list(parent){assert.equal(parent,'@spaces');return []},close(){}})}
+  for(const path of [[space,dir],[dir]]){
+    await assert.rejects(new DirectorySearch('wopan',owner).start(path,[],'name','全部',undefined,true),/空间|变化/)
+  }
+})
+
+test('discarding a Wopan space check releases its fork before a late grant can trigger another read',async()=>{
+  const id='@wopan:home'
+  const space={...folder(id),space:true,spaceId:id,readOnly:true}
+  for(const cancel of [true,false]){
+    let release
+    const calls=[]
+    const owner={forkReader:()=>({list(parent){
+      calls.push(parent)
+      return new Promise(resolve=>{release=resolve})
+    },close(){calls.push('closed')}})}
+    const task=new DirectorySearch('wopan',owner)
+    const pending=task.start([space],[],'name')
+    if(cancel) task.cancel()
+    else store.version++
+    release([space])
+    await assert.rejects(pending,cancel?/停止/:/登录状态已变/)
+    assert.deepEqual(calls,['@spaces','closed'])
   }
 })
 
@@ -756,17 +861,24 @@ test('blocked subtrees are skipped and a rate limit stops traversal immediately'
   assert.equal(state.skipped,2)
 })
 
-test('a cancelled Weiyun search never shares mutable parent mappings with the browser',async()=>{
-  let finish,closed=0
-  const owner={list(){throw Error('shared browser read')},forkReader:()=>({
-    list:()=>new Promise(resolve=>{finish=resolve}),close(){closed++}
-  })}
-  const task=new DirectorySearch('weiyun',owner)
-  const read=task.start([],[folder('p')],'q')
-  task.cancel()
-  await assert.rejects(read,/停止/)
-  finish([])
-  assert.equal(closed,1)
+test('cancelled and failed traversals never touch the active parent or download mappings',async()=>{
+  for(const platform of ['weiyun','pan123','wopan']){
+    for(const cancel of [true,false]){
+      let finish,closed=0,used=0
+      const owner={list(){used++;throw Error('shared browser read')},forkReader:()=>({
+        list:()=>cancel?new Promise(resolve=>{finish=resolve}):Promise.reject(Error('network')),close(){closed++}
+      })}
+      const task=new DirectorySearch(platform,owner)
+      const read=task.start([],[folder('p')],'q')
+      if(cancel) {
+        task.cancel()
+        await assert.rejects(read,/停止/)
+        finish([])
+      } else assert.equal((await read).partial,true)
+      assert.equal(used,0,platform)
+      assert.equal(closed,1,platform)
+    }
+  }
 })
 
 test('a failed root refresh cannot pass off the current folder as a global search',async()=>{

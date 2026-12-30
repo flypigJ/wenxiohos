@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
-import { randomUUID, randomBytes } from 'node:crypto'
+import { createHash, randomUUID, randomBytes } from 'node:crypto'
 
 const common = ['Files.ts', 'ContentLinks.ts', 'ShareCapabilities.ts', 'drives/Protocol.ts', 'drives/FamilySpaces.ts']
 
@@ -28,6 +28,12 @@ export function loadDrive(files, names, env={}) {
     },
     cryptoFramework:{createRandom:()=>({generateRandomSync:n=>({data:randomBytes(n)})})},
     setTimeout:fn=>fn(), ...env
+  }
+  if (files.includes('drives/Pan123.ets')) {
+    context.hash ??= {createHash(algorithm) {
+      const digest = createHash(algorithm)
+      return {update: data => digest.update(new Uint8Array(data)), digest: () => digest.digest('hex')}
+    }}
   }
   if (files.includes('uploads/UploadQueue.ets') && !files.includes('uploads/CopyRecovery.ets')) {
     context.CopyRecovery ??= emptyCopyRecovery

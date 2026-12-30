@@ -52,6 +52,8 @@ export interface Call {
   location?: boolean
   uploadCreate?: boolean
   tianyiCookie?: string
+  // Recheck a listing after the asynchronous account confirmation and before dispatch.
+  beforeSend?: () => void
 }
 
 export interface Transport {
