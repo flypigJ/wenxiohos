@@ -209,6 +209,28 @@ test('search selection preserves same-named files in different directories and r
   assert.throws(()=>directorySelection([hit([],file('x','a')),hit([],file('x','b'))]))
 })
 
+test('blocked subtrees are skipped and a rate limit stops traversal immediately',async()=>{
+  const read=[]
+  const task=new DirectorySearch('quark',{list:async id=>{read.push(id);throw Error('服务限流，请稍后重试')}})
+  const state=await task.start([],[{...folder('private'),downloadBlocked:true},folder('first'),folder('other')],'search')
+  assert.deepEqual(read,['first'])
+  assert.equal(state.partial,true)
+  assert.equal(state.skipped,2)
+})
+
+test('a cancelled Weiyun search never shares mutable parent mappings with the browser',async()=>{
+  let finish,closed=0
+  const owner={list(){throw Error('shared browser read')},forkReader:()=>({
+    list:()=>new Promise(resolve=>{finish=resolve}),close(){closed++}
+  })}
+  const task=new DirectorySearch('weiyun',owner)
+  const read=task.start([],[folder('p')],'q')
+  task.cancel()
+  await assert.rejects(read,/停止/)
+  finish([])
+  assert.equal(closed,1)
+})
+
 test('a failed root refresh cannot pass off the current folder as a global search',async()=>{
   const job=new DirectorySearch('baidu',{list:async()=>{throw new Error('目录读取失败')}})
   await assert.rejects(job.start([folder('d')],[file('x')],'x','全部',undefined,true),/目录读取失败/)

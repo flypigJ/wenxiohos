@@ -11,6 +11,21 @@ const {FolderJob,sections,Phase,batchName} = new Function(stripTypeScriptTypes(s
 const dir = id => ({folder:true,id,name:id})
 const file = id => ({folder:false,id,name:'a.mp4'})
 
+test('a terminal failure preserves queued work and counts the entire missing tail only once',async()=>{
+  const task=new FolderJob()
+  const attempted=[]
+  const send=async f=>{attempted.push(f.id);if(f.id===2)throw Error('服务限流，请稍后重试')}
+  const result=await task.start('batch','selection',[file(1),file(2),file(3)],async()=>[],send,()=>{},()=>true,
+    error=>error.message.includes('限流'))
+  task.interrupt(2,new Error('中断'))
+  await task.start('batch','selection',[file(4),file(5)],async()=>[],send,()=>{})
+  assert.deepEqual(attempted,[1,2])
+  assert.equal(result.added,1)
+  assert.equal(result.failed,4)
+  assert.equal(result.stopped,true)
+  assert.match(result.reason,/限流/)
+})
+
 test('Nested paths distinguish equal filenames, cycles and refused files are not successes',async()=>{
   const tree = {root:[dir('a'),dir('b'),dir('c'),dir('root')],a:[file(1)],b:[file(2),file(3)],c:[]}
   const pending = []

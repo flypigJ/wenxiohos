@@ -81,7 +81,8 @@ export function directorySelection(hits: DirectoryHit[]): DirectoryGroup[] {
 // Search results may be several navigation steps old. Reissue grants from
 // the selected root and reject any replaced parent before reading its child.
 export async function refreshSearchGroup(platform: string, group: DirectoryGroup, personal: boolean,
-  list: (parent: string, path: DriveFile[]) => Promise<DriveFile[]>, current: () => boolean): Promise<DirectoryGroup> {
+  list: (parent: string, path: DriveFile[]) => Promise<DriveFile[]>, current: () => boolean,
+  inspecting: boolean = false): Promise<DirectoryGroup> {
   const path: DriveFile[] = []
   const changed = '搜索结果已变化，请重新搜索'
   let parent = personal ? (group.path[0]?.space ? '@spaces' : '0') : ''
@@ -100,7 +101,7 @@ export async function refreshSearchGroup(platform: string, group: DirectoryGroup
   const match = (file: DriveFile, entries: Map<string, DriveFile>): DriveFile => {
     const row = entries.get(searchKey(file))
     if (!row || row.name !== file.name || !!row.space !== !!file.space || !!row.readOnly !== !!file.readOnly ||
-      row.downloadBlocked || (!personal && row.restoreBlocked && !file.restoreBlocked) ||
+      (!inspecting && (row.downloadBlocked || (!personal && row.restoreBlocked && !file.restoreBlocked))) ||
       (platform === 'baidu' && (personal || file.folder) && (!file.grant || row.grant !== file.grant)) ||
       (!file.folder && (row.bytes !== file.bytes || row.modified !== file.modified || row.md5 !== file.md5 ||
         row.contentRevision !== file.contentRevision || (file.exactBytes !== false && row.exactBytes === false)))) {

@@ -31,6 +31,8 @@ function snapshot(progress: DirectoryProgress): DirectoryProgress {
 
 export class DirectorySearch {
   private owner?: Personal
+  private isolated?: Personal
+  private isolate: boolean
   private source?: ShareSession
   private reader?: ShareSession
   private current: () => boolean
@@ -40,6 +42,7 @@ export class DirectorySearch {
 
   constructor(platform: string, owner?: Personal, share?: ShareSession) {
     this.owner = owner
+    this.isolate = platform === 'weiyun'
     this.source = share
     this.current = AccountStore.watching(platform)
   }
@@ -53,6 +56,8 @@ export class DirectorySearch {
     this.abortRead?.()
     this.reader?.cancel()
     this.reader = undefined
+    this.isolated?.close()
+    this.isolated = undefined
   }
 
   private check(): void {
@@ -62,9 +67,8 @@ export class DirectorySearch {
 
   private async children(parent: string): Promise<DriveFile[]> {
     this.check()
-    // Personal belongs to the page. A cancelled read may still finish in
-    // that adapter, but its result can neither publish nor enqueue more work.
-    const reading = this.owner ? this.owner.list(parent) : this.reader!.list(parent)
+    const drive = this.isolated ?? this.owner
+    const reading = drive ? drive.list(parent) : this.reader!.list(parent)
     try {
       return await new Promise<DriveFile[]>((resolve, reject) => {
         this.abortRead = () => { reject(new Error(STOPPED)) }
@@ -96,6 +100,9 @@ export class DirectorySearch {
     let failures = 0
     let updated = 0
     try {
+      // Weiyun caches parent IDs for move and delete. Late replies from a
+      // cancelled search must never change the browser's parent mapping.
+      if (this.isolate) this.isolated = this.owner?.forkReader()
       this.reader = this.source?.fork()
       for (let cursor = 0; cursor < queue.length; cursor++) {
         this.check()
@@ -124,7 +131,7 @@ export class DirectorySearch {
           state.skipped++
           state.partial = true
           failures++
-          if (failures >= 5 || /过于频繁|请稍后再试|安全验证/.test(reason.message)) break
+          if (failures >= 5 || /过于频繁|限流|请求受限|请稍后再试|安全验证/.test(reason.message)) break
           continue
         }
         const matches: DriveFile[] = []
@@ -142,7 +149,7 @@ export class DirectorySearch {
           seen.add(key)
           if (file.folder) {
             if (known.has(file.id)) continue
-            if (queue.length >= MAX_DIRECTORIES || path.length - first.length >= MAX_DEPTH) {
+            if (file.downloadBlocked || queue.length >= MAX_DIRECTORIES || path.length - first.length >= MAX_DEPTH) {
               state.partial = true
               state.skipped++
             } else {
@@ -171,6 +178,8 @@ export class DirectorySearch {
     } finally {
       this.reader?.cancel()
       this.reader = undefined
+      this.isolated?.close()
+      this.isolated = undefined
       this.source = undefined
       this.owner = undefined
     }

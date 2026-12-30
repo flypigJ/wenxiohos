@@ -35,7 +35,7 @@ test('multi-select download follows the selected rows, independent of unselected
 })
 function panel() {
   const names = ['showWeb','mutate','expired','loadDrive','loginContext','parent','presentSheet','closeSheet','finishSheet','clearSelection','clearFavorites','continueExpiry','restorePath',
-    'load','previous','setDirection','folderFrame','refreshFolder','folderAction','liveFile','openHit',
+    'load','previous','setDirection','folderFrame','refreshFolder','folderAction','liveFile','reloadHit','openHit','searchBatch',
     'destination','beginSelection','submitDestination','chooseSpace']
   const owner = { close() {}, async list() { throw new Error('expired') } }
   const events = []
@@ -49,7 +49,8 @@ function panel() {
   const trail = read('DirectoryTrail.ets').replace(/^import .+$/gm,'').replace(/^export /gm,'')
   const direction = read('Files.ts').match(/function changeDirection\([^]*?\n\}/)[0]
   const key = read('Files.ts').match(/function fileKey\([^]*?\n\}/)[0]
-  const source = [trail,direction,key,'class Panel {',...names.map(method),'}'].join('\n')
+  const searchModel=read('DirectorySearchModel.ts').replace(/^import .+$/gm,'').replace(/^export /gm,'')
+  const source = [trail,direction,key,searchModel,'class Panel {',...names.map(method),'}'].join('\n')
   const {Panel, DirectoryTrail} = new Function('AccountStore','DriveLogin','touchFeedback','Presence','webview',
     stripTypeScriptTypes(source, {mode:'transform'})+'; return {Panel,DirectoryTrail}')(store,
       {expired: e => e.message === 'expired'},()=>{},{Check:'check'}, { WebviewController:class{} })
@@ -302,13 +303,42 @@ test('after sign-in, only a matching row from a new session resumes the chosen a
   }
 })
 
+test('a blocked ancestor prevents both single and batch search actions before resolution', async()=>{
+  const {model,events}=panel()
+  model.searching=true
+  const path=[{id:'d',folder:true,downloadBlocked:true}]
+  const row={id:'selected',name:'selected',folder:false}
+  model.toast=t=>events.push(t)
+  for(const action of ['下载','复制到']) {
+    await model.openHit(action,path,row)
+    model.searchBatch(action,[{path,files:[row]}])
+  }
+  assert.equal(events.length,4)
+  assert.ok(events.every(t=>typeof t==='string'&&t.includes('不支持')))
+})
+
+test('a parent replaced after search never authorizes an old row or moves the browser',async()=>{
+  const {model,owner,events}=panel()
+  const path=[{id:'folder',name:'before',folder:true}]
+  const hit={id:'f',folder:false,name:'name',bytes:1}
+  const reads=[]
+  owner.list=async id=>{reads.push(id);return id==='0'?[{...path[0],name:'after'}]:[hit]}
+  model.searching=true
+  model.failure=e=>events.push(e.message)
+  await model.openHit('下载',path,hit)
+  assert.deepEqual(reads,['0'])
+  assert.deepEqual(events,['搜索结果已变化，请重新搜索'])
+  assert.equal(model.stack[0].id,'here')
+  assert.equal(model.busy,false)
+})
+
 test('a reused Baidu path or changed original cannot redirect a search or an old menu to a replacement', async () => {
   const hit = {name:'same.mp4', id:'/sub/same.mp4', folder:false, bytes:4096, modified:15, grant:'111'}
   const {model,events} = panel()
   model.link.platform = 'baidu'
   model.searching = true
   model.reveal = () => {}
-  model.load = async path => { model.stack = path; model.items = [{...hit,grant:'222'}] }
+  model.reloadHit = async path => { model.stack = path; model.items = [{...hit,grant:'222'}]; return true }
   await model.openHit('下载', [{id:'/'},{id:'/sub'}], hit)
   model.folderAction(model.folderStamp,'删除',hit)
   assert.deepEqual(events, [])
@@ -379,7 +409,7 @@ test('a sibling search hit of equal depth reloads the actual folder before actin
   model.stack=[here]
   model.items=[{...row,grant:'wrong'}]
   model.reveal=()=>{}
-  model.load=async path=>{model.stack=path;model.items=[{...row,grant:'right'}]}
+  model.owner.list=async id=>id==='0'?[there]:[{...row,grant:'right'}]
   await model.openHit('下载',[there],row)
   assert.equal(events[0][1].grant,'right')
   assert.deepEqual(model.stack,[there])

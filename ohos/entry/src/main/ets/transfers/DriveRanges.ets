@@ -30,6 +30,57 @@ function rangeVersion(tag: string, modified: string, date: string): string {
       Date.parse(date) - Date.parse(modified) >= 60000 ? modified : '')
 }
 
+// Foreground system tasks download into a temporary file before the
+// checked bytes can be written. Share the original 8 x 8 MiB scratch
+// allowance across the queue, even when several folders run together.
+interface PendingSystemRange {
+  owner: DriveRanges
+  bytes: number
+  ready: (accepted: boolean) => void
+}
+
+class SystemRangeBudget {
+  static readonly limit: number = 64
+  static readonly scratch: number = 64 * 1024 * 1024
+  private static tasks: number = 0
+  private static bytes: number = 0
+  private static pending: PendingSystemRange[] = []
+
+  static take(owner: DriveRanges, bytes: number): Promise<boolean> {
+    if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > BLOCK_SIZE) throw new Error('invalid')
+    return new Promise<boolean>((ready) => {
+      SystemRangeBudget.pending.push({ owner, bytes, ready })
+      SystemRangeBudget.admit()
+    })
+  }
+
+  private static admit(): void {
+    while (SystemRangeBudget.pending.length && SystemRangeBudget.tasks < SystemRangeBudget.limit) {
+      const next = SystemRangeBudget.pending[0]
+      if (SystemRangeBudget.bytes + next.bytes > SystemRangeBudget.scratch) return
+      SystemRangeBudget.pending.shift()
+      SystemRangeBudget.bytes += next.bytes
+      SystemRangeBudget.tasks++
+      next.ready(true)
+    }
+  }
+
+  static release(bytes: number): void {
+    SystemRangeBudget.tasks--
+    SystemRangeBudget.bytes -= bytes
+    SystemRangeBudget.admit()
+  }
+
+  static cancel(owner: DriveRanges): void {
+    SystemRangeBudget.pending = SystemRangeBudget.pending.filter((wait: PendingSystemRange) => {
+      if (wait.owner !== owner) return true
+      wait.ready(false)
+      return false
+    })
+    SystemRangeBudget.admit()
+  }
+}
+
 // Range requests inherit the original Wi-Fi and redirect restrictions. Each response
 // must identify the same object. A rejected probe returns control to the original task.
 export class DriveRanges {
@@ -37,6 +88,7 @@ export class DriveRanges {
   private config: request.agent.Config
   private item: Download
   private lanes: number
+  private systemLanes: number = 0
   private probe: number = PROBE_SIZE
   private block: number
   private validator: string = ''
@@ -141,7 +193,7 @@ export class DriveRanges {
   }
 
   private chooseBlock(): void {
-    const preferred = this.pool ? this.streamingBlock() : BLOCK_SIZE
+    const preferred = this.pool || this.systemLanes > 8 ? this.streamingBlock() : BLOCK_SIZE
     if (!this.done) {
       this.block = preferred
       return
@@ -307,7 +359,7 @@ export class DriveRanges {
     if (!this.retry) throw new Error('cancelled')
     try {
       await this.retry.request<void>(index, () => pool ? this.pooled(fd, index, piece, pool) :
-        this.systemRange(fd, index, piece))
+        this.scheduledRange(fd, index, piece))
     } catch (error) {
       if (pool?.disconnected) {
         this.networkLost = true
@@ -315,6 +367,34 @@ export class DriveRanges {
       }
       throw error as Error
     }
+  }
+
+  private async scheduledRange(fd: number, index: number, piece: ByteSlice): Promise<void> {
+    const bytes = piece.last - piece.first + 1
+    if (!await SystemRangeBudget.take(this, bytes)) throw new Error('cancelled')
+    try {
+      await this.systemRange(fd, index, piece)
+    } finally {
+      SystemRangeBudget.release(bytes)
+    }
+  }
+
+  // Keep a small checkpoint unit for high-concurrency agents. Coalesce
+  // adjacent gaps for throughput, then shorten requests near the end so
+  // the last active connection cannot monopolize a large remaining tail.
+  private agentLimit(cap: number): number {
+    // Small jobs fit in one legacy wave. Avoid a large task-creation
+    // cost for a file already covered by at most eight requests.
+    if (this.item.total <= SystemRangeBudget.scratch) return Math.min(8, cap)
+    return Math.min(cap, SystemRangeBudget.limit, Math.floor(this.item.total / (4 * 1024 * 1024)))
+  }
+
+  private systemSpan(remaining: number): number {
+    if (this.systemLanes <= 8) return BLOCK_SIZE
+    const budget = Math.floor(SystemRangeBudget.scratch / this.systemLanes)
+    const wave = Math.floor(remaining / (2 * this.systemLanes))
+    const blocks = Math.floor(Math.min(budget, wave) / this.block)
+    return Math.max(1, blocks) * this.block
   }
 
   private async systemRange(fd: number, index: number, piece: ByteSlice): Promise<void> {
@@ -377,7 +457,7 @@ export class DriveRanges {
         // Reserve the entire missing run before awaiting so a second worker
         // cannot request the same bytes.
         if (!this.pool) {
-          const end = Math.min(this.item.total, start + BLOCK_SIZE)
+          const end = Math.min(this.item.total, start + this.systemSpan(this.item.total - start))
           while (this.probe + this.cursor * this.block < end && !this.complete.has(this.cursor)) this.cursor++
         }
         const next = priority === undefined ? this.cursor : index + 1
@@ -392,6 +472,7 @@ export class DriveRanges {
     } catch (error) {
       if (this.stopped || this.failed) return
       this.failed = true
+      SystemRangeBudget.cancel(this)
       this.playbackRevision++
       this.playing = undefined
       const message = (error as Error).message
@@ -488,6 +569,7 @@ export class DriveRanges {
         }
       }
       if (this.stopped) return false
+      this.systemLanes = this.pool ? 0 : this.agentLimit(cap)
       this.item.transport = this.pool ? 'stream' : 'agent-ranges'
       const file = await fs.open(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE)
       try {
@@ -497,14 +579,14 @@ export class DriveRanges {
         this.chooseBlock()
         if (!this.complete.has(-1)) await this.fetch(file.fd, -1, new ByteSlice(0, this.probe - 1))
         if (this.stopped) return false
-        const count = Math.min(this.pool ? this.ceiling() : Math.min(cap, 8),
+        const count = Math.min(this.pool ? this.ceiling() : this.systemLanes,
           Math.ceil((this.item.total - this.probe) / this.block))
         this.item.detail = ''
         const workers: Promise<void>[] = []
         // Ramp up by waves. Tiny files finish without starting the full pool.
         for (let i = 0; i < count; i++) {
           if (this.failed || this.stopped || this.probe + this.cursor * this.block >= this.item.total) break
-          if (i >= 16 && (i & (i - 1)) === 0) {
+          if (i >= (this.pool ? 16 : 8) && (i & (i - 1)) === 0) {
             await new Promise<void>((resolve) => setTimeout(resolve, 220))
           }
           // Slots.take allocates no payload buffer until admission. Queued
@@ -672,6 +754,7 @@ export class DriveRanges {
 
   async pause(): Promise<void> {
     this.stopped = true
+    SystemRangeBudget.cancel(this)
     this.source?.cancel()
     this.retry?.cancel()
     this.pool?.cancel()

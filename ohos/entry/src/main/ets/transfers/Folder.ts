@@ -59,6 +59,8 @@ interface Collected {
 
 export class FolderJob {
   private cancelled: boolean = false
+  private interrupted: boolean = false
+  private fatal?: (error: Error) => boolean
   private result: BatchResult = new BatchResult()
   private rootNames: SiblingNames = new SiblingNames()
   private collectedCount: number = 0
@@ -69,7 +71,7 @@ export class FolderJob {
   cancel(): void { this.cancelled = true }
 
   summary(): BatchResult {
-    this.result.stopped = this.stopped()
+    this.result.stopped = this.stopped() || this.interrupted
     return this.result
   }
 
@@ -77,6 +79,12 @@ export class FolderJob {
     if (this.stopped() || !count) return
     this.failed(error)
     this.result.failed += count - 1
+  }
+
+  interrupt(count: number, reason: Error): void {
+    this.failSelection(count, reason)
+    this.interrupted = true
+    this.result.stopped = true
   }
 
   private stopped(): boolean {
@@ -95,24 +103,31 @@ export class FolderJob {
 
   async start(id: string, title: string, roots: DriveFile[], list: (dir: DriveFile) => Promise<DriveFile[]>,
     enqueue: (file: DriveFile, batch: Batch) => Promise<void>, update: (n: number) => void,
-    current: () => boolean = () => true): Promise<BatchResult> {
+    current: () => boolean = () => true, fatal?: (error: Error) => boolean): Promise<BatchResult> {
     this.current = current
+    this.fatal = fatal
+    if (this.interrupted) return this.summary()
     const collected: Collected[] = []
     // A limit violation or cancellation while listing must not leave the
     // first half of a tree downloading with no way to identify the rest.
     await this.visit(id, title, roots, [], [], list, collected)
-    for (const task of collected) {
+    for (let i = 0; i < collected.length; i++) {
+      const task = collected[i]
       if (this.stopped()) break
       try {
         await enqueue(task.file, task.batch)
       } catch (error) {
+        if (fatal?.(error as Error)) {
+          this.interrupt(collected.length - i, error as Error)
+          break
+        }
         this.failed(error as Error)
         continue
       }
       this.result.added++
       update(this.result.added)
     }
-    this.result.stopped = this.stopped()
+    this.result.stopped = this.stopped() || this.interrupted
     return this.result
   }
 
@@ -149,6 +164,7 @@ export class FolderJob {
         children = await list(item)
         if (!Array.isArray(children)) throw new Error('目录内容不完整')
       } catch (error) {
+        if (this.fatal?.(error as Error)) throw error as Error
         this.failed(error as Error)
         continue
       }

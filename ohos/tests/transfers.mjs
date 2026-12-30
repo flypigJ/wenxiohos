@@ -12,7 +12,7 @@ const source = ['TransferModel.ts', 'Parallel.ets', 'WifiAccess.ets', 'DownloadS
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
 const factory = new Function('hash', 'AccountStore', 'request', 'http', 'fs', 'util', 'setTimeout', 'clearTimeout', 'picker', 'rcp', 'connection', 'deviceInfo', 'setInterval', 'clearInterval',
   stripTypeScriptTypes(source, { mode: 'transform' }) +
-  '\nreturn { checkedUrl, safeName, sliceAt, validResponse, rangeTotal, Queue, Phase, Download, sample, Parallel, DriveRanges, WifiAccess, RangePool, RangeRetries, PlaybackWindow, VerifiedRanges }')
+  '\nreturn { checkedUrl, safeName, sliceAt, validResponse, rangeTotal, Queue, Phase, Download, sample, Parallel, DriveRanges, WifiAccess, RangePool, RangeRetries, PlaybackWindow, VerifiedRanges, SystemRangeBudget }')
 const fs = {
   ...sys,
   accessSync: sys.existsSync,
@@ -428,6 +428,62 @@ function wifiNetwork() {
     getNetCapabilitiesSync:({netId})=>({bearerTypes:[netId===9?1:3],networkCap:state.metered?[]:[11]}),
     async setAppNet(net){state.pins.push(net.netId);state.id=net.netId} }
 }
+
+test('system scheduling respects shared capacity, cancellation and FIFO admission', async()=>{
+  const {SystemRangeBudget: budget}=load()
+  const first={},waiting={},last={}
+  const mib=1024*1024
+  for(const [count,size] of [[8,8*mib],[64,mib/2]]){
+    for(let n=0;n<count;n++)assert.equal(await budget.take(first,size),true)
+    const blocked=budget.take(waiting,mib)
+    let granted=false
+    const next=budget.take(last,mib).then(value=>{granted=value})
+    budget.cancel(waiting)
+    assert.equal(await blocked,false)
+    assert.equal(granted,false)
+    budget.release(size)
+    await next
+    assert.equal(granted,true)
+    budget.release(mib)
+    for(let n=1;n<count;n++)budget.release(size)
+    assert.equal(budget.bytes,0)
+    assert.equal(budget.tasks,0)
+  }
+})
+
+test('system scheduling shortens the tail and never requests a verified byte twice',async()=>{
+  const {DriveRanges,Download}=load()
+  const mib=1024*1024
+  const state=new Download()
+  state.total=state.expectedSize=315*mib+43
+  const job=new DriveRanges(null,null,state,64)
+  for(const [bound,want] of [[1,1],[4,4],[16,16],[64,64],[512,64]])assert.equal(job.agentLimit(bound),want)
+  job.systemLanes=job.agentLimit(64)
+  job.chooseBlock()
+  const {probe,block}=job
+  assert.equal(job.systemSpan(state.total-probe),mib)
+  assert.equal(job.systemSpan(2*mib),block)
+  const skip=[-1,1,7,38,501]
+  for(const index of skip)job.complete.add(index)
+  const seen=new Set(skip)
+  let bytes=probe+(skip.length-1)*block
+  job.save=async()=>{}
+  job.fetch=async(fd,index,{first,last})=>{
+    assert.equal(first,probe+index*block)
+    assert.ok(last<state.total && last-first+1<=mib)
+    assert.ok(last===state.total-1 || (last+1-probe)%block===0)
+    for(let i=index;probe+i*block<=last;i++){
+      assert.ok(!seen.has(i))
+      seen.add(i)
+    }
+    bytes+=last-first+1
+  }
+  await Promise.all(Array.from({length:64},()=>job.worker(0)))
+  assert.equal(job.failed,false)
+  assert.equal(bytes,state.total)
+  state.total=18*mib
+  assert.equal(job.agentLimit(64),8)
+})
 
 test('Wi-Fi binding belongs to the pool, excludes metered links and VPNs, and restores only its own route', async () => {
   const net=wifiNetwork()

@@ -625,26 +625,73 @@ export struct CloudPanel {
     return current
   }
 
+  // Search snapshots can refer to a sibling or a renamed/replaced parent.
+  // Validate the chain before switching folders, including same-path hits.
+  private async reloadHit(path: DriveFile[], hit: DriveFile, inspect: boolean): Promise<boolean> {
+    const owner = this.account
+    const previous = this.session
+    if (!owner && !previous) return false
+    const platform = this.link.platform
+    const signed = AccountStore.watching(platform)
+    const read = ++this.driveRead
+    const valid = (): boolean => !this.disposed && !this.web && read === this.driveRead &&
+      this.account === owner && this.session === previous && signed()
+    let child: ShareSession | undefined
+    let rows: DriveFile[] = []
+    this.busy = true
+    try {
+      if (!owner) child = previous!.fork()
+      const group: DirectoryGroup = { path, parent: '', files: [hit], relative: '' }
+      const live = await refreshSearchGroup(platform, group, !!owner,
+        async (id: string, parents: DriveFile[]): Promise<DriveFile[]> => {
+          rows = owner ? await owner.list(id) : await child!.list(id, parents)
+          return rows
+        }, valid, inspect)
+      if (!valid()) return false
+      this.history.clear()
+      this.setDirection(changeDirection(this.stack.length, live.path.length))
+      this.folderStamp++
+      this.scrollOffset = 0
+      this.highlight = ''
+      this.batchMessage = ''
+      this.pendingDownload = []
+      this.clearSelection()
+      this.error = ''
+      this.listingCurrent = signed
+      if (child) {
+        previous?.cancel()
+        this.session = child
+        child = undefined
+      }
+      this.stack = live.path
+      this.items = rows
+      return true
+    } catch (error) {
+      if (valid()) {
+        if (child?.loginRequired && this.nativeDrive()) this.requestLogin([], undefined, DriveLogin.expired(error as Error))
+        else this.failure(error as Error)
+      }
+      return false
+    } finally {
+      child?.cancel()
+      if (read === this.driveRead && !this.disposed) this.busy = false
+    }
+  }
+
   private async openHit(name: string, path: DriveFile[], hit: DriveFile): Promise<void> {
     if (!this.searching || this.disposed || this.busy || this.pending) return
     if (name === '复制名称') { this.onCopy(hit.name); return }
-    this.stopSearch()
-    const account = this.account
-    const samePath = (): boolean => path.length === this.stack.length &&
-      path.every((p: DriveFile, n: number) => p.id === this.stack[n].id && p.spaceId === this.stack[n].spaceId &&
-        (this.link.platform !== 'baidu' || p.grant === this.stack[n].grant))
-    if (!samePath()) {
-      this.history.clear()
-      if (path.length === this.stack.length) {
-        this.folderStamp++
-        this.scrollOffset = 0
-      }
-      await this.load(path)
+    if (this.listingCurrent && !this.listingCurrent()) { this.toast('账号已变更，请重新打开'); return }
+    const inspect = name === '定位' || name === '详情' || (name === '打开' && hit.folder)
+    if (!inspect && path.concat([hit]).some((file: DriveFile) =>
+      !!file.downloadBlocked || (name === '复制到' && !!file.restoreBlocked))) {
+      this.toast('所选项目不支持此操作')
+      return
     }
-    // Search results are snapshots, never an authority for an action. Use
-    // the current parent's live grant after checking the full path again.
-    if (this.disposed || this.busy || this.web || this.error || this.account !== account ||
-      !samePath()) return
+    this.stopSearch()
+    const owner = this.account
+    if (!await this.reloadHit(path, hit, inspect) || this.disposed || this.busy || this.web || this.error ||
+      this.account !== owner || (this.listingCurrent && !this.listingCurrent())) return
     const current = this.liveFile(hit)
     if (!current) {
       this.toast('文件已变化，请重新搜索')
@@ -664,6 +711,10 @@ export struct CloudPanel {
     const items: DriveFile[] = []
     const paths: DriveFile[][] = []
     for (const group of groups) {
+      if (group.path.some((folder: DriveFile) => !!folder.downloadBlocked || (name === '复制到' && !!folder.restoreBlocked))) {
+        this.toast('所选目录不支持此操作')
+        return
+      }
       for (const file of group.files) {
         if (file.space || file.downloadBlocked) { this.toast('请选择可下载的文件'); return }
         items.push(file)
@@ -678,6 +729,8 @@ export struct CloudPanel {
         return
       }
       if (items.length > MAX_COPY_SELECTION) { this.toast('一次最多复制 ' + MAX_COPY_SELECTION + ' 项'); return }
+      const names = new Set<string>(items.map((file: DriveFile) => file.name.normalize('NFC').toLowerCase()))
+      if (names.size !== items.length) { this.toast('同名项目请分批复制或先改名'); return }
       this.stopSearch()
       this.targets = items
       this.copyPaths = paths
@@ -881,11 +934,13 @@ export struct CloudPanel {
     }
     const valid = AccountStore.watching(this.link.platform)
     const previous = this.session
-    const reading = this.load(this.stack.slice(), true)
+    const grouped = groups.length > 0 && files.length > 0 && !preview && !save.length
+    if (grouped) this.history.clear()
+    const reading = this.load(grouped ? [] : this.stack.slice(), true)
     const fresh = this.session
     await reading
     if (this.disposed || this.web || !valid() || !fresh || previous === fresh || this.session !== fresh || this.error) return
-    if (groups.length && files.length && !preview && !save.length) {
+    if (grouped) {
       await this.downloadBatch(files, true, groups)
       return
     }
@@ -1118,6 +1173,7 @@ export struct CloudPanel {
     const batchId = util.generateRandomUUID(true)
     const result = job.summary()
     let submitted = false
+    let remaining = roots.length
     let promptLogin = false
     let expired = false
     const title = roots.length === 1 ? roots[0].name : this.link.label + ' · ' + roots.length + ' 项'
@@ -1160,8 +1216,9 @@ export struct CloudPanel {
         } catch (err) {
           if (!valid()) return
           if (!groups.length || session.loginRequired || DriveLogin.expired(err as Error) ||
-            /账号|登录|过于频繁/.test((err as Error).message)) throw err as Error
+            /账号|登录|过于频繁|请求受限|限流/.test((err as Error).message)) throw err as Error
           job.failSelection(group.files.length, err as Error)
+          remaining -= group.files.length
           continue
         }
         if (this.job !== job || this.disposed) return
@@ -1192,13 +1249,21 @@ export struct CloudPanel {
                 source.bytes ?? measured?.bytes ?? (row.exactBytes === false ? 0 : row.bytes), platform, owner, valid, refresh,
                 source.fast === true, issued?.lease?.id ?? '', source.fastReason ?? '')
             } finally { issued?.lease?.release() }
-          }, (n: number) => { if (valid()) this.batchMessage = '已加入 ' + n + ' 个文件' }, valid)
-        if (session.loginRequired || result.stopped || (result.reason && DriveLogin.expired(new Error(result.reason)))) break
+          }, (n: number) => { if (valid()) this.batchMessage = '已加入 ' + n + ' 个文件' }, valid,
+          (error: Error) => {
+            if (DriveLogin.expired(error)) expired = true
+            return expired || session.loginRequired || /过于频繁|请求受限|限流/.test(error.message)
+          })
+        remaining -= group.files.length
+        if (session.loginRequired || result.stopped || expired || (result.reason && DriveLogin.expired(new Error(result.reason)))) {
+          if (remaining) job.interrupt(remaining, new Error(result.reason || '批量任务未完成'))
+          break
+        }
       }
       if (!valid()) return
-      expired = !!result.reason && DriveLogin.expired(new Error(result.reason))
+      expired = expired || (!!result.reason && DriveLogin.expired(new Error(result.reason)))
       if (single) {
-        this.batchMessage = result.stopped ? '' : result.added ? '' :
+        this.batchMessage = result.added ? '' :
           result.reason || '未能加入下载，请检查网络或打开原网页'
       } else {
         this.batchMessage = (result.stopped ? '已停止，' : '') + '加入 ' + result.added + ' 个文件，' +
@@ -1206,7 +1271,7 @@ export struct CloudPanel {
       }
       if (result.added) touchFeedback()
       if (single && result.added) this.toast('已加入下载')
-      promptLogin = !drive && session.loginRequired && !afterLogin && !result.added && !result.stopped
+      promptLogin = !drive && session.loginRequired && !afterLogin && !result.added
       this.picking = false
       this.chosen = []
     } catch (err) {
@@ -1214,6 +1279,10 @@ export struct CloudPanel {
         expired = DriveLogin.expired(err as Error)
         const message = (err as Error).message ?? ''
         this.batchMessage = /^[\u4e00-\u9fff，。]+$/.test(message) ? message : '未能刷新分享，请检查登录和网络'
+        if (result.added) {
+          job.interrupt(remaining, err as Error)
+          this.batchMessage = '已加入 ' + result.added + ' 个文件，' + result.failed + ' 项未加入。' + this.batchMessage
+        }
         promptLogin = !account && session.loginRequired && !afterLogin
       }
     } finally {
