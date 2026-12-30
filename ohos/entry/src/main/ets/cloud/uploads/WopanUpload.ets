@@ -6,6 +6,7 @@ import { DriveTransport } from '../drives/Transport'
 import { Wopan } from '../drives/Wopan'
 import { woEnvelope } from '../ShareCodec'
 import { ObjectSender, UploadState } from './ObjectUpload'
+import { UploadParts } from './UploadParts'
 import { UploadFile, validName } from './UploadFile'
 
 const FALLBACK = 'https://tjupload.pan.wo.cn'
@@ -116,23 +117,25 @@ export class WopanUpload {
       const start = i * PART
       const last = i === count - 1
       const size = last ? file.size - start : PART
-      const bytes = await file.read(start, size)
-      if (bytes.byteLength !== size) throw new Error('changed')
-      const body = new rcp.MultipartForm({
-        'uniqueId': unique, 'accessToken': this.access, 'fileName': file.name, 'psToken': 'undefined',
-        'fileSize': String(file.size), 'totalPart': String(count), 'channel': 'wocloud', 'directoryId': this.parent,
-        'partSize': String(size), 'partIndex': String(i + 1), 'fileInfo': encoded,
-        'file': { contentType: file.mime, remoteFileName: file.name, contentOrPath: { content: bytes } as rcp.FileContent }
+      const reply = await UploadParts.once(state, async () => {
+        const bytes = await file.read(start, size)
+        if (bytes.byteLength !== size) throw new Error('changed')
+        const body = new rcp.MultipartForm({
+          'uniqueId': unique, 'accessToken': this.access, 'fileName': file.name, 'psToken': 'undefined',
+          'fileSize': String(file.size), 'totalPart': String(count), 'channel': 'wocloud', 'directoryId': this.parent,
+          'partSize': String(size), 'partIndex': String(i + 1), 'fileInfo': encoded,
+          'file': { contentType: file.mime, remoteFileName: file.name, contentOrPath: { content: bytes } as rcp.FileContent }
+        })
+        if (last) await state.vacant(file)
+        await file.unchanged()
+        await state.checkAccount()
+        file.uploading(start)
+        state.check()
+        if (last) state.submitted = true
+        return this.send('POST', url, { 'Origin': 'https://pan.wo.cn',
+          'Referer': 'https://pan.wo.cn/', 'User-Agent': UA }, body,
+          (ratio: number) => file.uploading(Math.min(file.size - 1, start + Math.floor(ratio * size))))
       })
-      if (last) await state.vacant(file)
-      await file.unchanged()
-      await state.checkAccount()
-      file.uploading(start)
-      state.check()
-      if (last) state.submitted = true
-      const reply = await this.send('POST', url, { 'Origin': 'https://pan.wo.cn',
-        'Referer': 'https://pan.wo.cn/', 'User-Agent': UA }, body,
-        (ratio: number) => file.uploading(Math.min(file.size - 1, start + Math.floor(ratio * size))))
       await state.checkAccount()
       const fid = woReceipt(reply.raw, this.parent, file.name, file.size, i + 1, count)
       if (last) this.expectedFid = fid

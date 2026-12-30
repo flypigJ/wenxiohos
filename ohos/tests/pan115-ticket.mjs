@@ -40,6 +40,7 @@ function load() {
     })
   }
   class Pool {
+    static watchCopy() {return () => ''}
     constructor(url, headers, wifi, cap, metered, activity, maximum) { pools.push([cap, metered, maximum]) }
     async open() { return true }
     async close() {}

@@ -8,6 +8,7 @@ import { cookieValue } from '../drives/Session'
 import { Weiyun } from '../drives/Weiyun'
 import { MAX_PART, UploadFile, validName } from './UploadFile'
 import { ObjectSender, UploadState } from './ObjectUpload'
+import { UploadParts } from './UploadParts'
 import { weiyunCheckpoint } from './WeiyunUploadHash'
 
 const WY_BLOCK = 1024 * 1024
@@ -266,21 +267,23 @@ export class WeiyunUpload {
         wyReserve(ranges, offset, offset + length)
         const meta: Json = { 'id': channelId, 'offset': offset, 'len': length }
         const args: Json = { 'upload_key': key, 'ex': ex, 'channel': meta }
-        if (completed + length === file.size) await state.vacant(file, id)
-        const bytes = await file.readPart(offset, length)
-        if (bytes.byteLength !== length) throw new Error('changed')
-        const body = new rcp.MultipartForm({
-          'json': JSON.stringify(wyEnvelope('UploadPiece', 247121, args)),
-          'upload': { remoteFileName: 'blob', contentType: 'application/octet-stream',
-            contentOrPath: { content: bytes } as rcp.FileContent }
+        const response = await UploadParts.once(state, async () => {
+          if (completed + length === file.size) await state.vacant(file, id)
+          const bytes = await file.readPart(offset, length)
+          if (bytes.byteLength !== length) throw new Error('changed')
+          const body = new rcp.MultipartForm({
+            'json': JSON.stringify(wyEnvelope('UploadPiece', 247121, args)),
+            'upload': { remoteFileName: 'blob', contentType: 'application/octet-stream',
+              contentOrPath: { content: bytes } as rcp.FileContent }
+          })
+          await state.checkAccount()
+          file.uploading(completed)
+          state.submitted = true
+          return this.send('POST',
+            'https://upload.weiyun.com/ftnup_v2/weiyun?g_tk=' + this.csrf + '&cmd=247121',
+            { 'Origin': 'https://www.weiyun.com', 'Referer': 'https://www.weiyun.com/disk' }, body,
+            (ratio: number) => file.uploading(Math.min(file.size - 1, completed + Math.floor(length * ratio))))
         })
-        await state.checkAccount()
-        file.uploading(completed)
-        state.submitted = true
-        const response = await this.send('POST',
-          'https://upload.weiyun.com/ftnup_v2/weiyun?g_tk=' + this.csrf + '&cmd=247121',
-          { 'Origin': 'https://www.weiyun.com', 'Referer': 'https://www.weiyun.com/disk' }, body,
-          (ratio: number) => file.uploading(Math.min(file.size - 1, completed + Math.floor(length * ratio))))
         await state.checkAccount()
         const piece = wyResult(wyObject(response.raw), 'UploadPiece', 247121)
         id = wyIdentity(piece, file, parent, id)

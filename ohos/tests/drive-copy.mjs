@@ -7,13 +7,13 @@ import { stripTypeScriptTypes } from 'node:module'
 import { readFileSync } from 'node:fs'
 
 const code = path => readFileSync(new URL('../entry/src/main/ets/' + path, import.meta.url), 'utf8')
-const validName = code('cloud/uploads/UploadFile.ets').match(/export function validName[\s\S]*?\n}/)[0]
-const source = [validName,...['cloud/Files.ts','cloud/Capabilities.ts','cloud/ContentLinks.ts','media/OnlineReader.ets',
+const source = ['cloud/uploads/UploadFile.ets','transfers/TransferModel.ts','transfers/DownloadSource.ets',
+  'transfers/RangePool.ets','transfers/Pan115Ticket.ets','cloud/copy/CopyRanges.ets','cloud/Files.ts','cloud/Capabilities.ts','cloud/ContentLinks.ts','media/OnlineReader.ets',
   'transfers/DriveLength.ets','cloud/copy/CopySource.ets','cloud/copy/CopyPolicy.ets',
-  'cloud/copy/CopyCache.ets','cloud/copy/DriveCopy.ets'].map(code)]
+  'cloud/copy/CopyCache.ets','cloud/copy/DriveCopy.ets'].map(code)
   .join('\n').replace(/^import .+$/gm, '').replace(/^export /gm, '')
 const build = new Function('hash','fs','statfs','util','rcp','DriveLogin','AccountStore','WifiAccess','setInterval',
-  'clearInterval','Date',stripTypeScriptTypes(source,{mode:'transform'})+'\nreturn {DriveCopy,copySelection,familyCopyPath,destinationIssue}')
+  'clearInterval','Date','Queue','deviceInfo','mimeOf','extension',stripTypeScriptTypes(source,{mode:'transform'})+'\nreturn {DriveCopy,copySelection,familyCopyPath,destinationIssue}')
 const FamilySpaces = new Function(stripTypeScriptTypes(code('cloud/drives/FamilySpaces.ts')
   .replace(/^import .+$/gm,'').replace(/^export /gm,''),{mode:'transform'})+'\nreturn FamilySpaces')()
 
@@ -26,7 +26,7 @@ function fixture(data = Buffer.from('fixture-data')) {
   const handles = new Map(), entries = new Map(), requests = [], events = [], timers = new Map()
   let seq = 0, clock = 1000
   const state = {
-    data, owner:'ownerA', book: {}, current:true, validWifi:true, wifiAvailable:true,
+    configured:0,limit:0,retries:2,data, owner:'ownerA', book: {}, current:true, validWifi:true, wifiAvailable:true,
     free:10 * chunk, parent:'folder-id', url:'https://cdn.quark.cn/files/original?sig=sample',
     headers:{Cookie:'__pus=fixture'}, version:'"fixture-v1"', type:'application/octet-stream',
     row:{id:'source-id',name:'record.dat',bytes:data.length,modified:1740000000000,
@@ -40,7 +40,7 @@ function fixture(data = Buffer.from('fixture-data')) {
   }
   const info = node => {
     if (!node) throw new Error('missing: /sandbox/private')
-    return {ino:node.ino,size:node.bytes.length,isDirectory:()=>node.kind==='dir',
+    return {location:1,mtime:1,ino:node.ino,size:node.bytes.length,isDirectory:()=>node.kind==='dir',
       isFile:()=>node.kind==='file',isSymbolicLink:()=>node.kind==='link'}
   }
   put(root,'dir')
@@ -73,11 +73,25 @@ function fixture(data = Buffer.from('fixture-data')) {
     async write(fd,data,{offset}){
       const handle=handles.get(fd)
       assert.ok(handle.mode&1)
-      assert.equal(handle.node.bytes.length,offset)
       if (state.shortWrite) return data.byteLength-1
-      handle.node.bytes=Buffer.concat([handle.node.bytes,Buffer.from(data)])
+      if (state.sparse) {
+        if (!handle.node.bytes.length) handle.node.bytes=Buffer.alloc(state.data.length)
+        await state.beforeWrite?.(offset,fd)
+        assert.ok(handles.has(fd),'all writes must finish before the cache is closed')
+        assert.ok(offset>=0 && offset+data.byteLength<=handle.node.bytes.length)
+        handle.node.bytes.set(new Uint8Array(data),offset)
+        state.written=(state.written??0)+data.byteLength
+      } else {
+        assert.equal(handle.node.bytes.length,offset)
+        handle.node.bytes=Buffer.concat([handle.node.bytes,Buffer.from(data)])
+      }
       events.push('write')
       return data.byteLength
+    },
+    async read(fd,bytes,{offset,length}){
+      const content=handles.get(fd).node.bytes.subarray(offset,offset+length)
+      new Uint8Array(bytes).set(content)
+      return content.length
     },
     async fsync(){state.onSync?.(entries,put)},
     async close(file){assert.ok(handles.delete(file.fd))},
@@ -156,16 +170,18 @@ function fixture(data = Buffer.from('fixture-data')) {
   }
   const wifi={
     async acquire(){state.pins++;return state.wifiAvailable},
-    valid(){return state.validWifi},
+    valid(){return state.validWifi},bound(){return state.validWifi},unmetered(){return !state.metered},
     async release(){state.releases++}
   }
-  const util={generateRandomUUID:()=>String(++state.directory).padStart(32,'0')}
+  const util={TextEncoder:class {encodeInto(v){return new TextEncoder().encode(v)}},generateRandomUUID:()=>String(++state.directory).padStart(32,'0')}
   const hash={createHash(algorithm){
     const instance=createHash(algorithm)
     return {update:block=>instance.update(Buffer.from(block)),digest:()=>instance.digest('hex').toUpperCase()}
   }}
   const {DriveCopy,copySelection,familyCopyPath,destinationIssue}=build(hash,fs,{getFreeSize:async()=>state.free},util,rcp,login,accountStore,wifi,
-    fn=>{timers.set(++seq,fn);return seq},id=>timers.delete(id),{now:()=>clock})
+    fn=>{timers.set(++seq,fn);return seq},id=>timers.delete(id),{now:()=>clock},
+    {configuredLanes:()=>state.configured,options:()=>({limit:state.limit,retryLimit:state.retries})},
+    {sdkApiVersion:26},()=>'',()=>'' )
   const context={cacheDir:root}
   const source=(wifi=true,file=state.row,platform='quark',binding)=>
     new DriveCopy(context,platform,state.parent,file,wifi,()=>state.current,binding)
@@ -803,5 +819,209 @@ test('same-platform relay verifies the active provider identity before and after
       assert.equal(f.state.directs,mode==='first'?0:1)
       await f.cleanup(source)
     }
+  }
+})
+
+function relayFixture(){
+  // Only virtual descriptors are used. Distinct offsets come from the
+  // real ArkTS source, so interchanged or duplicated slices cannot pass.
+  const data=Buffer.alloc(4*chunk+251,Buffer.from(code('cloud/copy/DriveCopy.ets')))
+  const f=fixture(data)
+  Object.assign(f.state,{sparse:true,free:128*1024*1024,configured:8,headers:{},
+    url:'https://drive.uc.cn/files/original',working:0,concurrent:0})
+  f.state.row.md5=createHash('md5').update(data).digest('hex')
+  f.state.onResponse=async(r,req,n)=>{
+    f.state.concurrent=Math.max(f.state.concurrent,++f.state.working)
+    await flush()
+    if(n%3===1)await flush()
+    f.state.working--
+  }
+  return f
+}
+
+test('drive relay uses shared native range lanes, exact offsets, verified MD5 and a single disk reservation',async()=>{
+  const f=relayFixture(),s=f.state,copy=f.source(true,s.row,'uc')
+  const sizes=[]
+  const file=await prepare(copy,undefined,n=>sizes.push(n))
+  assert.equal(s.concurrent,8)
+  assert.equal(s.written,s.row.bytes)
+  assert.equal(s.working,0)
+  assert.equal(s.pins-s.releases,1)
+  assert.equal(copy.verifiedDigest,s.row.md5)
+  assert.deepEqual(file.node.bytes,s.data)
+  assert.equal(f.requests[0].headers.Range,'bytes=0-8191')
+  assert.ok(f.requests.slice(1).every(req=>req.headers['If-Range']===s.version))
+  assert.equal(new Set(f.requests.map(req=>req.headers.Range)).size,f.requests.length)
+  assert.equal(sizes.at(-1),s.data.length)
+  assert.ok(sizes.every((v,i)=>!i||v>sizes[i-1]))
+  await f.cleanup(copy,file)
+  assert.equal(s.pins,s.releases)
+})
+
+test('a serial relay obeys the chosen one-lane setting and reauthorizes a CDN rejection without mixed bytes',async()=>{
+  for(const mode of ['renewed','changed','prefix','disabled','switched','same']){
+    const f=fixture(Buffer.alloc(chunk+15,Buffer.from(code('cloud/copy/DriveCopy.ets'))))
+    const s=f.state, copy=f.source()
+    s.sparse=true
+    s.configured=1
+    s.retries=mode==='disabled'?0:2
+    s.onResponse=(r,req,n)=>{
+      if(n===2){
+        r.statusCode=410
+        if(mode!=='same')s.url+='&rev=2'
+        if(mode==='switched')s.current=false
+        if(mode==='changed')s.version='"second"'
+        if(mode==='prefix')s.data[0]^=1
+      }
+    }
+    if(mode==='renewed'){
+      const file=await prepare(copy)
+      assert.equal(f.requests.length,4)
+      assert.equal(f.requests[0].headers.Range,f.requests[2].headers.Range)
+      assert.equal(f.requests[2].url,s.url)
+      assert.deepEqual(file.node.bytes,s.data)
+      assert.equal(s.directory,1)
+      await f.cleanup(copy,file)
+    }else{
+      await reject(prepare(copy),mode==='switched'?'account':['changed','prefix'].includes(mode)?'copy-changed':'copy-reply')
+      assert.equal(s.directs,['disabled','switched'].includes(mode)?1:2,mode)
+      assert.equal(s.written,chunk,mode)
+      await f.cleanup(copy)
+    }
+  }
+})
+
+test('stopping a parallel relay drains outstanding disk writes before returning its cache descriptor',async()=>{
+  const f=relayFixture(),s=f.state,copy=f.source(true,s.row,'uc')
+  let begin,finish
+  const start=new Promise(resolve=>{begin=resolve}),gate=new Promise(resolve=>{finish=resolve})
+  s.beforeWrite=async(offset,fd)=>{if(offset===8192){begin(fd);await gate}}
+  const pending=prepare(copy)
+  const fd=await start
+  copy.cancel()
+  await flush()
+  const held=f.handles.has(fd)
+  finish()
+  await reject(pending,'stopped')
+  assert.ok(held)
+  assert.equal(s.working,0)
+  assert.equal(copy.verifiedDigest,'')
+  assert.equal(s.directs,1)
+  await f.cleanup(copy)
+  assert.equal(s.pins,s.releases)
+})
+
+test('a 115 relay obeys the link concurrency ceiling and rejects malformed or limited data without renewal',async()=>{
+  for(const mode of ['ok','etag','length','limit']){
+    const f=relayFixture(),s=f.state
+    s.url='https://cdn.115.com/file/original?c=2'
+    const copy=f.source(false,s.row,'pan115')
+    const wait=s.onResponse
+    s.onResponse=async(r,req,n)=>{
+      await wait(r,req,n)
+      if(n!==3)return
+      if(mode==='etag')r.headers.ETag='"other"'
+      if(mode==='length')r.headers['Content-Length']='1'
+      if(mode==='limit')r.statusCode=429
+    }
+    let file
+    if(mode==='ok'){
+      file=await prepare(copy)
+      assert.deepEqual(file.node.bytes,s.data)
+    }else await reject(prepare(copy),mode==='limit'?'rate-limit':'copy-changed')
+    assert.equal(s.concurrent,2,mode)
+    assert.equal(s.directs,1)
+    await f.cleanup(copy,file)
+  }
+})
+
+test('a fresh CDN grant after parallel refusal verifies the original and never revives stale writes',async()=>{
+  const f=relayFixture(),s=f.state,copy=f.source(true,s.row,'uc')
+  const wait=s.onResponse
+  s.onResponse=async(r,req,n)=>{
+    await wait(r,req,n)
+    if(n===4){r.statusCode=403;s.url+='?v=2'}
+  }
+  const file=await prepare(copy)
+  assert.equal(s.directs,2)
+  assert.equal(s.directory,1)
+  assert.equal(f.requests.filter(req=>req.headers.Range==='bytes=0-8191').length,2)
+  assert.deepEqual(file.node.bytes,s.data)
+  assert.equal(s.working,0)
+  await f.cleanup(copy,file)
+  assert.equal(s.pins,s.releases)
+})
+
+test('serial relays share Retry-After across tickets and resume only once the host is ready',async()=>{
+  for(const status of [429,503]){
+    const f=fixture(),s=f.state
+    s.onResponse=(r,req,n)=>{if(n===1){r.statusCode=status;r.headers['Retry-After']='60'}}
+    const first=f.source()
+    await reject(prepare(first),'rate-limit')
+    await f.cleanup(first)
+    s.url+='&revision=2'
+    const second=f.source()
+    await reject(prepare(second),'rate-limit')
+    await f.cleanup(second)
+    assert.equal(f.requests.length,1)
+    f.tick(60001)
+    const third=f.source(),file=await prepare(third)
+    assert.equal(f.requests.length,2)
+    await f.cleanup(third,file)
+  }
+})
+
+test('weak ETag plus Last-Modified switches to validated serial reads before touching the cache',async()=>{
+  const f=relayFixture(),s=f.state,copy=f.source(true,s.row,'uc')
+  s.version='W/"fixture-v1"'
+  const modified='Wed, 30 Dec 2026 02:00:00 GMT'
+  s.onResponse=(r,req,n)=>{
+    r.headers['Last-Modified']=modified
+    if(n===2)assert.equal(s.written,undefined)
+  }
+  const file=await prepare(copy)
+  assert.equal(f.requests[0].headers.Range,'bytes=0-8191')
+  assert.equal(f.requests[1].headers.Range,'bytes=0-'+(chunk-1))
+  assert.ok(f.requests.slice(2).every(req=>req.headers['If-Range']===modified))
+  assert.equal(s.written,s.row.bytes)
+  assert.deepEqual(file.node.bytes,s.data)
+  await f.cleanup(copy,file)
+})
+
+test('a delayed 429 takes precedence over a concurrent 403 and prevents renewal',async()=>{
+  const f=relayFixture(),s=f.state,copy=f.source(true,s.row,'uc')
+  let event
+  s.onResponse=async(r,req,n)=>{
+    if(n===2){
+      event=req.configuration.tracing.httpEventsHandler
+      await flush()
+      await flush()
+      r.statusCode=429
+    }else if(n===3){
+      event.onStatusCodeReceive(429)
+      r.statusCode=403
+      s.url+='?v=2'
+    }else if(n>3)await flush()
+  }
+  await reject(prepare(copy),'rate-limit')
+  assert.equal(s.directs,1)
+  await f.cleanup(copy)
+})
+
+test('the serial reader recognizes oversized error responses even when the request is cancelled locally',async()=>{
+  for(const [status,reason] of [[429,'rate-limit'],[503,'rate-limit'],[403,'copy-reply']]){
+    const f=fixture(),copy=f.source()
+    f.state.onResponse=(r,req)=>{
+      const events=req.configuration.tracing.httpEventsHandler
+      events.onStatusCodeReceive(status)
+      events.onHeaderReceive({'Retry-After':'30'})
+      req.destination(new ArrayBuffer(500))
+      throw new Error('body exceeds cap')
+    }
+    await reject(prepare(copy),reason)
+    assert.equal(f.requests.length,1)
+    assert.equal(f.state.directs,status===403?2:1)
+    assert.ok(!f.events.includes('write'))
+    await f.cleanup(copy)
   }
 })

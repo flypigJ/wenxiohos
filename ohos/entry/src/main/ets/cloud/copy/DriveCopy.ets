@@ -4,6 +4,9 @@
 import { common } from '@kit.AbilityKit'
 import { fileIo as fs, hash } from '@kit.CoreFileKit'
 import { CopyOrigin, CopySource, ReuseFile } from './CopySource'
+import { CopyRanges, CopySink } from './CopyRanges'
+import { Queue } from '../../transfers/Queue'
+import { RangePool } from '../../transfers/RangePool'
 import { CopyCache } from './CopyCache'
 import { checkCopyContent, checkCopyTarget, copyable, copyRateLimited, copySelection, familyCopyPath, familySnapshot, recheckFamilyPath } from './CopyPolicy'
 import { DriveFile, DriveSource, contentMd5, gcidPartBytes, hasPikpakRevision, pikpakBlockSize, pikpakRevision } from '../Files'
@@ -45,6 +48,53 @@ function copyFailure(error: Error, fallback: string): Error {
   return new Error(fallback)
 }
 
+// Read streams arrive in order. Parallel writes are hashed in one ordered
+// pass over the sealed, read-only descriptor before the upload sees it.
+class CopyDigest {
+  private readonly expected: string
+  private readonly revision: string
+  private readonly checksum?: hash.HashStream
+  private readonly strong?: hash.HashStream
+  private readonly gcid?: hash.HashStream
+  readonly piece: number
+
+  constructor(expected: string, keep: boolean, revision: string, total: number) {
+    this.expected = expected
+    this.revision = revision
+    if (this.expected) this.checksum = hash.createHash('md5')
+    if (keep) this.strong = hash.createHash('sha256')
+    if (hasPikpakRevision(revision)) this.gcid = hash.createHash('sha1')
+    this.piece = this.gcid ? pikpakBlockSize(total) : 0
+  }
+
+  needed(): boolean { return !!this.checksum || !!this.strong || !!this.gcid }
+
+  add(data: ArrayBuffer): void {
+    this.checksum?.update(data)
+    this.strong?.update(data)
+    if (!this.gcid) return
+    for (let start = 0; start < data.byteLength; start += this.piece) {
+      const part = hash.createHash('sha1')
+      part.update(data.byteLength <= this.piece ? data : data.slice(start, Math.min(start + this.piece, data.byteLength)))
+      this.gcid.update(gcidPartBytes(part.digest()))
+    }
+  }
+
+  finish(prefix: string): CopySeal | undefined {
+    if (this.checksum && this.checksum.digest().toLowerCase() !== this.expected) throw new Error('copy-changed')
+    if (this.gcid && pikpakRevision(this.gcid.digest()) !== this.revision) throw new Error('copy-changed')
+    if (!this.strong || !this.checksum || !prefix) return undefined
+    return { prefix, digest: this.strong.digest().toLowerCase() }
+  }
+}
+
+interface CopyResult {
+  parallel: boolean
+  digest: CopyDigest
+  prefix: string
+  first: number
+}
+
 export class DriveCopy implements CopySource {
   readonly name: string
   private length: number
@@ -74,6 +124,8 @@ export class DriveCopy implements CopySource {
   private seal?: CopySeal
   private drive?: Personal
   private reader?: OnlineReader
+  private ranges?: CopyRanges
+  private verifiedMd5: string = ''
   private reason?: Error
   private abort?: () => void
   private deadline: number = 0
@@ -120,6 +172,7 @@ export class DriveCopy implements CopySource {
   }
 
   get bytes(): number { return this.length }
+  get verifiedDigest(): string { return this.verifiedMd5 }
   get pendingLength(): boolean { return this.selected && this.length === 0 }
   get manualResume(): boolean { return !!this.family }
   get cached(): boolean { return !!this.retained }
@@ -165,6 +218,7 @@ export class DriveCopy implements CopySource {
   }
 
   private closeSource(): void {
+    this.ranges?.cancel()
     try { this.reader?.close() } catch {}
     try { this.sharedReader?.close() } catch {}
     this.sharedReader = undefined
@@ -254,6 +308,7 @@ export class DriveCopy implements CopySource {
     const ticket = await this.network(drive.direct(item))
     this.guard(check)
     checkCopyTarget(this.platform, ticket.url, ticket.headers)
+    if (RangePool.cooling(ticket.url)) throw new Error('rate-limit')
     if (ticket.bytes !== undefined && ticket.bytes !== this.bytes) throw new Error('copy-changed')
     const reader = new OnlineReader(ticket.url, ticket.headers, true, (): boolean => { this.guard(check); return true })
     this.reader = reader
@@ -293,6 +348,154 @@ export class DriveCopy implements CopySource {
       await fs.close(file).catch(() => {})
       throw err as Error
     }
+  }
+
+  private async renew(previous: DriveSource, check: () => void): Promise<DriveSource> {
+    this.guard(check)
+    let ticket: DriveSource
+    if (this.sharedReader) ticket = await this.network(this.sharedReader.renew(this.bytes))
+    else if (this.drive) {
+      const current = await this.verify(this.drive, check)
+      this.guard(check)
+      ticket = await this.network(this.drive.direct(current))
+    } else throw new Error('stopped')
+    this.guard(check)
+    checkCopyTarget(this.platform, ticket.url, ticket.headers)
+    if (ticket.fast || ticket.bytes !== undefined && ticket.bytes !== this.bytes) throw new Error('copy-changed')
+    // Never retry an identical rejected request. No share selection, save,
+    // send-to-self or destination mutation belongs in this loop.
+    if (previous.url === ticket.url && Object.keys(previous.headers).length === Object.keys(ticket.headers).length &&
+      Object.keys(previous.headers).every((key: string) => previous.headers[key] === ticket.headers[key])) {
+      throw new Error('denied')
+    }
+    return ticket
+  }
+
+  private async stream(ticket: DriveSource, sink: CopySink, digest: CopyDigest, limit: number): Promise<void> {
+    const reader = new OnlineReader(ticket.url, ticket.headers, true, () => { sink.check(); return true })
+    this.reader = reader
+    const chunk = !limit ? COPY_CHUNK : digest.piece || Math.min(COPY_CHUNK, Math.max(16384, limit * 256))
+    let version = ''
+    let offset = 0
+    try {
+      while (offset < this.bytes) {
+        sink.check()
+        if (RangePool.cooling(ticket.url)) throw new Error('rate-limit')
+        const started = Date.now()
+        const length = Math.min(chunk, this.bytes - offset)
+        const block = await this.network(reader.read(length, this.bytes, offset, version, true))
+        sink.check()
+        if (block.total !== this.bytes || block.data.byteLength !== length) throw new Error('copy-changed')
+        if (!offset) {
+          version = block.version
+          if (length < this.bytes && !version) throw new Error('copy-reply')
+          sink.first(block.data, version)
+        } else if (block.version !== version) throw new Error('copy-changed')
+        checkCopyContent(this.name, block.type, block.data, !offset)
+        digest.add(block.data)
+        await sink.write(offset, block.data)
+        offset += length
+        if (limit) {
+          // Keep the configured per-file KiB/s ceiling on the sequential
+          // path. Short waits let a pause interrupt even a low rate cap.
+          let remaining = Math.ceil(length * 1000 / (limit * 1024)) - (Date.now() - started)
+          while (remaining > 0) {
+            const delay = Math.min(250, remaining)
+            await new Promise<void>((done) => setTimeout(done, delay))
+            sink.check()
+            remaining -= delay
+          }
+        }
+      }
+    } finally {
+      reader.close()
+      this.reader = undefined
+    }
+  }
+
+  private async receive(cache: CopyCache, writer: fs.File, initial: DriveSource, check: () => void,
+    progress: (done: number) => void, expected: string, keep: boolean): Promise<CopyResult> {
+    const options = Queue.options()
+    const limit = Number.isFinite(options.limit) && options.limit >= 16 ? Math.min(10000000, options.limit) : 0
+    const retries = Number.isInteger(options.retryLimit) ? Math.max(0, Math.min(64, options.retryLimit)) : 0
+    const configured = Queue.configuredLanes(this.platform)
+    const parallel = !limit && configured !== 1 && this.bytes >= 16 * 1024 * 1024
+    const revision = this.platform === 'pikpak' ? this.contentRevision ?? '' : ''
+    let ticket = initial
+    let credited = 0
+    let prefix = ''
+    let version = ''
+    let firstByte = -1
+    for (let round = 0; ; round++) {
+      this.guard(check)
+      const digest = new CopyDigest(expected, keep, revision, this.bytes)
+      let done = 0
+      const sink: CopySink = {
+        check: () => this.guard(check),
+        first: (data: ArrayBuffer, tag: string): void => {
+          const sample = prefixDigest(data)
+          if (prefix && (prefix !== sample || version !== tag || !/^"[!#-~]{1,254}"$/.test(tag))) {
+            throw new Error('copy-changed')
+          }
+          if (this.family) {
+            if (!/^"[!#-~]{1,254}"$/.test(tag)) throw new Error('copy-reply')
+            if (this.familyVersion && this.familyVersion !== tag) throw new Error('copy-changed')
+            this.familyVersion = tag
+          }
+          version = tag
+          prefix = sample
+          firstByte = new Uint8Array(data)[0]
+        },
+        write: async (offset: number, data: ArrayBuffer): Promise<void> => {
+          this.guard(check)
+          try {
+            if (await fs.write(writer.fd, data, { offset }) !== data.byteLength) throw new Error('short')
+          } catch { throw new Error('copy-space') }
+          done += data.byteLength
+          // A fresh grant starts at zero in the same reserved file. Replaced
+          // bytes do not consume the disk reservation a second time.
+          if (done > credited) {
+            cache.consumed(done - credited)
+            credited = done
+          }
+          this.guard(check)
+          progress(done)
+        }
+      }
+      progress(0)
+      try {
+        let used = false
+        if (parallel) {
+          const ranges = new CopyRanges(this.platform, this.name, this.bytes, ticket, this.wifi,
+            configured, retries, sink)
+          this.ranges = ranges
+          try { used = await ranges.transfer() } finally { this.ranges = undefined }
+        }
+        if (!used) await this.stream(ticket, sink, digest, limit)
+        this.guard(check)
+        if (done !== this.bytes || firstByte < 0) throw new Error('copy-changed')
+        return { parallel: used, digest, prefix, first: firstByte }
+      } catch (error) {
+        this.guard(check)
+        if ((error as Error).message !== 'denied' || round >= Math.min(2, retries)) throw error as Error
+        if (prefix && !/^"[!#-~]{1,254}"$/.test(version)) throw new Error('copy-changed')
+        ticket = await this.renew(ticket, check)
+      }
+    }
+  }
+
+  private async verifyCache(cache: CopyCache, result: CopyResult, check: () => void): Promise<void> {
+    if (!result.parallel || !result.digest.needed()) return
+    const file = await cache.readOnly(this.bytes)
+    try {
+      const input = new UploadFile(file, await fs.stat(file.fd), () => this.guard(check), () => {}, this.name)
+      for (let offset = 0; offset < this.bytes; offset += COPY_CHUNK) {
+        const data = await input.read(offset, Math.min(COPY_CHUNK, this.bytes - offset))
+        if (!offset && prefixDigest(data) !== result.prefix) throw new Error('copy-changed')
+        result.digest.add(data)
+      }
+      await input.unchanged()
+    } finally { await fs.close(file) }
   }
 
   private async read(cache: CopyCache, check: () => void, progress: (done: number) => void,
@@ -357,7 +560,7 @@ export class DriveCopy implements CopySource {
           if (expected) {
             const copied = await reuse(expected)
             this.guard(check)
-            if (copied) return undefined
+            if (copied) { this.verifiedMd5 = expected; return undefined }
             current = await this.verify(drive, check)
           }
         }
@@ -373,6 +576,7 @@ export class DriveCopy implements CopySource {
       const url = ticket.url
       const headers = ticket.headers
       checkCopyTarget(this.platform, url, headers)
+      if (RangePool.cooling(url)) throw new Error('rate-limit')
       if (this.pendingLength) {
         // A cancelled job can finish before RCP acknowledges its abort. Let
         // the probe retain its own Wi-Fi reference until the socket closes.
@@ -394,69 +598,22 @@ export class DriveCopy implements CopySource {
         fallback = 'copy-network'
       }
       if (ticket.bytes !== undefined && ticket.bytes !== this.bytes) throw new Error('copy-changed')
-      const reader = new OnlineReader(url, headers, true, (): boolean => { this.guard(check); return true })
-      this.reader = reader
       if (seal) {
         if (!this.drive || !this.cacheable(retry)) throw new Error('account')
+        const reader = new OnlineReader(url, headers, true, (): boolean => { this.guard(check); return true })
+        this.reader = reader
         return await this.reopen(cache, seal, this.drive, reader, check)
       }
       if (!writer) throw new Error('copy-space')
-      // A stable length and ETag can still describe another object. Use
-      // the provider's original checksum before handing any bytes to upload.
-      const checksum = expected ? hash.createHash('md5') : undefined
-      const strong = this.cacheable(retry) ? hash.createHash('sha256') : undefined
-      let prefix = ''
-      const gcid = this.platform === 'pikpak' && hasPikpakRevision(this.contentRevision) ? hash.createHash('sha1') : undefined
-      const partSize = gcid ? pikpakBlockSize(this.bytes) : 0
-      let version = ''
-      let offset = 0
-      let first = -1
-      progress(0)
-      while (offset < this.bytes) {
-        this.guard(check)
-        const length = Math.min(COPY_CHUNK, this.bytes - offset)
-        fallback = 'copy-network'
-        const block = await this.network(reader.read(length, this.bytes, offset, version, true))
-        this.guard(check)
-        if (block.total !== this.bytes || block.data.byteLength !== length) throw new Error('copy-changed')
-        if (offset === 0) {
-          version = block.version
-          if (strong) prefix = prefixDigest(block.data)
-          if (this.family) {
-            if (!/^"[!#-~]{1,254}"$/.test(version)) throw new Error('copy-reply')
-            if (this.familyVersion && this.familyVersion !== version) throw new Error('copy-changed')
-            this.familyVersion = version
-            first = new Uint8Array(block.data)[0]
-          }
-          if (length < this.bytes && !version) throw new Error('copy-reply')
-        } else if (block.version !== version) throw new Error('copy-changed')
-        checkCopyContent(this.name, block.type, block.data, offset === 0)
-        checksum?.update(block.data)
-        strong?.update(block.data)
-        if (gcid) {
-          // Each complete 4 MiB read ends at a GCID piece boundary. Feed
-          // raw SHA-1 bytes immediately, retaining at most one extra piece.
-          for (let start = 0; start < length; start += partSize) {
-            const part = hash.createHash('sha1')
-            part.update(length <= partSize ? block.data : block.data.slice(start, Math.min(start + partSize, length)))
-            gcid.update(gcidPartBytes(part.digest()))
-          }
-        }
-        fallback = 'copy-space'
-        if (await fs.write(writer.fd, block.data, { offset }) !== length) throw new Error('copy-space')
-        cache.consumed(length)
-        this.guard(check)
-        offset += length
-        progress(offset)
-      }
+      const result = await this.receive(cache, writer, ticket, check, progress, expected, this.cacheable(retry))
       this.guard(check)
-      reader.close()
-      this.reader = undefined
-      if (checksum && checksum.digest().toLowerCase() !== expected) throw new Error('copy-changed')
-      if (gcid && pikpakRevision(gcid.digest()) !== this.contentRevision) throw new Error('copy-changed')
+      fallback = 'copy-space'
       await fs.fsync(writer.fd)
       await fs.close(writer)
       writer = undefined
+      await this.verifyCache(cache, result, check)
+      this.guard(check)
+      const checked = result.digest.finish(result.prefix)
       // A signed link may keep serving an old object after a delete or rename.
       // Recheck the selected parent and row before exposing any local bytes.
       fallback = 'copy-network'
@@ -466,11 +623,12 @@ export class DriveCopy implements CopySource {
         if (this.platform === 'wopan' && (!current.grant || after.grant !== current.grant)) {
           throw new Error('copy-changed')
         }
-        if (this.family) await this.verifyFamilyTicket(this.drive, after, first, check)
+        if (this.family) await this.verifyFamilyTicket(this.drive, after, result.first, check)
       } else throw new Error('stopped')
       this.guard(check)
       fallback = 'copy-space'
-      if (checksum && strong && prefix) this.seal = { prefix, digest: strong.digest().toLowerCase() }
+      this.seal = checked
+      this.verifiedMd5 = expected
       return await cache.readOnly(this.bytes)
     } catch (error) {
       this.guard(check)

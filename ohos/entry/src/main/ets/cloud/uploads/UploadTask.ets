@@ -954,7 +954,8 @@ export class UploadTask {
           verifier = this.openSession(node, cookie)
           prior = node.parent
         }
-        await verifier.verifyCompleted(node.name, node.source.bytes, node.identity, node.source.origin?.()?.item.md5 ?? '')
+        const digest = node.source.verifiedDigest || node.source.origin?.()?.item.md5 || ''
+        await verifier.verifyCompleted(node.name, node.source.bytes, node.identity, digest)
       }
       for (const dir of plan.directories) {
         if (dir.identity) continue

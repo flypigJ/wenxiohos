@@ -2,6 +2,7 @@
 // byte from an independently issued ticket before admitting a ranged transfer.
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { independentContent } from '../cloud/ContentLinks'
+import { RangePool } from './RangePool'
 import { WifiAccess } from './WifiAccess'
 
 export interface MeasuredFile {
@@ -36,10 +37,10 @@ export async function driveLength(url: string, headers: Record<string, string>, 
   const active = (): boolean => !aborted && current() && (!wifi || WifiAccess.valid())
   try {
     if (!active()) throw new Error('下载已停止或网络已变更')
-    client = rcp.createSession({ requestConfiguration: {
-      transfer: { autoRedirect: false, timeout: { connectMs: 5000, transferMs: 8000 } }
-    } })
+    const transfer: rcp.TransferConfiguration = { autoRedirect: false, timeout: { connectMs: 5000, transferMs: 8000 } }
+    client = rcp.createSession({ requestConfiguration: { transfer } })
     const request = new rcp.Request(url, 'GET', fields)
+    const refusal = purposeCopy ? RangePool.watchCopy(url, request, transfer) : undefined
     let received = 0
     const stop = (): void => {
       if (aborted) return
@@ -55,10 +56,13 @@ export async function driveLength(url: string, headers: Record<string, string>, 
     try { reply = await client.fetch(request) }
     catch {
       if (!current() || wifi && !WifiAccess.valid()) throw new Error('下载已停止或网络已变更')
+      const reason = refusal?.()
+      if (reason) throw new Error(reason)
       return undefined
     }
     if (!current() || wifi && !WifiAccess.valid()) throw new Error('下载已停止或网络已变更')
-    if (purposeCopy && reply.statusCode === 429) throw new Error('rate-limit')
+    const reason = refusal?.(reply)
+    if (reason) throw new Error(reason)
     if ([401, 403, 429, 503].includes(reply.statusCode)) throw new Error('网盘暂时拒绝下载，请稍后再试')
     if (!active() || received !== 1 || reply.statusCode !== 206) return undefined
     const encoding = lengthField(reply.headers, 'content-encoding').toLowerCase()

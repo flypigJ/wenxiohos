@@ -6,8 +6,8 @@ import { stripTypeScriptTypes } from 'node:module'
 import { test } from 'node:test'
 import { providers } from '../entry/src/main/ets/core/Providers.ts'
 
-const source=['UploadSession','UploadTask'].map(name=>readFileSync(new URL(
-  '../entry/src/main/ets/cloud/uploads/'+name+'.ets',import.meta.url),'utf8')
+const source=['UploadParts.ts','UploadSession.ets','UploadTask.ets'].map(name=>readFileSync(new URL(
+  '../entry/src/main/ets/cloud/uploads/'+name,import.meta.url),'utf8')
   .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
 const load=new Function('Date','rcp','sendFile','UploadFile','UploadSelection','hash','util','supportsRapid','reuseOriginal',
   stripTypeScriptTypes(source,{mode:'transform'})+'\nreturn {UploadTask,UploadSession,UploadLocks}')
@@ -40,7 +40,7 @@ function state(){
   }
   const session=row=>{
     const value=Object.assign(Object.create(UploadSession.prototype),
-      {api:providers[0].home,checkAccount:async()=>{},current:live,gate:gate()})
+      {api:providers[0].home,checkAccount:async()=>{},current:live,gate:gate(),clients:new Set()})
     row.session=value
     return value
   }
@@ -67,6 +67,26 @@ function state(){
   const rates=row=>[row.snapshot().uploadRate??0,row.snapshot().downloadRate??0]
   return {clock,task,sending,request,reading,rates,revoke:()=>{valid=false}}
 }
+
+test('cancellation between account validation and client registration never starts a payload or leaks a meter',async()=>{
+  for(const reason of ['cancel','account']) {
+    let sends=0,closed=0,meters=0,valid=true
+    const rcp={Request:class {},createSession:()=>({
+      async fetch(){sends++; throw Error('unexpected')},close(){closed++}
+    })}
+    const {UploadSession}=load(Date,rcp)
+    const session=Object.assign(Object.create(UploadSession.prototype),{
+      clients:new Set(),api:providers[0].home,current:()=>valid,
+      async checkAccount(){queueMicrotask(()=>{if(reason==='cancel')session.abortParts();else valid=false})},
+      openMeter(){meters++;return {close(){meters--},sample(){}}}
+    })
+    await assert.rejects(session.transmit(true,'PUT',session.api,{},'',()=>{}),new RegExp(reason))
+    assert.equal(sends,0)
+    assert.equal(session.clients.size,0)
+    assert.equal(meters,0)
+    assert.equal(closed,1)
+  }
+})
 
 test('only RCP upload byte deltas count, independent of reserved offsets, checks and receipts',async()=>{
   const {clock,task,sending,request,rates}=state()

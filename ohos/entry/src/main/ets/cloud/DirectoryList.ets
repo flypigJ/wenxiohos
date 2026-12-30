@@ -5,7 +5,7 @@ import { shareCopySelection } from './copy/ShareCopy'
 import { DirectoryRows } from './DirectoryRows'
 import { FileGlyph } from './FileIcons'
 import { ThumbnailSession } from './ThumbnailSession'
-import { ActionTile, fileCommandIcon, fileMenuOptions, fileSummary } from './FileControls'
+import { ActionTile, browseOnlyFolder, fileCommandIcon, fileMenuOptions, fileSummary } from './FileControls'
 import { canSelectFolder } from '../transfers/FolderWriter'
 import { kind } from '../core/Links'
 import { EmptyList } from '../core/Controls'
@@ -114,38 +114,42 @@ export struct DirectoryList {
   @Builder
   private fileMenu(item: DriveFile) {
     Menu() {
-      MenuItem(this.shortcuts(item))
-      MenuItemGroup() {
-        if (this.copyShortcut(item) && this.direct(item)) {
-          this.command('下载', $r('sys.symbol.arrow_down_circle'), item)
-        }
-        if (this.direct(item) && canSelectFolder()) {
-          this.command('下载到…', $r('sys.symbol.folder'), item)
-        }
-        if (this.direct(item) && canCopyDownload(this.platform, this.drive, item)) {
-          this.command('复制下载链接', $r('sys.symbol.link'), item)
-        }
-        if (this.platform === 'uc' && (this.drive || (this.canUcShare && !item.restoreBlocked)) &&
-          this.direct(item) && ucVideo(item)) {
-          this.command('下载可播放版本', $r('sys.symbol.film'), item)
-        }
-        if (!item.folder && this.direct(item) && kind(item.name) !== 'file') {
-          this.command(kind(item.name) === 'media' ? '播放' : '预览', $r('sys.symbol.eye'), item)
-        }
-        if (this.canSave && !item.space && (!this.drive || !item.readOnly || item.spaceId?.startsWith('@' + this.platform + ':'))) {
-          if (this.saved.includes(fileKey(item))) { this.command('取消收藏', $r('sys.symbol.star_fill'), item) }
-          else { this.command('收藏', $r('sys.symbol.star'), item) }
-        }
-        if (this.selectable) {
-          this.command('多选', $r('sys.symbol.checkmark_circle'), item)
-        }
-        if (this.share && this.drive && !item.readOnly && !item.space) {
-          this.command('复制名称', $r('sys.symbol.doc_text_on_doc_text'), item)
-        }
-        if (this.drive && !item.space && !item.readOnly) {
-          this.command('重命名', $r('sys.symbol.rename'), item)
-        } else {
-          this.command('原网页', $r('sys.symbol.rectangle_on_rectangle'), item)
+      if (browseOnlyFolder(this.platform, this.drive, item)) {
+        this.command('复制名称', $r('sys.symbol.doc_text_on_doc_text'), item)
+      } else {
+        MenuItem(this.shortcuts(item))
+        MenuItemGroup() {
+          if (this.copyShortcut(item) && this.direct(item)) {
+            this.command('下载', $r('sys.symbol.arrow_down_circle'), item)
+          }
+          if (this.direct(item) && canSelectFolder()) {
+            this.command('下载到…', $r('sys.symbol.folder'), item)
+          }
+          if (this.direct(item) && canCopyDownload(this.platform, this.drive, item)) {
+            this.command('复制下载链接', $r('sys.symbol.link'), item)
+          }
+          if (this.platform === 'uc' && (this.drive || (this.canUcShare && !item.restoreBlocked)) &&
+            this.direct(item) && ucVideo(item)) {
+            this.command('下载可播放版本', $r('sys.symbol.film'), item)
+          }
+          if (!item.folder && this.direct(item) && kind(item.name) !== 'file') {
+            this.command(kind(item.name) === 'media' ? '播放' : '预览', $r('sys.symbol.eye'), item)
+          }
+          if (this.canSave && !item.space && (!this.drive || !item.readOnly || item.spaceId?.startsWith('@' + this.platform + ':'))) {
+            if (this.saved.includes(fileKey(item))) { this.command('取消收藏', $r('sys.symbol.star_fill'), item) }
+            else { this.command('收藏', $r('sys.symbol.star'), item) }
+          }
+          if (this.selectable) {
+            this.command('多选', $r('sys.symbol.checkmark_circle'), item)
+          }
+          if (this.share && this.drive && !item.readOnly && !item.space) {
+            this.command('复制名称', $r('sys.symbol.doc_text_on_doc_text'), item)
+          }
+          if (this.drive && !item.space && !item.readOnly) {
+            this.command('重命名', $r('sys.symbol.rename'), item)
+          } else {
+            this.command('原网页', $r('sys.symbol.rectangle_on_rectangle'), item)
+          }
         }
       }
       MenuItemGroup() {
@@ -218,6 +222,7 @@ export struct DirectoryList {
     }.width('100%').borderRadius(16).attributeModifier(pressLight).accessibilityGroup(this.picking)
       .backgroundColor(this.highlight === fileKey(item) ? $r('app.color.files_target') : Color.Transparent)
       .accessibilitySelected(this.picking && this.chosen.includes(fileKey(item)))
+      .enabled(!this.picking || !browseOnlyFolder(this.platform, this.drive, item))
       .onClick(() => this.action('打开', item))
   }
 

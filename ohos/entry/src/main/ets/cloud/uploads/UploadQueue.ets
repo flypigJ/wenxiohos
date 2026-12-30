@@ -43,7 +43,7 @@ export class UploadQueue {
   private static active: Set<UploadTask> = new Set()
   private static waiting: FileWaiter[] = []
   private static transferring: number = 0
-  private static lastFileTask: string = ''
+  private static turns: number[] = []
   private static lastGroup: number = 0
   private static draining: Set<number> = new Set()
   private static pumping: boolean = false
@@ -507,9 +507,16 @@ export class UploadQueue {
 
   private static next(): UploadTask | undefined {
     const active = Array.from(UploadQueue.active)
+    // A scan uses a transfer slot. Bound retained directory plans as well,
+    // leaving room for two independent trees to alternate at concurrency 1.
+    const full = active.filter((task: UploadTask) => task.folder).length >= Math.max(2, UploadQueue.concurrency)
     const queued = new Set<string>()
     const trees = new Set<string>()
-    let first: UploadTask | undefined
+    const ready = new Map<number, UploadTask>()
+    for (const waiter of UploadQueue.waiting) {
+      const task = waiter.task
+      if (!ready.has(task.group)) ready.set(task.group, task)
+    }
     for (const task of UploadQueue.jobs) {
       if (!task.queued || task.removed || task.running || !task.pending() || UploadQueue.draining.has(task.group)) continue
       // Keep the existing account barrier on both sides of a queued tree.
@@ -517,12 +524,19 @@ export class UploadQueue {
       const blocked = trees.has(task.scope) || task.folder && queued.has(task.scope)
       queued.add(task.scope)
       if (task.folder) trees.add(task.scope)
-      if (blocked || active.some((prior: UploadTask) => task.conflictsWith(prior))) continue
-      if (task.group > UploadQueue.lastGroup ||
-        UploadQueue.lastGroup >= UploadQueue.jobs[UploadQueue.jobs.length - 1].group) return task
-      if (!first) first = task
+      if (blocked || (task.folder && full) || ready.has(task.group) ||
+        active.some((prior: UploadTask) => task.conflictsWith(prior))) continue
+      ready.set(task.group, task)
     }
-    return first
+    // Keep earlier turns ahead of new arrivals, then rotate the last batch
+    // behind its peers. Queued single files compete with directory leaves.
+    const order = new Set<number>()
+    for (const group of UploadQueue.turns) if (ready.has(group)) order.add(group)
+    for (const group of ready.keys()) if (group !== UploadQueue.lastGroup) order.add(group)
+    if (ready.has(UploadQueue.lastGroup)) order.add(UploadQueue.lastGroup)
+    UploadQueue.turns = Array.from(order)
+    const group = UploadQueue.turns.shift()
+    return group === undefined ? undefined : ready.get(group)
   }
 
   private static stopGroup(task: UploadTask, reason: string): void {
@@ -538,14 +552,22 @@ export class UploadQueue {
   }
 
   private static async execute(task: UploadTask): Promise<void> {
+    // Admission pays for directory work, including size probes. Hand that
+    // slot to the first file unless the limit shrank while scanning.
+    let admitted = true
     const slots: UploadSlots = {
       acquire: (): Promise<boolean> => new Promise<boolean>((resolve) => {
+        if (admitted) {
+          admitted = false
+          if (UploadQueue.transferring <= UploadQueue.concurrency) { resolve(true); return }
+          UploadQueue.transferring--
+        }
         UploadQueue.waiting.push({ task, ready: resolve })
-        UploadQueue.assign()
+        UploadQueue.pump()
       }),
       release: (): void => {
         UploadQueue.transferring--
-        UploadQueue.assign()
+        if (task.folder) UploadQueue.pump()
       },
       cancel: (): void => {
         UploadQueue.waiting = UploadQueue.waiting.filter((entry: FileWaiter) => {
@@ -561,6 +583,7 @@ export class UploadQueue {
     } finally {
       // A cancelled relay still owns its slot until its handle, cache and
       // network binding have all been released.
+      if (admitted) UploadQueue.transferring-- // Empty, failed or cancelled scan.
       UploadQueue.active.delete(task)
       if (UploadQueue.draining.has(task.group) &&
         !Array.from(UploadQueue.active).some((active: UploadTask) => active.group === task.group)) {
@@ -573,40 +596,24 @@ export class UploadQueue {
     }
   }
 
-  // A directory scan occupies a job, not a file slot. Rotate among jobs
-  // ready to transfer, preserving the original file order within each one.
-  private static assign(): void {
-    if (!UploadQueue.foreground || !UploadQueue.waiting.length) return
-    const groups = Array.from(UploadQueue.active)
-    let last = groups.findIndex((group: UploadTask) => group.id === UploadQueue.lastFileTask)
-    while (UploadQueue.transferring < UploadQueue.concurrency && UploadQueue.waiting.length) {
-      let index = -1
-      for (let i = 0; i < groups.length && index < 0; i++) {
-        last = (last + 1) % groups.length
-        index = UploadQueue.waiting.findIndex((entry: FileWaiter) => entry.task === groups[last])
-      }
-      if (index < 0) return
-      const waiter = UploadQueue.waiting.splice(index, 1)[0]
-      UploadQueue.lastFileTask = waiter.task.id
-      UploadQueue.transferring++
-      waiter.ready(true)
-    }
-  }
-
   // Ordinary uploads and cross-drive copies share one adjustable budget.
   // Reducing it drains existing work without cancelling submitted writes.
   private static pump(): void {
     if (UploadQueue.pumping || !UploadQueue.foreground) return
     UploadQueue.pumping = true
     try {
-      while (UploadQueue.foreground && UploadQueue.active.size < UploadQueue.concurrency) {
+      while (UploadQueue.foreground && UploadQueue.transferring < UploadQueue.concurrency) {
         const task = UploadQueue.next()
         if (!task) break
-        UploadQueue.active.add(task)
         UploadQueue.lastGroup = task.group
-        UploadQueue.execute(task)
+        UploadQueue.transferring++
+        const index = UploadQueue.waiting.findIndex((entry: FileWaiter) => entry.task === task)
+        if (index >= 0) UploadQueue.waiting.splice(index, 1)[0].ready(true)
+        else {
+          UploadQueue.active.add(task)
+          UploadQueue.execute(task)
+        }
       }
-      UploadQueue.assign()
     } finally {
       UploadQueue.pumping = false
     }

@@ -41,10 +41,11 @@ function setup() {
       async checkAccount() {this.check()}
       async copyVacancy(name) {s.checks.push(name); return true}
       async directory(name) {this.check(); return {id: 'remote-' + name}}
-      async verifyCompleted(name, bytes, identity) {
+      async verifyCompleted(name, bytes, identity, digest) {
         this.check()
         assert.deepEqual([bytes, identity], [8, 'remote-' + name])
         s.verified.push(name)
+        await s.verifier?.verifyCompleted(name, bytes, identity, digest)
       }
       close() {this.stopped = true; this.unblock?.()}
     },
@@ -133,6 +134,125 @@ test('folder leaves rotate across groups under one live file budget including di
   assert.equal(s.open.size, 0)
 })
 
+test('one shared slot rotates prepared directories, newly queued copies and local batches in order', async () => {
+  const s = setup()
+  s.q.setConcurrency(1)
+  await s.copy('uc', s.folder('a', 3))
+  await tick()
+  await s.copy('quark', s.folder('b', 3))
+  await s.copy('baidu', s.source('c0'), s.source('c1'))
+  await s.pick('pan123', 'd0', 'd1')
+  await tick()
+  for (const name of ['a0','b0','c0','d0','a1','b1','c1','d1','a2','b2']) {
+    assert.deepEqual([...s.running.keys()], [name])
+    await s.release(name)
+  }
+  assert.equal(s.peak, 1)
+  assert.equal(s.completed.length, 10)
+  assert.equal(s.open.size + s.q.transferring + s.q.active.size + s.q.waiting.length, 0)
+})
+
+test('a directory scan and an unknown share length both count against the shared budget', async () => {
+  const s = setup()
+  s.q.setConcurrency(2)
+  const a = s.folder('a', 4)
+  await s.copy('uc', a)
+  await tick()
+  let scanned = 0, probing = 0, unblock
+  const b = s.folder('b', 1)
+  const scan = b.scan
+  b.scan = async () => {
+    scanned++
+    await new Promise(resolve => {unblock = resolve})
+    return scan()
+  }
+  const probe = s.source('unknown')
+  const prepare = probe.prepare.bind(probe)
+  probe.bytes = 0
+  probe.pendingLength = true
+  probe.prepare = async (_, progress, rapid, accept) => {
+    probing++
+    accept(8)
+    probe.bytes = 8
+    probe.pendingLength = false
+    return prepare()
+  }
+  await s.copy('quark', b)
+  await s.copy('ctfile', probe)
+  await tick()
+  assert.equal(scanned + probing, 0)
+  await s.release('a0')
+  assert.equal(scanned, 1)
+  assert.equal(probing, 0)
+  assert.deepEqual([...s.running.keys()], ['a1'])
+  await s.release('a1')
+  assert.equal(probing, 1)
+  assert.deepEqual([...s.running.keys()], ['unknown'])
+  s.q.setConcurrency(1)
+  unblock()
+  await tick()
+  assert.deepEqual([...s.running.keys()], ['unknown'])
+  await s.release('unknown')
+  while (s.running.size) {
+    assert.equal(s.running.size, 1)
+    await s.release(...s.running.keys())
+  }
+  assert.equal(s.completed.length, 6)
+  assert.equal(s.peak, 2)
+  assert.equal(s.open.size + s.q.transferring + s.q.active.size + s.q.waiting.length, 0)
+})
+
+test('new arrivals do not displace a waiting turn or load all queued folders at one slot', async () => {
+  const s = setup()
+  s.q.setConcurrency(1)
+  const scanned = []
+  for (const [platform, name] of [['uc','a'],['quark','b'],['pan123','c']]) {
+    const dir = s.folder(name, 3)
+    const scan = dir.scan
+    dir.scan = async () => {scanned.push(name); return scan()}
+    await s.copy(platform, dir)
+  }
+  await tick()
+  await s.release('a0')
+  await s.pick('baidu','later')
+  await s.release('b0')
+  assert.deepEqual(s.started, ['a0','b0','a1'])
+  assert.deepEqual(scanned, ['a','b'])
+  await s.release('a1')
+  assert.deepEqual([...s.running.keys()], ['later'])
+  const paused = s.q.rows().find(row => row.name === 'b')
+  s.q.pause(paused.id)
+  while (s.running.size) await s.release(...s.running.keys())
+  assert.deepEqual(scanned, ['a','b','c'])
+  assert.deepEqual(s.completed, ['a0','b0','a1','later','a2','c0','c1','c2'])
+  assert.ok(s.q.rows().find(row => row.id === paused.id).retryable)
+  assert.equal(s.open.size + s.q.transferring + s.q.active.size + s.q.waiting.length, 0)
+})
+
+test('an empty or cancelled scan returns its slot only after its reader closes', async () => {
+  for (const cancel of [false, true]) {
+    const s = setup()
+    s.q.setConcurrency(1)
+    let finish, closed
+    const dir = s.folder('empty', 0)
+    const scan = dir.scan
+    dir.scan = async () => {await new Promise(resolve => {finish = resolve});return scan()}
+    dir.dispose = async () => {await new Promise(resolve => {closed = resolve})}
+    await s.copy('uc', dir)
+    await tick()
+    if (cancel) s.q.remove(s.q.rows()[0].id)
+    await s.pick('baidu','next')
+    finish()
+    await tick()
+    assert.equal(s.running.size, 0)
+    closed()
+    await tick()
+    assert.deepEqual(s.started, ['next'])
+    await s.release('next')
+    assert.equal(s.open.size + s.q.transferring + s.q.active.size + s.q.waiting.length, 0)
+  }
+})
+
 test('an ordinary child failure drains the rest and explicit retry verifies rather than rewrites all receipts', async () => {
   const s = setup()
   const folder = s.folder('file', 5)
@@ -155,6 +275,32 @@ test('an ordinary child failure drains the rest and explicit retry verifies rath
   assert.equal(new Set(s.completed).size, 5)
   assert.equal(s.completed.length, 5)
   assert.equal(s.open.size, 0)
+})
+
+test('a retried share folder checks confirmed child digests before sending any pending files', async () => {
+  const s = setup()
+  const folder = s.folder('share', 2)
+  s.failures.set('share1', 'network')
+  await s.copy('uc', folder)
+  await tick()
+  await s.release('share0', 'share1')
+  const [failed] = s.q.rows()
+  assert.ok(failed.retryable && failed.completed === 1)
+  const source = folder.files[0].source
+  assert.equal(source.origin, undefined)
+  source.verifiedDigest = '1'.repeat(32)
+  const {UploadSession} = loadDrive(['uploads/UploadSession.ets'], ['UploadSession'])
+  s.verifier = Object.assign(Object.create(UploadSession.prototype), {
+    platform: 'uc', check() {},
+    async list() {return [{id:'remote-share0', name:'share0', folder:false, bytes:8, md5:'2'.repeat(32)}]}
+  })
+  s.failures.clear()
+  s.q.start(failed.id)
+  await tick()
+  assert.deepEqual(s.verified, ['share0'])
+  assert.deepEqual(s.started, ['share0', 'share1'])
+  assert.equal(s.q.rows()[0].error, 'replaced')
+  assert.equal(s.open.size + s.q.transferring + s.q.active.size + s.q.waiting.length, 0)
 })
 
 test('a 3000-item drive batch is queued independently from the local document picker limit', async () => {

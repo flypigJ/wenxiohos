@@ -4,6 +4,7 @@ import { rcp } from '@kit.RemoteCommunicationKit'
 import { deviceInfo } from '@kit.BasicServicesKit'
 import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { UploadFile, MAX_PART, SelectedBytes, wireMd5 } from './UploadFile'
+import { UploadParts } from './UploadParts'
 import { checkUploadFlags, UploadReply, UploadSession, ossOrigin, parseReply, replyValue } from './UploadSession'
 
 async function multipartBytes(file: UploadFile, source: SelectedBytes): Promise<rcp.GetDataCallback | rcp.FileContent> {
@@ -20,6 +21,10 @@ async function multipartBytes(file: UploadFile, source: SelectedBytes): Promise<
 
 export async function uploadLanzou(session: UploadSession, file: UploadFile): Promise<string> {
   if (!session.web || session.platform !== 'lanzou') throw new Error('unsupported')
+  return UploadParts.once(session, () => lanzouForm(session, file))
+}
+
+async function lanzouForm(session: UploadSession, file: UploadFile): Promise<string> {
   const source = new SelectedBytes(file)
   const content = await multipartBytes(file, source)
   const body = new rcp.MultipartForm({
@@ -65,13 +70,15 @@ export async function uploadCT(session: UploadSession, file: UploadFile): Promis
   const address = replyValue(task, 'uploadUrl')
   if (!address) throw new Error('reply')
   const source = new SelectedBytes(file)
-  const nonce = wireMd5(cryptoFramework.createRandom().generateRandomSync(32).data.buffer as ArrayBuffer)
-  await session.vacant(file)
-  file.uploading(0)
-  session.check()
-  session.submitted = true
-  const response = await session.putCT(address, file.name, file.size, nonce, (limit: number) => source.read(limit),
-    (ratio: number) => file.uploading(Math.floor((file.size - 1) * ratio)))
+  const response = await UploadParts.once(session, async () => {
+    const nonce = wireMd5(cryptoFramework.createRandom().generateRandomSync(32).data.buffer as ArrayBuffer)
+    await session.vacant(file)
+    file.uploading(0)
+    session.check()
+    session.submitted = true
+    return session.putCT(address, file.name, file.size, nonce, (limit: number) => source.read(limit),
+      (ratio: number) => file.uploading(Math.floor((file.size - 1) * ratio)))
+  })
   const reply = parseReply(response.raw, true)
   const data: UploadReply = reply['data'] ? reply['data'] as UploadReply : reply
   checkUploadFlags(reply)
@@ -88,6 +95,10 @@ export async function uploadCT(session: UploadSession, file: UploadFile): Promis
 export async function upload115(session: UploadSession, file: UploadFile): Promise<string> {
   if (session.platform !== 'pan115') throw new Error('unsupported')
   if (file.size > 5 * 1024 * 1024 * 1024 || (deviceInfo.sdkApiVersion < 26 && file.size > MAX_PART)) throw new Error('large')
+  return UploadParts.once(session, () => form115(session, file))
+}
+
+async function form115(session: UploadSession, file: UploadFile): Promise<string> {
   const init = await session.prepare115(file)
   const host = replyValue(init, 'host').replace(/^http:\/\//i, 'https://')
   const origin = ossOrigin(host, host.slice(8).split('.')[0])

@@ -1,6 +1,7 @@
 // AGPL-3.0-only. A share is a read-only source. Only the freshly resolved
 // original may enter the relay. Never send a public URL to the destination.
 import { Link } from '../../core/Links'
+import { MediaRefresh } from '../../media/MediaFormat'
 import { Options } from '../../transfers/TransferModel'
 import { AccountStore, CopyBinding } from '../AccountStore'
 import { baiduMedia } from '../ContentLinks'
@@ -137,6 +138,10 @@ export class ShareReader {
   private session?: ShareSession
   private download?: ShareDownload
   private lease?: TemporaryLease
+  private refresh?: MediaRefresh
+  private ticketBytes?: number
+  private renewing: boolean = false
+  private cancelRefresh?: () => void
   private parents: DriveFile[] = []
   private stopped: boolean = false
 
@@ -148,6 +153,9 @@ export class ShareReader {
   close(): void {
     if (this.stopped) return
     this.stopped = true
+    this.refresh = undefined
+    try { this.cancelRefresh?.() } catch {}
+    this.cancelRefresh = undefined
     try { this.session?.cancel() } catch {}
     try { this.download?.close() } finally { this.lease?.release() }
     this.session = undefined
@@ -232,8 +240,54 @@ export class ShareReader {
         if (ticket.source.bytes !== undefined && ticket.source.bytes !== fresh.bytes) throw new Error('copy-changed')
         ticket.source.bytes = fresh.bytes
       }
+      this.ticketBytes = ticket.source.bytes
+      this.refresh = ticket.refresh
       return ticket.source
     } catch (error) { throw shareError(error as Error) }
+  }
+
+  // A temporary original can outlive its public share. Recheck the complete
+  // share path first, then renew only the original ticket under the same lease.
+  async renew(bytes: number): Promise<DriveSource> {
+    this.check()
+    const refresh = this.refresh
+    if (!refresh) throw new Error('copy-denied')
+    if (this.renewing) throw new Error('copy-reply')
+    const item = this.origin.selected
+    if (!Number.isSafeInteger(bytes) || bytes <= 0 || this.ticketBytes !== undefined && this.ticketBytes !== bytes ||
+      item.exactBytes !== false && item.bytes > 0 && item.bytes !== bytes) throw new Error('copy-changed')
+    this.renewing = true
+    let active = true
+    const current = (): boolean => active && this.current()
+    try {
+      const selected = this.match(await this.list([]), item)
+      this.check()
+      this.origin.checkRoute(selected)
+      const next = await refresh(current, (cancel: () => void): void => {
+        if (current()) this.cancelRefresh = cancel
+        else cancel()
+      }, false)
+      // A resolver that owns another object is not a renewal of this file.
+      if (next?.release) {
+        try { next.release() } catch {}
+        throw new Error('copy-reply')
+      }
+      this.check()
+      if (!next || next.fast || !next.headers || typeof next.headers !== 'object' || Array.isArray(next.headers) ||
+        typeof next.url !== 'string' || !next.url.startsWith('https://')) throw new Error('copy-reply')
+      if (next.bytes !== bytes) throw new Error('copy-changed')
+      return { url: next.url, headers: next.headers, bytes }
+    } catch (error) {
+      this.check()
+      // The shared download resolver deliberately masks service errors.
+      // An inconclusive read does not establish that a login expired.
+      if ((error as Error).message === '无法确认原文件或登录状态，请重新打开') throw new Error('copy-reply')
+      throw shareError(error as Error)
+    } finally {
+      active = false
+      this.cancelRefresh = undefined
+      this.renewing = false
+    }
   }
 
   async verify(): Promise<void> {

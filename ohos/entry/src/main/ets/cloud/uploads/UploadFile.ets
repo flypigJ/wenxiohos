@@ -3,6 +3,7 @@
 import { fileIo as fs, hash } from '@kit.CoreFileKit'
 import { extension, mimeOf } from '../../media/MediaFormat'
 import { gcidPartBytes, pikpakBlockSize } from '../Files'
+import { PartSource } from './UploadParts'
 
 export interface UploadProgress {
   name: string
@@ -95,7 +96,7 @@ export function wireMd5(data: ArrayBuffer): string {
   return digest.digest().toLowerCase()
 }
 
-export class UploadFile {
+export class UploadFile implements PartSource {
   readonly name: string
   readonly size: number
   readonly modified: number

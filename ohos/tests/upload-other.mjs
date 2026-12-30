@@ -167,7 +167,8 @@ const stateFor=(platform='aliyun',opts={})=>{
           assert.ok(!JSON.stringify(headers).includes(access) && !url.href.includes(access))
           assert.deepEqual(Object.keys(headers),['Content-Type'])
           s.exports.push(Buffer.from(req.body))
-          jobs.get(url.searchParams.get('uploadId')).parts.push(Buffer.from(req.body))
+          if(opts.temporary && s.exports.length===1)return {statusCode:opts.temporary,headers:{}}
+          jobs.get(url.searchParams.get('uploadId')).parts[Number(url.searchParams.get('partNumber'))-1]=Buffer.from(req.body)
           s.onPut?.()
           if(opts.disconnect)throw new Error('lost PUT')
           if(opts.storageReply)req.destination(new TextEncoder().encode(opts.storageReply).buffer)
@@ -294,6 +295,22 @@ for(const platform of ['aliyun','pan123']) {
     assert.equal(row.finished,false)
     assert.equal(row.retryable,false)
     assert.equal(active.commits,0)
+  })
+
+  test(platform+' transient response retries the same bytes and part without repeating initialization or completion',async()=>{
+    const chunk=(ali?10:16)*1024*1024
+    const s=stateFor(platform,{size:chunk+3,temporary:503})
+    const row=await s.run()
+    assert.ok(row.finished,row.error)
+    assert.equal(s.writes,1)
+    assert.equal(s.commits,1)
+    const puts=s.requests.filter(r=>r.method==='PUT')
+    const first=puts.filter(r=>r.url.searchParams.get('partNumber')==='1')
+    assert.equal(first.length,2)
+    assert.equal(first[0].url.href,first[1].url.href)
+    assert.equal(puts.length,3)
+    assert.deepEqual(s.exports[0],s.exports[puts.indexOf(first[1])])
+    assert.equal(s.requests.filter(r=>r.url.pathname.endsWith('/s3_repare_upload_parts_batch')).length,ali?0:3)
   })
 
   test(platform+' never overwrites an existing or late-arriving name and verifies directory identity',async()=>{

@@ -31,7 +31,8 @@ function state() {
   const timers = new Map()
   const {DriveCopy, CopyCache, UploadTask, UploadQueue, UploadSession} = loadDrive(modules,
     ['DriveCopy','CopyCache','UploadTask','UploadQueue','UploadSession'], {
-      Date: {now: () => s.now}, setInterval: noop, clearInterval: noop,
+      Queue: {options:()=>({limit:0,retryLimit:0}),configuredLanes:()=>0}, RangePool: {cooling:()=>false},
+    Date: {now: () => s.now}, setInterval: noop, clearInterval: noop,
       setTimeout(fn, ms) { timers.set(fn, ms); return fn }, clearTimeout(fn) { timers.delete(fn) },
       mimeOf: () => '', extension: () => '', UploadRow: null, uploadError: x => x, UploadSelection: class {},
       AccountStore: {watching: () => current, ownerId: () => owner, canRelogin: () => s.verified,

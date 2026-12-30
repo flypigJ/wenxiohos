@@ -10,13 +10,13 @@ import { test } from 'node:test'
 const read = name => readFileSync(new URL('../entry/src/main/ets/' + name, import.meta.url), 'utf8')
   .replace(/^import .+$/gm, '').replace(/^export /gm, '')
 const modules = ['core/Providers.ts','core/Links.ts','transfers/TransferModel.ts','cloud/Files.ts',
-  'cloud/ContentLinks.ts','cloud/Capabilities.ts','cloud/ShareDownload.ets','transfers/DriveLength.ets',
+  'cloud/ContentLinks.ts','cloud/Capabilities.ts','cloud/ShareDownload.ets','transfers/DownloadSource.ets','transfers/RangePool.ets','transfers/DriveLength.ets',
   'cloud/uploads/UploadFile.ets','cloud/uploads/UploadTask.ets','cloud/uploads/UploadQueue.ets',
   ...['CopySource','CopyPolicy','DriveCopy','CopyTree','ShareOrigin','ShareCopy'].map(name => 'cloud/copy/' + name + '.ets')]
 const code = modules.map(read).join('\n') + '\n' +
   read('cloud/uploads/PersonalUpload.ets').match(/function uploadError[\s\S]*?\n}/)[0]
 const script = stripTypeScriptTypes(code, {mode:'transform'}) +
-  '\nreturn {createShareCopy,shareCopySelection,Options,UploadQueue,ShareDownload}'
+  '\nreturn {createShareCopy,shareCopySelection,Options,UploadQueue,ShareDownload,ShareOrigin}'
 const tick = () => new Promise(resolve => setImmediate(resolve))
 const folder = (id, name = id) => ({name, id, bytes:0, folder:true, download:''})
 const sourceFile = () => ({name:'original.bin', id:'file', bytes:6, folder:false, modified:1200,
@@ -91,6 +91,8 @@ function setup(platform = 'quark', owner = 'source-user', serialize = false) {
   }
   const env = {
     CopyRecovery:emptyCopyRecovery, AccountStore:account, DriveLogin:{open:async () => drive, expired:err => /登录已过期/.test(err.message)},
+    Queue:{options:()=>({limit:0,retryLimit:s.retryLimit??2}),configuredLanes:()=>0},
+    deviceInfo:{sdkApiVersion:26},
     ShareSession, CopyCache, OnlineReader, UploadSession, UploadRow:null, UploadSelection:class {},
     temporarySubject:async () => 'subject', TemporaryCopies:{async create() {
       s.leases++
@@ -119,11 +121,18 @@ function setup(platform = 'quark', owner = 'source-user', serialize = false) {
         assert.ok(s.pins >= 1)
         s.events.push('probe')
         await s.onProbe?.()
+        if (s.interrupt) {
+          const events=req.configuration.tracing.httpEventsHandler
+          events.onHeaderReceive({'Retry-After':'30'})
+          events.onStatusCodeReceive(s.status)
+          req.destination(s.content.buffer)
+          throw new Error('response body exceeds one byte')
+        }
         req.destination(Uint8Array.of(97).buffer)
         return {statusCode:s.status ?? 206, headers:{'Content-Range':'bytes 0-0/'+(s.measured ?? s.content.length)}}
       }, cancel() {}, close() {}}
     }},
-    downloadRefresh:() => undefined, supportsRapid:() => true,
+    downloadRefresh:() => s.refresh, supportsRapid:() => true,
     async reuseOriginal() {s.reused = true; throw new Error('unexpected write from public metadata')},
     uploadAccess:async () => 'destination-token', uploadParent:async (_, parent) => parent,
     async sendFile(session, file) {
@@ -173,6 +182,7 @@ function setup(platform = 'quark', owner = 'source-user', serialize = false) {
   const context = {cacheDir:'/cache',getApplicationContext:() => ({on() {},off() {}})}
   s.options = Object.assign(new app.Options(), {wifi:true})
   s.local = () => new app.ShareDownload(s.link,s.options,new ShareSession(s.link),()=>s.current)
+  s.reader = () => new app.ShareOrigin(s.link,s.path,s.row,s.options,()=>s.current,binding).open(()=>{})
   s.selected = app.shareCopySelection
   s.source = (file = s.row) => app.createShareCopy(context,s.link,s.path,file,s.options,() => s.current,binding)
   s.run = source => app.UploadQueue.copy(context, binding.platform, '0', Array.isArray(source) ? source : [source], '', binding)
@@ -212,14 +222,15 @@ test('only authorized rounded listings use a one-byte probe on their original ti
 })
 
 test('only explicit rate limits during a one-byte probe reach the copy queue as throttling',async()=>{
-  for(const status of [401,403,429,503]) {
+  for(const [status,interrupt] of [[401],[403],[429],[503],[429,true],[503,true]]) {
     const s=setup('feijipan','')
+    s.interrupt=interrupt
     Object.assign(s.row,{bytes:1024,exactBytes:false})
     s.status=status
     await s.run(s.source())
     await tick()
     const row=s.queue.rows()[0]
-    assert.equal(row.error.includes('频繁'),status===429,String(status))
+    assert.equal(row.error.includes('频繁'),status===429||!!interrupt,String(status))
     assert.ok(!s.events.includes('read'))
     assert.equal(s.writes.length,0)
     if(row.retryable)s.queue.remove(row.id)
@@ -514,4 +525,135 @@ test('a PikPak folder lacking an original link and a GCID fails before creating 
   assert.match(s.queue.rows()[0].error,/请先转存到个人网盘再复制/)
   assert.equal(s.dirs.length+s.writes.length+s.leases,0)
   s.check()
+})
+
+test('share renewal rechecks the whole path, retains the same lease and never requests a fast transfer',async()=>{
+  for (const [platform,owner] of [['quark','source-user'],['uc','source-user'],['quark','']]) {
+    const s=setup(platform,owner)
+    Object.assign(s.options,{quarkGuest:!owner,ucGuest:false,quarkFast:true})
+    s.entries.set('',[s.root])
+    s.entries.set(s.root.id,[s.nested])
+    s.entries.set(s.nested.id,[s.row])
+    s.path=[s.root,s.nested]
+    const reader=s.reader()
+    let refreshed=0
+    s.refresh=async(current,register,allowFast)=>{
+      assert.equal(allowFast,false)
+      assert.ok(current())
+      assert.equal(s.releases,0)
+      refreshed++
+      return {url:s.url+'?new='+refreshed,headers:{Accept:'*/*'},bytes:s.content.length}
+    }
+    const first=await reader.ticket()
+    s.refresh=()=>{throw new Error('different resolver')}
+    for (let i=1;i<=2;i++) {
+      const next=await reader.renew(s.content.length)
+      assert.deepEqual(next,{url:s.url+'?new='+i,headers:{Accept:'*/*'},bytes:6})
+    }
+    assert.equal(first.url,s.url)
+    assert.equal(refreshed,2)
+    assert.deepEqual(s.events.filter(v=>v.startsWith('list:')),Array(3).fill(['list:','list:folder','list:nested']).flat())
+    assert.equal(s.leases,owner?1:0)
+    assert.equal(s.copies.length,s.leases)
+    assert.equal(s.releases,0)
+    reader.close()
+    reader.close()
+    s.check()
+  }
+})
+
+test('share renewal refuses missing authority, changed identity, denial, replacement owners and unrelated tickets',async()=>{
+  for(const [mode,reason] of [['none','copy-denied'],['expected','copy-changed'],['folder','copy-changed'],
+    ['blocked','copy-denied'],['size','copy-changed'],['fast','copy-reply'],['owner','account'],
+    ['target','account'],['limit','rate-limit'],['sidecar','copy-reply']]){
+    const s=setup()
+    s.entries.set('',[s.root])
+    s.entries.set(s.root.id,[s.row])
+    s.path=[s.root]
+    const reader=s.reader()
+    let refreshed=0, released=0
+    if(mode!=='none')s.refresh=async()=>{
+      refreshed++
+      if(mode==='owner')s.owner='another'
+      if(mode==='target')s.bound=false
+      if(mode==='limit')throw new Error('HTTP 429')
+      return {url:s.url,headers:{},bytes:mode==='size'?7:6,fast:mode==='fast',
+        release:mode==='sidecar'?()=>released++:undefined}
+    }
+    await reader.ticket()
+    if(mode==='folder')s.root.name='changed'
+    if(mode==='blocked')s.row.restoreBlocked=true
+    await assert.rejects(reader.renew(mode==='expected'?7:6),{message:reason},mode)
+    assert.equal(refreshed,['none','expected','folder','blocked'].includes(mode)?0:1,mode)
+    assert.equal(released,mode==='sidecar'?1:0)
+    assert.equal(s.leases,1)
+    assert.equal(s.releases,0)
+    reader.close()
+    s.check()
+  }
+})
+
+test('share renewal cancels an in-flight resolver and rejects late tickets without releasing the lease twice',async()=>{
+  const s=setup()
+  const reader=s.reader()
+  let finish, cancelled=0, disposed=0
+  s.refresh=(current,register)=>new Promise(resolve=>{
+    register(()=>cancelled++)
+    finish=()=>{
+      assert.equal(current(),false)
+      resolve({url:s.url,bytes:6,headers:{},release:()=>disposed++})
+    }
+  })
+  await reader.ticket()
+  const request=reader.renew(6)
+  await tick()
+  await assert.rejects(reader.renew(6),/copy-reply/)
+  reader.close()
+  assert.equal(cancelled,1)
+  assert.equal(s.releases,1)
+  finish()
+  await assert.rejects(request,/stopped/)
+  assert.equal(disposed,1)
+  assert.equal(s.leases,1)
+  await assert.rejects(reader.renew(6),/stopped/)
+  s.check()
+})
+
+test('a refused share CDN URL can refresh without a second restore, self transfer or upload',async()=>{
+  for(const mode of ['fresh','disabled','same','budget','changed','stopped','limited']){
+    const s=setup()
+    if(mode==='disabled')s.retryLimit=0
+    let renewals=0,reads=0
+    s.onRead=()=>{
+      reads++
+      if(mode==='limited')throw Error('rate-limit')
+      if(mode!=='fresh'||reads===1)throw Error('denied')
+    }
+    s.refresh=async(current,register,allowFast)=>{
+      assert.ok(current())
+      assert.equal(allowFast,false)
+      assert.equal(s.releases,0)
+      renewals++
+      if(mode==='stopped')s.current=false
+      if(mode!=='same')s.url+='?renewed='+renewals
+      return {url:s.url,headers:{},bytes:mode==='changed'?7:s.content.length}
+    }
+    await s.run(s.source())
+    await tick()
+    assert.equal(renewals,mode==='disabled'||mode==='limited'?0:mode==='budget'?2:1,mode)
+    assert.equal(reads,mode==='fresh'?2:mode==='budget'?3:1,mode)
+    assert.equal(s.leases,1,mode)
+    assert.equal(s.copies.length,1,mode)
+    assert.equal(s.fast,false,mode)
+    assert.equal(s.writes.length,mode==='fresh'?1:0,mode)
+    assert.ok(!s.reused)
+    if(mode==='limited'){
+      const row=s.queue.rows()[0]
+      assert.ok(row.retryable)
+      assert.equal(s.active,1)
+      s.queue.remove(row.id)
+      await tick()
+    }
+    s.check()
+  }
 })

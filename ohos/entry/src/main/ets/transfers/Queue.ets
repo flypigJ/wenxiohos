@@ -802,7 +802,7 @@ export class Queue {
     return typeof value === 'number' ? value : -1
   }
 
-  private static configuredLanes(profile: string): number {
+  static configuredLanes(profile: string): number {
     const setting = Queue.connectionSetting(profile)
     if (setting >= 0) return setting
     const globalLimit = Queue.options().driveConnections

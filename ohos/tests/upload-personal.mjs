@@ -7,13 +7,13 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
-const modules = ['media/MediaFormat.ts', 'cloud/AccountCookies.ets',
+const modules = ['media/MediaFormat.ts', 'cloud/AccountCookies.ets', 'cloud/uploads/UploadParts.ts',
   ...['UploadFile', 'UploadSession', 'BaiduUpload', 'QuarkUpload', 'PersonalUpload', 'UploadSelection', 'UploadTask', 'UploadQueue']
     .map(name => 'cloud/uploads/' + name + '.ets')]
 const code = modules.map(path => readFileSync(new URL('../entry/src/main/ets/' + path, import.meta.url), 'utf8'))
   .join('\n').replace(/^(?:import .+|export \{.+\})$/gm, '').replace(/^export /gm, '')
 const load = new Function('fs', 'hash', 'util', 'picker', 'AccountStore', 'accountCookie', 'Personal', 'rcp', 'netdiskAgent',
-  'deviceInfo', 'canIUse', 'fileUri', 'CopyRecovery',
+  'deviceInfo', 'canIUse', 'fileUri', 'CopyRecovery', 'setTimeout',
   stripTypeScriptTypes(code, { mode: 'transform' }) + '\nreturn { pcsOrigin, ossOrigin, UploadQueue, UploadSession }')
 const md5 = data => createHash('md5').update(data).digest('hex')
 const quarkCookie = '__pus=fixture; __puus=fixture2'
@@ -74,6 +74,7 @@ function fixture(platform = 'quark', bytes = src) {
       state.lists++
       state.listed = parent
       if (state.remote) return state.remote.get(parent) || []
+      if (state.saved && state.readback) return state.readback()
       return state.saved ? state.after : state.before
     }
     async writeName(parent, name) { state.createFolder(parent, name) }
@@ -123,7 +124,8 @@ function fixture(platform = 'quark', bytes = src) {
   state.fs = fs
   state.device = { sdkApiVersion: 26 }
   state.api = load(fs, hash, util, picker, accountStore, async () => state.cookie, Personal, rcp, 'app',
-    state.device, () => true, { FileUri: class { isRemoteUri() { return false } } }, emptyCopyRecovery)
+    state.device, () => true, { FileUri: class { isRemoteUri() { return false } } }, emptyCopyRecovery,
+    (fn, ms) => state.timer ? state.timer(fn, ms) : setTimeout(fn, ms))
   state.context = { getApplicationContext: () => app }
   const queue = state.api.UploadQueue
   state.queue = queue
@@ -138,6 +140,7 @@ function fixture(platform = 'quark', bytes = src) {
     try {
       if (!await queue.pick(state.context, platform, state.directory, false, state.folderId)) return ''
       const [row] = await settled(state)
+      state.result = row
       if (!row.finished) throw new Error(row.error || row.phase)
       return row.name
     } finally {
@@ -297,6 +300,141 @@ for (const platform of ['quark', 'uc']) {
   })
 }
 
+test('Quark retries only the rejected part with a new authorization and merges out-of-order replies by number', async () => {
+  const s = quark(), normal = s.respond, waits = [], finished = []
+  s.timer = (fn, delay) => {waits.push(delay); fn()}
+  s.respond = async req => {
+    if (req.method === 'PUT') {
+      const index = Number(req.url.searchParams.get('partNumber'))
+      if (index === 1 && !waits.length) {
+        await new Promise(resolve => setImmediate(resolve))
+        return {statusCode: 503, body: 'Service Unavailable', headers: {'Retry-After': ['4']}}
+      }
+      finished.push(index)
+    }
+    return normal(req)
+  }
+  assert.equal(await s.run(), 'abc.txt')
+  assert.deepEqual(waits, [4000])
+  assert.deepEqual(finished, [2, 3, 1])
+  const puts = s.calls.filter(req => req.method === 'PUT')
+  assert.equal(puts.length, 4)
+  assert.equal(puts[0].body, puts[3].body)
+  assert.equal(puts[0].url.href, puts[3].url.href)
+  assert.equal(s.calls.filter(req => req.url.pathname.endsWith('/upload/auth')).length, 5)
+  const commits = s.calls.filter(req => req.method === 'POST' && req.url.hostname.endsWith('.aliyuncs.com'))
+  assert.equal(commits.length, 1)
+  assert.deepEqual([...commits[0].body.matchAll(/<PartNumber>(\d+)<\/PartNumber>/g)].map(m => m[1]), ['1','2','3'])
+  assert.equal(s.calls.filter(req => req.url.pathname.endsWith('/upload/finish')).length, 1)
+  released(s)
+})
+
+test('Quark holds a sibling that was awaiting its grant when a part is throttled, then checks ownership again', async () => {
+  for (const mode of ['ok','account','cancel']) {
+    const s = quark(), normal = s.respond
+    let release, before, timers = 0
+    const granted = new Promise(resolve => {release = resolve})
+    s.timer = (fn, ms) => {
+      assert.equal(ms, 3000)
+      timers++
+      release()
+      setImmediate(() => {
+        before = s.uploads.length
+        if (mode === 'account') s.active = false
+        if (mode === 'cancel') s.handle.onApplicationBackground()
+        fn()
+      })
+    }
+    s.respond = async req => {
+      if (req.url.pathname.endsWith('/upload/auth') && /partNumber=[23]/.test(req.body)) await granted
+      if (req.method === 'PUT' && s.uploads.length === 1) {
+        return {statusCode: 429, headers: {'Retry-After': '3'}, body: ''}
+      }
+      return normal(req)
+    }
+    if (mode === 'ok') assert.equal(await s.run(), 'abc.txt')
+    else await assert.rejects(s.run(), /已暂停|登录状态/)
+    assert.equal(before, 1)
+    assert.equal(timers, 1)
+    assert.equal(s.uploads.length, mode === 'ok' ? 4 : 1)
+    assert.equal(s.saved, mode === 'ok')
+    released(s)
+  }
+})
+
+test('Baidu repeats one temporary block only after explicit throttling delay, never a commit or an uncertain payload', async () => {
+  for (const mode of ['throttle', 'dns', 'header', 'conflict', 'denied', 'challenge', 'lost', 'commit']) {
+    const s = baidu(), normal = s.respond, waits = []
+    s.timer = (fn, delay) => {waits.push(delay); fn()}
+    s.respond = req => {
+      if (mode === 'commit' && req.url.pathname.endsWith('/create')) return {statusCode: 503, body: ''}
+      if (!req.url.pathname.endsWith('/superfile2') || s.uploads.length > 1) return normal(req)
+      if (mode === 'dns') throw Object.assign(Error('unavailable'), {code: 1007900006})
+      if (mode === 'lost') throw Object.assign(Error('interrupted'), {code: 1007900056})
+      if (mode === 'header') return {statusCode: 429, body: ''}
+      if (mode === 'denied') return {statusCode: 403, headers: {'Retry-After': '1'}, body: 'ExpiredToken'}
+      if (mode === 'challenge') return {statusCode: 503, body: '{"code":401}'}
+      if (mode === 'conflict') return {statusCode: 429, headers: {'Retry-After': '1', 'retry-after': '8'}, body: ''}
+      if (mode === 'throttle') return {statusCode: 429, headers: {'Retry-After': '2'}, body: 'Too Many Requests'}
+      return normal(req)
+    }
+    const retry = mode === 'throttle' || mode === 'dns'
+    if (retry) assert.equal(await s.run(), 'abc.txt')
+    else await assert.rejects(s.run())
+    assert.deepEqual(waits, retry ? [mode === 'throttle' ? 2000 : 1000] : [])
+    assert.equal(s.uploads.length, retry ? 2 : 1)
+    if (retry) {
+      assert.deepEqual(s.uploads[0], s.uploads[1])
+      const blocks = s.calls.filter(req => req.url.pathname.endsWith('/superfile2'))
+      assert.equal(blocks[0].url.href, blocks[1].url.href)
+      assert.notEqual(blocks[0].body, blocks[1].body)
+    }
+    assert.equal(s.calls.filter(req => req.url.pathname.endsWith('/precreate')).length, 1)
+    assert.equal(s.calls.filter(req => req.url.pathname.endsWith('/create')).length, Number(retry || mode === 'commit'))
+    released(s)
+  }
+})
+
+test('late directory visibility and connection failures share eight reads after one submission', async () => {
+  for (const visible of [5,6,7,8,9]) {
+    let count = 0
+    const s = baidu(), delays = []
+    s.timer = (fn, ms) => {delays.push(ms); fn()}
+    s.readback = () => {
+      if (++count === 2) throw Object.assign(Error('connect'), {code: 1007900007})
+      return count >= visible ? s.after : []
+    }
+    if (visible <= 8) assert.equal(await s.run(), 'abc.txt')
+    else {
+      await assert.rejects(s.run(), /未确认/)
+      assert.ok(s.result.uncertain)
+    }
+    assert.equal(count, Math.min(visible, 8))
+    assert.deepEqual(delays, Array(count - 1).fill(750))
+    assert.equal(s.calls.filter(req => req.url.pathname.endsWith('/create')).length, 1)
+    assert.equal(s.uploads.length, 1)
+    released(s)
+  }
+})
+
+test('authorization, account, quota and ambiguous listing errors stop confirmation at once', async () => {
+  for (const error of ['请求过于频繁', '登录已过期', '网盘拒绝访问', 'unknown', 'wrong-id', 'account']) {
+    let reads = 0
+    const s = baidu()
+    s.timer = (fn, ms) => {assert.fail('unexpected readback delay ' + ms)}
+    s.readback = () => {
+      reads++
+      if (error === 'wrong-id') return [{...s.after[0], grant: '2'}]
+      if (error === 'account') {s.active = false; return []}
+      throw Error(error)
+    }
+    await assert.rejects(s.run())
+    assert.equal(reads, 1)
+    assert.equal(s.calls.filter(req => req.url.pathname.endsWith('/create')).length, 1)
+    released(s)
+  }
+})
+
 test('Baidu hashes the whole file, slice and blocks, sends only the requested part and preserves 64-bit file IDs', async () => {
   const bytes = Buffer.concat([Buffer.alloc(blockSize, 18), Buffer.from('tail')])
   const s = baidu(bytes)
@@ -434,16 +572,19 @@ test('Cancellation, backgrounding and account switches stop all further reads an
   }
   const active = quark()
   const normal = active.respond
+  let pending
   active.respond = async req => {
     if (req.method !== 'PUT') return normal(req)
     return new Promise((_resolve, reject) => {
       active.cancelRequest = () => reject(new Error('private server URL and cookie'))
+      pending = active.calls.length - active.sessionCloses
       active.handle.onApplicationBackground()
     })
   }
   await assert.rejects(active.run(), /已暂停/)
   assert.equal(active.uploads.length, 1)
-  assert.equal(active.cancels, 1)
+  assert.ok(pending >= 1 && pending <= 3)
+  assert.equal(active.cancels, pending)
   assert.equal(active.saved, false)
   released(active)
 })
@@ -596,7 +737,7 @@ test('duplicate hash tasks journal both targets and a late negative reply cannot
         if (name === 'b' && full) throw new Error('copy-history')
       },
       afterDecline() {events.push('declined')},
-      client: {cancel() {events.push('cancel')}}
+      clients: new Set([{cancel() {events.push('cancel')}}])
     })
     const a = create('a'), b = create('b')
     a.bindQuarkTask('shared')

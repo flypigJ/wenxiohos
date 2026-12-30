@@ -12,7 +12,7 @@ import { DriveLogin } from './DriveLogin'
 import { ShareRestore, restoreFiles } from './Restore'
 import { personalDownload, shareDownload, shareRestore, nativeManagement, temporaryDownload } from './Capabilities'
 import { ShareDownload, ShareTicket } from './ShareDownload'
-import { ActionTile, FileAction, NameDialog, fileCommandIcon, fileMaterial, fileSummary, selectionSize } from './FileControls'
+import { ActionTile, FileAction, NameDialog, browseOnlyFolder, fileCommandIcon, fileMaterial, fileSummary, selectionSize } from './FileControls'
 import { canSelectFolder } from '../transfers/FolderWriter'
 import { EmptyList, IconAction, Sections } from '../core/Controls'
 import { cryptoFramework } from '@kit.CryptoArchitectureKit'
@@ -1090,6 +1090,7 @@ export struct CloudPanel {
 
   private selectable(): boolean {
     if (this.items.some((f: DriveFile) => f.space)) return false
+    if (this.items.length && !this.selectionRows().length) return false
     return this.drive || this.downloadable() || this.canShare() || this.link.platform === 'ilanzou' ||
       this.items.some((file: DriveFile) => !!file.download)
   }
@@ -1805,8 +1806,14 @@ export struct CloudPanel {
     this.chosen = items.map((item: DriveFile) => fileKey(item))
   }
 
+  private selectionRows(): DriveFile[] {
+    if (this.drive || this.link.platform !== 'baidu') return this.visible
+    return this.visible.filter((item: DriveFile) => !browseOnlyFolder(this.link.platform, this.drive, item))
+  }
+
   private selectAll(): void {
-    this.chosen = this.chosen.length === this.visible.length ? [] : this.visible.map((item: DriveFile) => fileKey(item))
+    const rows = this.selectionRows()
+    this.chosen = this.chosen.length === rows.length ? [] : rows.map((item: DriveFile) => fileKey(item))
   }
 
   private movable(items: DriveFile[], path: DriveFile[] = this.stack): boolean {
@@ -2931,7 +2938,7 @@ export struct CloudPanel {
       if (this.web) {
         FileAction({ icon: $r('sys.symbol.xmark'), title: '关闭', action: () => { this.closeWeb() } })
       } else if (this.picking) {
-        FileAction({ title: this.chosen.length && this.chosen.length === this.visible.length ? '取消全选' :
+        FileAction({ title: this.chosen.length && this.chosen.length === this.selectionRows().length ? '取消全选' :
             this.pageState ? '选择已加载' : '全选',
           pill: true, action: () => this.selectAll() })
       } else if (this.fastShare()) {
@@ -3174,6 +3181,15 @@ export struct CloudPanel {
 
   private folderAction(stamp: number, name: string, item: DriveFile): void {
     if (stamp !== this.folderStamp || this.busy || this.web || this.disposed) return
+    if (browseOnlyFolder(this.link.platform, this.drive, item)) {
+      // The exact visible row can be inspected until this listing expires.
+      // A path by itself cannot identify a refreshed or previously saved row.
+      if (this.account || !this.session || this.picking || this.searching || !this.listingCurrent?.() ||
+        !['打开', '详情', '复制名称'].includes(name) || !this.visible.includes(item)) return
+      const rows = this.items.filter((file: DriveFile) => file.folder && file.id === item.id)
+      if (rows.length === 1 && rows[0] === item) this.action(name, [item])
+      return
+    }
     const current = this.liveFile(item)
     if (current) this.action(name, [current])
   }

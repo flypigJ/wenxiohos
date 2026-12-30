@@ -129,6 +129,29 @@ test('Quark and UC use different origins, support nested directory and never att
     await assert.rejects(session.list('1'))
   }
 })
+test('Quark and UC apply a later page transfer denial to earlier rows without blocking direct download',async()=>{
+  for (const [domain,limit] of [['quark.cn',100],['uc.cn',50]]) {
+    const link=parseLinks('https://pan.'+domain+'/s/item')[0]
+    const file={fid:'file',file_name:'original.bin',size:9,share_fid_token:'grant'}
+    const first=[file,...Array.from({length:limit-1},(_,i)=>({fid:'d'+i,dir:1,file_name:'dir'+i}))]
+    const last={...file,fid:'last'}
+    const direct={fid:file.fid,size:file.size,download_url:'https://cdn.'+domain+'/original'}
+    for(const finalPage of [{can_transfer:false,data:{list:[last]}},
+      {data:{detail_info:{allowSave:false,list:[last]}}}]) {
+      const {ShareSession,calls}=mock([{data:{stoken:'token'}},{data:{list:first}},finalPage,{data:[direct]}])
+      const session=new ShareSession(link)
+      const rows=await session.list('')
+      assert.equal(rows.length,limit+1)
+      assert.ok(rows.every(row=>row.restoreBlocked&&!row.downloadBlocked),domain)
+      assert.equal((await session.direct(rows[0])).url,direct.download_url)
+      assert.equal(calls.length,4)
+    }
+    const {ShareSession}=mock([{data:{stoken:'token'}},{data:{list:first}},{data:{list:[{...last,can_save:false}]}}])
+    const rows=await new ShareSession(link).list('')
+    assert.ok(!rows[0].restoreBlocked)
+    assert.equal(rows.at(-1).restoreBlocked,true)
+  }
+})
 test('Aliyun cursor loops fail, missing share token errors',async()=>{
   const a=mock([{share_token:'abc'},{items:[],next_marker:'x'},{items:[],next_marker:'x'}])
   await assert.rejects(new a.ShareSession(parseLinks('https://www.alipan.com/s/abc')[0]).list(''),/分页/)

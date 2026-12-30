@@ -12,6 +12,7 @@ export interface RangeReply {
   modified: string
   date: string
   encoding: string
+  type?: string
 }
 
 export interface RangeObservation {
@@ -279,6 +280,9 @@ export class RangePool {
   private rateLimited: boolean = false
   disconnected: boolean = false
   onCancel?: () => void
+  // A copy waiting behind another transfer must still own both accounts
+  // at admission. Never start a queued read on a stale selection.
+  authorizeCopy?: () => void
   needed?: () => number[]
   observation?: RangeObservation
 
@@ -345,10 +349,47 @@ export class RangePool {
     Promise.resolve().then(() => { this.bindingChecked = false })
   }
 
-  private recordBusy(code: number, headers: rcp.ResponseHeaders): boolean {
-    if (code !== 429 && code !== 503) return false
+  // A probe or the last block can be smaller than an error page. Capture
+  // the refusal before the bounded reader cancels an oversized body.
+  static watchCopy(source: string, request: rcp.Request, transfer: rcp.TransferConfiguration):
+    (response?: rcp.Response) => string {
+    if (RangePool.cooling(source)) throw new Error('rate-limit')
+    let status = 0
+    let fields: rcp.ResponseHeaders | undefined = undefined
     let delayed = false
-    try { delayed = RangePool.defer(this.source, readField(headers, 'retry-after')) } catch {}
+    if (deviceInfo.sdkApiVersion >= 20) {
+      const events: rcp.HttpEventsHandler = {
+        onStatusCodeReceive: (code: number) => {
+          status = code
+          if (fields && !delayed) delayed = RangePool.observeDelay(source, code, fields)
+        },
+        onHeaderReceive: (incoming: rcp.ResponseHeaders) => {
+          fields = incoming
+          if (status && !delayed) delayed = RangePool.observeDelay(source, status, incoming)
+        }
+      }
+      request.configuration = { transfer, tracing: { httpEventsHandler: events } }
+    }
+    return (response?: rcp.Response): string => {
+      if (response) {
+        status = response.statusCode
+        if (!delayed) delayed = RangePool.observeDelay(source, status, response.headers)
+      }
+      if (delayed || status === 429) return 'rate-limit'
+      if (expiredStatus(status)) return RangePool.cooling(source) ? 'rate-limit' : 'denied'
+      return ''
+    }
+  }
+
+  private static observeDelay(source: string, code: number, headers: rcp.ResponseHeaders): boolean {
+    if (code !== 429 && code !== 503) return false
+    try { return RangePool.defer(source, readField(headers, 'retry-after')) } catch { return false }
+  }
+
+  limited(): boolean { return this.rateLimited || RangePool.blocked(this.host) }
+
+  private recordBusy(code: number, headers: rcp.ResponseHeaders): boolean {
+    const delayed = RangePool.observeDelay(this.source, code, headers)
     if (delayed || code === 429) this.rateLimited = true
     return delayed
   }
@@ -380,13 +421,14 @@ export class RangePool {
     consume: (reply: RangeReply) => Promise<void>, expectedSize: number = 0): Promise<void> {
     const size = piece.last - piece.first + 1
     if (this.stopped) throw new Error('cancelled')
-    if (this.rateLimited || RangePool.blocked(this.host)) throw new Error('limited')
+    if (this.limited()) throw new Error('limited')
     await Slots.take(this, size, piece.first)
     try {
       const session = this.session
       if (!session || this.stopped) throw new Error('cancelled')
-      if (this.rateLimited || RangePool.blocked(this.host)) throw new Error('limited')
+      if (this.limited()) throw new Error('limited')
       this.checkBinding()
+      this.authorizeCopy?.()
       const headers = rangeHeaders(this.original, validator)
       headers['Range'] = 'bytes=' + piece.first + '-' + piece.last
       const request = new rcp.Request(this.source, 'GET', headers)
@@ -401,6 +443,7 @@ export class RangePool {
         const events: rcp.HttpEventsHandler = {
           onStatusCodeReceive: (value: number) => {
             status = value
+            if (value === 429) this.rateLimited = true
             if (incoming && !delayed) delayed = this.recordBusy(status, incoming)
           },
           onHeaderReceive: (fields: rcp.ResponseHeaders) => {
@@ -458,7 +501,14 @@ export class RangePool {
       if (overflow) throw new Error('invalid')
       if (length !== size) throw new Error('transient')
       const h = response.headers
-      await consume({ bytes: buffer, status: code, range, tag: readField(h, 'etag'),
+      let type = ''
+      if (this.authorizeCopy) {
+        this.authorizeCopy()
+        const declared = readField(h, 'content-length')
+        if (declared && (!/^\d+$/.test(declared) || Number(declared) !== size)) throw new Error('version-changed')
+        type = readField(h, 'content-type').split(';')[0].trim().toLowerCase()
+      }
+      await consume({ bytes: buffer, status: code, range, tag: readField(h, 'etag'), type,
         encoding: readField(h, 'content-encoding'), modified: readField(h, 'last-modified'), date: readField(h, 'date') })
       if (observe && piece.first > 0 && !this.stopped) {
         // RCP times are cumulative from request start. Count a positive TLS

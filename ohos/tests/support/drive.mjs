@@ -13,7 +13,8 @@ export const emptyCopyRecovery = {async open() {
 
 export function loadDrive(files, names, env={}) {
   const listing = files.includes('drives/Pan123.ets') && !files.includes('Pan123Listing.ets') ? ['Pan123Listing.ets'] : []
-  const source = [...common,...listing,...files].map(file =>
+  const parts = files.includes('uploads/UploadSession.ets') && !files.includes('uploads/UploadParts.ts') ? ['uploads/UploadParts.ts'] : []
+  const source = [...common,...listing,...parts,...files].map(file =>
     readFileSync(new URL('../../entry/src/main/ets/cloud/' + file, import.meta.url), 'utf8')
       .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
   const context = {

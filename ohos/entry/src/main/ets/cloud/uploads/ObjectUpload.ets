@@ -7,6 +7,7 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { util } from '@kit.ArkTS'
 import { Json, Fields, Login, field, record } from '../drives/Protocol'
 import { UploadFile, MAX_PART, wireMd5 } from './UploadFile'
+import { PartOwner, UploadParts } from './UploadParts'
 
 export interface ObjectResponse {
   raw: string
@@ -16,10 +17,8 @@ export interface ObjectResponse {
 export type ObjectSender = (method: rcp.HttpMethod, address: string, headers: Fields,
   body: rcp.RequestContent | undefined, progress?: (ratio: number) => void) => Promise<ObjectResponse>
 
-export interface UploadState {
-  submitted: boolean
+export interface UploadState extends PartOwner {
   reservation?: string
-  check(): void
   checkAccount(): Promise<void>
   vacantName(name: string): Promise<void>
   vacant(file: UploadFile, reserved?: string): Promise<void>
@@ -181,24 +180,20 @@ export class ObjectUpload {
       if (!/^[A-Za-z0-9_+./=~-]{1,2048}$/.test(job)) throw new Error('reply')
     }
     state.submitted = false
-    file.uploading(0)
     const parts: string[] = []
-    for (let offset = 0; offset < file.size; offset += size) {
-      const data = await file.readPart(offset, Math.min(size, file.size - offset))
+    await UploadParts.send(state, file, size, async (index: number, data: ArrayBuffer, tick: (ratio: number) => void) => {
       if (single) {
         await state.vacant(file, reserved)
         state.submitted = true
       }
-      const n = parts.length + 1
-      const response = await this.request(file, data, job, single ? 0 : n,
-        (ratio: number) => file.uploading(offset + Math.floor((data.byteLength - 1) * ratio)))
+      const n = index + 1
+      const response = await this.request(file, data, job, single ? 0 : n, tick)
       const tag = response.etag
       if ((!single || tag) && !/^(?:[a-z0-9._-]{1,128}|"[a-z0-9._-]{1,128}")$/i.test(tag)) throw new Error('checksum')
       const digest = tag.replace(/"/g, '').toLowerCase()
       if (/^[0-9a-f]{32}$/.test(digest) && digest !== wireMd5(data)) throw new Error('checksum')
-      parts.push('<Part><PartNumber>' + n + '</PartNumber><ETag>' + tag.replace(/"/g, '&quot;') + '</ETag></Part>')
-      file.uploading(offset + data.byteLength)
-    }
+      parts[index] = '<Part><PartNumber>' + n + '</PartNumber><ETag>' + tag.replace(/"/g, '&quot;') + '</ETag></Part>'
+    }, { once: single })
     if (single) return
     await state.vacant(file, reserved)
     await state.checkAccount()

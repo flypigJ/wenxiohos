@@ -7,6 +7,7 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { util } from '@kit.ArkTS'
 import { Fields, Json, Login, field, record } from '../drives/Protocol'
 import { UploadFile, MAX_PART, wireMd5 } from './UploadFile'
+import { UploadParts } from './UploadParts'
 import { ObjectSender, ObjectResponse, UploadState } from './ObjectUpload'
 
 const QINIU = 'https://upload.qiniup.com/'
@@ -255,18 +256,21 @@ export class RecordStorage {
     const planeParts: string[] = []
     const qiniuParts: QiniuPart[] = []
     const digest = hash.createHash('md5')
-    file.uploading(0)
-    for (let start = 0; start < file.size; start += size) {
-      const data = await file.readPart(start, Math.min(size, file.size - start))
+    const inspect = (index: number, data: ArrayBuffer): void => {
       digest.update(data)
-      if (start + data.byteLength === file.size && digest.digest().toLowerCase() !== this.digest) throw new Error('changed')
-      const number = Math.floor(start / size) + 1
-      const tick = (ratio: number): void => file.uploading(start + Math.floor((data.byteLength - 1) * ratio))
+      if (index * size + data.byteLength === file.size && digest.digest().toLowerCase() !== this.digest) {
+        throw new Error('changed')
+      }
+    }
+    let token = ''
+    const send = async (index: number, data: ArrayBuffer, tick: (ratio: number) => void): Promise<void> => {
+      const number = index + 1
       if (single && !this.plane) {
         const form = new rcp.MultipartForm({ 'token': this.grant, 'key': this.key, 'fname': file.name,
           'file': { contentType: file.mime, remoteFileName: file.name, contentOrPath: { content: data } as rcp.FileContent } })
         const reply = await this.request(file, state, '', 0, form, true, tick)
-        return this.qiniuToken(reply)
+        token = this.qiniuToken(reply)
+        return
       }
       const reply = await this.request(file, state, job, single ? 0 : number, data, single, tick)
       if (this.plane) {
@@ -275,7 +279,7 @@ export class RecordStorage {
         if ((!single || tag) && !/^(?:[A-Za-z0-9._-]{1,128}|"[A-Za-z0-9._-]{1,128}")$/.test(tag)) throw new Error('checksum')
         const md5 = tag.replace(/"/g, '').toLowerCase()
         if (/^[0-9a-f]{32}$/.test(md5) && md5 !== wireMd5(data)) throw new Error('checksum')
-        if (single) return this.key
+        if (single) return
         planeParts.push('<Part><PartNumber>' + number + '</PartNumber><ETag>' + tag.replace(/"/g, '&quot;') + '</ETag></Part>')
       } else {
         const row = this.qiniuReply(reply)
@@ -285,8 +289,9 @@ export class RecordStorage {
           (row['uploadId'] !== undefined && row['uploadId'] !== job)) throw new Error('checksum')
         qiniuParts.push({ partNumber: number, etag })
       }
-      file.uploading(start + data.byteLength)
     }
+    await UploadParts.send(state, file, size, send, { once: single, sequential: true, inspect })
+    if (single) return this.plane ? this.key : token
     file.confirming()
     const body = this.plane ? '<CompleteMultipartUpload>' + planeParts.join('') + '</CompleteMultipartUpload>' :
       JSON.stringify({ 'fname': file.name, 'parts': qiniuParts })

@@ -3,6 +3,7 @@ import { util } from '@kit.ArkTS'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { netdiskAgent } from '../BaiduContent'
 import { BAIDU_BLOCK, FileHashes, UploadFile, wireMd5 } from './UploadFile'
+import { UploadParts } from './UploadParts'
 import { checkUploadFlags, parseReply, pcsOrigin, replyValue, UploadFields, UploadReply, UploadSession } from './UploadSession'
 
 function form(fields: UploadFields): string {
@@ -113,12 +114,7 @@ export async function uploadBaidu(session: UploadSession, file: UploadFile, sums
     origin = nodeFor(baiduReply((await session.send('GET', locate, { 'User-Agent': netdiskAgent })).raw, true))
     session.bindStorage(origin)
   }
-  let done = file.size
-  for (const index of indexes) done -= Math.min(BAIDU_BLOCK, file.size - index * BAIDU_BLOCK)
-  file.uploading(done)
-  for (const index of indexes) {
-    const offset = index * BAIDU_BLOCK
-    const data = await file.readPart(offset, Math.min(BAIDU_BLOCK, file.size - offset))
+  const send = async (index: number, data: ArrayBuffer, tick: (ratio: number) => void): Promise<void> => {
     if (wireMd5(data) !== sums.blocks[index]) throw new Error('changed')
     const block = new rcp.MultipartForm({
       'file': { contentType: 'application/octet-stream', remoteFileName: file.name, contentOrPath: { content: data } }
@@ -126,14 +122,12 @@ export async function uploadBaidu(session: UploadSession, file: UploadFile, sums
     const url = origin + '/rest/2.0/pcs/superfile2?' + params + '&' + form({
       'method': 'upload', 'type': 'tmpfile', 'path': path, 'uploadid': uploadId, 'partseq': String(index)
     })
-    const result = await session.send('POST', url, { 'User-Agent': netdiskAgent }, block,
-      (ratio: number) => file.uploading(done + Math.floor((data.byteLength - 1) * ratio)))
+    const result = await session.send('POST', url, { 'User-Agent': netdiskAgent }, block, tick)
     if (replyValue(baiduReply(result.raw, true), 'md5').toLowerCase() !== sums.blocks[index]) {
       throw new Error('checksum')
     }
-    done += data.byteLength
-    file.uploading(done)
   }
+  await UploadParts.send(session, file, BAIDU_BLOCK, send, { indexes })
   await session.vacant(file)
   file.confirming()
   session.submitted = true

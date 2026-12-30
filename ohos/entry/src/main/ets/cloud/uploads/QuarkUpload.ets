@@ -2,6 +2,7 @@
 import { hash } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
 import { FileHashes, MAX_PART, UploadFile, wireMd5 } from './UploadFile'
+import { UploadParts } from './UploadParts'
 import { checkUploadFlags, ossOrigin, parseReply, replyValue, UploadFields, UploadReply, UploadSession } from './UploadSession'
 
 const OSS_AGENT = 'aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit'
@@ -128,26 +129,24 @@ export class QuarkUpload {
       Math.ceil(file.size / this.partSize) > 10000) throw new Error('range')
     const parts: string[] = []
     const second = hash.createHash('md5')
-    file.uploading(0)
-    for (let start = 0; start < file.size; start += this.partSize) {
-      const n = parts.length + 1
-      const data = await file.readPart(start, Math.min(this.partSize, file.size - start))
-      second.update(data)
+    const send = async (index: number, data: ArrayBuffer, tick: (ratio: number) => void): Promise<void> => {
+      const n = index + 1
       const date = this.date()
       const auth = await this.authorize(pre, 'PUT\n\n' + mime + '\n' + date + '\nx-oss-date:' + date +
         '\nx-oss-user-agent:' + OSS_AGENT + '\n/' + bucket + '/' + object + '?partNumber=' + n + '&uploadId=' + upload)
       const head: UploadFields = { 'Authorization': auth, 'Content-Type': mime, 'Referer': this.origin + '/',
         'x-oss-date': date, 'x-oss-user-agent': OSS_AGENT }
       const target = url + '?partNumber=' + n + '&uploadId=' + encodeURIComponent(upload)
-      const result = await this.session.send('PUT', target, head, data,
-        (ratio: number) => file.uploading(start + Math.floor((data.byteLength - 1) * ratio)))
+      const result = await this.session.send('PUT', target, head, data, tick)
       const etag = result.etag
       if (!/^(?:[a-z0-9._-]{1,128}|"[a-z0-9._-]{1,128}")$/i.test(etag)) throw new Error('checksum')
       const digest = etag.replace(/"/g, '').toLowerCase()
       if (/^[a-f0-9]{32}$/.test(digest) && digest !== wireMd5(data)) throw new Error('checksum')
-      parts.push('<Part><PartNumber>' + n + '</PartNumber><ETag>' + etag.replace(/"/g, '&quot;') + '</ETag></Part>')
-      file.uploading(start + data.byteLength)
+      parts[index] = '<Part><PartNumber>' + n + '</PartNumber><ETag>' + etag.replace(/"/g, '&quot;') + '</ETag></Part>'
     }
+    await UploadParts.send(this.session, file, this.partSize, send, {
+      inspect: (_index: number, data: ArrayBuffer): void => { second.update(data) }
+    })
     if (second.digest().toLowerCase() !== sums.md5) throw new Error('changed')
     await this.session.vacant(file)
     file.confirming()

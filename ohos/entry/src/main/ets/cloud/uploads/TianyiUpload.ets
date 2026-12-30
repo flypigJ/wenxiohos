@@ -8,6 +8,7 @@ import { contentMd5 } from '../Files'
 import { DriveTransport } from '../drives/Transport'
 import { Tianyi } from '../drives/Tianyi'
 import { ObjectSender, UploadState } from './ObjectUpload'
+import { UploadParts } from './UploadParts'
 import { RapidFile, UploadFile, validName, wireMd5 } from './UploadFile'
 
 const SLICE = 10 * 1024 * 1024
@@ -323,23 +324,23 @@ export class TianyiUpload {
     return result
   }
 
-  private async put(info: SessionInfo, state: UploadState, job: string, file: UploadFile,
-    checksum: string, i: number): Promise<void> {
-    const start = i * SLICE
-    const size = Math.min(SLICE, file.size - start)
-    const bytes = await file.read(start, size)
-    if (bytes.byteLength !== size || wireMd5(bytes).toUpperCase() !== checksum) throw new Error('changed')
+  private async put(info: SessionInfo, state: UploadState, job: string, checksum: string, i: number,
+    bytes: ArrayBuffer, tick: (ratio: number) => void, targets: Map<number, string>): Promise<void> {
+    if (wireMd5(bytes).toUpperCase() !== checksum) throw new Error('changed')
     const digest = skyBase64(checksum)
     const data = await this.call(info, state, ADDRESS, 'partInfo=' + (i + 1) + '-' + digest + '&uploadFileId=' + job)
     const part = record(record(data['uploadUrls'])['partNumber_' + (i + 1)])
     skyResult(part)
     const url = field(part, ['requestURL'])
-    const headers = skyHeaders(field(part, ['requestHeader']), digest, size)
+    const headers = skyHeaders(field(part, ['requestHeader']), digest, bytes.byteLength)
     if (!tianyiEndpoint('PUT', url) || url.includes(info.session) ||
       Object.keys(headers).some((key: string) => headers[key].includes(info.session))) throw new Error('host')
+    const target = url.split('?')[0]
+    if (targets.has(i) && targets.get(i) !== target) throw new Error('host')
+    targets.set(i, target)
     await state.checkAccount()
-    const response = await this.send('PUT', url, headers, bytes, (ratio: number) =>
-      file.uploading(Math.min(file.size - 1, start + Math.floor(ratio * size))))
+    const response = await this.send('PUT', url, headers, bytes, tick)
+    targets.delete(i)
     await state.checkAccount()
     const text = response.raw.trim()
     if (text) {
@@ -368,8 +369,9 @@ export class TianyiUpload {
     const existing = field(data, ['fileDataExists'])
     if (!/^[A-Za-z0-9_.:-]{1,256}$/.test(job) || !['0', '1'].includes(existing)) throw new Error('reply')
     if (existing !== '1') {
-      file.uploading(0)
-      for (let i = 0; i < hashes.length; i++) await this.put(info, state, job, file, hashes[i], i)
+      const targets = new Map<number, string>()
+      await UploadParts.send(state, file, SLICE, (i: number, bytes: ArrayBuffer, tick: (ratio: number) => void) =>
+        this.put(info, state, job, hashes[i], i, bytes, tick, targets))
     }
     await state.vacant(file)
     await file.unchanged()

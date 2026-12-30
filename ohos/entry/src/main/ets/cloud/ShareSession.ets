@@ -1127,6 +1127,7 @@ export class ShareSession {
       if (entries.length < limit) {
         for (const row of out) {
           if (denied) row.downloadBlocked = true
+          if (this.restoreDenied) row.restoreBlocked = true
           if (row.folder) {
             if (row.downloadBlocked) this.deniedFolders.add(row.id)
           } else {

@@ -3,7 +3,7 @@
 // only the provider's temporary per-request grant. Token providers use their
 // existing account-bound adapters for metadata and credential-free PUTs for bytes.
 import { rcp } from '@kit.RemoteCommunicationKit'
-import { deviceInfo } from '@kit.BasicServicesKit'
+import { BusinessError, deviceInfo } from '@kit.BasicServicesKit'
 import { WebDisk } from '../WebDisk'
 import { CookieDrive } from '../CookieDrive'
 import { Mobile } from '../drives/Mobile'
@@ -30,6 +30,7 @@ import { TianyiUpload, tianyiEndpoint } from './TianyiUpload'
 import { Weiyun } from '../drives/Weiyun'
 import { WeiyunUpload } from './WeiyunUpload'
 import { ObjectResponse, ObjectSender, UploadState } from './ObjectUpload'
+import { UploadParts, partFailure } from './UploadParts'
 
 export type UploadFields = Record<string, string>
 export type UploadReply = Record<string, Object>
@@ -236,7 +237,8 @@ export class UploadSession implements UploadState {
   private connected: boolean = false
   readonly ali?: Aliyun
   readonly pan?: Pan123
-  private client?: rcp.Session
+  private clients: Set<rcp.Session> = new Set<rcp.Session>()
+  private partsFailed: boolean = false
   private stopped: boolean = false
   private changed: boolean = false
   private storage: string = ''
@@ -313,7 +315,7 @@ export class UploadSession implements UploadState {
   check(): void {
     if (this.changed || !this.current()) throw new Error('account')
     if (this.ambiguous) throw new Error('receipt')
-    if (this.stopped) throw new Error('cancel')
+    if (this.stopped || this.partsFailed) throw new Error('cancel')
     if (this.network && !this.network()) throw new Error('copy-wifi')
   }
 
@@ -340,7 +342,7 @@ export class UploadSession implements UploadState {
       const submitted = previous.submitted
       previous.ambiguous = true
       this.ambiguous = true
-      try { previous.client?.cancel() } catch {}
+      previous.abortParts()
       if (submitted) {
         // Keep both targets blocked in memory even if the journal is full.
         this.sent = true
@@ -350,6 +352,16 @@ export class UploadSession implements UploadState {
     }
     this.quarkTask = key
     UploadSession.quarkTasks.set(key, this)
+  }
+
+  abortParts(): void {
+    if (this.partsFailed) return
+    this.partsFailed = true
+    UploadParts.cancel(this)
+    this.clients.forEach((client: rcp.Session) => {
+      try { client.cancel() } catch {}
+    })
+    try { this.drive.close() } catch {}
   }
 
   close(changed: boolean = false): void {
@@ -362,8 +374,7 @@ export class UploadSession implements UploadState {
     this.binding = undefined
     this.storage = ''
     this.verifiedFolder = undefined
-    try { this.drive.close() } catch {}
-    try { this.client?.cancel() } catch {}
+    this.abortParts()
   }
 
   bindStorage(origin: string): void {
@@ -390,7 +401,7 @@ export class UploadSession implements UploadState {
     this.check()
   }
 
-  private async list(): Promise<DriveFile[]> {
+  private async list(readback: boolean = false): Promise<DriveFile[]> {
     await this.checkAccount()
     let entries: DriveFile[]
     try {
@@ -406,6 +417,9 @@ export class UploadSession implements UploadState {
       entries = await this.drive.list(this.parent)
     } catch (err) {
       this.check()
+      if (readback && err && [1007900006, 1007900007].includes((err as BusinessError).code)) {
+        throw new Error('network')
+      }
       if ((err as Error).message === 'space') throw new Error('space')
       throw new Error(listingFailure((err as Error).message))
     }
@@ -434,8 +448,8 @@ export class UploadSession implements UploadState {
     this.identified = true
   }
 
-  private async matches(target: string): Promise<DriveFile[]> {
-    const entries = await this.list()
+  private async matches(target: string, readback: boolean = false): Promise<DriveFile[]> {
+    const entries = await this.list(readback)
     const name = target.normalize('NFC').toLowerCase()
     return entries.filter((row: DriveFile) => row.name.normalize('NFC').toLowerCase() === name)
   }
@@ -596,9 +610,19 @@ export class UploadSession implements UploadState {
 
   private async receipt(name: string, size: number, id: string, digest: string = '',
     rapid: boolean = false): Promise<string> {
-    for (let trial = 0; trial < 4; trial++) {
-      if (trial > 0) await new Promise<void>((resolve) => setTimeout(resolve, 650))
-      const matches = await this.matches(name)
+    // Only directory reads share this visibility budget. A submitted write
+    // stays locked if the result is still missing or its identity conflicts.
+    for (let trial = 0; trial < 8; trial++) {
+      this.check()
+      if (trial > 0) await UploadParts.pause(this, 750)
+      this.check()
+      let matches: DriveFile[]
+      try { matches = await this.matches(name, true) }
+      catch (error) {
+        this.check()
+        if ((error as Error).message !== 'network' || trial === 7) throw error as Error
+        continue
+      }
       if (!matches.length) continue
       const entry = matches[0]
       const remote = this.identity(entry)
@@ -719,6 +743,14 @@ export class UploadSession implements UploadState {
   private async transmit(signed: boolean, method: rcp.HttpMethod, url: string, headers: UploadFields,
     body?: rcp.RequestContent, progress?: (ratio: number) => void): Promise<UploadResponse> {
     await this.checkAccount()
+    // A grant may have arrived during another PUT's Retry-After. Wait for
+    // every active limit and revalidate the account before creating a client.
+    let held = UploadParts.cooldown(this)
+    while (held) {
+      await held
+      await this.checkAccount()
+      held = UploadParts.cooldown(this)
+    }
     const object = signed || !!this.storage && url.startsWith(this.storage + '/')
     const pcs = this.platform === 'baidu' && url.startsWith('https://d.pcs.baidu.com/rest/2.0/pcs/file?')
     const initialize115 = this.platform === 'pan115' && method === 'POST' && url === 'https://uplb.115.com/3.0/sampleinitupload.php'
@@ -752,13 +784,13 @@ export class UploadSession implements UploadState {
       transfer,
       tracing: { httpEventsHandler: {
         onUploadProgress: (total: number, sent: number) => {
-          if (!progress || this.stopped || (!meter && this.client !== session) || !this.current()) return
+          if (!progress || this.stopped || this.partsFailed || !this.clients.has(session) || !this.current()) return
           meter?.sample(total, sent)
-          if (this.client === session && total > 0 && sent >= 0) progress(Math.min(1, sent / total))
+          if (total > 0 && sent >= 0) progress(Math.min(1, sent / total))
         }
       } }
     } })
-    this.client = session
+    this.clients.add(session)
     try {
       const request = new rcp.Request(url, method, requestHeaders, body)
       // Only byte-carrying requests have file progress. Never measure
@@ -775,13 +807,39 @@ export class UploadSession implements UploadState {
         }
       }
       let response: rcp.Response
-      try { response = await session.fetch(request) } catch {
+      // A sibling may have failed (or the account changed) while the
+      // credential check resolved, before this client joined the live set.
+      this.check()
+      try { response = await session.fetch(request) } catch (error) {
         this.check()
+        // Only resolve/connect failures are known to precede the payload.
+        // Never replay a partial/absent reply, a timeout, or a TLS rejection.
+        if (progress && !this.submitted && !length && error &&
+          [1007900006, 1007900007].includes((error as BusinessError).code)) throw partFailure(0, '', '')
         throw new Error(length > 1024 * 1024 ? 'reply' : 'network')
       }
       this.check()
       if (length > 1024 * 1024) throw new Error('reply')
       const status = response.statusCode
+      if (progress && !this.submitted && [408, 429, 500, 502, 503, 504].includes(status)) {
+        const failure = new Error(status === 429 ? 'rate-limit' : 'network')
+        const keys = Object.keys(response.headers)
+        const fields = keys.filter((key: string) => key.toLowerCase() === 'retry-after')
+        if (length > 128 || fields.length > 1 || keys.some((key: string) =>
+          /^(?:www-authenticate|location|proxy-authenticate|x-captcha-token)$/i.test(key))) {
+          throw UploadParts.noteLimit(this, failure)
+        }
+        let delay = ''
+        if (fields.length) {
+          try { delay = header(response.headers, 'retry-after') } catch { throw UploadParts.noteLimit(this, failure) }
+          if (!delay) throw UploadParts.noteLimit(this, failure)
+        }
+        let text = ''
+        for (const part of chunks) {
+          for (const byte of new Uint8Array(part)) text += String.fromCharCode(byte)
+        }
+        throw UploadParts.noteLimit(this, partFailure(status, text, delay))
+      }
       if (status === 429) throw new Error('rate-limit')
       if (this.platform === 'wopan' && signed && method === 'HEAD') {
         // An unsupported HEAD still proves reachability. Never reroute an
@@ -808,7 +866,7 @@ export class UploadSession implements UploadState {
     } finally {
       meter?.close()
       meter = undefined
-      if (this.client === session) this.client = undefined
+      this.clients.delete(session)
       try { session.close() } catch {}
     }
   }

@@ -3,6 +3,7 @@
 // a single uncommitted part. No commit request is ever replayed.
 import { contentMd5 } from '../Files'
 import { UploadFile, RapidFile, MAX_PART, SelectedBytes, validName, validParent, wireMd5 } from './UploadFile'
+import { UploadParts } from './UploadParts'
 import { checkUploadFlags, UploadReply, UploadSession, replyValue } from './UploadSession'
 import { Pan123, panFileMatches } from '../drives/Pan123'
 
@@ -28,14 +29,11 @@ function sameField(row: UploadReply, key: string, expected: string): void {
   if (row[key] !== undefined && replyValue(row, key) !== expected) throw new Error('receipt')
 }
 
-async function sendPart(session: UploadSession, file: UploadFile, start: number, length: number,
-  grant: string, contentType: string): Promise<void> {
-  const body = await file.readPart(start, length)
-  const response = await session.putPart(grant, contentType, body,
-    (progress: number) => file.uploading(start + Math.floor((length - 1) * progress)))
+async function sendPart(session: UploadSession, grant: string, contentType: string,
+  body: ArrayBuffer, tick: (ratio: number) => void): Promise<void> {
+  const response = await session.putPart(grant, contentType, body, tick)
   const etag = response.etag.replace(/^"|"$/g, '').toLowerCase()
   if (/^[0-9a-f]{32}$/.test(etag) && etag !== wireMd5(body)) throw new Error('checksum')
-  file.uploading(start + length)
 }
 
 function aliReceipt(row: UploadReply, parent: string, file: UploadFile, id: string): void {
@@ -85,14 +83,11 @@ export async function uploadAliyun(session: UploadSession, file: UploadFile): Pr
     urls.add(url)
   }
   session.submitted = false
-  file.uploading(0)
-  for (let i = 0; i < count; i++) {
+  await UploadParts.send(session, file, length, async (i: number, body: ArrayBuffer, tick: (ratio: number) => void) => {
     const part = grants.get(i + 1)
     if (!part) throw new Error('reply')
-    const offset = i * length
-    await sendPart(session, file, offset, Math.min(length, file.size - offset),
-      replyValue(part, 'upload_url'), replyValue(part, 'content_type'))
-  }
+    await sendPart(session, replyValue(part, 'upload_url'), replyValue(part, 'content_type'), body, tick)
+  })
   await session.vacant(file)
   await session.checkAccount()
   file.confirming()
@@ -204,9 +199,9 @@ export async function uploadPan123(session: UploadSession, file: UploadFile, md5
   // Do not import a general S3 credential or forward a session token.
   if (start['AccessKeyId'] || start['SecretAccessKey'] || start['SessionToken']) throw new Error('unsupported')
   const count = Math.ceil(file.size / MAX_PART)
-  const used = new Set<string>()
-  file.uploading(0)
-  for (let n = 1; n <= count; n++) {
+  const used = new Map<string, number>()
+  const targets = new Map<number, string>()
+  const authorize = async (n: number): Promise<string> => {
     await session.checkAccount()
     const result = await drive.uploadStep(count === 1 ? 'single' : 'part', {
       'StorageNode': node, 'bucket': bucket, 'key': key, 'uploadId': upload,
@@ -216,12 +211,25 @@ export async function uploadPan123(session: UploadSession, file: UploadFile, md5
     checkUploadFlags(result)
     const grants = uploadRecord(result['presignedUrls'])
     const grant = replyValue(grants, String(n))
-    if (used.has(grant)) throw new Error('reply')
+    if (used.has(grant) && used.get(grant) !== n) throw new Error('reply')
     session.checkPart(grant, n, upload)
-    used.add(grant)
-    const offset = (n - 1) * MAX_PART
-    await sendPart(session, file, offset, Math.min(MAX_PART, file.size - offset), grant, file.mime)
+    const target = grant.split('?')[0]
+    if (targets.has(n) && targets.get(n) !== target) throw new Error('host')
+    targets.set(n, target)
+    used.set(grant, n)
+    return grant
   }
+  // The drive has a single control client. Only the independent object PUTs
+  // overlap. A failed grant also stops all pending authorizations.
+  let signing = Promise.resolve()
+  const send = async (i: number, body: ArrayBuffer, tick: (ratio: number) => void): Promise<void> => {
+    const grant = signing.then(() => authorize(i + 1))
+    signing = grant.then(() => {})
+    await signing
+    await sendPart(session, await grant, file.mime, body, tick)
+    targets.delete(i + 1)
+  }
+  await UploadParts.send(session, file, MAX_PART, send, { once: count === 1 })
   await session.vacant(file)
   await session.checkAccount()
   file.confirming()
@@ -299,10 +307,12 @@ export async function uploadMobile(session: UploadSession, file: UploadFile): Pr
       if (!address) throw new Error('reply')
       const offset = i * size
       const bytes = Math.min(size, file.size - offset)
-      const source = new SelectedBytes(file, offset, bytes)
-      await session.putMobile(address, bytes, (limit: number) => source.read(limit),
-        (ratio: number) => file.uploading(offset + Math.floor((bytes - 1) * ratio)))
-      await source.complete()
+      await UploadParts.once(session, async (): Promise<void> => {
+        const source = new SelectedBytes(file, offset, bytes)
+        await session.putMobile(address, bytes, (limit: number) => source.read(limit),
+          (ratio: number) => file.uploading(offset + Math.floor((bytes - 1) * ratio)))
+        await source.complete()
+      })
       file.uploading(offset + bytes)
     }
   }

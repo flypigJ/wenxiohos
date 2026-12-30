@@ -36,7 +36,7 @@ test('multi-select download follows the selected rows, independent of unselected
 function panel() {
   const names = ['showWeb','beginAccounts','changeAccount','finishAccounts','chooseAccount','mutate','expired','loadDrive','loginContext','parent','presentSheet','closeSheet','finishSheet','clearSelection','clearFavorites','continueExpiry','restorePath',
     'load','nextPage','previous','setDirection','folderFrame','refreshFolder','folderAction','liveFile','reloadHit','canShare','canManageHit','openHit','searchBatch',
-    'action','favoriteLocation','hitFavorite','showFavorites','updateFavorite','showFavoriteRows',
+    'action','copyNames','selectable','selectionRows','selectAll','favoriteLocation','hitFavorite','showFavorites','updateFavorite','showFavoriteRows',
     'destination','beginSelection','submitDestination','chooseSpace','switchWorkspace','spaceId','readOnly','remove','movable','webEdit']
   const owner = { close() {}, async list() { throw new Error('expired') } }
   const events = []
@@ -53,7 +53,8 @@ function panel() {
   const searchModel=read('DirectorySearchModel.ts').replace(/^import .+$/gm,'').replace(/^export /gm,'')
   const restore=read('Restore.ts').replace(/^import .+$/gm,'').replace(/^export /gm,'')
   const shares=read('ShareCapabilities.ts').replace(/^import .+$/gm,'').replace(/^export /gm,'')
-  const source = [trail,direction,key,searchModel,restore,shares,'class Panel {',...names.map(method),'}'].join('\n')
+  const browseOnly=read('FileControls.ets').match(/function browseOnlyFolder\([^]*?\n\}/)[0]
+  const source = [trail,direction,key,searchModel,restore,shares,browseOnly,'class Panel {',...names.map(method),'}'].join('\n')
   const {Panel, DirectoryTrail} = new Function('AccountStore','DriveLogin','touchFeedback','Presence','webview','$r',
     stripTypeScriptTypes(source, {mode:'transform'})+'; return {Panel,DirectoryTrail}')(store,
       {expired: e => e.message === 'expired'},()=>{},{Check:'check',Off:'off'}, { WebviewController:class{} },key=>key)
@@ -450,6 +451,60 @@ test('a reused Baidu path or changed original cannot redirect a search or an old
   assert.equal(model.liveFile(file), model.items[0])
   model.items.push({...file})
   assert.equal(model.liveFile(file), undefined)
+})
+
+test('a live path-only Baidu share folder opens, shows details and copies its name without a reusable identity', () => {
+  const {model, events} = panel()
+  const folder = {id:'/视频', name:'视频', folder:true, bytes:0}
+  Object.assign(model, {
+    link:{platform:'baidu'}, drive:false, account:undefined, session:{}, listingCurrent:()=>true, stack:[],
+    items:[folder], visible:[folder], load:path=>events.push(path), onCopy:value=>events.push(value)
+  })
+  delete model.action
+  const invoke = name => model.folderAction(model.folderStamp, name, folder)
+  assert.equal(model.liveFile(folder), undefined)
+  invoke('打开')
+  invoke('复制名称')
+  invoke('详情')
+  assert.deepEqual(events, [[folder], '视频'])
+  assert.equal(model.mode, '详情')
+  assert.equal(model.target, folder)
+  assert.ok(model.sheetVisible)
+  assert.ok(model.previous(false))
+  assert.equal(model.sheetVisible, false)
+})
+
+test('path-only share rows cannot be reused after refresh, selected in bulk or used to dispatch a transfer', () => {
+  const {model, events} = panel()
+  const folder = {id:'/视频', name:'视频', folder:true, bytes:0}
+  const state = {link:{platform:'baidu'}, drive:false, account:undefined, session:{}, listingCurrent:()=>true,
+    stack:[], items:[folder], visible:[folder], picking:false, searching:false, chosen:[], downloadable:()=>true}
+  const stamp = model.folderStamp
+  Object.assign(model, state)
+  for (const name of ['多选','下载','下载到…','转存','复制到','收藏','分享','重命名','删除','原网页']) {
+    model.folderAction(stamp, name, folder)
+  }
+  model.folderAction(stamp - 1, '打开', folder)
+  model.folderAction(stamp, '打开', {...folder})
+  for (const patch of [{items:[{...folder}]}, {items:[folder,{...folder}]}, {visible:[]}, {picking:true},
+    {searching:true}, {listingCurrent:()=>false}, {listingCurrent:undefined}, {session:undefined},
+    {drive:true}, {account:{}}]) {
+    Object.assign(model, state, patch)
+    for (const name of ['打开','详情','复制名称']) model.folderAction(stamp, name, folder)
+  }
+  assert.deepEqual(events, [])
+  Object.assign(model, state)
+  assert.equal(model.selectable(), false)
+  const child = {...folder, id:'/资料', name:'资料', grant:'42'}
+  const file = {id:'64', name:'影片', folder:false, bytes:10}
+  model.items = model.visible = [folder, child, file]
+  assert.equal(model.selectable(), true)
+  model.selectAll()
+  assert.deepEqual(model.chosen, ['d:/资料','f:64'])
+  model.selectAll()
+  assert.deepEqual(model.chosen, [])
+  model.folderAction(stamp,'下载',child)
+  assert.deepEqual(events, [['下载',child]])
 })
 
 test('resuming a share after login rejects a different Baidu folder or original digest and preserves file kind', async () => {

@@ -1,5 +1,6 @@
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { MediaRefresh, MediaSourceTicket } from './MediaFormat'
+import { RangePool } from '../transfers/RangePool'
 import { Pan115Ticket } from '../transfers/Pan115Ticket'
 
 export function privateSource(url: string, headers: Record<string, string>, cloud: boolean): boolean {
@@ -22,14 +23,16 @@ export function previewError(reason: string): string {
 }
 
 function field(headers: rcp.ResponseHeaders, name: string): string {
+  let found: string | undefined = undefined
   for (const key of Object.keys(headers)) {
     if (key.toLowerCase() !== name) continue
-    const value = headers[key]
-    if (typeof value === 'string') return value.trim()
-    if (Array.isArray(value) && value.length === 1) return value[0].trim()
-    throw new Error('changed')
+    if (found !== undefined) throw new Error('changed')
+    const raw = headers[key]
+    const value = Array.isArray(raw) && raw.length === 1 ? raw[0] : raw
+    if (typeof value !== 'string') throw new Error('changed')
+    found = value.trim()
   }
-  return ''
+  return found ?? ''
 }
 
 export interface MediaBlock {
@@ -43,6 +46,9 @@ export interface MediaBlock {
 // headers. Neither the player nor a remote document can supply a different URL.
 export class OnlineReader {
   private session: rcp.Session
+  private readonly transfer: rcp.TransferConfiguration = {
+    autoRedirect: false, timeout: { connectMs: 9000, transferMs: 45000 }
+  }
   private source: string
   private authorization: Record<string, string> = {}
   private request?: rcp.Request
@@ -98,9 +104,8 @@ export class OnlineReader {
       this.ticket = Pan115Ticket.from(this.source)
       this.authorized = authorized
     }
-    this.session = rcp.createSession({ requestConfiguration: {
-      transfer: { autoRedirect: !fixed, timeout: { connectMs: 9000, transferMs: 45000 } }
-    } })
+    this.transfer.autoRedirect = !fixed
+    this.session = rcp.createSession({ requestConfiguration: { transfer: this.transfer } })
   }
 
   cancel(): void {
@@ -151,6 +156,7 @@ export class OnlineReader {
       count += part.byteLength
     }
     let response: rcp.Response
+    let refusal: ((reply?: rcp.Response) => string) | undefined = undefined
     let admitted = false
     try {
       if (this.ticket) {
@@ -161,9 +167,13 @@ export class OnlineReader {
         }
       }
       this.request = request
+      if (purposeCopy) refusal = RangePool.watchCopy(this.source, request, this.transfer)
       response = await this.session.fetch(request)
-    } catch {
+    } catch (error) {
       if (this.generation !== serial || this.request !== request) throw new Error('cancelled')
+      if (purposeCopy && !refusal) throw error as Error
+      const reason = refusal?.()
+      if (reason) throw new Error(reason)
       if (excess) throw new Error(range ? 'range' : 'limit')
       throw new Error('network')
     } finally {
@@ -172,7 +182,8 @@ export class OnlineReader {
     }
     if (this.generation !== serial) throw new Error('cancelled')
     const code = response.statusCode
-    if (purposeCopy && code === 429) throw new Error('rate-limit')
+    const reason = refusal?.(response)
+    if (reason) throw new Error(reason)
     if (code === 401 || code === 403) throw new Error('denied')
     if (code >= 300 && code < 400) throw new Error('redirect')
     if (code !== 200 && code !== 206) throw new Error('network')

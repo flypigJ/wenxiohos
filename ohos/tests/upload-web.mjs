@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto'
 import {readFileSync} from 'node:fs'
 import {stripTypeScriptTypes} from 'node:module'
 
-const names=['Files.ts','ContentLinks.ts','WebDisk.ets','CookieDrive.ets','AccountCookies.ets',
+const names=['Files.ts','ContentLinks.ts','WebDisk.ets','CookieDrive.ets','AccountCookies.ets','uploads/UploadParts.ts',
   ...['UploadFile','UploadGrant','UploadSession','WebUpload','PersonalUpload'].map(name=>'uploads/'+name+'.ets')]
 const code=names.map(name=>readFileSync(new URL('../entry/src/main/ets/cloud/'+name,import.meta.url),'utf8')
   .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')

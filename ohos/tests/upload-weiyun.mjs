@@ -18,8 +18,8 @@ const taskpool={async execute(fn,...args){
   return fn(...moved)
 }}
 const util={Base64Helper:class{encodeToStringSync(b){return Buffer.from(b).toString('base64')}}}
-const parts=loadDrive(['uploads/WeiyunUploadHash.ts','uploads/UploadFile.ets'],
-  ['weiyunCheckpoint','validName','MAX_PART','record','field','dataRows'])
+const parts=loadDrive(['uploads/WeiyunUploadHash.ts','uploads/UploadFile.ets','uploads/UploadParts.ts'],
+  ['weiyunCheckpoint','validName','MAX_PART','record','field','dataRows','UploadParts'])
 function loader(env={}){
   const values={hash,taskpool,util,...parts,...env}
   return new Function(...Object.keys(values),stripTypeScriptTypes(code,{mode:'transform'})+
