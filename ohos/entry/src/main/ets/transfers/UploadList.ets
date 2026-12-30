@@ -134,6 +134,7 @@ export struct UploadList {
   @Prop @Watch('sync') filter: number = 0
   @Prop @Watch('sync') active: boolean = false
   @Prop inset: number = 8
+  @Prop allowOpen: boolean = true
   onOpen: (platform: string, id: string) => void = () => {}
   onCopy: (value: string) => Promise<boolean> = () => Promise.resolve(false)
   @State private rows: UploadView[] = []
@@ -267,7 +268,7 @@ export struct UploadList {
   }
 
   private openFolder(view: UploadView): void {
-    if (this.opening) return
+    if (!this.allowOpen || this.opening) return
     const item = this.live(view)
     if (!item || !uploadFolder(view)) return
     if (this.inspecting) {
@@ -285,7 +286,7 @@ export struct UploadList {
     this.opening = undefined
     this.detail = undefined
     this.clearResults()
-    if (item && view && uploadFolder(view)) this.onOpen(item.platform, item.id)
+    if (this.allowOpen && item && view && uploadFolder(view)) this.onOpen(item.platform, item.id)
   }
 
   private async copyName(view: UploadView): Promise<void> {
@@ -373,7 +374,7 @@ export struct UploadList {
         MenuItem({ content: '核对结果', symbolEndIcon: fileCommandIcon('核对结果', $r('sys.symbol.magnifyingglass')) })
           .onClick(() => this.checkReceipt(view))
       }
-      if (uploadFolder(view)) {
+      if (this.allowOpen && uploadFolder(view)) {
         MenuItem({ content: '打开目标目录', symbolEndIcon: fileCommandIcon('打开目标目录', $r('sys.symbol.folder')) })
           .onClick(() => this.openFolder(view))
       }
@@ -389,7 +390,7 @@ export struct UploadList {
       if (canCheck(view.item)) {
         Button('核对结果').attributeModifier(pressLight).height(44).layoutWeight(1).fontSize(15)
           .enabled(!this.continuing).onClick(() => this.checkReceipt(view))
-      } else if (uploadFolder(view)) {
+      } else if (this.allowOpen && uploadFolder(view)) {
         Button('打开目标目录').attributeModifier(pressLight).height(44).layoutWeight(1).fontSize(15)
           .backgroundColor($r('app.color.soft')).fontColor($r('app.color.link'))
           .onClick(() => this.openFolder(view))

@@ -1065,7 +1065,7 @@ async function revisit(t,mode){
   await index.openShared()
   const source=readFileSync(new URL('../entry/src/main/ets/cloud/CloudPanel.ets',import.meta.url),'utf8')
   const methods=['loadDrive','bindFavorites','clearFavorites','showFavoriteRows','locateFavorite','favoriteOpened',
-    'watchLogin','loginContext','showWeb','failure','expired','clearSelection','parent','stopSearch','closeSheet'].map(name=>{
+    'watchLogin','loginContext','showWeb','failure','expired','clearSelection','parent','stopSearch','finishVisit','closeSheet'].map(name=>{
     const start=source.search(new RegExp('^  private (?:async )?'+name+'\\(','m'))
     assert.notEqual(start,-1,name)
     return source.slice(start,source.indexOf('\n  }',start)+4)

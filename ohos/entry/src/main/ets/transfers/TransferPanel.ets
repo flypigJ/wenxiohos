@@ -220,8 +220,12 @@ export struct TransferPanel {
   @Prop tint: string = ''
   @Prop frosted: boolean = false
   @Prop @Watch('syncTimer') activeTab: boolean = false
+  @Prop @Watch('syncTimer') foreground: boolean = true
+  @Prop nested: boolean = false
   @Prop bottomInset: number = 8
   @Prop @Watch('refresh') revision: number = 0
+  onBackReady?: (handler: () => boolean) => () => void
+  onBack: (handler: () => boolean) => void = () => {}
   onPlay: (url: string, title: string) => void = () => {}
   onPlayDuringDownload: (item: Download) => void = () => {}
   onPreview: (path: string, title: string) => void = () => {}
@@ -230,6 +234,7 @@ export struct TransferPanel {
   @State private expanded: string[] = []
   @State private selected: string[] = []
   @State private operating: boolean = false
+  @State private leaving: boolean = false
   @State private settings: boolean = false
   @State private folderLabel: string = ''
   @State private choosingFolder: boolean = false
@@ -269,14 +274,37 @@ export struct TransferPanel {
   private timer: number = -1
   private exportRevision: number = 0
   private loginRevision: number = 0
+  private panelBack?: () => boolean
+  private releaseBack?: () => void
 
-  aboutToAppear(): void { this.syncTimer() }
+  aboutToAppear(): void {
+    if (this.nested) {
+      const back = (): boolean => this.previous()
+      this.panelBack = back
+      this.releaseBack = this.onBackReady?.(back)
+    }
+    this.syncTimer()
+  }
+
+  private previous(): boolean {
+    if (this.leaving || !this.activeTab || !this.foreground) return true
+    if (this.inspecting) this.inspecting = false
+    else if (this.settings) this.settings = false
+    else if (this.selected.length) this.selected = []
+    else {
+      // The outgoing destination can still be mounted during the next push.
+      this.leaving = true
+      this.syncTimer()
+      return false
+    }
+    return true
+  }
 
   private syncTimer(): void {
     this.loginRevision++
     if (this.timer >= 0) clearInterval(this.timer)
     this.timer = -1
-    if (!this.activeTab) return
+    if (this.leaving || !this.activeTab || !this.foreground) return
     this.refresh()
     this.reconcile()
     let lastSync = Date.now()
@@ -291,6 +319,9 @@ export struct TransferPanel {
   }
 
   aboutToDisappear(): void {
+    this.panelBack = undefined
+    this.releaseBack?.()
+    this.releaseBack = undefined
     this.loginRevision++
     this.folderRevision++
     this.choosingFolder = false
@@ -305,7 +336,7 @@ export struct TransferPanel {
       await Queue.reconcile()
       if (this.timer >= 0) this.refresh()
     } catch (_) {
-      this.warning = '未能同步系统下载任务'
+      if (this.timer >= 0) this.warning = '未能同步系统下载任务'
     }
   }
 
@@ -781,10 +812,12 @@ export struct TransferPanel {
           else this.refreshReviews()
         } })
       }
-      IconAction({ glyph: $r('sys.symbol.folder'), label: '查看临时目录', action: () => {
-        this.viewCopy = row
-        this.settings = false
-      } })
+      if (!this.nested) {
+        IconAction({ glyph: $r('sys.symbol.folder'), label: '查看临时目录', action: () => {
+          this.viewCopy = row
+          this.settings = false
+        } })
+      }
     }.width('100%').padding({ top: 8, bottom: 8 })
   }
 
@@ -1055,7 +1088,15 @@ export struct TransferPanel {
   build() {
     Column({ space: 14 }) {
       Row() {
-        Text(this.uploads ? '上传' : '传输').fontSize(30).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+        if (this.nested) {
+          IconAction({ action: () => {
+            if (this.panelBack && this.activeTab && this.foreground) this.onBack(this.panelBack)
+          } })
+            .margin({ right: 8 })
+        }
+        Text(this.uploads ? '上传' : '传输').fontSize(this.nested ? 20 : 30)
+          .fontWeight(this.nested ? FontWeight.Medium : FontWeight.Bold).fontColor($r('app.color.ink'))
+          .maxLines(1).maxFontScale(this.nested ? 1.3 : 2)
         Blank()
         if (this.selected.length) {
           TransferChoice({ title: this.selected.length === this.visibleCount ? '取消全选' : '全选', tap: () => this.selectVisible() })
@@ -1086,7 +1127,7 @@ export struct TransferPanel {
             this.choosingFolder = false
             const row = this.viewCopy
             this.viewCopy = undefined
-            if (row && this.activeTab && !this.settings) this.onTemporary(row.platform, row.id)
+            if (row && !this.nested && this.activeTab && !this.settings) this.onTemporary(row.platform, row.id)
           } })
       if (this.selected.length > 0) {
         Row({ space: 6 }) {
@@ -1101,12 +1142,12 @@ export struct TransferPanel {
         Sections({ labels: ['全部', '未完成', '已完成'], selected: this.tab, choose: (i: number) => this.chooseTab(i) })
       }
       if (this.uploads) {
-        UploadList({ tint: this.tint, frosted: this.frosted, active: this.activeTab, filter: this.uploadFilter,
-          inset: this.bottomInset, onOpen: this.onOpen, onCopy: this.onCopy }).layoutWeight(1)
+        UploadList({ tint: this.tint, frosted: this.frosted, active: this.activeTab && !this.leaving, filter: this.uploadFilter,
+          inset: this.bottomInset, allowOpen: !this.nested, onOpen: this.onOpen, onCopy: this.onCopy }).layoutWeight(1)
       } else {
         this.downloads()
       }
-    }.width('100%').height('100%').backgroundColor(Color.Transparent).enabled(!this.operating)
+    }.width('100%').height('100%').backgroundColor(Color.Transparent).enabled(!this.operating && !this.leaving)
       .padding({ left: 16, right: 16, top: 16 })
       .bindSheet($$this.inspecting, this.diagnostics(), { height: SheetSize.FIT_CONTENT,
         title: { title: '下载详情' }, showClose: true })

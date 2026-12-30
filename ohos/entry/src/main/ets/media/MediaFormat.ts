@@ -117,28 +117,53 @@ export function textDocumentName(name: string): boolean {
     textSuffixes.has(suffix)
 }
 
+// HarmonyOS UTD types are candidates only. Preview Kit still checks the
+// individual local URI with canPreview before opening any Office file.
+const officeTypes: Record<string, string> = {
+  'ofd': 'general.ofd', 'doc': 'application/msword', 'xls': 'application/vnd.ms-excel',
+  'ppt': 'application/vnd.ms-powerpoint', 'rtf': 'text/rtf',
+  'docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'xlsm': 'application/vnd.ms-excel.sheet.macroEnabled.12',
+  'xlsb': 'application/vnd.ms-excel.sheet.binary.macroEnabled.12',
+  'ods': 'application/vnd.oasis.opendocument.spreadsheet',
+  'odt': 'application/vnd.oasis.opendocument.text',
+  'odp': 'application/vnd.oasis.opendocument.presentation'
+}
+
+const mediaTypes: Record<string, string> = {
+  'mp3': 'audio/mpeg', 'aac': 'audio/aac', 'flac': 'audio/flac', 'wav': 'audio/wav',
+  'm4a': 'audio/mp4', 'ogg': 'audio/ogg', 'ape': 'audio/ape', 'opus': 'audio/opus',
+  'amr': 'audio/amr', 'avi': 'video/x-msvideo', '3gp': 'video/3gpp', 'm4v': 'video/mp4', 'flv': 'video/x-flv',
+  'mp4': 'video/mp4', 'mkv': 'video/x-matroska', 'mov': 'video/quicktime', 'wmv': 'video/x-ms-wmv',
+  'm3u8': 'application/vnd.apple.mpegurl', 'webm': 'video/webm', 'ts': 'video/mp2t',
+  'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'png': 'image/png', 'webp': 'image/webp',
+  'bmp': 'image/bmp', 'gif': 'image/gif', 'heic': 'image/heic', 'avif': 'image/avif',
+  'heif': 'image/heif', 'pdf': 'application/pdf'
+}
+
 export function officeFormat(ext: string): boolean {
-  return /^(docx?|xlsx?|pptx?|ofd)$/.test(ext)
+  return typeof officeTypes[ext] === 'string'
 }
 
 export function mimeOf(ext: string): string {
-  const types: Record<string, string> = {
-    'mp3': 'audio/mpeg', 'aac': 'audio/aac', 'flac': 'audio/flac', 'wav': 'audio/wav',
-    'm4a': 'audio/mp4', 'ogg': 'audio/ogg', 'ape': 'audio/ape', 'opus': 'audio/opus',
-    'amr': 'audio/amr', 'avi': 'video/x-msvideo', '3gp': 'video/3gpp', 'm4v': 'video/mp4', 'flv': 'video/x-flv',
-    'mp4': 'video/mp4', 'mkv': 'video/x-matroska', 'mov': 'video/quicktime',
-    'm3u8': 'application/vnd.apple.mpegurl', 'webm': 'video/webm', 'ts': 'video/mp2t',
-    'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'png': 'image/png', 'webp': 'image/webp',
-    'bmp': 'image/bmp', 'gif': 'image/gif', 'heic': 'image/heic', 'avif': 'image/avif',
-    'heif': 'image/heif', 'ofd': 'general.ofd',
-    'pdf': 'application/pdf', 'doc': 'application/msword', 'xls': 'application/vnd.ms-excel',
-    'ppt': 'application/vnd.ms-powerpoint',
-    'docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    'pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
-  }
   if (ext !== 'ts' && textSuffixes.has(ext)) return 'text/plain'
-  return types[ext] ?? 'application/octet-stream'
+  if (officeFormat(ext)) return officeTypes[ext]
+  return typeof mediaTypes[ext] === 'string' ? mediaTypes[ext] : 'application/octet-stream'
+}
+
+// Use the literal filename, never the signed URL or a query-like part of
+// the filename. Search and the tap action must agree on the preview type.
+export function filePreviewCategory(name: string): string {
+  const dot = name.lastIndexOf('.')
+  const ext = dot < 0 ? '' : name.slice(dot + 1).toLowerCase()
+  const mime = mimeOf(ext)
+  if (mime.startsWith('video/') || ext === 'm3u8') return 'video'
+  if (mime.startsWith('audio/')) return 'audio'
+  if (mime.startsWith('image/')) return 'image'
+  if (ext === 'pdf' || officeFormat(ext) || textDocumentName(name)) return 'document'
+  return ''
 }
 
 function parseTimestamp(input: string): number {

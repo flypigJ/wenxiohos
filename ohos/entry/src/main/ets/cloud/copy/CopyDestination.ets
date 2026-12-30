@@ -28,6 +28,15 @@ interface TargetAccount {
   current: () => boolean
 }
 
+interface TargetVisit {
+  select: (row: DriveFile) => void
+  back: (handler: () => boolean) => void
+  close: () => void
+  error: (err: Error) => void
+  verify: (owner: Personal) => Promise<void>
+  commit: (id: string, directory?: DriveFile, path?: DriveFile[]) => Promise<void>
+}
+
 @Component
 export struct CopyDestination {
   platform: string = ''
@@ -51,6 +60,8 @@ export struct CopyDestination {
   private source: () => boolean = () => false
   private family: boolean = false
   private back?: () => boolean
+  private visit?: TargetVisit
+  private openRound: number = 0
   private disposed: boolean = false
   private submitting: boolean = false
 
@@ -75,8 +86,21 @@ export struct CopyDestination {
     }
     this.entries = options
     this.onBackReady((): boolean => {
+      if (this.disposed) return false
       if (this.submitting || this.back?.()) return true
-      if (!this.browsing) return false
+      if (!this.browsing && !this.opening) return false
+      const target = this.target
+      if (!this.choosingSpace && target?.platform === 'ctfile' && this.owner &&
+        this.binding?.ownerId === target.id && this.source() && target.current() && this.binding.valid()) {
+        if (this.owner.uploadSpace()) this.showTarget(true)
+        else {
+          // Root verification can still be reconnecting, with its workspace
+          // temporarily cleared. Retire that reader before opening the list.
+          this.reset()
+          this.choose(target)
+        }
+        return true
+      }
       this.reset()
       return true
     })
@@ -84,11 +108,16 @@ export struct CopyDestination {
 
   aboutToDisappear(): void {
     this.disposed = true
+    this.visit = undefined
+    this.back = undefined
     this.owner?.close()
   }
 
   private reset(): void {
     if (this.submitting || this.disposed) return
+    this.openRound++
+    this.opening = ''
+    this.visit = undefined
     this.back = undefined
     this.owner?.close()
     this.owner = undefined
@@ -98,18 +127,52 @@ export struct CopyDestination {
     this.choosingSpace = false
   }
 
+  // The same reader may browse a different space next. Retire the entire
+  // child callback set together, including delayed root errors and commits.
+  private showTarget(spaces: boolean): void {
+    let visit: TargetVisit
+    const active = (): boolean => !this.disposed && this.visit === visit
+    visit = {
+      select: (row: DriveFile) => { if (active() && spaces) this.selectSpace(row) },
+      back: (handler: () => boolean) => { if (active() && !spaces) this.back = handler },
+      close: () => { if (active()) this.reset() },
+      error: (err: Error) => {
+        if (!active()) return
+        if (spaces) { this.notify('未能读取目标空间'); return }
+        if (err.message === 'space') this.notify('请选择本人可写的网盘空间')
+        else if (err.message === 'account') this.notify('无法核实目标账号，请重新登录')
+        else if (DriveLogin.expired(err)) this.notify('目标网盘登录已过期')
+        else return
+        this.reset()
+      },
+      verify: async (owner: Personal): Promise<void> => {
+        if (!active() || spaces) throw new Error('account')
+        await this.verify(owner)
+        if (!active()) throw new Error('account')
+      },
+      commit: async (id: string, directory?: DriveFile, path?: DriveFile[]): Promise<void> => {
+        if (active() && !spaces) await this.submit(id, directory, path)
+      }
+    }
+    this.back = undefined
+    this.visit = visit
+    this.choosingSpace = spaces
+  }
+
   private notify(message: string): void {
     if (!this.disposed) this.getUIContext().getPromptAction().showToast({ message })
   }
 
   private async choose(target: TargetAccount): Promise<void> {
     if (this.disposed || this.browsing || this.opening) return
+    const round = ++this.openRound
+    const current = (): boolean => !this.disposed && this.openRound === round
     this.opening = target.platform + ':' + target.id
     try {
       if (!this.source() || !target.current()) throw new Error('account')
       const binding = AccountStore.bindCopy(target.platform, target.id, this.platform, !!this.share)
       const owner = await DriveLogin.open(target.platform, binding)
-      if (this.disposed || !this.source() || !target.current() || !binding.valid()) {
+      if (!current() || !this.source() || !target.current() || !binding.valid()) {
         owner?.close()
         throw new Error('account')
       }
@@ -117,21 +180,21 @@ export struct CopyDestination {
       if (target.platform === 'ctfile') {
         try {
           await owner.connect()
-          if (this.disposed || !this.source() || !target.current() || !binding.valid()) throw new Error('account')
+          if (!current() || !this.source() || !target.current() || !binding.valid()) throw new Error('account')
         } catch (err) {
           owner.close()
           throw err as Error
         }
-        this.choosingSpace = true
       }
       this.owner = owner
       this.binding = binding
       this.target = target
+      this.showTarget(target.platform === 'ctfile')
       this.browsing = true
     } catch {
-      this.notify('请重新登录网盘后再复制')
+      if (current()) this.notify('请重新登录网盘后再复制')
     } finally {
-      if (!this.disposed) this.opening = ''
+      if (current()) this.opening = ''
     }
   }
 
@@ -151,9 +214,10 @@ export struct CopyDestination {
       await owner.connect(false, id)
       if (owner.uploadSpace() !== id) throw new Error('space')
       await this.verify(owner)
-      if (!this.disposed && this.owner === owner && this.source() && this.target?.current() && binding.valid()) {
-        this.choosingSpace = false
+      if (this.disposed || this.owner !== owner || !this.source() || !this.target?.current() || !binding.valid()) {
+        throw new Error('account')
       }
+      this.showTarget(false)
     } catch {
       this.notify('未能确认目标空间，请重新选择网盘')
       this.submitting = false
@@ -198,7 +262,7 @@ export struct CopyDestination {
     const owner = this.owner
     const target = this.target
     const binding = this.binding
-    if (this.disposed || this.submitting || !owner || !target || !binding) return
+    if (this.disposed || this.submitting || this.choosingSpace || !owner || !target || !binding) return
     if (!this.source() || !target.current() || !binding.valid()) {
       this.notify('账号已变更，请重新选择文件')
       this.close()
@@ -240,28 +304,14 @@ export struct CopyDestination {
   }
 
   build() {
-    if (this.browsing && this.owner && this.target && this.choosingSpace) {
+    if (this.browsing && this.owner && this.target && this.visit && this.choosingSpace) {
       SpaceChooser({ owner: this.owner, platform: this.target.platform,
-        onSelect: (row: DriveFile) => { this.selectSpace(row) },
-        close: () => this.reset(), onError: () => this.notify('未能读取目标空间') })
-    } else if (this.browsing && this.owner && this.target) {
+        onSelect: this.visit.select, close: this.visit.close, onError: this.visit.error })
+    } else if (this.browsing && this.owner && this.target && this.visit) {
       Destination({ owner: this.owner, platform: this.target.platform, copying: true, selection: this.destinationNames(),
-        verifyTarget: (owner: Personal) => this.verify(owner),
+        verifyTarget: this.visit.verify,
         title: this.target.label + (this.target.name ? ' · ' + this.target.name : ''),
-        close: () => this.reset(), commit: (id: string, directory?: DriveFile, path?: DriveFile[]) => this.submit(id, directory, path),
-        onError: (err: Error) => {
-          if (err.message === 'space') {
-            this.notify('请选择本人可写的网盘空间')
-            this.reset()
-          } else if (err.message === 'account') {
-            this.notify('无法核实目标账号，请重新登录')
-            this.reset()
-          } else if (DriveLogin.expired(err)) {
-            this.notify('目标网盘登录已过期')
-            this.reset()
-          }
-        },
-        onBackReady: (back: () => boolean) => { this.back = back } })
+        close: this.visit.close, commit: this.visit.commit, onError: this.visit.error, onBackReady: this.visit.back })
     } else {
       Column() {
         Row({ space: 8 }) {

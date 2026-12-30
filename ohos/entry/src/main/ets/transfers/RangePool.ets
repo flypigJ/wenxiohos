@@ -147,25 +147,27 @@ class Slots {
   }
 
   static admit(): void {
-    // A 512-lane Quark task uses 128 KiB blocks. Concurrent 256 KiB
-    // workers count twice, including buffers still being written to disk.
-    while (Slots.queue.length && Slots.used < 512) {
+    // Skip owners at their own cap, but let free bytes accumulate for the
+    // first eligible request. Otherwise a busy 128 KiB stream can claim
+    // every release before a waiting 256 KiB request ever fits.
+    const budget = 64 * 1024 * 1024
+    while (Slots.queue.length && Slots.used < 512 && Slots.bytes < budget) {
       const index = Slots.queue.findIndex((w: WaitingRange) =>
-        (Slots.live.get(w.owner) ?? 0) < w.owner.limit() && Slots.bytes + w.size <= 64 * 1024 * 1024)
+        (Slots.live.get(w.owner) ?? 0) < w.owner.limit())
       if (index < 0) return
       const first = Slots.queue[index]
       const needed = first.owner.needed?.()
+      let choice = index
       if (needed?.length && !needed.includes(first.offset)) {
-        // Swap only this owner's waiting slots. Other files keep their exact
-        // place, and the replacement must fit the remaining memory budget.
         const preferred = Slots.queue.findIndex((w: WaitingRange) => w.owner === first.owner &&
-          needed.includes(w.offset) && Slots.bytes + w.size <= 64 * 1024 * 1024)
-        if (preferred >= 0) {
-          Slots.queue[index] = Slots.queue[preferred]
-          Slots.queue[preferred] = first
-        }
+          needed.includes(w.offset))
+        if (preferred >= 0) choice = preferred
       }
-      const next = Slots.queue.splice(index, 1)[0]
+      // Only swap this owner's slots once the chosen offset can start.
+      const next = Slots.queue[choice]
+      if (Slots.bytes + next.size > budget) return
+      if (choice !== index) Slots.queue[choice] = first
+      Slots.queue.splice(index, 1)
       Slots.live.set(next.owner, (Slots.live.get(next.owner) ?? 0) + 1)
       Slots.bytes += next.size
       Slots.used++

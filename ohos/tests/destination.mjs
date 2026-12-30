@@ -317,3 +317,23 @@ test('a dismissed sheet ignores late errors and queued write taps even before di
   view.createFolder('late')
   assert.deepEqual(writes, [])
 })
+
+test('the move checkmark stays inactive in the original folder and while filtering or loading', async()=>{
+  const {view,writes}=picker('move')
+  view.source='0'
+  await tick()
+  assert.equal(view.issue,'已在当前文件夹')
+  assert.equal(view.canConfirm(),false)
+  view.choose(view.rows[0])
+  assert.equal(view.canConfirm(),false)
+  await tick()
+  assert.equal(view.canConfirm(),true)
+  view.search('照片')
+  assert.equal(view.canConfirm(),false)
+  view.search('')
+  assert.equal(view.canConfirm(),true)
+  await view.accept()
+  assert.deepEqual(writes,[['alpha','alpha',['alpha']]])
+  view.aboutToDisappear()
+  assert.equal(view.canConfirm(),false)
+})

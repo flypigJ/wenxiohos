@@ -1,6 +1,6 @@
 // Link and password handling follows lib/domain/links.dart. No network I/O.
 import { providers } from './Providers'
-import { textDocumentName } from '../media/MediaFormat'
+import { filePreviewCategory } from '../media/MediaFormat'
 
 export interface Link {
   alias?: string
@@ -31,9 +31,9 @@ export function leaf(url: string): string {
   try { return decodeURIComponent(raw).replace(/[\\\/]/g, '_') } catch { return raw }
 }
 export function kind(name: string): string {
-  if (/\.(mp4|mkv|mov|avi|ts|flv|m3u8|m4a|mp3|aac|ogg|flac|wav|webm|m4v|ape|opus|amr|3gp)$/i.test(name)) return 'media'
-  if (textDocumentName(name)) return 'preview'
-  if (/\.(png|bmp|gif|jpe?g|webp|heic|heif|avif|pdf|docx?|xlsx?|pptx?|ofd)$/i.test(name)) return 'preview'
+  const category = filePreviewCategory(name)
+  if (category === 'audio' || category === 'video') return 'media'
+  if (category === 'image' || category === 'document') return 'preview'
   return 'file'
 }
 

@@ -315,6 +315,11 @@ export struct Destination {
     }
   }
 
+  private canConfirm(): boolean {
+    return !this.busy && !this.saving && !this.error && !this.disposed &&
+      !this.spaces && !this.issue && !this.query.trim()
+  }
+
   private async accept(): Promise<void> {
     if (this.busy || this.saving || this.error || this.disposed || !this.owner || !this.commit) return
     this.issue = this.targetVisible() ? this.targetIssue() : '目标目录已变化，请重新选择'
@@ -421,11 +426,11 @@ export struct Destination {
           active: !this.busy && !this.saving && !this.error && !this.spaces, action: () => { this.nameDialog.open() } })
         if (this.copying) {
           Button('复制到此处').fontSize(14).height(40).attributeModifier(pressLight)
-            .enabled(!this.busy && !this.saving && !this.error && !this.spaces && !this.query.trim())
+            .enabled(this.canConfirm())
             .onClick(() => this.accept())
         } else {
           FileAction({ title: this.source ? '确认移动' : this.wholePackage ? '确认整包转存' : '确认转存', icon: $r('sys.symbol.checkmark'),
-            active: !this.busy && !this.saving && !this.error && !this.query.trim(), action: () => { this.accept() } })
+            active: this.canConfirm(), action: () => { this.accept() } })
         }
       }.width('100%').height(68)
       if (this.accounts.length > 1) {
@@ -492,7 +497,8 @@ export struct Destination {
           Column({ space: 1 }) {
             Text(this.selection[0].name).fontSize(14).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
               .fontColor($r('app.color.ink'))
-            Text(this.wholePackage ? '阿里云盘快传' : this.selection.length + ' 项  ' + selectionSize(this.selection)).fontSize(12)
+            Text(this.issue || (this.wholePackage ? '阿里云盘快传' : this.selection.length + ' 项  ' + selectionSize(this.selection)))
+              .fontSize(12).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
               .fontColor($r('app.color.muted')).maxLines(1)
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         }.height(60).padding({ left: 16, right: 16 }).width('100%').borderRadius(30)

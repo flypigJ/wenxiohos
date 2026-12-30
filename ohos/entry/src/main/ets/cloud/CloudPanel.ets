@@ -12,7 +12,7 @@ import { DriveLogin } from './DriveLogin'
 import { ShareRestore, restoreFiles } from './Restore'
 import { personalDownload, shareDownload, shareRestore, nativeManagement, temporaryDownload } from './Capabilities'
 import { ShareDownload, ShareTicket } from './ShareDownload'
-import { ActionTile, FileAction, NameDialog, browseOnlyFolder, fileCommandIcon, fileMaterial, fileSummary, selectionSize } from './FileControls'
+import { ActionTile, FileAction, NameDialog, browseOnlyEntry, fileCommandIcon, fileMaterial, fileSummary, selectionSize } from './FileControls'
 import { canSelectFolder } from '../transfers/FolderWriter'
 import { EmptyList, IconAction, Sections } from '../core/Controls'
 import { cryptoFramework } from '@kit.CryptoArchitectureKit'
@@ -70,6 +70,19 @@ interface OpenedDocument {
 }
 
 interface FolderFrame { stamp: number, depth: number }
+
+// The live finder retains the results and scroll position. A visit owns
+// its own navigation trail, so going back needs no new network requests.
+interface SearchOrigin {
+  stack: DriveFile[]
+  rows: DriveFile[]
+  offset: number
+  pageState: string
+  owner?: Personal
+  session?: ShareSession
+  current: () => boolean
+  history: DirectoryTrail
+}
 
 // A page can finish while a child is visible. Its cumulative snapshot belongs
 // to the originating session until the back stack releases that session.
@@ -159,6 +172,8 @@ export struct CloudPanel {
   @State @Watch('filter') private items: DriveFile[] = []
   @State private visible: DriveFile[] = []
   @State private searching: boolean = false
+  @State private hitDepth: number = -1
+  private searchOrigin?: SearchOrigin
   @State private stack: DriveFile[] = []
   @State private error: string = ''
   private terms: DirectoryHistory = new DirectoryHistory()
@@ -218,6 +233,8 @@ export struct CloudPanel {
   private account?: Personal
   private session?: ShareSession
   private controller: webview.WebviewController = new webview.WebviewController()
+  onTransfers?: () => void
+  whenVisible?: () => Promise<boolean>
   onBackReady: (handler: () => boolean) => () => void = () => () => {}
   private releaseBack?: () => void
   onOriginalExpired?: (handler: (platform: string, owner: string) => boolean) => () => void
@@ -263,6 +280,7 @@ export struct CloudPanel {
     this.releaseExpiry?.()
     this.releaseExpiry = undefined
     this.terms.clear()
+    this.stopSearch()
     if (this.highlightTimer >= 0) clearTimeout(this.highlightTimer)
     this.driveRead++
     this.history.clear()
@@ -308,7 +326,17 @@ export struct CloudPanel {
       return this.closeWeb(close)
     }
     if (this.picking) { this.clearSelection(); return true }
-    if (this.searching) { if (!this.searchBack?.()) this.stopSearch(); return true }
+    if (this.searching) {
+      if (this.busy) {
+        this.driveRead++
+        this.busy = false
+      } else if (!this.searchBack?.()) this.stopSearch(true)
+      return true
+    }
+    if (this.hitDepth >= 0 && this.stack.length <= this.hitDepth) {
+      this.returnToSearch()
+      return true
+    }
     if (this.stack.length > 0) {
       this.load(this.stack.slice(0, -1))
       return true
@@ -417,7 +445,7 @@ export struct CloudPanel {
     this.pageState = ''
     this.driveRead++
     this.busy = false
-    this.stopSearch()
+    if (!(this.hitDepth >= 0 && path.length >= this.hitDepth)) this.stopSearch()
     this.chosen = []
     this.picking = false
     this.batchMessage = ''
@@ -544,7 +572,8 @@ export struct CloudPanel {
   private nativeDrive(): boolean { return nativeManagement(this.link.platform) }
 
   private readOnly(path: DriveFile[] = this.stack): boolean {
-    return this.drive && (path.some((f: DriveFile) => f.readOnly === true) ||
+    return this.drive && (path.some((f: DriveFile) => f.readOnly === true ||
+      this.link.platform === 'baidu' && !f.grant) ||
       (this.link.platform === 'ctfile' && !this.account?.uploadSpace()))
   }
 
@@ -622,6 +651,7 @@ export struct CloudPanel {
       return
     }
     this.closeSheet()
+    this.stopSearch()
     this.history.clear()
     this.terms.clear()
     this.scrollOffset = 0
@@ -647,12 +677,49 @@ export struct CloudPanel {
     this.visible = filterFiles(this.items, '', this.order, this.reverse, namePinyin)
   }
 
-  private stopSearch(): void {
+  private finishVisit(restore: boolean): boolean {
+    const origin = this.searchOrigin
+    this.searchOrigin = undefined
+    this.hitDepth = -1
+    if (!origin) return false
+    if (!restore || this.disposed || this.web || this.account !== origin.owner || !origin.current() ||
+      !this.listingCurrent?.()) {
+      origin.history.clear()
+      origin.session?.cancel()
+      return false
+    }
+    this.driveRead++
+    this.busy = false
+    this.refreshingStamp = -1
+    this.folderStamp++
+    this.setDirection(0)
+    this.history.clear()
+    this.history = origin.history
+    this.session?.cancel()
+    this.session = origin.session
+    this.listingCurrent = origin.current
+    this.pageState = origin.pageState
+    this.error = ''
+    this.highlight = ''
+    this.stack = origin.stack
+    this.scrollOffset = origin.offset
+    this.items = origin.rows
+    return true
+  }
+
+  private returnToSearch(): void {
+    this.searching = this.finishVisit(true)
+    if (!this.searching) this.searchBack = undefined
+  }
+
+  private stopSearch(restore: boolean = false): void {
+    this.finishVisit(restore)
     this.searchBack = undefined
     this.searching = false
   }
 
   private startSearch(): void {
+    if (this.hitDepth >= 0) { this.returnToSearch(); return }
     const platform = this.link.platform
     const current = AccountStore.watching(platform)
     const listing = this.listingCurrent
@@ -730,6 +797,8 @@ export struct CloudPanel {
   // must still be rooted in the currently authorized read-only space.
   private favoriteLocation(path: DriveFile[], file?: DriveFile): boolean {
     if (file?.space) return false
+    if (this.link.platform === 'baidu' && (path.some((dir: DriveFile) => !dir.grant) ||
+      file && (this.drive || file.folder) && !file.grant)) return false
     if (!this.drive) return !!this.session
     if (!this.readOnly() && !file?.readOnly && !path.some((f: DriveFile) => !!f.readOnly)) return true
     const root = path[0]
@@ -897,7 +966,8 @@ export struct CloudPanel {
 
   // Search snapshots can refer to a sibling or a renamed/replaced parent.
   // Validate the chain before switching folders, including same-path hits.
-  private async reloadHit(path: DriveFile[], hit: DriveFile, inspect: boolean, extra: DriveFile[] = []): Promise<boolean> {
+  private async reloadHit(path: DriveFile[], hit: DriveFile, inspect: boolean, extra: DriveFile[] = [],
+    keepResults: boolean = false): Promise<boolean> {
     const owner = this.account
     const previous = this.session
     if (!owner && !previous) return false
@@ -918,7 +988,13 @@ export struct CloudPanel {
           return rows
         }, valid, inspect)
       if (!valid()) return false
-      this.history.clear()
+      if (keepResults && !this.searchOrigin) {
+        this.searchOrigin = {
+          stack: this.stack, rows: this.items, offset: this.scrollOffset, pageState: this.pageState,
+          owner, session: previous, current: this.listingCurrent ?? signed, history: this.history
+        }
+        this.history = new DirectoryTrail()
+      } else this.history.clear()
       this.setDirection(changeDirection(this.stack.length, live.path.length))
       this.folderStamp++
       this.scrollOffset = 0
@@ -929,7 +1005,7 @@ export struct CloudPanel {
       this.error = ''
       this.listingCurrent = signed
       if (child) {
-        previous?.cancel()
+        if (previous !== this.searchOrigin?.session) previous?.cancel()
         this.session = child
         child = undefined
       }
@@ -1001,9 +1077,9 @@ export struct CloudPanel {
       this.toast('所选项目不支持此操作')
       return
     }
-    this.stopSearch()
+    const keepResults = ['打开', '预览', '播放', '定位', '详情'].includes(name)
     const owner = this.account
-    if (!await this.reloadHit(path, hit, inspect, extra) || this.disposed || this.busy || this.web || this.error ||
+    if (!await this.reloadHit(path, hit, inspect, extra, keepResults) || this.disposed || this.busy || this.web || this.error ||
       this.account !== owner || (this.listingCurrent && !this.listingCurrent())) return
     const current = this.liveFile(hit)
     if (!current) {
@@ -1018,6 +1094,11 @@ export struct CloudPanel {
       (saved && saved !== shelf?.find(this.savedFiles, this.stack, current)?.id))) {
       this.toast('收藏状态已变化，请重新选择')
       return
+    }
+    if (!keepResults) this.stopSearch()
+    if (name === '定位' || (name === '打开' && current.folder)) {
+      this.hitDepth = this.stack.length + (name === '打开' ? 1 : 0)
+      this.searching = false
     }
     if (name === '打开' && current.folder) {
       await this.load(this.stack.concat([current]))
@@ -1249,7 +1330,20 @@ export struct CloudPanel {
       else await AccountStore.expire(id)
     } catch {}
     if (this.disposed) return
-    this.busy = false
+    if (this.whenVisible) {
+      // Revoke immediately, but never open a sign-in surface underneath a
+      // transfer detail page or after another account has taken its place.
+      const current = AccountStore.watching(id)
+      const owner = this.resumeOwner
+      const pinned = !!owner && AccountStore.canRelogin(id, owner)
+      const visible = await this.whenVisible()
+      if (this.disposed || this.account || this.web) return
+      if (!visible || !current() || pinned && !AccountStore.expiredOwner(id, owner)) {
+        this.busy = false
+        this.error = '账号状态已变化，请重新进入网盘'
+        return
+      }
+    }
     await this.showWeb(true)
     if (retry && !this.disposed && !this.leavingLogin && this.web && this.isolated && this.accountPage) {
       this.favoriteLogin = retry
@@ -1578,6 +1672,7 @@ export struct CloudPanel {
     groups: DirectoryGroup[] = [], retry?: ShareRetry): Promise<void> {
     const target = retry?.owner && AccountStore.canRelogin(this.link.platform, retry.owner) ? retry.owner : ''
     if (!await this.loginContext(false, target) || this.disposed) return
+    this.stopSearch()
     this.pendingRetry = retry
     this.restoreAfterLogin = save.slice()
     this.pendingDownload = roots.slice()
@@ -1857,8 +1952,8 @@ export struct CloudPanel {
   }
 
   private selectionRows(): DriveFile[] {
-    if (this.drive || this.link.platform !== 'baidu') return this.visible
-    return this.visible.filter((item: DriveFile) => !browseOnlyFolder(this.link.platform, this.drive, item))
+    if (this.link.platform !== 'baidu') return this.visible
+    return this.visible.filter((item: DriveFile) => !browseOnlyEntry(this.link.platform, this.drive, item))
   }
 
   private selectAll(): void {
@@ -1909,6 +2004,7 @@ export struct CloudPanel {
     this.clearFavorites()
     this.clearSelection()
     this.terms.clear()
+    this.stopSearch()
     this.history.clear()
     this.sharedTarget = ''
     this.personalTarget = ''
@@ -2027,6 +2123,8 @@ export struct CloudPanel {
           }
         }
       }
+      // Do not restore a cached parent after a move, rename, or delete.
+      if (this.searchOrigin) this.stopSearch()
       this.history.clear()
       await operation()
       if (this.disposed) return
@@ -3023,6 +3121,13 @@ export struct CloudPanel {
           FileAction({ title: '多选', pill: true, active: !this.busy && !this.scanning && !this.pending,
             action: () => this.beginSelection([]) })
         }
+        if (this.onTransfers) {
+          FileAction({ icon: $r('sys.symbol.arrow_down_circle'), title: '传输管理',
+            active: !this.busy && !this.scanning && !this.pending, action: () => {
+              if (!this.disposed && !this.web && !this.busy && !this.pending && !this.scanning && !this.preparing &&
+                !this.mode && !this.sheetVisible && !this.picking && !this.searching) this.onTransfers?.()
+            } })
+        }
         FileAction({ icon: $r('sys.symbol.magnifyingglass'), title: '搜索', active: !this.busy && !this.scanning && !this.pending && !this.error,
           action: () => { this.startSearch() } })
       }
@@ -3256,13 +3361,19 @@ export struct CloudPanel {
 
   private folderAction(stamp: number, name: string, item: DriveFile): void {
     if (stamp !== this.folderStamp || this.busy || this.web || this.disposed) return
-    if (browseOnlyFolder(this.link.platform, this.drive, item)) {
+    if (browseOnlyEntry(this.link.platform, this.drive, item)) {
       // The exact visible row can be inspected until this listing expires.
       // A path by itself cannot identify a refreshed or previously saved row.
-      if (this.account || !this.session || this.picking || this.searching || !this.listingCurrent?.() ||
+      if ((this.drive ? !this.account || !!this.session : !!this.account || !this.session) ||
+        this.picking || this.searching || !this.listingCurrent?.() ||
         !['打开', '详情', '复制名称'].includes(name) || !this.visible.includes(item)) return
-      const rows = this.items.filter((file: DriveFile) => file.folder && file.id === item.id)
-      if (rows.length === 1 && rows[0] === item) this.action(name, [item])
+      const rows = this.items.filter((file: DriveFile) => file.id === item.id)
+      if (rows.length !== 1 || rows[0] !== item) return
+      if (!item.folder && name === '打开') {
+        this.toast('百度网盘未返回文件编号，请下拉刷新')
+        return
+      }
+      this.action(name, [item])
       return
     }
     const current = this.liveFile(item)
@@ -3379,13 +3490,13 @@ export struct CloudPanel {
   build() {
     Column() {
       if (!this.searching || this.web) { this.header() }
-      if (this.searching && !this.web) {
+      if ((this.searching || this.hitDepth >= 0) && !this.web) {
         DirectoryFinder({ platform: this.link.platform, order: this.order, reverse: this.reverse, rows: this.visible, path: this.stack, recent: this.terms,
           partial: !!this.pageState, canRestore: !this.drive && this.canShare(), canUcShare: this.canUcShare(),
           owner: this.account, session: this.session, downloadable: this.downloadable(), canCopy: this.canCopy(),
           favoriteAction: (path: DriveFile[], file: DriveFile) => this.hitFavorite(path, file),
           manageAction: (name: string, path: DriveFile[], file: DriveFile) => this.canManageHit(name, path, file),
-          close: () => this.stopSearch(), onBackReady: (handler: () => boolean) => { this.searchBack = handler },
+          close: () => this.stopSearch(true), onBackReady: (handler: () => boolean) => { this.searchBack = handler },
           batch: (action: string, groups: DirectoryGroup[]) => this.searchBatch(action, groups),
           choose: (name: string, path: DriveFile[], file: DriveFile) => { this.openHit(name, path, file) },
           onError: (reason: Error) => {
@@ -3393,8 +3504,11 @@ export struct CloudPanel {
               this.stopSearch()
               this.requestLogin([], undefined, DriveLogin.expired(reason))
             } else this.failure(reason)
-          } }).transition(TransitionEffect.OPACITY.animation({ duration: 140 }))
-      } else if (this.web) {
+          } }).visibility(this.searching ? Visibility.Visible : Visibility.None)
+          .enabled(this.searching && !this.busy && !this.pending && !this.scanning)
+          .transition(TransitionEffect.OPACITY.animation({ duration: 140 }))
+      }
+      if (this.web) {
         Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Center,
           space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) } }) {
           if ((this.loginPage || this.accountPage) && canIUse('SystemCapability.Multimedia.Scan.ScanBarcode')) {
@@ -3436,7 +3550,7 @@ export struct CloudPanel {
             }).catch(() => { event.result.handleFileList([]) })
             return true
           })
-      } else {
+      } else if (!this.searching) {
         this.directory()
       }
     }.width('100%').height('100%').backgroundColor($r('app.color.files_background'))

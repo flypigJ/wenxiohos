@@ -1,6 +1,6 @@
 // Categories and filename handling follow lib/domain/cloud_search_options.dart
 // and lib/domain/file_types.dart.
-import { textDocumentName } from '../media/MediaFormat'
+import { filePreviewCategory } from '../media/MediaFormat'
 import { DriveFile, fileKey } from './Files'
 
 export const directoryTypes: string[] = ['全部', '视频', '文档', '图片', '音频', '压缩包', '文件夹', '其他']
@@ -146,13 +146,14 @@ export interface DirectoryProgress {
 
 function category(file: DriveFile): string {
   if (file.folder) return '文件夹'
+  const type = filePreviewCategory(file.name)
+  if (type === 'video') return '视频'
+  if (type === 'image') return '图片'
+  if (type === 'audio') return '音频'
+  if (type === 'document') return '文档'
   const name = file.name.toLowerCase()
   const ext = name.slice(name.lastIndexOf('.') + 1)
-  if (['mp4', 'mkv', 'avi', 'mov', 'flv', 'ts', 'm3u8', 'm4v', 'webm', 'wmv', '3gp'].includes(ext)) return '视频'
-  if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'avif', 'heic', 'heif'].includes(ext)) return '图片'
-  if (['mp3', 'm4a', 'aac', 'flac', 'wav', 'ogg', 'opus', 'amr', 'ape'].includes(ext)) return '音频'
-  if (textDocumentName(name) ||
-    ['pdf', 'epub', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'odt', 'ods', 'odp', 'rtf', 'ofd'].includes(ext)) return '文档'
+  if (ext === 'epub') return '文档'
   if (['zip', 'rar', '7z', 'gz', 'tar', 'iso'].includes(ext)) return '压缩包'
   return '其他'
 }

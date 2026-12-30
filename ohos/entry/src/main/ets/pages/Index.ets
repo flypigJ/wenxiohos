@@ -69,6 +69,7 @@ struct Index {
   @State private screenHeight: number = 780
   @State private tab: number = 0
   @State private page: string = ''
+  @State private foreground: boolean = true
   @State private raw: string = ''
   @State private links: Link[] = []
   private parsedUrls: string[] = []
@@ -134,6 +135,9 @@ struct Index {
   @State private pullingAccounts: boolean = false
   @StorageLink('sharedText') @Watch('receive') received: string = ''
   private cloudBack?: () => boolean
+  private shownCloud?: () => boolean
+  private waitingCloud?: (shown: boolean) => void
+  private transferBack?: () => boolean
   private searchBack?: () => boolean
   private mediaBack?: () => boolean
   private library?: Library
@@ -274,6 +278,16 @@ struct Index {
     this.receive()
   }
 
+  onPageHide(): void {
+    this.foreground = false
+    this.shownCloud = undefined
+  }
+
+  onPageShow(): void {
+    this.foreground = true
+    this.resumeCloud()
+  }
+
   private context(): common.UIAbilityContext {
     return this.getUIContext().getHostContext() as common.UIAbilityContext
   }
@@ -404,6 +418,8 @@ struct Index {
   private go(name: string): void {
     const names = this.routes.getAllPathName()
     if (names.includes(name)) return
+    this.shownCloud = undefined
+    if (name === 'transfers') this.transferBack = undefined
     if (name === 'cloud') this.cloudBack = undefined
     this.openRevision++
     if (name !== 'media') this.page = name
@@ -413,7 +429,12 @@ struct Index {
   private routeBack(name: string): void {
     const names = this.routes.getAllPathName()
     if (names[names.length - 1] !== name) return
-    if (name === 'cloud') this.cloudBack = undefined
+    if (name === 'transfers') this.transferBack = undefined
+    if (name === 'cloud') {
+      this.cloudBack = undefined
+      this.waitingCloud?.(false)
+      this.waitingCloud = undefined
+    }
     this.openRevision++
     this.routes.pop()
   }
@@ -421,9 +442,47 @@ struct Index {
   private bindCloudLogin(handler: (platform: string, owner: string) => boolean): () => void {
     return Queue.onExpiredOriginal((platform: string, owner: string): boolean => {
       const names = this.routes.getAllPathName()
-      return this.page === 'cloud' && !this.mediaUrl && names[names.length - 1] === 'cloud' &&
-        this.selected.platform === platform && handler(platform, owner)
+      const top = names[names.length - 1]
+      const transfer = top === 'media' ? names.length - 2 : names.length - 1
+      // Revoke the matching account now. Its login UI waits for the original
+      // destination to be visible again, even if a local video covers the list.
+      const covered = this.page === 'transfers' && names[transfer] === 'transfers' && names[transfer - 1] === 'cloud'
+      // pop() can uncover the cloud route before its onShown callback runs.
+      const returning = this.page === 'transfers' && !!this.cloudBack
+      const topCloud = top === 'cloud' && !this.mediaUrl && (this.page === 'cloud' || returning)
+      return (topCloud || covered) && this.selected.platform === platform && handler(platform, owner)
     })
+  }
+
+  private cloudVisible(): boolean {
+    const names = this.routes.getAllPathName()
+    return this.foreground && !!this.cloudBack && this.shownCloud === this.cloudBack &&
+      this.page === 'cloud' && !this.mediaUrl && names[names.length - 1] === 'cloud'
+  }
+
+  private whenCloudVisible(): Promise<boolean> {
+    const panel = this.cloudBack
+    if (!panel || !this.routes.getAllPathName().includes('cloud')) return Promise.resolve(false)
+    if (this.cloudVisible()) return Promise.resolve(true)
+    this.waitingCloud?.(false)
+    return new Promise<boolean>((resolve) => {
+      this.waitingCloud = (shown: boolean) => resolve(shown && panel === this.cloudBack && this.cloudVisible())
+    })
+  }
+
+  private resumeCloud(): void {
+    if (!this.waitingCloud || !this.cloudVisible()) return
+    const complete = this.waitingCloud
+    this.waitingCloud = undefined
+    complete(true)
+  }
+
+  private shown(name: string): void {
+    this.syncRoute()
+    const names = this.routes.getAllPathName()
+    if (name !== 'cloud' || names[names.length - 1] !== name) return
+    this.shownCloud = this.cloudBack
+    this.resumeCloud()
   }
 
   private retryDownloadLogin(item: Download): boolean {
@@ -436,16 +495,44 @@ struct Index {
   }
 
   private bindCloudBack(handler: () => boolean): () => void {
+    this.waitingCloud?.(false)
+    this.waitingCloud = undefined
     this.cloudBack = handler
     return (): void => {
       // The previous destination may finish its exit after a new one mounts.
-      if (this.cloudBack === handler) this.cloudBack = undefined
+      if (this.cloudBack === handler) {
+        this.cloudBack = undefined
+        this.waitingCloud?.(false)
+        this.waitingCloud = undefined
+      }
     }
+  }
+
+  private openTransfers(): void {
+    if (!this.cloudVisible()) return
+    if (!this.ready) { this.toast('传输尚未就绪，请稍后重试'); return }
+    this.go('transfers')
+  }
+
+  private bindTransferBack(handler: () => boolean): () => void {
+    this.transferBack = handler
+    return (): void => {
+      if (this.transferBack === handler) this.transferBack = undefined
+    }
+  }
+
+  private systemTransferBack(): boolean {
+    const names = this.routes.getAllPathName()
+    if (names[names.length - 1] !== 'transfers') return false
+    const handler = this.transferBack
+    if (handler && !handler() && this.transferBack === handler) this.routeBack('transfers')
+    return true
   }
 
   private systemCloudBack(): boolean {
     const names = this.routes.getAllPathName()
     if (names[names.length - 1] !== 'cloud') return false
+    if (this.page === 'transfers') return true
     // During a transition, a missing handler is not proof of the root folder.
     // Pop exactly one route only when this panel reports it has no inner level.
     const handler = this.cloudBack
@@ -455,8 +542,12 @@ struct Index {
 
   private syncRoute(): void {
     const names = this.routes.getAllPathName()
+    if (!names.includes('transfers')) this.transferBack = undefined
     if (!names.includes('cloud')) {
       this.cloudBack = undefined
+      this.shownCloud = undefined
+      this.waitingCloud?.(false)
+      this.waitingCloud = undefined
       this.openingCommand = undefined
       this.favoriteValid = undefined
       this.favoriteMatches = undefined
@@ -479,7 +570,7 @@ struct Index {
       this.mediaDocument = undefined
       this.playlist = []
     }
-    const page = names.includes('cloud') ? 'cloud' : names.includes('search') ? 'search' :
+    const page = names.includes('transfers') ? 'transfers' : names.includes('cloud') ? 'cloud' : names.includes('search') ? 'search' :
       names.includes('background') ? 'background' : ''
     if (page !== this.page) this.openRevision++
     this.page = page
@@ -487,6 +578,7 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.page === 'transfers' && !this.mediaUrl) { this.systemTransferBack(); return true }
     if (this.routes.size()) return this.systemCloudBack()
     if (this.sharedSheet) {
       if (this.sharedBack?.()) return true
@@ -612,10 +704,18 @@ struct Index {
     this.toast('已加入 ' + done + ' / ' + direct.length + ' 个下载任务')
   }
 
-  private playDuringDownload(item: Download): void {
+  private transferCurrent(nested: boolean): boolean {
+    if (!this.foreground || this.mediaUrl || this.mediaDocument) return false
+    if (!nested) return this.tab === 2 && !this.page && !this.routes.size()
+    const names = this.routes.getAllPathName()
+    return this.page === 'transfers' && !!this.transferBack && names[names.length - 1] === 'transfers' &&
+      names[names.length - 2] === 'cloud'
+  }
+
+  private playDuringDownload(item: Download, nested: boolean = false): void {
     // Acquiring a new window retires the previous one. Reject a second tap
     // while Navigation is still presenting the player, before asking the queue.
-    if (this.tab !== 2 || this.page || this.mediaUrl || this.routes.size()) return
+    if (!this.transferCurrent(nested)) return
     const stream = Queue.playback(item)
     if (stream) this.play('wenxi://transfer/active', item.name, false, {}, stream.bytes, stream.valid, undefined, stream)
     else if (item.phase === Phase.Done && Queue.verify(item)) this.play(Queue.path(item), item.name, false)
@@ -766,7 +866,7 @@ struct Index {
   }
 
   private async open(link: Link, sharedTarget: string = ''): Promise<void> {
-    if (this.page === 'cloud' || this.mediaUrl) return
+    if (this.page === 'cloud' || this.page === 'transfers' || this.mediaUrl) return
     const revision = ++this.openRevision
     if (link.platform === 'direct') {
       if (kind(link.name) === 'file') await this.add(link.url, link.name)
@@ -1552,32 +1652,45 @@ struct Index {
   }
 
   @Builder
+  private transferPage(nested: boolean) {
+    TransferPanel({ revision: this.revision, nested: nested, foreground: this.foreground,
+      activeTab: !this.mediaUrl && (nested ? this.page === 'transfers' : this.tab === 2 && !this.page),
+      tint: nested ? '' : this.tint(), frosted: !nested && this.frosted(),
+      bottomInset: !nested && this.floating() ? 92 + this.edgeBottom : 8,
+      onBackReady: (handler: () => boolean) => this.bindTransferBack(handler),
+      onBack: (handler: () => boolean) => { if (this.transferBack === handler) this.systemTransferBack() },
+      onPlay: (url: string, name: string) => {
+        if (this.transferCurrent(nested)) this.play(url, name, false)
+      },
+      onCopy: (name: string) => this.copy(name, true),
+      onRetryLogin: (item: Download): boolean => !nested && this.transferCurrent(false) && this.retryDownloadLogin(item),
+      onOpen: (platform: string, id: string) => {
+        if (nested || !this.transferCurrent(false)) return
+        const provider = providers.find((p: Provider) => p.id === platform)
+        if (!provider || UploadQueue.location(id)?.platform !== platform) {
+          this.toast('请先切换到该任务的目标账号')
+          return
+        }
+        this.drive(provider, true, false, '', '', id)
+      },
+      onTemporary: (platform: string, id: string) => {
+        if (nested || !this.transferCurrent(false)) return
+        const p = providers.find((entry: Provider) => entry.id === platform)
+        if (p) this.drive(p, true, false, '', id)
+      },
+      onPlayDuringDownload: (item: Download) => this.playDuringDownload(item, nested),
+      onPreview: (path: string, title: string) => {
+        if (this.transferCurrent(nested)) this.play(path, title, true)
+      } })
+  }
+
+  @Builder
   private content() {
     TabContent() { this.parsePage() }.tabBar(this.tabStyle(0))
     TabContent() { this.drives() }.tabBar(this.tabStyle(1))
     TabContent() {
       if (this.ready) {
-        TransferPanel({ revision: this.revision, activeTab: this.tab === 2 && !this.page,
-          tint: this.tint(), frosted: this.frosted(),
-          bottomInset: this.floating() ? 92 + this.edgeBottom : 8,
-          onPlay: (url: string, name: string) => this.play(url, name, false),
-          onCopy: (name: string) => this.copy(name, true),
-          onRetryLogin: (item: Download): boolean => this.retryDownloadLogin(item),
-          onOpen: (platform: string, id: string) => {
-            if (this.page || this.mediaUrl || this.tab !== 2) return
-            const provider = providers.find((p: Provider) => p.id === platform)
-            if (!provider || UploadQueue.location(id)?.platform !== platform) {
-              this.toast('请先切换到该任务的目标账号')
-              return
-            }
-            this.drive(provider, true, false, '', '', id)
-          },
-          onTemporary: (platform: string, id: string) => {
-            const p = providers.find((entry: Provider) => entry.id === platform)
-            if (p && !this.page && !this.mediaUrl && this.tab === 2) this.drive(p, true, false, '', id)
-          },
-          onPlayDuringDownload: (item: Download) => this.playDuringDownload(item),
-          onPreview: (path: string, title: string) => this.play(path, title, true) })
+        this.transferPage(false)
       } else {
         Button('重试初始化传输').attributeModifier(pressLight).onClick(() => this.start())
       }
@@ -1626,6 +1739,8 @@ struct Index {
             sharedTarget: this.sharedTarget, personalTarget: this.personalTarget, favoriteValid: this.favoriteValid,
             favoriteMatches: this.favoriteMatches,
             onClose: () => this.routeBack('cloud'),
+            onTransfers: () => this.openTransfers(),
+            whenVisible: () => this.whenCloudVisible(),
             shareStored: !!this.saved(this.selected), storedCode: this.saved(this.selected)?.code ?? '',
             onStarShare: (link: Link) => { this.star(link) },
             onShareOpened: (link: Link, count: number) => this.shareOpened(link, count),
@@ -1638,8 +1753,12 @@ struct Index {
             onDownload: (url: string, title: string) => { this.add(url, title) },
             onMedia: (url: string, title: string, preview: boolean, headers: Record<string, string>, bytes: number,
               valid: () => boolean, refresh?: MediaRefresh, folder?: FolderPlaylist, release?: () => void,
-              original?: SaveOriginal, document?: DocumentReceipt) =>
-              this.play(url, title, preview, headers, bytes, valid, refresh, undefined, folder, release, original, document) })
+              original?: SaveOriginal, document?: DocumentReceipt) => {
+              if (this.page !== 'cloud' || this.routes.getAllPathName().includes('transfers')) { release?.(); return }
+              this.play(url, title, preview, headers, bytes, valid, refresh, undefined, folder, release, original, document)
+            } })
+        } else if (name === 'transfers') {
+          this.transferPage(true)
         } else if (name === 'background') {
           BackdropEditor({ initial: this.backdrop, initialDark: this.night(), screenWidth: this.screenWidth,
             screenHeight: this.screenHeight, close: () => this.routeBack('background'),
@@ -1662,11 +1781,12 @@ struct Index {
     }.hideTitleBar(true).backgroundColor(this.destinationColor(name))
       .onBackPressed(() => {
         if (name === 'cloud') { this.systemCloudBack(); return true }
+        if (name === 'transfers') { this.systemTransferBack(); return true }
         if (name === 'search') return this.searchBack?.() ?? false
         if (name === 'media') return this.mediaBack?.() ?? false
         return false
       })
-      .onShown(() => this.syncRoute())
+      .onShown(() => this.shown(name))
       .onWillDisappear(() => this.syncRoute())
   }
 

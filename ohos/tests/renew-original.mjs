@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import {readFileSync} from 'node:fs'
 import {stripTypeScriptTypes} from 'node:module'
-const code=['core/Providers.ts','core/Links.ts','cloud/Capabilities.ts','cloud/ContentLinks.ts','cloud/Files.ts',
+const code=['core/Providers.ts','media/MediaFormat.ts','core/Links.ts','cloud/Capabilities.ts','cloud/ContentLinks.ts','cloud/Files.ts',
   'cloud/AccountCookies.ets','cloud/Original.ets'].map(name =>
   readFileSync(new URL('../entry/src/main/ets/'+name,import.meta.url),'utf8')
     .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')

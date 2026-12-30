@@ -189,14 +189,19 @@ export struct DirectoryFinder {
     }
   }
 
+  private identified(hit: DirectoryHit): boolean {
+    return this.platform !== 'baidu' || ((!this.owner && !hit.file.folder || !!hit.file.grant) &&
+      hit.path.every((dir: DriveFile) => !!dir.grant))
+  }
+
   private eligible(hit: DirectoryHit): boolean {
     const file = hit.file
-    return !file.space && !file.downloadBlocked && !hit.path.some((dir: DriveFile) => !!dir.downloadBlocked) &&
+    return this.identified(hit) && !file.space && !file.downloadBlocked && !hit.path.some((dir: DriveFile) => !!dir.downloadBlocked) &&
       (this.downloadable || !!file.download || this.platform === 'ilanzou' && file.folder)
   }
 
   private restorable(hit: DirectoryHit): boolean {
-    return this.canRestore && !this.owner && !!this.session && restorableHit(hit.path, [hit.file])
+    return this.canRestore && !this.owner && !!this.session && this.identified(hit) && restorableHit(hit.path, [hit.file])
   }
 
   private copyable(hit: DirectoryHit): boolean {
@@ -277,7 +282,10 @@ export struct DirectoryFinder {
   }
 
   private toggle(index: number, hit: DirectoryHit): void {
-    if (!this.picking || !this.selectable.includes(index) || this.data.getData(index) !== hit) return
+    if (this.closed || !this.picking || !this.selectable.includes(index)) return
+    // Streamed appends keep the ListItem but rebuild its DirectoryHit wrapper.
+    const current = this.data.getData(index)
+    if (!current || current.file !== hit.file || current.path !== hit.path) return
     this.chosen = this.chosen.includes(index) ?
       this.chosen.filter((value: number) => value !== index) : this.chosen.concat([index])
   }
@@ -305,6 +313,10 @@ export struct DirectoryFinder {
     if (['播放', '预览', '下载可播放版本', '复制下载链接'].includes(name) &&
       (hit.file.folder || !this.eligible(hit))) return
     if (name === '复制名称') { this.choose(name, hit.path, hit.file); return }
+    if (!this.identified(hit)) {
+      this.onError(new Error('百度网盘未返回文件编号，请刷新原目录'))
+      return
+    }
     this.stop()
     this.choose(name, hit.path, hit.file)
   }
@@ -432,7 +444,7 @@ export struct DirectoryFinder {
   @Builder
   private menu(hit: DirectoryHit, index: number) {
     Menu() {
-      MenuItem(this.shortcuts(hit))
+      if (this.identified(hit)) { MenuItem(this.shortcuts(hit)) }
       MenuItemGroup() {
         if (this.eligible(hit)) {
           if (this.copyable(hit)) { this.command('下载', $r('sys.symbol.arrow_down_circle'), hit) }
@@ -460,7 +472,7 @@ export struct DirectoryFinder {
         if (this.manageAction('重命名', hit.path, hit.file)) { this.command('重命名', $r('sys.symbol.rename'), hit) }
       }
       MenuItemGroup() {
-        this.command('详情', $r('sys.symbol.doc_text'), hit)
+        if (this.identified(hit)) { this.command('详情', $r('sys.symbol.doc_text'), hit) }
         if (this.manageAction('删除', hit.path, hit.file)) { this.command('删除', $r('sys.symbol.trash'), hit) }
       }
     }

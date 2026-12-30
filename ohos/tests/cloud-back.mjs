@@ -20,7 +20,7 @@ const code = [trail, 'class Index {',
   methods(index, 'bindCloudBack systemCloudBack onBackPress go routeBack syncRoute switchTab chooseDrive drive open'),
   'navBack(name: string){ return (' + back + ')() }', 'binding(){ return ' + binding + ' }', '}',
   'class Panel {', methods(cloud, 'aboutToAppear aboutToDisappear previous closeWeb enterDrive load loadDrive parent ' +
-    'setDirection clearSelection beginSelection presentSheet closeSheet finishSheet stopSearch'), '}',
+    'setDirection clearSelection beginSelection presentSheet closeSheet finishSheet stopSearch finishVisit returnToSearch'), '}',
   'class Finder {', methods(finder,'aboutToAppear endSelection readHistory changeHistory showHistory'), '}'].join('\n')
 const load = new Function('changeDirection','fileKey','DriveLogin','ShareSession','AccountStore','Presence','hostOf',
   'UploadQueue','touchFeedback','nativeManagement','libraryLink','canList','DirectoryCache',

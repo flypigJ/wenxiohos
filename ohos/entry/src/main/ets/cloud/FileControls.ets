@@ -18,9 +18,10 @@ export function fileSummary(item: DriveFile): string {
   return date || size || (item.folder ? '文件夹' : '文件')
 }
 
-// A Baidu share may expose a directory path without a stable fs_id.
-export function browseOnlyFolder(platform: string, drive: boolean, item: DriveFile): boolean {
-  return platform === 'baidu' && !drive && item.folder && !item.grant
+// Baidu personal listings and share folders may expose only a path.
+// A shared file already uses its server ID as the row key.
+export function browseOnlyEntry(platform: string, drive: boolean, item: DriveFile): boolean {
+  return platform === 'baidu' && (drive || item.folder) && !item.grant
 }
 
 // The system captures the touched row or grid tile in its own render context.

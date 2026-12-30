@@ -35,7 +35,7 @@ test('multi-select download follows the selected rows, independent of unselected
 })
 function panel() {
   const names = ['showWeb','beginAccounts','changeAccount','finishAccounts','chooseAccount','mutate','expired','loadDrive','loginContext','parent','presentSheet','closeSheet','finishSheet','clearSelection','clearFavorites','continueExpiry','restorePath',
-    'load','nextPage','previous','setDirection','folderFrame','refreshFolder','folderAction','liveFile','reloadHit','canShare','canManageHit','openHit','searchBatch',
+    'load','nextPage','previous','stopSearch','finishVisit','returnToSearch','setDirection','folderFrame','refreshFolder','folderAction','liveFile','reloadHit','canShare','canManageHit','openHit','searchBatch',
     'action','copyNames','selectable','selectionRows','selectAll','favoriteLocation','hitFavorite','showFavorites','updateFavorite','showFavoriteRows',
     'destination','beginSelection','submitDestination','chooseSpace','switchWorkspace','spaceId','readOnly','remove','movable','webEdit']
   const owner = { close() {}, async list() { throw new Error('expired') } }
@@ -53,7 +53,7 @@ function panel() {
   const searchModel=read('DirectorySearchModel.ts').replace(/^import .+$/gm,'').replace(/^export /gm,'')
   const restore=read('Restore.ts').replace(/^import .+$/gm,'').replace(/^export /gm,'')
   const shares=read('ShareCapabilities.ts').replace(/^import .+$/gm,'').replace(/^export /gm,'')
-  const browseOnly=read('FileControls.ets').match(/function browseOnlyFolder\([^]*?\n\}/)[0]
+  const browseOnly=read('FileControls.ets').match(/function browseOnlyEntry\([^]*?\n\}/)[0]
   const source = [trail,direction,key,searchModel,restore,shares,browseOnly,'class Panel {',...names.map(method),'}'].join('\n')
   const {Panel, DirectoryTrail} = new Function('AccountStore','DriveLogin','touchFeedback','Presence','webview','$r',
     stripTypeScriptTypes(source, {mode:'transform'})+'; return {Panel,DirectoryTrail}')(store,
@@ -1009,5 +1009,165 @@ test('a home favorite reopens only the original personal shelf and matching spac
     assert.deepEqual(reveal,success?['doc']:[],change)
     assert.equal(view.personalTarget,'',change)
     if(change==='ctfile')assert.equal(space,'2')
+  }
+})
+
+test('an authenticated Baidu folder without fs_id opens in place but never authorizes account writes',()=>{
+  const {model,events}=panel()
+  const folder={id:'/资料',name:'资料',folder:true,bytes:0}
+  const file={id:'/文档.pdf',name:'文档.pdf',folder:false,bytes:32}
+  const other={id:'/普通.pdf',name:'普通.pdf',folder:false,bytes:32,grant:'42'}
+  const rows=[folder,file,other]
+  const state={link:{platform:'baidu'},drive:true,account:model.owner,session:undefined,items:rows,visible:rows,
+    stack:[],listingCurrent:()=>true,picking:false,searching:false,chosen:[],downloadable:()=>true}
+  Object.assign(model,state)
+  const invoke=(name,row)=>model.folderAction(model.folderStamp,name,row)
+  assert.equal(model.liveFile(folder),undefined)
+  assert.equal(model.readOnly([folder]),true)
+  assert.equal(model.readOnly([{...folder,grant:'123'}]),false)
+  assert.equal(model.movable([other],[folder]),false)
+  assert.deepEqual(model.selectionRows(),[other])
+  for (const row of [file,folder]){
+    for (const name of ['多选','下载','移动','删除','重命名','分享','复制到','预览','收藏','下载到…']) invoke(name,row)
+    invoke('打开',{...row})
+    for(const patch of [{items:[...rows,{...row}]},{visible:[]},{listingCurrent:()=>false},{account:undefined},
+      {session:{}},{picking:true},{searching:true}]){
+      Object.assign(model,state,patch)
+      invoke('打开',row)
+      invoke('详情',row)
+    }
+    Object.assign(model,state)
+  }
+  assert.deepEqual(events,[])
+  model.toast=text=>events.push(text)
+  invoke('打开',file)
+  assert.match(events.pop(),/百度.*刷新/)
+  delete model.action
+  model.load=path=>events.push(path)
+  model.onCopy=text=>events.push(text)
+  invoke('打开',folder)
+  invoke('复制名称',file)
+  invoke('详情',folder)
+  assert.deepEqual(events,[[folder],file.name])
+  assert.equal(model.target,folder)
+  assert.ok(model.sheetVisible)
+})
+
+function searchVisit() {
+  const {model,events,owner,store}=panel()
+  const initial=[{id:'start',name:'Start',folder:true}]
+  const rows=[{id:'one',name:'1',folder:true}]
+  const parent={id:'p',name:'Photos',folder:true}, dir={id:'d',name:'Files',folder:true}
+  const file={id:'id',name:'name.pdf',bytes:130,folder:false}
+  const subdir={id:'sub',name:'More',folder:true}
+  const tree={'0':[parent],p:[dir,file],d:[subdir],sub:[]}
+  const visits=[]
+  const back=()=>false
+  owner.list=async id=>{visits.push(id);return tree[id]}
+  delete model.stopSearch
+  Object.assign(model,{searching:true,searchBack:back,stack:initial,items:rows,scrollOffset:135,
+    listingCurrent:()=>true,highlight:'',reveal(){},failure(err){events.push(err.message)}})
+  return {model,events,owner,store,parent,file,dir,subdir,visits,initial,rows,back,tree}
+}
+
+test('preview, then locate, keeps one finder and restores its original folder and offset without relisting', async()=>{
+  const {model,events,parent,file,initial,rows,back,visits}=searchVisit()
+  const trail=model.history
+  await model.openHit('打开',[parent],file)
+  assert.equal(model.searching,true)
+  assert.equal(model.searchBack,back)
+  assert.equal(events[0][0],'打开')
+  assert.equal(model.stack[0],parent)
+  await model.openHit('定位',[parent],file)
+  assert.equal(model.searching,false)
+  assert.equal(model.stack[0],parent)
+  assert.equal(model.previous(false),true)
+  assert.equal(model.searching,true)
+  assert.equal(model.searchBack,back)
+  assert.equal(model.stack,initial)
+  assert.equal(model.items,rows)
+  assert.equal(model.scrollOffset,135)
+  assert.equal(model.history,trail)
+  assert.equal(model.previous(false),true)
+  assert.equal(model.searching,false)
+  assert.equal(model.searchBack,undefined)
+  assert.deepEqual(visits,['0','p','0','p'])
+})
+
+test('a folder opened from search still walks back through deeper children before its search results',async()=>{
+  const {model,parent,dir,subdir,initial,visits}=searchVisit()
+  await model.openHit('打开',[parent],dir)
+  assert.deepEqual(model.stack,[parent,dir])
+  assert.equal(model.searching,false)
+  await model.load([parent,dir,subdir])
+  assert.equal(model.previous(false),true)
+  assert.equal(model.searching,false)
+  assert.deepEqual(model.stack,[parent,dir])
+  assert.equal(model.previous(false),true)
+  assert.equal(model.stack,initial)
+  assert.equal(model.searching,true)
+  assert.deepEqual(visits,['0','p','d','sub'])
+})
+
+test('a stale, failed or cancelled lookup never dismisses the finder or opens a late result',async()=>{
+  for(const reason of ['fail','changed','back']){
+    const {model,owner,parent,file,initial,events,back}=searchVisit()
+    let resume
+    owner.list=async()=>{if(reason==='fail')throw Error('read failed')
+      if(reason==='changed')return []
+      return new Promise(resolve=>{resume=resolve})}
+    const pending=model.openHit('预览',[parent],file)
+    if(reason==='back'){
+      assert.equal(model.previous(false),true)
+      resume([parent])
+    }
+    await pending
+    assert.equal(model.stack,initial)
+    assert.equal(model.searching,true)
+    assert.equal(model.searchBack,back)
+    assert.equal(model.busy,false)
+    assert.equal(events.length,reason==='back'?0:1)
+  }
+})
+
+test('a returned share result releases its reader and never restores a changed account',async()=>{
+  for(const changed of [false,true]){
+    const {model,parent,file,initial,tree}=searchVisit()
+    const closed=[]
+    let active=true
+    const child={cancel:()=>closed.push('hit'),list:async id=>tree[id||'0']}
+    const origin={fork:()=>child,cancel:()=>closed.push('origin')}
+    Object.assign(model,{drive:false,account:undefined,session:origin,listingCurrent:()=>active})
+    await model.openHit('定位',[parent],file)
+    assert.equal(model.session,child)
+    assert.deepEqual(closed,[])
+    active=!changed
+    assert.equal(model.previous(false),true)
+    assert.equal(model.searching,!changed)
+    assert.deepEqual(closed,[changed?'origin':'hit'])
+    assert.equal(model.session,changed?child:origin)
+    assert.equal(model.stack===initial,!changed)
+  }
+})
+
+test('a transfer may revoke the expired owner under a covering route but sign-in waits for that same visible panel',async()=>{
+  for(const mode of ['return','switched','dismiss','lost','replaced','logout']){
+    const {model,owner,store,events}=panel()
+    let resume,revoked=false
+    store.expire=async()=>{revoked=true}
+    store.canRelogin=()=>true
+    store.watching=()=>()=>mode!=='switched'
+    store.expiredOwner=()=>mode!=='logout'
+    model.whenVisible=()=>new Promise(done=>{resume=done})
+    model.showWeb=async()=>events.push('login')
+    const exit=model.expired(owner)
+    await new Promise(done=>setImmediate(done))
+    assert.equal(revoked,true)
+    assert.deepEqual(events,[])
+    if(mode==='dismiss') model.disposed=true
+    if(mode==='replaced') model.account={}
+    resume(mode!=='lost')
+    await exit
+    assert.deepEqual(events,mode==='return'?['login']:[])
   }
 })

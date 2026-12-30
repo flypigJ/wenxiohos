@@ -105,8 +105,8 @@ function finderView(platform,rows,reader,path=[],session,recent=new DirectoryHis
   const methods=['aboutToAppear','private stop','private filter','private showRows','private sortBy','private display','private async submit',
     'private readHistory','private showHistory','private saveHistory','private chooseHistory','private async changeHistory',
     'private async rememberTerm','private scope','private removeTerm','private useTerm',
-    'private eligible','private restorable','private copyable','private splitSelection','private selectFor','private allowed',
-    'private endSelection','private begin','private open','private apply','aboutToDisappear'].map(prefix=>{
+    'private identified','private eligible','private restorable','private copyable','private splitSelection','private selectFor','private allowed',
+    'private endSelection','private begin','private toggle','private open','private apply','aboutToDisappear'].map(prefix=>{
     const start=finder.indexOf('  '+prefix+'(')
     assert.ok(start>=0,prefix)
     return finder.slice(start,finder.indexOf('\n  }',start)+4)
@@ -991,4 +991,49 @@ test('long-press selection follows the displayed file through final sorting, nev
   assert.deepEqual(ui.actions,['old'])
   assert.match(ui.errors.at(-1).message,/变化/)
   ui.aboutToDisappear()
+})
+
+test('a long-pressed row still toggles after a streamed append but rejects a replaced file or parent',()=>{
+  const fileA=file('a','name1.txt'),fileB=file('b','name2.txt')
+  const ui=finderView('quark',[fileA],{list:async()=>[]})
+  ui.downloadable=true
+  const path=[folder('root')]
+  const show=files=>ui.display({groups:[{path,relative:'root',files}],directories:1,issues:[],issueCount:0})
+  show([fileA])
+  const bound=ui.hits[0]
+  show([fileA,fileB])
+  ui.begin(0,bound)
+  assert.deepEqual(ui.chosen,[0])
+  ui.toggle(0,bound)
+  assert.deepEqual(ui.chosen,[])
+  ui.toggle(0,{...bound,path:[...path]})
+  ui.toggle(0,{...bound,file:{...fileA}})
+  ui.toggle(1,bound)
+  assert.deepEqual(ui.chosen,[])
+  ui.toggle(0,bound)
+  assert.deepEqual(ui.chosen,[0])
+  ui.aboutToDisappear()
+})
+
+test('Baidu search excludes path-only personal entries, retaining independent share file IDs',()=>{
+  const ui=finderView('baidu',[],{list:async()=>[]})
+  ui.downloadable=true
+  const hit={file:file('/name.pdf','name.pdf'),path:[]}
+  assert.equal(ui.eligible(hit),false)
+  ui.open('打开',hit)
+  assert.match(ui.errors.pop().message,/百度.*刷新/)
+  ui.open('复制名称',hit)
+  assert.deepEqual(ui.actions,['复制名称'])
+  hit.file.grant='12'
+  assert.equal(ui.eligible(hit),true)
+  hit.path=[folder('/path')]
+  assert.equal(ui.eligible(hit),false)
+  hit.path[0].grant='15'
+  assert.equal(ui.eligible(hit),true)
+  ui.aboutToDisappear()
+  const guest=finderView('baidu',[],undefined,[],{fork:()=>{}})
+  guest.downloadable=true
+  assert.equal(guest.eligible({file:file('345','name.pdf'),path:[]}),true)
+  assert.equal(guest.eligible({file:folder('/path'),path:[]}),false)
+  guest.aboutToDisappear()
 })

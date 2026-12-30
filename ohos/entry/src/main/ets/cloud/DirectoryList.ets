@@ -5,7 +5,7 @@ import { shareCopySelection } from './copy/ShareCopy'
 import { DirectoryRows } from './DirectoryRows'
 import { FileGlyph } from './FileIcons'
 import { ThumbnailSession } from './ThumbnailSession'
-import { ActionTile, browseOnlyFolder, fileCommandIcon, fileMenuOptions, fileSummary } from './FileControls'
+import { ActionTile, browseOnlyEntry, fileCommandIcon, fileMenuOptions, fileSummary } from './FileControls'
 import { canSelectFolder } from '../transfers/FolderWriter'
 import { kind } from '../core/Links'
 import { EmptyList } from '../core/Controls'
@@ -77,8 +77,13 @@ export struct DirectoryList {
       this.platform === 'ilanzou' && file.folder)
   }
 
+  private editable(file: DriveFile): boolean {
+    return this.drive && !file.readOnly && !file.space && !browseOnlyEntry(this.platform, true, file) &&
+      !this.familyPath.some((dir: DriveFile) => !!dir.readOnly || browseOnlyEntry(this.platform, true, dir))
+  }
+
   private movable(file: DriveFile): boolean {
-    return this.drive && !file.readOnly && !file.space && (!file.folder || this.platform !== 'lanzou')
+    return this.editable(file) && (!file.folder || this.platform !== 'lanzou')
   }
 
   private copyShortcut(item: DriveFile): boolean {
@@ -93,7 +98,7 @@ export struct DirectoryList {
   @Builder
   private shortcuts(item: DriveFile) {
     Row() {
-      if (this.share && this.drive && !item.readOnly && !item.space) { this.quick('分享', $r('sys.symbol.share'), item) }
+      if (this.share && this.editable(item)) { this.quick('分享', $r('sys.symbol.share'), item) }
       if (this.copyShortcut(item)) { this.quick('复制到', $r('sys.symbol.plus_square_on_square'), item) }
       else if (this.direct(item)) { this.quick('下载', $r('sys.symbol.arrow_down_circle'), item) }
       if (!this.drive && this.share && !item.restoreBlocked) { this.quick('转存', $r('sys.symbol.folder_badge_plus'), item) }
@@ -114,7 +119,7 @@ export struct DirectoryList {
   @Builder
   private fileMenu(item: DriveFile) {
     Menu() {
-      if (browseOnlyFolder(this.platform, this.drive, item)) {
+      if (browseOnlyEntry(this.platform, this.drive, item)) {
         this.command('复制名称', $r('sys.symbol.doc_text_on_doc_text'), item)
       } else {
         MenuItem(this.shortcuts(item))
@@ -142,10 +147,10 @@ export struct DirectoryList {
           if (this.selectable) {
             this.command('多选', $r('sys.symbol.checkmark_circle'), item)
           }
-          if (this.share && this.drive && !item.readOnly && !item.space) {
+          if (this.share && this.editable(item)) {
             this.command('复制名称', $r('sys.symbol.doc_text_on_doc_text'), item)
           }
-          if (this.drive && !item.space && !item.readOnly) {
+          if (this.editable(item)) {
             this.command('重命名', $r('sys.symbol.rename'), item)
           } else {
             this.command('原网页', $r('sys.symbol.rectangle_on_rectangle'), item)
@@ -154,7 +159,7 @@ export struct DirectoryList {
       }
       MenuItemGroup() {
         this.command('详情', $r('sys.symbol.doc_text'), item)
-        if (this.drive && !item.space && !item.readOnly) { this.command('删除', $r('sys.symbol.trash'), item) }
+        if (this.editable(item)) { this.command('删除', $r('sys.symbol.trash'), item) }
       }
     }.width(224)
   }
@@ -222,7 +227,7 @@ export struct DirectoryList {
     }.width('100%').borderRadius(16).attributeModifier(pressLight).accessibilityGroup(this.picking)
       .backgroundColor(this.highlight === fileKey(item) ? $r('app.color.files_target') : Color.Transparent)
       .accessibilitySelected(this.picking && this.chosen.includes(fileKey(item)))
-      .enabled(!this.picking || !browseOnlyFolder(this.platform, this.drive, item))
+      .enabled(!this.picking || !browseOnlyEntry(this.platform, this.drive, item))
       .onClick(() => this.action('打开', item))
   }
 

@@ -4,20 +4,20 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 import { test } from 'node:test'
-import { extension, mimeOf, textDocumentName } from '../entry/src/main/ets/media/MediaFormat.ts'
+import { extension, mimeOf, filePreviewCategory } from '../entry/src/main/ets/media/MediaFormat.ts'
 
 const source = name => readFileSync(new URL('../entry/src/main/ets/' + name, import.meta.url), 'utf8')
   .replace(/^import .+$/gm, '').replace(/^export /gm, '')
 const code = ['core/Links.ts', 'cloud/FolderPlaylist.ets'].map(source).join('\n')
 const { captionName, MAX_CAPTION_BYTES, orderedCaptions } = new Function(stripTypeScriptTypes(source('media/FolderCaptions.ets'),
   { mode: 'transform' }) + '\nreturn { captionName, MAX_CAPTION_BYTES, orderedCaptions }')()
-const build = new Function('extension', 'mimeOf', 'textDocumentName', 'captionName', 'MAX_CAPTION_BYTES', 'orderedCaptions',
+const build = new Function('extension', 'mimeOf', 'filePreviewCategory', 'captionName', 'MAX_CAPTION_BYTES', 'orderedCaptions',
   stripTypeScriptTypes(code, { mode: 'transform' }) + '\nreturn folderPlaylist')
 const file = (id, name, fields = {}) => ({ id, name, folder: false, bytes: 1024, download: '', ...fields })
 
 function fixture() {
   const matched = [], bound = [], opened = []
-  const playlist = build(extension, mimeOf, textDocumentName, captionName, MAX_CAPTION_BYTES, (title, tracks, auto) => {
+  const playlist = build(extension, mimeOf, filePreviewCategory, captionName, MAX_CAPTION_BYTES, (title, tracks, auto) => {
     matched.push(title)
     return orderedCaptions(title, tracks, auto)
   })

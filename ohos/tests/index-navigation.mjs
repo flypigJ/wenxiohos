@@ -255,11 +255,11 @@ test('a second tap while opening a downloading video cannot revoke the first pla
       return { bytes: 8192, valid: () => revision === id }
     }
   }
-  const body = ['playDuringDownload','play','syncRoute','go','routeBack'].map(method).join('\n')
+  const body = ['transferCurrent','playDuringDownload','play','syncRoute','go','routeBack'].map(method).join('\n')
   const Page = new Function('Queue', stripTypeScriptTypes('class Page {\n' + body + '\n}', {mode:'transform'}) +
     ';return Page')(queue)
   const {model, names} = view('')
-  const page = Object.assign(new Page(), model, {tab:2})
+  const page = Object.assign(new Page(), model, {tab:2, foreground:true})
   const item = {name:'test.mp4'}
   page.playDuringDownload(item)
   const first = page.downloading
