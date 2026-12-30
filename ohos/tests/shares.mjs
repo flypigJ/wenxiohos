@@ -81,6 +81,26 @@ test('Tianyi requires verification before a protected share can be listed', asyn
   assert.equal(calls[2].url.searchParams.get('shareDirFileId'), '10')
 })
 
+test('Tianyi H5 paths and encoded access labels use only the verified share ID and official endpoints', async () => {
+  const address = 'https://h5.cloud.189.cn/share.html#/t/First123'
+  const suffix = encodeURIComponent('（访问码：m6h5）')
+  const {session, calls} = browse(address + suffix, [
+    {fileId:'10', isFolder:1, shareType:3}, {shareId:'992'},
+    {fileListAO:{count:0, folderList:[], fileList:[]}}
+  ])
+  await session.list('')
+  assert.equal(calls[0].url.searchParams.get('shareCode'), 'First123')
+  assert.equal(calls[1].url.searchParams.get('accessCode'), 'm6h5')
+  assert.ok(calls.every(req => req.url.origin === 'https://cloud.189.cn' && !req.url.href.includes(suffix)))
+  for (const value of [address + '?code=Other', address + '?accessCode=Ab12&accessCode=Cd34',
+    address + '?redirect=' + suffix, address.replace('#/t/', '#/folder/t/'), address + encodeURIComponent(suffix),
+    'https://cloud.189.cn/web/share?code=First123&code=Second456', 'https://other.cloud.189.cn/t/First123']) {
+    const invalid = browse(value, [])
+    await assert.rejects(invalid.session.list(''))
+    assert.equal(invalid.calls.length, 0, value)
+  }
+})
+
 test('Guangya preserves the page cursor and detects loops', async () => {
   const { session, calls } = browse('https://www.guangyapan.com/s/test', [
     { data: { accessToken: 'grant' } },

@@ -17,7 +17,7 @@ function open(platform,replies) {
       assert.equal(options.requestConfiguration.transfer.autoRedirect,false)
       return {close(){},async fetch(req){
         state.calls.push(req)
-        const supplied=replies.shift()
+      const supplied=typeof replies==='function'?replies:replies.shift()
         const data=typeof supplied==='function'?supplied(req):supplied
       assert.ok(data,'unexpected request')
       if(req.destination) req.destination(new TextEncoder().encode(typeof data==='string'?data:JSON.stringify(data)).buffer)
@@ -74,17 +74,16 @@ test('Lanzou uses the authenticated dashboard configuration, never the ylogin co
 test('Lanzou separates file and folder IDs and preserves folder description when renamed',async()=>{
   const s=open('lanzou',[{zt:1,text:[{fol_id:'4',name:'folder'}]},
     {zt:1,text:[{id:'4',name_all:'file.zip',size:'1.5 M'}]},{zt:2},
-    {zt:1,info:{des:'saved'}},{zt:1},{zt:1}])
+    {zt:1,info:{des:'saved'}},{zt:1}])
   await s.drive.connect()
   const [dir,file]=await s.drive.list('0')
   assert.equal(file.exactBytes,false)
   assert.deepEqual([dir.id,file.id,file.bytes],['d:4','f:4',1572864])
   await s.drive.writeName('0','new',dir)
-  await s.drive.move([file],dir.id)
+  await assert.rejects(s.drive.move([file],dir.id))
   assert.ok(s.calls.every(c=>c.url.origin==='https://pc.woozooo.com' && c.url.searchParams.get('uid')==='123'))
-  assert.deepEqual(s.calls.map(c=>c.body.task),['47','5','5','18','4','20'])
+  assert.deepEqual(s.calls.map(c=>c.body.task),['47','5','5','18','4'])
   assert.equal(s.calls[4].body.folder_description,'saved')
-  assert.equal(s.calls[5].body.folder_id,'4')
   await assert.rejects(s.drive.list('f:4'),/标识/)
   s.drive.close()
   await assert.rejects(s.drive.remove([file]))
@@ -357,6 +356,126 @@ const lanFile={f_id:'iExample123',is_newd:'author.lanzouu.com',pwd:'A1'}
 const lanDir={new_url:'https://wwanc.lanzouq.com/b02vrzkcrg',pwd:'aa'}
 const lanPages=()=>[{zt:1,text:[{fol_id:'123',name:'folder'}]},
   {zt:1,text:[{id:'123',name_all:'one.zip',size:'1.5 M'}]},{zt:2}]
+
+// Exercise only the listing metadata and operation receipts already used by
+// these tests. No filesystem, real account, file body or HTTP transport.
+async function lanEdit(){
+  const pages=lanPages()
+  pages[1].text.push({...pages[1].text[0],id:'124',name_all:'two.zip'})
+  const root=pages[0].text[0]
+  const empty=()=>[{zt:1,text:[]},{zt:2}]
+  const lists=new Map([['-1',pages],[root.fol_id,empty()]])
+  const writes=[]
+  const s=open('lanzou',request=>{
+    if(request.method==='GET')return s.identity??dashboard
+    const {task,folder_id,pg}=request.body
+    if(task==='47'||task==='5')return lists.get(folder_id)?.[task==='47'?0:Number(pg)]
+    writes.push(request.body)
+    return s.reply?.(request.body)??{zt:1}
+  })
+  const [folder,one,two]=await s.drive.list('0')
+  const edit=(destination=[])=>({source:[],destination,submitted:0,confirmed:0,current:()=>true})
+  return Object.assign(s,{folder,one,two,pages,root,lists,empty,writes,edit})
+}
+
+test('Lanzou moves multiple files in order after checking both paths and the current login',async()=>{
+  const s=await lanEdit()
+  const edit=s.edit([s.folder])
+  await s.drive.move([s.two,s.one],s.folder.id,edit)
+  assert.deepEqual(s.writes,['124','123'].map(file_id=>({task:'20',file_id,folder_id:'123'})))
+  assert.deepEqual([edit.submitted,edit.confirmed],[2,2])
+  await assert.rejects(s.drive.move([s.two,s.one],s.folder.id,edit))
+  assert.equal(s.writes.length,2)
+})
+
+test('Lanzou rejects stale sources, colliding targets, changed logins and invalid moves before any write',async()=>{
+  for(const reason of ['login','name','duplicate','conflict','folder','destination','root','missing','account']){
+    const s=await lanEdit()
+    const edit=s.edit([s.folder])
+    const items=[s.one,s.two]
+    if(reason==='login')s.identity=dashboard.replace('123','567')
+    if(reason==='name')s.pages[1].text[1].name_all='changed'
+    if(reason==='duplicate')items.push(s.one)
+    if(reason==='conflict')s.lists.set('123',[s.empty()[0],{zt:1,text:[{id:'99',name_all:s.two.name.toUpperCase()}]},{zt:2}])
+    if(reason==='folder')items.push(s.folder)
+    if(reason==='destination')edit.destination=[]
+    if(reason==='root')items.push({...s.one,id:'f:0'})
+    if(reason==='missing')s.pages[1].text.pop()
+    if(reason==='account')edit.current=()=>false
+    await assert.rejects(s.drive.move(items,s.folder.id,edit))
+    assert.equal(s.writes.length,0,reason)
+  }
+})
+
+test('Lanzou deletes a whole selection in postorder, keeping same-number files and folders distinct',async()=>{
+  const s=await lanEdit()
+  const child={...s.root,fol_id:'124',name:'inner'}
+  const leaf={...s.pages[1].text[1],id:'125'}
+  s.lists.set('123',[{zt:1,text:[child]},{zt:2}])
+  s.lists.set('124',[s.empty()[0],{zt:1,text:[leaf]},{zt:2}])
+  s.reply=({folder_id,file_id})=>{
+    if(file_id==='125')s.lists.set('124',s.empty())
+    if(folder_id==='124')s.lists.set('123',s.empty())
+  }
+  const edit=s.edit()
+  await s.drive.remove([s.folder,s.one],edit)
+  assert.deepEqual(s.writes,[{task:'6',file_id:'125'},{task:'3',folder_id:'124'},
+    {task:'3',folder_id:'123'},{task:'6',file_id:'123'}])
+  assert.deepEqual([edit.submitted,edit.confirmed],[4,4])
+})
+
+test('Lanzou scans every subtree before deleting and rejects root, cycles, overlap and incomplete pages',async()=>{
+  for(const problem of ['root','cycle','overlap','failedPage','failedEnd','lateChild']){
+    const s=await lanEdit()
+    const selected=[s.one,s.folder]
+    if(problem==='root')selected.push({...s.folder,id:'0'})
+    if(problem==='cycle')s.lists.set('123',[s.pages[0],{zt:2}])
+    if(problem==='overlap')s.lists.set('123',[s.empty()[0],s.pages[1],{zt:2}])
+    if(problem==='failedPage')s.lists.set('123',[s.empty()[0],{zt:4}])
+    if(problem==='failedEnd')s.lists.set('123',[s.empty()[0],{zt:2,success:false}])
+    if(problem==='lateChild')s.reply=()=>{s.lists.set('123',[s.empty()[0],s.pages[1],{zt:2}])}
+    await assert.rejects(s.drive.remove(selected,s.edit()))
+    assert.equal(s.writes.length,problem==='lateChild'?1:0,problem)
+    assert.ok(!s.writes.some(body=>body.task==='3'))
+  }
+})
+
+test('Lanzou stop retires outstanding receipts but submits no later writes',async()=>{
+  for(const early of [true,false]){
+    const s=await lanEdit()
+    const edit=s.edit()
+    const seen=[]
+    edit.progress=(confirmed,total)=>{
+      seen.push([confirmed,total])
+      if(early)edit.cancelled=true
+    }
+    s.reply=()=>{edit.cancelled=true;return{zt:1}}
+    await assert.rejects(s.drive.remove([s.one,s.two],edit),/停止/)
+    assert.deepEqual(seen,early?[[0,2]]:[[0,2],[1,2]])
+    assert.deepEqual([edit.submitted,edit.confirmed,s.writes.length],early?[0,0,0]:[1,1,1])
+  }
+})
+
+test('Lanzou stops at the first unknown result and cannot replay a confirmation or follow an account switch',async()=>{
+  for(const reason of ['lost','login','invalid','switch','cookie']){
+    const s=await lanEdit()
+    const edit=s.edit()
+    s.reply=()=>{
+      if(s.writes.length===1)return {zt:1}
+      if(reason==='lost')throw new Error('unexpected body')
+      if(reason==='login')return {zt:9}
+      if(reason==='invalid')return {zt:1,success:false}
+      if(reason==='switch')s.version+=2
+      if(reason==='cookie')s.cookie=''
+      return {zt:1}
+    }
+    const selected=[s.one,s.two,s.folder]
+    await assert.rejects(s.drive.remove(selected,edit))
+    assert.deepEqual([edit.submitted,edit.confirmed],[2,1],reason)
+    await assert.rejects(s.drive.remove(selected,edit))
+    assert.equal(s.writes.length,2)
+  }
+})
 async function lanShare(replies,pages=lanPages()){
   const s=open('lanzou',[...lanPages(),...pages,...replies])
   const [folder,file]=await s.drive.list('0')

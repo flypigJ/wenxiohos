@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
 const files = ['core/Providers.ts', 'cloud/AccountGroups.ts', 'cloud/drives/Protocol.ts', 'cloud/AccountCookies.ets', 'cloud/drives/Session.ets',
-  'cloud/AccountStore.ets', 'cloud/drives/Transport.ets', 'cloud/DriveLogin.ets']
+  'media/CloudMarks.ets', 'cloud/AccountStore.ets', 'cloud/drives/Transport.ets', 'cloud/DriveLogin.ets']
 const source = files.map(file=>readFileSync(new URL('../entry/src/main/ets/'+file,import.meta.url),'utf8')
   .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
 const load = new Function('webview','relationalStore','preferences','util','rcp','Personal','setInterval','clearInterval','Date',
@@ -32,14 +32,15 @@ async function setup(storage=new Map()) {
       },commit:async()=>{},rollback:async()=>{}}
     },
     async executeSql(sql,args){
+      if(sql.includes('cloud_marks')) return
       if(sql.startsWith('DELETE')) storage.clear()
       if(!args) return
       assert.equal(sql,'INSERT OR REPLACE INTO sessions (provider,state) VALUES '+Array(args.length/2).fill('(?,?)').join(','))
       if(state.beforeSave) await state.beforeSave()
       for (let i=0;i<args.length;i+=2) storage.set(args[i],args[i+1])
     },
-    async querySql(){
-      const rows=[...storage.entries()]
+    async querySql(sql){
+      const rows=sql.includes('cloud_marks')?[]:[...storage.entries()]
       let index=-1
       return {goToNextRow:()=>++index<rows.length,getString:column=>rows[index][column],close(){}}
     }
@@ -237,6 +238,43 @@ test('a login timeout offers immediate retry without disabling automatic recover
     assert.equal(panel.web, false)
     assert.deepEqual(panel.events, [f.Presence.Active, 'native'])
   }
+})
+
+test('a note can be reset to the latest verified nickname without changing ownership, including duplicate names',async()=>{
+  const {store,add,storage}=await setup()
+  const a=login('quark','__pus=first; __puus=a','one')
+  const b=login('quark','__pus=second; __puus=b','two')
+  await add(a,'同名')
+  const owner=store.ownerId('quark')
+  await store.rename('quark',owner,'常用')
+  await add(b,'更新')
+  await add(login('quark','__pus=first; __puus=new','one'),'更新')
+  const restart=await setup(storage)
+  const watching=restart.store.watching('quark')
+  let [first]=await restart.store.list('quark')
+  assert.deepEqual([first.id,first.title,first.nickname],[owner,'常用','更新'])
+  await restart.store.rename('quark',owner,'  ')
+  const rows=await restart.store.list('quark')
+  assert.deepEqual(rows.map(r=>r.title),['更新 (2)','更新'])
+  assert.equal(watching(),true)
+  assert.equal(restart.store.ownerId('quark'),owner)
+  await restart.add(login('quark','__pus=first; __puus=latest','one'),'名称')
+  assert.equal((await restart.store.list('quark'))[0].title,'名称')
+})
+
+test('legacy book labels survive re-login and clear only on explicit user action',async()=>{
+  const {add,storage}=await setup()
+  await add(login('quark','__pus=first; __puus=a','one'),'原备注')
+  const legacy=JSON.parse(storage.get('quark'))
+  delete legacy.entries[0].nickname
+  delete legacy.entries[0].custom
+  storage.set('quark',JSON.stringify(legacy))
+  const restored=await setup(storage)
+  await restored.add(login('quark','__pus=first; __puus=b','one'),'昵称')
+  const [row]=await restored.store.list('quark')
+  assert.deepEqual([row.title,row.nickname],['原备注','昵称'])
+  await restored.store.rename('quark',row.id,'')
+  assert.equal((await restored.store.list('quark'))[0].title,'昵称')
 })
 
 test('two accounts on one drive, another drive, restart, custom labels, scoped logout and no automatic identity fallback',async()=>{

@@ -3,7 +3,7 @@ import { fileIo as fs, picker, hash } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
 import { preferences } from '@kit.ArkData'
 import { Secrets } from './Secrets'
-import { Link, libraryLink, parseLinks, publicHistory, validShareCode } from './Links'
+import { Link, libraryLink, parseLinks, publicHistory, tianyiCopyLabel, validShareCode } from './Links'
 
 interface Origin { normalizedUrl?: string, url?: string, passcode?: string, kind?: string }
 interface CloudSession { sourceLink?: Origin, mode?: string }
@@ -96,7 +96,15 @@ export class Library {
     if (!Array.isArray(entries) || entries.length > 100) throw new Error('本机列表不可用')
     const result: Link[] = []
     for (const entry of entries) {
-      const link = savedUrl(entry?.url, false)
+      // Earlier releases treated encoded Tianyi copy labels as path bytes.
+      // Keep the public address without reviving a plaintext passcode or
+      // letting one obsolete row invalidate all the other local records.
+      const value = entry?.url
+      const copied = typeof value === 'string' && value.startsWith('https://cloud.189.cn/t/') &&
+        value.includes('%') && !/[?#]/.test(value) ? tianyiCopyLabel(value) : undefined
+      if (copied && (entries.some((row: SavedLink) => row?.url === copied.url) ||
+        result.some((old: Link) => old.url === copied.url))) continue
+      const link = savedUrl(copied?.url ?? value, false)
       if (!link || result.some((old: Link) => old.url === link.url)) throw new Error('本机列表不可用')
       if (key === 'favorites' && entry.alias !== undefined) {
         const alias = labelFor(entry.alias)
@@ -212,9 +220,13 @@ export class Library {
     return updated
   }
 
-  persist(key: string, values: Link[]): void {
+  persist(key: string, values: Link[], durable: boolean = false): void {
     if (key !== 'history') throw new Error('请使用收藏操作更新列表')
     const list = packLinks(values.filter((item: Link) => !!savedUrl(item.url, false)).slice(0, 100), false)
+    if (durable) {
+      this.write([{ key, value: JSON.stringify(list) }])
+      return
+    }
     this.db.putSync(key, JSON.stringify(list))
     this.db.flush()
   }
@@ -249,6 +261,11 @@ export class Library {
     return ['浅色', '深色'].includes(value) ? value : '跟随系统'
   }
   color(): string { return this.db.getSync('accent', colors[0]) as string }
+  setRemember(value: boolean): void {
+    const settings: Setting[] = [{ key: 'remember', value }]
+    if (!value) settings.push({ key: 'history', value: '[]' })
+    this.write(settings)
+  }
   setOption(key: string, value: boolean | string): void {
     this.db.putSync(key, value)
     this.db.flush()

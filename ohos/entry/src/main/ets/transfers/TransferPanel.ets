@@ -212,6 +212,7 @@ export struct TransferPanel {
   @State private buckets: TransferSection[] = []
   @State private expanded: string[] = []
   @State private selected: string[] = []
+  @State private operating: boolean = false
   @State private settings: boolean = false
   @State private folderLabel: string = ''
   @State private choosingFolder: boolean = false
@@ -296,7 +297,7 @@ export struct TransferPanel {
     this.ucGuest = config.ucGuest
     this.temporaryShares = config.temporaryShares
     this.lanes = Queue.connectionSetting(this.profileId())
-    this.warning = Queue.warning || Queue.cleanupWarning || Queue.folderWarning
+    this.warning = Queue.warning || Queue.controlWarning || Queue.cleanupWarning || Queue.folderWarning
     if (this.settings) this.refreshReviews()
     this.rows = Queue.all()
     if (this.inspecting) {
@@ -377,32 +378,39 @@ export struct TransferPanel {
   }
 
   private async operate(items: Download[], action: string): Promise<void> {
-    if (items.length === 0) return
+    if (!items.length || this.operating) return
+    this.operating = true
     touchFeedback()
-    let errors = 0
-    let needsLogin = false
-    for (const item of items) {
-      try {
-        if (action === 'remove') await Queue.remove(item)
-        else if (action === 'pause' && canPause(item.phase)) await Queue.pause(item)
-        else if (action === 'resume' && canResume(item.phase)) await Queue.resume(item)
-      } catch (err) {
-        errors++
-        if ((err as Error).message === '请先登录下载时使用的账号') needsLogin = true
+    const selecting = this.selected.length > 0
+    try {
+      const result = await Queue.batch(items, action)
+      if (selecting) this.selected = result.retained
+      if (selecting || result.failed) {
+        const label = action === 'pause' ? '已暂停' : action === 'remove' ? '已删除' : '已加入队列'
+        const summary = label + ' ' + result.applied + ' 项'
+        this.toast(summary + (result.failed ? '，' + result.failed + ' 项未完成' : '') +
+          (result.login ? '，请先登录下载时使用的账号' : ''))
       }
+    } catch {
+      this.toast('操作未完成，请核对下载列表')
+    } finally {
+      this.operating = false
+      this.refresh()
     }
-    if (needsLogin) this.toast('请先登录下载时使用的账号')
-    else if (errors > 0) this.toast(errors.toString() + ' 项操作未完成，请稍后重试')
-    this.selected = []
-    this.refresh()
   }
 
   private askRemove(items: Download[]): void {
+    if (this.operating || !items.length) return
+    let answered = false
     this.getUIContext().showAlertDialog({
       title: '删除下载任务？',
       message: '将停止所选的 ' + items.length + ' 个任务并删除应用内文件。已导出的副本会保留。',
-      primaryButton: { value: '取消', action: () => {} },
-      secondaryButton: { value: '删除', fontColor: $r('app.color.danger'), action: () => this.operate(items, 'remove') }
+      primaryButton: { value: '取消', action: () => { answered = true } },
+      secondaryButton: { value: '删除', fontColor: $r('app.color.danger'), action: () => {
+        if (answered) return
+        answered = true
+        this.operate(items, 'remove')
+      } }
     })
   }
 
@@ -728,7 +736,7 @@ export struct TransferPanel {
           .backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
       }
       Text((this.folderLabel ? '下载完成后另存到所选目录，应用内保留原件。' : '') +
-        '网络、并发上限、限速和重试设置对新任务生效。').fontSize(12).fontColor($r('app.color.muted'))
+        '调低同时下载数会暂停超额任务。网络、分片、限速和重试设置对新任务生效。').fontSize(12).fontColor($r('app.color.muted'))
         .padding({ left: 12, right: 12 })
     }.width('100%').alignItems(HorizontalAlign.Start).padding({ top: 8, left: 16, right: 16, bottom: 24 })
   }
@@ -760,7 +768,9 @@ export struct TransferPanel {
   private transferActions(getItems: () => Download[]) {
     if (getItems().some((f: Download) => canPause(f.phase))) {
       IconAction({ glyph: $r('sys.symbol.pause'), label: '暂停', action: () => { this.operate(getItems(), 'pause') } })
-    } else if (getItems().some((f: Download) => canResume(f.phase))) {
+    }
+    if ((this.selected.length || !getItems().some((f: Download) => canPause(f.phase))) &&
+      getItems().some((f: Download) => canResume(f.phase))) {
       IconAction({ glyph: $r('sys.symbol.play_fill'), label: '开始', action: () => { this.operate(getItems(), 'resume') } })
     }
     IconAction({ glyph: $r('sys.symbol.trash'), label: '删除', action: () => this.askRemove(getItems()) })
@@ -974,7 +984,7 @@ export struct TransferPanel {
       } else {
         this.downloads()
       }
-    }.width('100%').height('100%').backgroundColor(Color.Transparent)
+    }.width('100%').height('100%').backgroundColor(Color.Transparent).enabled(!this.operating)
       .padding({ left: 16, right: 16, top: 16 })
       .bindSheet($$this.inspecting, this.diagnostics(), { height: SheetSize.FIT_CONTENT,
         title: { title: '下载详情' }, showClose: true })

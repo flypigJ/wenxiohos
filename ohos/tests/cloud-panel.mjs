@@ -36,7 +36,8 @@ test('multi-select download follows the selected rows, independent of unselected
 function panel() {
   const names = ['showWeb','mutate','expired','loadDrive','loginContext','parent','presentSheet','closeSheet','finishSheet','clearSelection','clearFavorites','continueExpiry','restorePath',
     'load','previous','setDirection','folderFrame','refreshFolder','folderAction','liveFile','reloadHit','openHit','searchBatch',
-    'destination','beginSelection','submitDestination','chooseSpace','switchWorkspace','spaceId','readOnly']
+    'action','hitFavorite','showFavorites','updateFavorite','showFavoriteRows',
+    'destination','beginSelection','submitDestination','chooseSpace','switchWorkspace','spaceId','readOnly','remove','movable','lanzouEdit']
   const owner = { close() {}, async list() { throw new Error('expired') } }
   const events = []
   const store = {
@@ -51,9 +52,9 @@ function panel() {
   const key = read('Files.ts').match(/function fileKey\([^]*?\n\}/)[0]
   const searchModel=read('DirectorySearchModel.ts').replace(/^import .+$/gm,'').replace(/^export /gm,'')
   const source = [trail,direction,key,searchModel,'class Panel {',...names.map(method),'}'].join('\n')
-  const {Panel, DirectoryTrail} = new Function('AccountStore','DriveLogin','touchFeedback','Presence','webview',
+  const {Panel, DirectoryTrail} = new Function('AccountStore','DriveLogin','touchFeedback','Presence','webview','$r',
     stripTypeScriptTypes(source, {mode:'transform'})+'; return {Panel,DirectoryTrail}')(store,
-      {expired: e => e.message === 'expired'},()=>{},{Check:'check'}, { WebviewController:class{} })
+      {expired: e => e.message === 'expired'},()=>{},{Check:'check'}, { WebviewController:class{} },key=>key)
   const model = Object.assign(new Panel(),{
     link:{platform:'quark'}, owner, account:owner, drive:true, info:'ready', pending:false, web:false,
     driveRead:0, webRevision:0, busy:false, disposed:false, stack:[{id:'here'}], items:[{id:'old'}], error:'',
@@ -86,6 +87,65 @@ test('cancelling a move returns to exactly the selection mode where it started',
       assert.equal(model.picking, picking)
       assert.deepEqual(model.chosen, original)
     }
+  }
+})
+
+test('Lanzou allows a multiple-file move but not a mixed selection and retires a partial move before refresh',async()=>{
+  const {model,owner,events}=panel()
+  model.link.platform='lanzou'
+  model.listingCurrent=()=>true
+  model.items=[{id:'f:123',folder:false},{id:'f:124',folder:false}]
+  assert.equal(model.movable(model.items),true)
+  assert.equal(model.movable([...model.items,{id:'d:123',folder:true}]),false)
+  const target={id:'d:124',folder:true}
+  model.toast=text=>events.push(text)
+  owner.move=async(_items,parent,_grant,edit)=>{
+    assert.equal(parent,target.id)
+    assert.deepEqual(edit.source,model.stack)
+    assert.deepEqual(edit.destination,[target])
+    assert.equal(model.sheetVisible,false)
+    assert.equal(model.editingLanzou,edit)
+    edit.progress(1,2)
+    assert.equal(model.batchMessage,'已移动 1 / 2 项')
+    edit.submitted=2
+    edit.confirmed=1
+    throw Error('result unknown')
+  }
+  model.loadDrive=async()=>events.push('refresh')
+  model.beginSelection(model.items)
+  await model.destination(model.items)
+  await model.submitDestination(target.id,target,[target])
+  assert.equal(model.sheetVisible,false)
+  assert.equal(model.editingLanzou,undefined)
+  assert.equal(model.batchMessage,'')
+  assert.equal(model.picking,false)
+  assert.deepEqual(model.chosen,[])
+  assert.match(events[0],/已提交 2 项.*已确认 1 项/)
+  await model.submitDestination(target.id,target,[target])
+  assert.deepEqual(events.slice(1),['refresh'])
+})
+
+test('Lanzou confirms all descendants before deletion and ignores a stale account callback',async()=>{
+  for(const stale of [true,false]){
+    const {model,owner,events}=panel()
+    model.link.platform='lanzou'
+    let valid=true,dialog
+    model.listingCurrent=()=>valid
+    model.getUIContext=()=>({showAlertDialog:options=>{dialog=options}})
+    model.toast=text=>events.push(text)
+    model.items=[{id:'d:123',folder:true,name:'folder'}]
+    owner.remove=async(_items,edit)=>{events.push('submit');edit.submitted=3;edit.confirmed=3;edit.consumed=true}
+    model.loadDrive=async()=>events.push('refresh')
+    model.remove(model.items)
+    assert.match(dialog.message,/文件夹.*全部/)
+    assert.equal(events.length,0)
+    valid=!stale
+    dialog.secondaryButton.action()
+    await new Promise(resolve=>setImmediate(resolve))
+    dialog.secondaryButton.action()
+    await new Promise(resolve=>setImmediate(resolve))
+    if(stale)assert.ok(!events.includes('submit'))
+    else assert.deepEqual(events,['submit','已删除 3 项','refresh'])
   }
 })
 
@@ -455,4 +515,78 @@ test('a sibling search hit of equal depth reloads the actual folder before actin
   await model.openHit('下载',[there],row)
   assert.equal(events[0][1].grant,'right')
   assert.deepEqual(model.stack,[there])
+})
+
+function favoriteHit(saved=false){
+  const {model,owner,events,store}=panel()
+  const here={id:'a',folder:true,name:'A'},there={id:'b',folder:true,name:'B'}
+  const row={id:'id',folder:false,name:'equal.bin',bytes:20}
+  const current={...row,grant:'right'}
+  const reads=[]
+  let active=true
+  store.watching=()=>()=>active
+  model.listingCurrent=store.watching()
+  model.stack=[here]
+  model.items=[{...row,grant:'wrong'}]
+  model.searching=true
+  model.reveal=()=>{}
+  model.favoritesReady=true
+  model.savedFiles=[{id:'here',path:[here],file:row}]
+  if(saved)model.savedFiles.push({id:'there',path:[there],file:row})
+  model.shelf={
+    valid:()=>active,sort:()=>'manual',folders:()=>[],
+    find:(rows,path,file)=>rows.find(r=>r.file.id===file.id&&r.path[0]?.id===path[0]?.id),
+    async save(path,file){events.push([path,file]);return model.savedFiles},
+    async organize(change){events.push(change);return model.savedFiles}
+  }
+  owner.list=async id=>{reads.push(id);return id==='0'?[there]:[current]}
+  delete model.action
+  return {model,owner,events,there,row,reads,current,switchAccount(){active=false}}
+}
+
+test('personal search favorites use the actual parent and fresh row for add and remove',async()=>{
+  for(const saved of [false,true]){
+    const {model,events,there,row,reads,current}=favoriteHit(saved)
+    const action=model.hitFavorite([there],row)
+    assert.equal(action,saved?'取消收藏':'收藏')
+    await model.openHit(action,[there],row)
+    assert.deepEqual(reads,['0',there.id])
+    if(saved)assert.deepEqual(events,[{kind:'remove',id:'there'}])
+    else{
+      assert.equal(model.mode,'收藏')
+      assert.equal(model.target,current)
+      assert.equal(events.length,0)
+      await model.updateFavorite({kind:'add'},model.shelf)
+      assert.deepEqual(events,[[[there],current]])
+    }
+  }
+})
+
+test('stale or non-personal search actions cannot save a hit or remove a different bookmark',async()=>{
+  for(const change of ['switch','shelf','changed','replacement','share','readonly','space','folder','workspace']){
+    const {model,owner,events,there,row,current,switchAccount}=favoriteHit(true)
+    if(change==='share')model.drive=false
+    if(change==='readonly')row.readOnly=true
+    if(change==='space')row.space=true
+    if(change==='folder')there.readOnly=true
+    if(change==='workspace'){
+      model.link.platform='ctfile'
+      owner.uploadSpace=()=>true
+      owner.readWorkspace=()=>'2'
+      row.spaceId=there.spaceId='1'
+    }
+    if(change==='changed')current.bytes++
+    if(['share','readonly','space','folder','workspace'].includes(change))assert.equal(model.hitFavorite([there],row),'')
+    const list=owner.list
+    owner.list=async id=>{
+      if(change==='switch')switchAccount()
+      if(change==='shelf')model.shelf={...model.shelf}
+      if(change==='replacement')model.savedFiles[1]={...model.savedFiles[1],id:'new'}
+      return list(id)
+    }
+    model.failure=()=>{}
+    await model.openHit('取消收藏',[there],row)
+    assert.deepEqual(events,[],change)
+    assert.ok(!model.sheetVisible)
+  }
 })

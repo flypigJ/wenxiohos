@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
-const code=['core/Providers.ts','cloud/AccountCookies.ets','cloud/AccountStore.ets','cloud/Files.ts','cloud/NameTransliterator.ets','cloud/FileFavorites.ets',
+const code=['core/Providers.ts','cloud/AccountCookies.ets','media/CloudMarks.ets','cloud/AccountStore.ets','cloud/Files.ts','cloud/NameTransliterator.ets','cloud/FileFavorites.ets',
   'cloud/ContentLinks.ts','cloud/Personal.ets','cloud/DriveLogin.ets'].map(file=>
   readFileSync(new URL('../entry/src/main/ets/'+file,import.meta.url),'utf8')
     .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
@@ -20,7 +20,7 @@ async function setup(database=new DatabaseSync(':memory:')){
     async querySql(sql,args=[]){
       const rows=database.prepare(sql).all(...args)
       let i=-1
-      return {goToNextRow:()=>++i<rows.length,getString:n=>Object.values(rows[i])[n],close(){}}
+      return {goToNextRow:()=>++i<rows.length,getString:n=>Object.values(rows[i])[n],getLong:n=>Object.values(rows[i])[n],close(){}}
     },
     async createTransaction(){
       database.exec('BEGIN')
@@ -79,6 +79,34 @@ const file=(id='file',name='Study.pdf')=>({id,name,folder:false,bytes:123,modifi
   grant:'private-grant',download:'https://dl.example.org/signed',thumbnail:'https://img.example.org/preview',
   cookie:'secret-cookie'})
 const folder=(id='parent')=>({...file(id,'Folder'),folder:true,bytes:0})
+
+test('account removal deletes only its own playback positions in the same encrypted transaction',async t=>{
+  const {login,store,database}=await setup()
+  t.after(()=>database.close())
+  await login('first')
+  const one=store.ownerId('quark')
+  await login('second')
+  const two=store.ownerId('quark')
+  const insert=database.prepare('INSERT INTO cloud_marks VALUES (?,?,?,?,?)')
+  insert.run('quark',one,'a'.repeat(64),10,100)
+  insert.run('quark',two,'b'.repeat(64),20,100)
+  const owners=()=>database.prepare('SELECT owner FROM cloud_marks ORDER BY rowid').all().map(r=>r.owner)
+  const active=store.watching('quark')
+  await store.expire('quark')
+  assert.equal(active(),false)
+  await login('second','quark','renewed')
+  assert.equal(store.ownerId('quark'),two)
+  assert.deepEqual(owners(),[one,two])
+  database.exec("CREATE TRIGGER fail_delete BEFORE DELETE ON cloud_marks BEGIN SELECT RAISE(ABORT,'busy'); END;")
+  await assert.rejects(store.forget('quark',one))
+  assert.deepEqual(owners(),[one,two])
+  assert.equal((await store.list('quark')).length,2)
+  database.exec('DROP TRIGGER fail_delete')
+  await store.forget('quark',one)
+  assert.deepEqual(owners(),[two])
+  await store.clear()
+  assert.deepEqual(owners(),[])
+})
 
 test('actual DriveLogin.check restores the same user after expiry, distinct cookies and a restart',async()=>{
   const s=await setup()

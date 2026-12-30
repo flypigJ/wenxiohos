@@ -21,12 +21,13 @@ export interface RangeObservation {
   timing: (handshake: boolean) => void
 }
 
-// A wave of failed ranges shares one recovery lane. Healthy lanes can keep
-// working, but hundreds of failed requests cannot retry simultaneously.
+// A transport failure can affect the entire host, so network retries share
+// one lane. Isolated interval repairs still need system range admission.
 export class RangeRetries {
-  private serial: Promise<void> = Promise.resolve()
+  private readonly recovery: Promise<void>[] = []
+  private cursor: number = 0
   private stopped: boolean = false
-  private wake?: () => void
+  private readonly timers: Set<() => void> = new Set()
   private readonly item: Download
   private readonly verified: () => number
 
@@ -37,50 +38,74 @@ export class RangeRetries {
 
   cancel(): void {
     this.stopped = true
-    this.wake?.()
+    this.timers.forEach((wake: () => void) => wake())
+    this.timers.clear()
   }
 
-  private wait(ms: number): Promise<void> {
-    return new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, ms)
-      this.wake = () => { clearTimeout(timer); resolve() }
-    })
+  private async wait(ms: number): Promise<void> {
+    let wake: (() => void) | undefined = undefined
+    try {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, ms)
+        wake = (): void => { clearTimeout(timer); resolve() }
+        this.timers.add(wake)
+      })
+    } finally {
+      if (wake) this.timers.delete(wake)
+    }
   }
 
-  async request<T>(index: number, send: () => Promise<T>): Promise<T> {
+  async request<T>(index: number, send: () => Promise<T>, lanes: number = 1): Promise<T> {
     if (this.stopped) throw new Error('cancelled')
+    let slot = 0
     try {
       return await send()
     } catch (err) {
-      if ((err as Error).message !== 'transient' || !this.item.retryLimit || this.stopped) throw err as Error
+      const reason = (err as Error).message
+      if (this.stopped || !this.item.retryLimit) throw err as Error
+      if (reason === 'wrong-interval') {
+        // A matching validator, total and a well-formed but wrong span
+        // permit one new request. Never accept that response's bytes.
+        const available = Math.max(1, Math.min(4, Math.floor(lanes / 16)))
+        slot = this.cursor++ % available
+      } else if (reason !== 'transient') throw err as Error
     }
+    return this.enqueue<T>(slot, index, send)
+  }
+
+  private enqueue<T>(slot: number, index: number, send: () => Promise<T>, attempt: number = 0,
+    stalled: number = 0): Promise<T> {
     const failedAt = Date.now()
-    const work = this.serial.then(() => this.recover<T>(index, failedAt, send))
-    this.serial = work.then(() => {}, () => this.cancel())
+    const previous = this.recovery[slot] ?? Promise.resolve()
+    const work = previous.then(() => this.recover<T>(slot, index, failedAt, send, attempt, stalled))
+    this.recovery[slot] = work.then(() => {}, () => this.cancel())
     return work
   }
 
-  private async recover<T>(index: number, failedAt: number, send: () => Promise<T>): Promise<T> {
+  private async recover<T>(slot: number, index: number, failedAt: number, send: () => Promise<T>,
+    first: number, stalled: number): Promise<T> {
     let verified = this.verified()
-    let stalled = 0
     // The desktop retry intervals are 2s, 5s, then 10s. Count time spent
     // waiting behind another range towards the first interval.
-    for (let attempt = 0; attempt < Math.min(64, this.item.retryLimit); attempt++) {
+    for (let attempt = first; attempt < Math.min(64, this.item.retryLimit); attempt++) {
       if (this.stopped) throw new Error('cancelled')
       const elapsed = Math.max(0, Date.now() - failedAt)
       const delay = attempt === 0 ? Math.max(0, 2000 - elapsed) : attempt === 1 ? 5000 : 10000
       await this.wait(delay + (Math.abs(index) % 17) * 17)
-      this.wake = undefined
       if (this.stopped) throw new Error('cancelled')
       this.item.retries++
       try {
         return await send()
       } catch (err) {
-        if ((err as Error).message !== 'transient') throw err as Error
+        const reason = (err as Error).message
+        if (reason !== 'transient' && reason !== 'wrong-interval') throw err as Error
         const current = this.verified()
         stalled = current > verified ? 0 : stalled + 1
         verified = current
-        if (stalled >= 2) break
+        if (stalled >= 2 || attempt + 1 >= Math.min(64, this.item.retryLimit)) break
+        // Only move to slot zero. A failed transport in a repair lane
+        // must not keep its own stream of retries or reset the budget.
+        if (slot !== 0 && reason === 'transient') return this.enqueue<T>(0, index, send, attempt + 1, stalled)
       }
     }
     throw new Error('transient')

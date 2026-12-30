@@ -3,6 +3,9 @@ import { providers } from './Providers'
 
 export interface Link {
   alias?: string
+  // A blank manual value deliberately bypasses a saved favorite code.
+  // libraryLink rebuilds the public record without this transient flag.
+  manualCode?: boolean
   url: string
   label: string
   platform: string
@@ -70,6 +73,33 @@ export function aliyunFastError(code: string): string {
   }
 }
 
+// Tianyi's desktop query parameter "code" names the share. The access
+// code is separate and must never displace the ID from an H5 fragment.
+export function tianyiShareRoute(url: string): PublicShareRoute | undefined {
+  if (url.length > 560 || /[\s\\\x00-\x1f\x7f]/.test(url)) return undefined
+  const pass = /([?&#])(?:accessCode|pass_code|pwd|pass|passcode|password)=([A-Za-z0-9]{1,12})$/i.exec(url)
+  const path = pass ? url.slice(0, pass.index) : url
+  const desktop = /^https:\/\/cloud\.189\.cn\/web\/share\?code=([A-Za-z0-9]{1,128})\/?$/.exec(path)
+  if (desktop && (!pass || pass[1] === '&')) return { url: path, id: desktop[1], code: pass?.[2] ?? '' }
+  const share = /^https:\/\/(?:cloud\.189\.cn(?:\/?#)?|h5\.cloud\.189\.cn\/share\.html#)\/t\/([A-Za-z0-9]{1,128})\/?$/.exec(path)
+  if (!share || pass && pass[1] !== '?' && (pass[1] !== '#' || path.includes('#'))) return undefined
+  return { url: path, id: share[1], code: pass?.[2] ?? '' }
+}
+
+// Some copy actions append “（访问码：xxxx）” directly to the URL. Decode
+// only that bounded label, once, after establishing the full public route.
+export function tianyiCopyLabel(url: string): PublicShareRoute | undefined {
+  const start = url.search(/[（(访提密口%]/)
+  if (start < 0 || url.length - start > 192) return undefined
+  const share = tianyiShareRoute(url.slice(0, start))
+  if (!share) return undefined
+  let text = ''
+  try { text = decodeURIComponent(url.slice(start)) } catch { return undefined }
+  if (/[\x00-\x1f\x7f]/.test(text)) return undefined
+  const label = /^[（(]?\s*(?:访问码|提取码|密码|口令)\s*[为是]?\s*[:：=]?\s*([A-Za-z0-9]{4})\s*[）)]?$/.exec(text)
+  return label ? { url: url.slice(0, start), id: share.id, code: label[1] } : undefined
+}
+
 // These providers place a public ID in the fragment or in a bare /m/i?ID.
 // Match the entire address. Trimming an unknown suffix could change which
 // share is opened or accidentally preserve a private URL in the library.
@@ -83,7 +113,7 @@ export function publicShareRoute(url: string): PublicShareRoute | undefined {
   if (mobile && (!pass || pass[1] === '&')) return { url: path, id: mobile[1], code: pass?.[2] ?? '' }
   const plane = /^(https:\/\/(?:www\.)?feijipan\.com\/?#\/s\/([A-Za-z0-9]{4,64})\/?)(?:\?(?:code|pwd|passcode|password|pass)=([A-Za-z0-9]{4}))?$/.exec(url)
   if (plane) return { url: plane[1], id: plane[2], code: plane[3] ?? '' }
-  return aliyunShareRoute(url)
+  return aliyunShareRoute(url) ?? tianyiShareRoute(url)
 }
 
 interface PastedLink {
@@ -133,6 +163,7 @@ function allowsLabel(platform: string, value: string, url: string = ''): boolean
 // of an arbitrary query parameter, signed download or custom Unicode name.
 function beforeLabel(platform: string, url: string): boolean {
   if (platform === 'aliyun') return !!aliyunShareRoute(url)
+  if (platform === 'tianyi') return !!tianyiShareRoute(url)
   if ((platform === 'c139' || platform === 'feijipan') && publicShareRoute(url)) return true
   if (/[?#]/.test(url)) return false
   if (platform === 'weiyun') return /^https?:\/\/share\.weiyun\.com\/(?:s\/)?[\w-]+\/?$/i.test(url)
@@ -180,6 +211,7 @@ export function parseLinks(raw: string): Link[] {
     .replace(/([a-z0-9.:/?&=_%-])(?:删|%e5%88%a0)+(?=[a-z0-9.:/?&=_%-])/ig, '$1')
     .replace(/\[(https:\/\/(?:www\.)?(?:alipan|aliyundrive)\.com[^\s\[\]()]{1,520})\]\(\1\)/g,
       (whole: string, address: string) => aliyunShareRoute(address) ? address : whole)
+    .replace(/\[(https:\/\/(?:h5\.)?cloud\.189\.cn\/[^\s\[\]()]{1,520})\]\(\1\)/g, '$1')
   const re = /magnet:\?xt=urn:btih:[\da-z]+[^\s<>"，。]*|ed2k:\/\/(?:\|file\||%7cfile%7c)[^\s<>，。]+|(?:https?:\/\/|(?:[a-z0-9][a-z0-9.-]*\.[a-z]{2,})\/)[^\s<>"'，。；！、【】《》「」“”‘’\u200b]+/ig
   const codes = pastedCodes(input)
   const entries: PastedLink[] = []
@@ -215,14 +247,18 @@ export function parseLinks(raw: string): Link[] {
         entry.end = attached.start
       }
     }
+    const copied = platform === 'tianyi' ? tianyiCopyLabel(url) : undefined
+    if (copied) url = copied.url
     const pwd = /[?&#](?:pwd|passcode|password|pass)=([a-z0-9]{1,12})(?:[&#]|$)/i.exec(url)
     const provider = providers.find((p) => p.id === platform)
     const ali = platform === 'aliyun' ? aliyunShareRoute(url) : undefined
     if (platform === 'aliyun' && !ali) continue
     if (ali) url = ali.url
-    const route = platform === 'c139' || platform === 'feijipan' ? publicShareRoute(url) : ali
-    const code = ali?.fast ? '' : route?.code || (provider && pwd ? pwd[1] : '')
-    entry.embedded = ali?.fast === true || !!code || providerCode(platform, url)
+    const route = platform === 'c139' || platform === 'feijipan' || platform === 'tianyi' ? publicShareRoute(url) : ali
+    const blocked = ali?.fast === true || platform === 'tianyi' && !route
+    const embedded = blocked ? '' : route?.code || (provider && pwd ? pwd[1] : '')
+    const code = embedded || copied?.code || ''
+    entry.embedded = blocked || !!embedded || providerCode(platform, url)
     const label = provider ? provider.label : platform === 'magnet' ? '磁力' : platform === 'ed2k' ? 'ED2K' : '直链'
     entry.link = { url, platform, label, code, name: route?.id || (host ? leaf(url) : label) }
   }
@@ -255,6 +291,7 @@ export function libraryLink(link: Link): Link | undefined {
     if (!ali || (ali.fast && link.code)) return undefined
   }
   const route = publicShareRoute(link.url)
+  if (link.platform === 'tianyi' && !route && /[%(（访提密口]/.test(link.url)) return undefined
   if (route?.code && route.code !== link.code) return undefined
   const url = route ? route.url : link.code && /^[a-z0-9]{1,12}$/i.test(link.code) ?
     link.url.replace(/[?#](?:pwd|passcode|password|pass)=([a-z0-9]{1,12})$/i,
@@ -272,14 +309,30 @@ export function validShareCode(platform: string, code: string): boolean {
     /^[a-z0-9._+%~-]{1,128}$/i.test(code) : /^[a-z0-9]{1,12}$/i.test(code)
 }
 
-export function correctShareCode(link: Link, raw: string): Link | undefined {
+export function correctShareCode(link: Link, raw: string, manual: boolean = false): Link | undefined {
   const clean = libraryLink(link)
   const code = raw.trim()
-  if (clean && aliyunShareRoute(clean.url)?.fast) return undefined
-  if (!clean || !validShareCode(clean.platform, code)) return undefined
+  if (clean && (aliyunShareRoute(clean.url)?.fast || clean.platform === 'tianyi' && !tianyiShareRoute(clean.url))) return undefined
+  if (!clean || !(manual && !code) && !validShareCode(clean.platform, code)) return undefined
   clean.code = code
   clean.alias = link.alias
+  if (manual) clean.manualCode = true
   return clean
+}
+
+// A corrected URL no longer contains its original ?pwd=. Match the input
+// address, not the shortened display label or the position in the list.
+export function retainShareCodes(links: Link[], addresses: string[], previous: Link[]): Link[] {
+  const edits = new Map<string, Link>()
+  previous.forEach((item: Link, i: number) => {
+    if (item.manualCode && addresses[i]) edits.set(addresses[i], item)
+  })
+  return links.map((item: Link) => {
+    const edited = edits.get(item.url)
+    if (!edited || edited.platform !== item.platform) return item
+    const clean = correctShareCode(item, edited.code, true)
+    return clean?.url === edited.url ? clean : item
+  })
 }
 
 export function publicHistory(link: Link): boolean {

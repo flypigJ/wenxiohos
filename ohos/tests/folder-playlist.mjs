@@ -9,17 +9,17 @@ import { extension, mimeOf } from '../entry/src/main/ets/media/MediaFormat.ts'
 const source = name => readFileSync(new URL('../entry/src/main/ets/' + name, import.meta.url), 'utf8')
   .replace(/^import .+$/gm, '').replace(/^export /gm, '')
 const code = ['core/Links.ts', 'cloud/FolderPlaylist.ets'].map(source).join('\n')
-const captionMatches = new Function(stripTypeScriptTypes(source('media/FolderCaptions.ets'),
-  { mode: 'transform' }) + '\nreturn captionMatches')()
-const build = new Function('extension', 'mimeOf', 'captionMatches',
+const { captionName, MAX_CAPTION_BYTES, orderedCaptions } = new Function(stripTypeScriptTypes(source('media/FolderCaptions.ets'),
+  { mode: 'transform' }) + '\nreturn { captionName, MAX_CAPTION_BYTES, orderedCaptions }')()
+const build = new Function('extension', 'mimeOf', 'captionName', 'MAX_CAPTION_BYTES', 'orderedCaptions',
   stripTypeScriptTypes(code, { mode: 'transform' }) + '\nreturn folderPlaylist')
 const file = (id, name, fields = {}) => ({ id, name, folder: false, bytes: 1024, download: '', ...fields })
 
 function fixture() {
   const matched = [], bound = [], opened = []
-  const playlist = build(extension, mimeOf, (title, candidate) => {
-    matched.push([title, candidate])
-    return captionMatches(title, candidate)
+  const playlist = build(extension, mimeOf, captionName, MAX_CAPTION_BYTES, (title, tracks, auto) => {
+    matched.push(title)
+    return orderedCaptions(title, tracks, auto)
   })
   function authorize(row) {
     const id = row.id
@@ -31,7 +31,7 @@ function fixture() {
       return { url: 'https://fresh.invalid/' + id, headers: {}, bytes: 1024 }
     }
   }
-  return { list: (rows, selected, direct = true) => playlist(rows, selected, direct, authorize), matched, bound, opened }
+  return { list: (rows, selected, direct = true) => playlist(rows, selected, direct, authorize, true), matched, bound, opened }
 }
 
 test('keep directory order and bind identical titles by file ID, with no old address in the playlist', async () => {
@@ -45,7 +45,8 @@ test('keep directory order and bind identical titles by file ID, with no old add
   assert.equal(result.episode(2).bytes, 0)
   assert.equal(result.episode(0).bytes, 1024)
   assert.equal(JSON.stringify(result).includes('old'), false)
-  assert.deepEqual(Object.keys(result.episode(1)).sort(), ['bytes', 'refresh', 'title'])
+  assert.deepEqual(Object.keys(result.episode(1)).sort(), ['bytes', 'refresh', 'sourceIndex', 'title'])
+  assert.equal(result.episode(1).sourceIndex, 1)
   rows[1].name = 'replaced.mp4'
   rows.length = 0
   assert.equal(result.episode(1).title, '03.MKV')
@@ -107,7 +108,7 @@ test('a malformed neighbor cannot prevent opening valid filenames with literal p
 test('match sidecars on demand per episode, with the size limit applied only to known lengths', async () => {
   const s = fixture()
   const first = file('1', '第一集.mp4'), second = file('2', '第二集.mp4')
-  const limit = 2 * 1024 * 1024
+  const limit = 8 * 1024 * 1024
   const rows = [first, second, file('cn', '第一集.cn.SRT', { bytes: limit }),
     file('large', '第一集.big.srt', { bytes: limit + 1 }), file('other', '第二集.en.vtt'),
     file('guess', '第一集.en.VTT', { bytes: limit + 1, exactBytes: false }),
@@ -117,21 +118,41 @@ test('match sidecars on demand per episode, with the size limit applied only to 
   const list = s.list(rows, first)
   assert.deepEqual(s.matched, [])
   const captions = list.subtitles(0)
-  assert.deepEqual(captions.map(item => [item.title, item.bytes]), [['第一集.cn.SRT', limit], ['第一集.en.VTT', 0]])
-  assert.deepEqual(list.subtitles(1).map(item => item.title), ['第二集.en.vtt'])
+  assert.deepEqual(captions.map(item => [item.title, item.bytes]), [['第一集.ass', 1024], ['第一集.cn.SRT', limit],
+    ['第一集.en.VTT', 0], ['第二集.en.vtt', 1024]])
+  assert.equal(captions.some(item => item.automatic), false)
+  assert.deepEqual(list.subtitles(1).map(item => item.title), ['第二集.en.vtt', '第一集.ass', '第一集.cn.SRT', '第一集.en.VTT'])
+  assert.equal(list.subtitles(1)[0].automatic, true)
   assert.deepEqual(s.opened, [])
-  await captions[1].refresh(() => true)
+  await captions[2].refresh(() => true)
   assert.deepEqual(s.opened, ['guess'])
 })
 
-test('single item only needs a playlist for a matching subtitle and the picker stays bounded', () => {
+test('single item keeps other accessible subtitles for manual selection, including later pages', () => {
   const s = fixture()
   const pick = file('one', 'clip.mp4', { download: 'https://example.invalid/clip' })
-  assert.equal(s.list([pick, file('other', 'else.srt')], pick), undefined)
+  const other = s.list([pick, file('other', 'else.srt')], pick).subtitles(0)
+  assert.equal(other[0].title, 'else.srt')
+  assert.equal(other[0].automatic, undefined)
   assert.equal(s.list([pick, file('locked', 'clip.srt')], pick, false), undefined)
   const captions = ['zh', 'cn', 'en', 'ja', 'tw', 'chs', 'cht', 'eng', 'english', 'forced',
     'sdh', '字幕', '中英', '简体', '双语', '繁体', '繁中', '简中'].map(label => file(label, 'clip.' + label + '.srt'))
   const list = s.list([pick, ...captions], pick)
   assert.equal(list.initial, 0)
-  assert.deepEqual(list.subtitles(0).map(item => item.title), captions.slice(0, 16).map(item => item.name))
+  assert.deepEqual(list.subtitles(0).map(item => item.title).sort(), captions.map(item => item.name).sort())
+  assert.equal(list.subtitles(0).some(item => item.automatic), false)
+})
+
+test('automatic choice needs one highest score, exact size and explicit read-only permission', () => {
+  const track = title => ({ title, bytes:1, refresh:assert.fail })
+  const choices = ['01.en.srt', '01.zh.ssa', '02.zh.vtt'].map(track)
+  const best = orderedCaptions('01.mkv', choices, true)
+  assert.deepEqual(best.map(row => row.title), ['01.zh.ssa','01.en.srt','02.zh.vtt'])
+  assert.equal(best[0].automatic, true)
+  assert.equal(choices.some(row => row.automatic), false)
+  assert.equal(orderedCaptions('01.mkv', choices, false)[0].automatic, undefined)
+  assert.equal(orderedCaptions('01.mkv', [...choices,track('01.chs.ass')], true)[0].automatic, undefined)
+  assert.equal(orderedCaptions('01.mkv', [{ ...choices[1], bytes:0 }], true)[0].automatic, undefined)
+  assert.equal(orderedCaptions('01.mkv', [{ ...choices[1], bytes:MAX_CAPTION_BYTES + 1 }], true)[0].automatic, undefined)
+  assert.equal(orderedCaptions('03.mkv', choices, true).some(row => row.automatic), false)
 })

@@ -20,6 +20,13 @@ class Index {
   folders: SaveFolder[] = []
 }
 
+export interface QueueResult {
+  applied: number
+  failed: number
+  retained: string[]
+  login: boolean
+}
+
 // request.agent holds the URL, cookies and range-resume state. The app-owned index
 // only contains local paths and display metadata, never Task.config or error URLs.
 export class Queue {
@@ -30,6 +37,9 @@ export class Queue {
   private static ticking: boolean = false
   private static pending: boolean = false
   private static syncAll: boolean = false
+  private static admitted: Download[] = []
+  private static controls: Map<Download, Promise<void>> = new Map()
+  private static batching: boolean = false
   private static hls: Map<string, Hls> = new Map<string, Hls>()
   private static fast: Map<string, Parallel | DriveRanges> = new Map<string, Parallel | DriveRanges>()
   private static sources: Map<string, DownloadSource> = new Map()
@@ -44,6 +54,7 @@ export class Queue {
   private static observer?: (items: Download[]) => void
   private static damaged: boolean = false
   static cleanupWarning: string = ''
+  static controlWarning: string = ''
 
   // An observer can release temporary originals only after the corresponding
   // change has become durable. Never interpret a damaged index as a deletion.
@@ -387,7 +398,8 @@ export class Queue {
     config.driveConnections = connectionChoices.includes(lanes) ? lanes : 0
     config.limit = limit > 0 ? Math.min(10000000, Math.max(16, Math.floor(limit))) : 0
     Queue.save()
-    Queue.schedule(0)
+    if (Queue.ticking) Queue.pending = true
+    else Queue.schedule(0)
   }
 
   static configureCrossTransfer(value: number): void {
@@ -884,6 +896,29 @@ export class Queue {
     }
   }
 
+  private static usingSlots(): Download[] {
+    return Queue.index.items.filter((item: Download) => active(item.phase) && !item.publishing)
+  }
+
+  // Preserve admission order, including when a previously paused older task
+  // re-enters after a newer one. System notifications may also resume tasks.
+  private static async enforceLimit(): Promise<number> {
+    const live = new Set<Download>(Queue.usingSlots())
+    const retained = Queue.admitted.filter((item: Download) => live.delete(item))
+    Queue.admitted = retained.concat(Array.from(live))
+    let count = Queue.admitted.length
+    let rejected = false
+    for (let i = count - 1; i >= Queue.options().concurrency && count > Queue.options().concurrency; i--) {
+      if (Queue.batching) break
+      const item = Queue.admitted[i]
+      if (item.publishing || !active(item.phase) || Queue.controls.has(item)) continue
+      try { await Queue.pause(item) } catch { rejected = true }
+      count = Queue.usingSlots().length
+    }
+    Queue.controlWarning = rejected && count > Queue.options().concurrency ? '部分任务未能暂停，请核对下载列表' : ''
+    return count
+  }
+
   private static async start(item: Download): Promise<void> {
     const hls = Queue.hls.get(item.tid)
     if (hls) {
@@ -917,6 +952,13 @@ export class Queue {
       const task = await request.agent.getTask(Queue.ctx, item.tid)
       source?.watch(task)
       if (item.limit > 0) await task.setMaxSpeed(item.limit * 1024)
+      // Opening the OS handle and applying a speed cap can both suspend.
+      // A lower cap, bulk pause or sign-out may have arrived meanwhile.
+      if (state === request.agent.State.PAUSED || state === request.agent.State.INITIALIZED ||
+        state === request.agent.State.FAILED) {
+        if (Queue.syncAll || Queue.batching || Queue.controls.has(item) || !Queue.allowed(item) ||
+          Queue.usingSlots().length >= Queue.options().concurrency) return
+      }
       if (state === request.agent.State.PAUSED) await task.resume()
       else if (state === request.agent.State.INITIALIZED || state === request.agent.State.FAILED) await task.start()
       item.phase = Phase.Waiting
@@ -935,9 +977,7 @@ export class Queue {
     if (Queue.timer >= 0) clearTimeout(Queue.timer)
     Queue.timer = setTimeout(() => {
       Queue.timer = -1
-      const full = Queue.syncAll
-      Queue.syncAll = false
-      Queue.tick(full)
+      Queue.tick()
     }, ms)
   }
 
@@ -949,6 +989,10 @@ export class Queue {
     }
     Queue.ticking = true
     Queue.pending = false
+    // A foreground sync must take priority even when a direct resume or a
+    // newly added task reaches tick() ahead of its scheduled timer.
+    restore = restore || Queue.syncAll
+    Queue.syncAll = false
     try {
       let changed = false
       const items = Queue.index.items.slice()
@@ -963,10 +1007,10 @@ export class Queue {
           if (before !== item.phase) changed = true
         }
       }
-      let count = Queue.index.items.filter((item: Download) => active(item.phase)).length
+      let count = await Queue.enforceLimit()
       for (const item of Queue.index.items.slice()) {
-        if (count >= Queue.options().concurrency) break
-        if (item.busy || item.phase !== Phase.Ready) continue
+        if (Queue.syncAll || Queue.batching || count >= Queue.options().concurrency) break
+        if (item.busy || item.phase !== Phase.Ready || Queue.controls.has(item)) continue
         if (!Queue.allowed(item)) {
           item.phase = Phase.Paused
           changed = true
@@ -974,7 +1018,9 @@ export class Queue {
         }
         await Queue.start(item)
         changed = true
-        if (active(item.phase)) count++
+        // A system start already dispatched before a reduction must settle
+        // and be paused before any successor can be admitted.
+        count = await Queue.enforceLimit()
       }
       if (changed) Queue.save()
     } finally {
@@ -993,9 +1039,80 @@ export class Queue {
     if (item.busy) throw new Error('任务正在更新，请稍后重试')
   }
 
+  // UI actions, account revocation and a lowered cap can all target the same
+  // task. Serialize by its live record, not the reservation ID (renewable).
+  private static async control(row: Download, action: string): Promise<void> {
+    const item = Queue.index.items.find((entry: Download) => entry.tid === row.tid && entry.file === row.file)
+    if (!item) return
+    const previous = Queue.controls.get(item)
+    let release: () => void = () => {}
+    const done = new Promise<void>((resolve) => { release = resolve })
+    Queue.controls.set(item, done)
+    try {
+      if (previous) await previous
+      if (!Queue.index.items.includes(item)) return
+      if (action !== 'resume') Queue.interrupt(item)
+      if (item.busy) await Queue.waitUntilIdle(item)
+      if (action === 'pause') await Queue.pauseOne(item)
+      else if (action === 'resume') await Queue.resumeOne(item)
+      else if (action === 'remove') await Queue.removeOne(item)
+    } finally {
+      if (Queue.controls.get(item) === done) Queue.controls.delete(item)
+      release()
+    }
+  }
+
   static async pause(item: Download): Promise<void> {
-    Queue.interrupt(item)
-    if (item.busy) await Queue.waitUntilIdle(item)
+    await Queue.control(item, 'pause')
+  }
+
+  static async resume(item: Download): Promise<void> {
+    await Queue.control(item, 'resume')
+    if (!Queue.batching) await Queue.tick()
+  }
+
+  static async remove(item: Download): Promise<void> {
+    await Queue.control(item, 'remove')
+  }
+
+  static async batch(items: Download[], action: string): Promise<QueueResult> {
+    if (Queue.batching || !['pause', 'resume', 'remove'].includes(action)) throw new Error('操作正在进行')
+    const result: QueueResult = { applied: 0, failed: 0, retained: [], login: false }
+    const selected = new Map<string, string>()
+    for (const row of items) selected.set(row.tid, row.file)
+    const targets = Queue.index.items.filter((item: Download) => selected.get(item.tid) === item.file)
+    const attempted: Download[] = []
+    Queue.batching = true
+    try {
+      for (const item of targets) {
+        if ((action === 'pause' && !canPause(item.phase)) || (action === 'resume' && !canResume(item.phase))) {
+          result.retained.push(item.tid)
+          continue
+        }
+        try {
+          await Queue.control(item, action)
+          attempted.push(item)
+        } catch (err) {
+          result.failed++
+          result.retained.push(item.tid)
+          if ((err as Error).message === '请先登录下载时使用的账号') result.login = true
+        }
+      }
+    } finally {
+      Queue.batching = false
+      await Queue.tick()
+    }
+    for (const item of attempted) {
+      if (action === 'pause' && item.phase === Phase.Done) continue
+      if (action === 'resume' && item.phase !== Phase.Done && item.phase !== Phase.Ready && !active(item.phase)) {
+        result.failed++
+        result.retained.push(item.tid)
+      } else result.applied++
+    }
+    return result
+  }
+
+  private static async pauseOne(item: Download): Promise<void> {
     if (!canPause(item.phase)) return
     item.busy = true
     try {
@@ -1024,12 +1141,11 @@ export class Queue {
       Queue.save()
     } finally {
       item.busy = false
-      Queue.schedule(0)
+      if (!Queue.ticking && !Queue.batching) Queue.schedule(0)
     }
   }
 
-  static async resume(item: Download): Promise<void> {
-    if (item.busy) await Queue.waitUntilIdle(item)
+  private static async resumeOne(item: Download): Promise<void> {
     if (!canResume(item.phase)) return
     if (item.publishing) { await Queue.publish(item); return }
     if (item.rangeReason === 'version-changed') {
@@ -1059,12 +1175,9 @@ export class Queue {
     item.phase = Phase.Ready
     item.detail = ''
     Queue.save()
-    await Queue.tick()
   }
 
-  static async remove(item: Download): Promise<void> {
-    Queue.interrupt(item)
-    if (item.busy) await Queue.waitUntilIdle(item)
+  private static async removeOne(item: Download): Promise<void> {
     if (item.delivery === Delivery.Saving) throw new Error('文件正在保存，请稍后再试')
     item.busy = true
     try {

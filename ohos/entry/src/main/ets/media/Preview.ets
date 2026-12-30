@@ -60,6 +60,10 @@ export struct DocumentPreview {
   valid: () => boolean = () => true
   refresh?: MediaRefresh
   onClose: () => void = () => {}
+  @Prop canDownload: boolean = false
+  @Prop saving: boolean = false
+  @Prop added: boolean = false
+  onOriginal: () => void = () => {}
   @State private mime: string = ''
   @State private text: string = ''
   @State private status: string = ''
@@ -282,6 +286,11 @@ export struct DocumentPreview {
         IconAction({ action: () => this.onClose() })
         Text(this.title).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           .fontWeight(FontWeight.Bold).fontSize(20).fontColor($r('app.color.ink')).layoutWeight(1)
+        if (this.canDownload) {
+          IconAction({ glyph: this.added ? $r('sys.symbol.checkmark_circle') : $r('sys.symbol.arrow_down_circle'),
+            label: this.added ? '已加入下载' : '下载原件', action: () => this.onOriginal() })
+            .enabled(!this.saving && !this.added)
+        }
         if (!privateSource(this.url, this.headers, this.cloud) || !online(this.url)) {
           IconAction({ glyph: $r('sys.symbol.share'), label: '其他应用', action: () => {
             this.getUIContext().showAlertDialog({ title: '允许其他应用读取此文件？', message: this.title,

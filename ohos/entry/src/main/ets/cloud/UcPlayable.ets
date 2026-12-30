@@ -3,18 +3,20 @@ import { AccountStore } from './AccountStore'
 import { DriveLogin } from './DriveLogin'
 import { DriveFile } from './Files'
 import { Personal } from './Personal'
+import { ShareTicket } from './ShareDownload'
 import { UcQuality, ucFilename, ucVideo } from './UcContent'
 
 function ucIdentity(row: DriveFile): DriveFile {
   return { id: row.id, name: row.name, folder: row.folder, bytes: row.bytes, exactBytes: row.exactBytes,
-    modified: row.modified, md5: row.md5, downloadBlocked: row.downloadBlocked, download: '' }
+    modified: row.modified, md5: row.md5, contentRevision: row.contentRevision,
+    downloadBlocked: row.downloadBlocked, download: '' }
 }
 
-function ucMatch(rows: DriveFile[], original: DriveFile): DriveFile {
+function ucMatch(rows: DriveFile[], original: DriveFile, temporaryFolder: boolean = false): DriveFile {
   const matches = rows.filter((file: DriveFile) => file.id === original.id)
   const row = matches[0]
   if (matches.length !== 1 || !row || row.folder !== original.folder || row.name !== original.name ||
-    row.space || row.readOnly || row.downloadBlocked || row.modified !== original.modified ||
+    row.space || row.readOnly || row.downloadBlocked || (!temporaryFolder && row.modified !== original.modified) ||
     !row.folder && (row.bytes !== original.bytes || row.md5 !== original.md5 ||
     (row.exactBytes === false) !== (original.exactBytes === false))) {
     throw new Error('文件已变化，请刷新后重试')
@@ -27,6 +29,7 @@ function ucMatch(rows: DriveFile[], original: DriveFile): DriveFile {
 export class UcPlayable {
   private readonly file: DriveFile
   private readonly path: DriveFile[]
+  private temporaryPath: boolean = false
 
   constructor(file: DriveFile, folders: DriveFile[]) {
     if (!ucVideo(file) || folders.length > 64 || folders.some((folder: DriveFile) =>
@@ -37,6 +40,27 @@ export class UcPlayable {
   }
 
   name(quality: UcQuality): string { return ucFilename(this.file.name, quality) }
+
+  // A guest URL is not an owned file. Bind playback, revalidation and
+  // renewal to the exact private copy proved by the restore receipt.
+  temporary(ticket: ShareTicket, owner: string): UcPlayable {
+    const lease = ticket.lease
+    if (!owner || ticket.owner !== owner || !lease || !lease.confirmed || !lease.id || !lease.item.path.length ||
+      AccountStore.ownerId('uc') !== owner || AccountStore.downloadId('uc') !== owner || AccountStore.expired('uc')) {
+      throw new Error('未能确认当前账号的临时副本')
+    }
+    const actual = lease.item.file
+    const digest = this.file.contentRevision || this.file.md5
+    if (actual.id === this.file.id || actual.name !== this.file.name || actual.bytes <= 0 ||
+      actual.exactBytes === false || actual.bytes !== ticket.source.bytes ||
+      (this.file.exactBytes !== false && this.file.bytes > 0 && actual.bytes !== this.file.bytes) ||
+      (digest && actual.md5 && digest !== actual.md5)) {
+      throw new Error('无法确认分享原件，请刷新后重试')
+    }
+    const copy = new UcPlayable(actual, lease.item.path)
+    copy.temporaryPath = true
+    return copy
+  }
 
   async quality(drive: Personal): Promise<UcQuality> { return drive.ucQuality(this.file) }
 
@@ -51,7 +75,9 @@ export class UcPlayable {
       for (const ancestor of this.path) {
         const rows = await drive.list(parent)
         check()
-        parent = ucMatch(rows, ancestor).id
+        // Creating the copy can change its parent mtime after the receipt
+        // path was recorded. Keep exact ancestor IDs, names and permissions.
+        parent = ucMatch(rows, ancestor, this.temporaryPath).id
       }
     } else if (this.path.length) parent = this.path[this.path.length - 1].id
     const rows = await drive.list(parent)

@@ -51,8 +51,10 @@ test('one temporary file per requested episode, existing grants for retries, sid
   for (const platform of ['quark','uc','aliyun','xunlei','pan123','c139','pikpak','guangya','baidu']) {
     const s=fixture(platform),f=s.folder
     assert.deepEqual(f.items.map(i=>i.title),['show.01.mp4','show.02.mp4'])
-    assert.equal(f.subtitles(0).length,0)
+    assert.equal(f.subtitles(0).length,1)
+    assert.equal(f.subtitles(0)[0].automatic,undefined)
     const [sub]=f.subtitles(1)
+    assert.equal(sub.automatic,undefined)
     assert.equal(sub.title,'show.02.zh.srt')
     assert.doesNotMatch(JSON.stringify(f),/secret|expired|example|synthetic|ticket/)
     assert.deepEqual(s.created,['ep1'])

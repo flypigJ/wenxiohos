@@ -41,6 +41,7 @@ export struct DirectoryList {
   @Prop downloadable: boolean
   @Prop share: boolean
   @Prop canCopy: boolean = false
+  @Prop canUcShare: boolean = false
   @Prop canSave: boolean = false
   @Prop saved: string[] = []
   @Prop @Watch('reveal') highlight: string = ''
@@ -110,7 +111,8 @@ export struct DirectoryList {
         if (this.direct(item) && canCopyDownload(this.platform, this.drive, item)) {
           this.command('复制下载链接', $r('sys.symbol.link'), item)
         }
-        if (this.drive && this.platform === 'uc' && this.direct(item) && ucVideo(item)) {
+        if (this.platform === 'uc' && (this.drive || (this.canUcShare && !item.restoreBlocked)) &&
+          this.direct(item) && ucVideo(item)) {
           this.command('下载可播放版本', $r('sys.symbol.film'), item)
         }
         if (!item.folder && this.direct(item) && kind(item.name) !== 'file') {

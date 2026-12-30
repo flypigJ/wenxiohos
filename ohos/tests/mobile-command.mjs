@@ -199,13 +199,13 @@ test('The real AccountStore supplies its selected Mobile page login and invalida
     subject: '', client: '', device: '' } })
   const second = 'Basic ' + Buffer.from('pc:13800000001:other-fixture').toString('base64')
   const book = { active: 'first', entries: [row('first', cookie), row('second', 'authorization=' + encodeURIComponent(second))] }
-  const db = { async executeSql() {}, async querySql() {
-    let first = true
+  const db = { async executeSql() {}, async querySql(sql) {
+    let first = !sql.includes('cloud_marks')
     return { goToNextRow() { if (!first) return false; first = false; return true },
       getString: i => i ? JSON.stringify(book) : 'c139', close() {} }
   } }
   const { AccountStore } = loadDrive(['../core/Providers.ts', 'AccountCookies.ets', 'drives/Session.ets',
-    'AccountStore.ets'], ['AccountStore'], {
+    '../media/CloudMarks.ets', 'AccountStore.ets'], ['AccountStore'], {
     relationalStore: { SecurityLevel: { S4: 4 }, getRdbStore: async () => db },
     preferences: { getPreferencesSync: () => ({ getSync: () => false }) }
   })

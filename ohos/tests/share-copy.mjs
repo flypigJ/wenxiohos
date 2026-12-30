@@ -382,6 +382,7 @@ test('123 share copies distinguish files from folders that use the same numeric 
 test('denials, source or destination replacement, changed bytes and late leases never reach the target', async () => {
   for (const mode of ['denied', 'owner', 'binding', 'changed', 'digest', 'wifi', 'late']) {
     const s = setup(mode === 'digest' ? 'uc' : 'quark')
+    if (mode === 'digest') s.options.ucGuest = false // Verify the temporary copy's digest.
     if (mode === 'digest') s.row.contentRevision = '0'.repeat(32)
     s.onRead = () => {
       if (mode === 'denied') s.row.downloadBlocked = true

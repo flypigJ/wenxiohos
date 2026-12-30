@@ -267,3 +267,27 @@ test('a listed name is not the identity of a just-created directory on any tempo
     }
   }
 })
+
+test('only a matching live task can lend its original back to the player, once per hold',async()=>{
+  const f=setup()
+  await f.start()
+  const record=f.state.snapshots.at(-1)
+  const db=new TemporaryBook([],()=>{})
+  db.saved([])
+  db.hold(id)
+  for(const row of f.state.snapshots) db.stage(row)
+  const task={temporary:id,phase:Phase.Paused,tid:'t1',file:'t1_original',platform:'quark',
+    owner:'local-user',total:987,received:123,expectedSize:987}
+  db.saved([{...task,owner:'other'}])
+  db.release(id)
+  assert.equal(db.reclaim(record),false)
+  db.saved([task])
+  assert.equal(db.reclaim({...record,copy:'wrong'}),false)
+  assert.equal(db.reclaim(record),true)
+  assert.equal(db.reclaim(record),false)
+  db.saved([{...task,phase:Phase.Done,received:987}])
+  assert.equal(db.pending().length,0)
+  db.release(id)
+  assert.equal(db.pending().length,1)
+  assert.equal(db.reclaim(record),false)
+})

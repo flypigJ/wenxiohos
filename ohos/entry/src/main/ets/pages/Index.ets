@@ -3,9 +3,11 @@ import { Backdrop, backdropOf, cardTint, WallAsset, wallAssets } from '../core/B
 import { BackdropLayer, cardEffect } from '../core/BackdropLayer'
 import { BackdropEditor } from '../core/BackdropEditor'
 import { WallpaperFile } from '../core/WallpaperFile'
-import { IconAction, Sections, EmptyList, FavoriteNameDialog } from '../core/Controls'
+import { IconAction, Sections, EmptyList, FavoriteNameDialog, ShareCodeDialog } from '../core/Controls'
 import { mobileCommand, ThunderCommand } from '../cloud/Commands'
 import { localCloudCommand } from '../cloud/QuarkCommand'
+import { CommandHistory, CommandRecord, ParsedCommand } from '../core/CommandHistory'
+import { CommandHistoryPanel } from '../core/CommandHistoryPanel'
 import { arrangedDrives, DriveLayout, readLayout } from '../cloud/DriveLayout'
 import { DriveLayoutEditor } from '../cloud/DriveLayoutEditor'
 import { canList } from '../cloud/ExtraShares'
@@ -25,7 +27,7 @@ import { common, ConfigurationConstant } from '@kit.AbilityKit'
 import { deviceInfo, pasteboard } from '@kit.BasicServicesKit'
 import { scanBarcode } from '@kit.ScanKit'
 import { webview } from '@kit.ArkWeb'
-import { Link, parseLinks, kind, libraryLink, displayUrl } from '../core/Links'
+import { Link, parseLinks, kind, libraryLink, displayUrl, correctShareCode, retainShareCodes } from '../core/Links'
 import { Provider, providers } from '../core/Providers'
 import { Library, colors } from '../core/Library'
 import { CloudPanel } from '../cloud/CloudPanel'
@@ -65,6 +67,8 @@ struct Index {
   @State private page: string = ''
   @State private raw: string = ''
   @State private links: Link[] = []
+  private parsedUrls: string[] = []
+  private codeDialog?: CustomDialogController
   private parseRevision: number = 0
   @State private selected: Link = emptyLink
   @State private personal: boolean = false
@@ -79,6 +83,7 @@ struct Index {
   private renewMedia?: MediaRefresh
   private downloading?: DownloadPlayback
   private mediaFolder?: FolderPlaylist
+  private downloadOriginal?: (index: number) => Promise<boolean>
   @State private mediaTitle: string = ''
   @State private preview: boolean = false
   @State private playlist: MediaItem[] = []
@@ -87,7 +92,7 @@ struct Index {
   @State private wide: boolean = false
   @State private appearance: string = '跟随系统'
   @State private compact: boolean = false
-  @State private remember: boolean = true
+  @State private remember: boolean = false
   @State private ready: boolean = false
   @State private favorites: Link[] = []
   private savingFavorite: boolean = false
@@ -115,6 +120,10 @@ struct Index {
   private mediaBack?: () => boolean
   private library?: Library
   private command?: ThunderCommand
+  private parsedCommand?: ParsedCommand
+  private openingCommand?: ParsedCommand
+  @State private commandSheet: boolean = false
+  @State private reusedPlatform: string = ''
   @State private resolving: boolean = false
 
   private stopCommand(): void {
@@ -126,19 +135,77 @@ struct Index {
   aboutToDisappear(): void {
     this.openRevision++
     this.stopCommand()
+    this.openingCommand = undefined
+    this.parsedCommand = undefined
+    this.commandSheet = false
     this.favoriteDialog?.close()
+    this.codeDialog?.close()
     this.releaseMedia?.()
     this.releaseMedia = undefined
   }
 
+  private resolvedCommand(platform: string, text: string, target: string, revision: number, local?: Link): void {
+    const results = local ? [local] : parseLinks(target)
+    if (results.length !== 1 || results[0].platform !== platform) throw new Error('请核对口令所属网盘')
+    const parsed = new ParsedCommand(platform, this.remember ? text : '', results[0], revision)
+    if (!parsed.matches(results[0])) throw new Error('未找到有效的分享地址')
+    this.fill(target)
+    this.links = results
+    this.parsedUrls = [results[0].url]
+    this.parsedCommand = parsed
+  }
+
+  private shareOpened(link: Link, count: number): void {
+    const parsed = this.openingCommand
+    if (!parsed || this.personal || this.page !== 'cloud' || !parsed.matches(this.selected) || !parsed.matches(link)) return
+    this.openingCommand = undefined
+    if (!this.remember || !this.library || !parsed.text) return
+    CommandHistory.record(this.context(), parsed, link, count).catch(() => this.toast('未能保存口令历史'))
+  }
+
+  private async eraseCommands(): Promise<boolean> {
+    this.stopCommand()
+    this.openingCommand = undefined
+    this.commandSheet = false
+    try {
+      await CommandHistory.clear(this.context())
+      return true
+    } catch { return false }
+  }
+
+  private changeHistory(value: boolean): void {
+    try {
+      if (!this.library) throw new Error('preferences')
+      this.library.setRemember(value)
+    } catch { this.toast('未能更改历史记录设置'); return }
+    this.remember = value
+    if (!value) {
+      this.history = []
+      this.eraseCommands().then((ok: boolean) => { if (!ok) this.toast('口令历史未能清除') })
+    }
+  }
+
+  private reuseCommand(item: CommandRecord): void {
+    if (!this.commandSheet || !this.remember || this.page || this.tab !== 0) return
+    this.fill(item.text)
+    // Reuse only restores the original input and its provider. In particular,
+    // it cannot send a command to a provider or to resource search on its own.
+    this.links = []
+    this.parsedUrls = []
+    this.reusedPlatform = item.platform
+  }
+
   private async resolveThunder(text: string): Promise<void> {
-    if (this.raw !== text || this.resolving || this.tab !== 0) return
+    if (this.raw !== text || this.resolving || this.tab !== 0 || this.page || this.commandSheet) return
+    const revision = CommandHistory.revision()
     const task = new ThunderCommand()
     this.command = task
     this.resolving = true
     try {
       const link = await task.resolve(text)
-      if (task === this.command && this.raw === text) this.fill(link)
+      if (task === this.command && this.raw === text && this.tab === 0 && !this.page && !this.commandSheet) {
+        this.resolvedCommand('xunlei', text, link, revision)
+      }
     } catch {
       if (task === this.command) this.toast('未找到有效的迅雷分享，请检查口令或粘贴完整链接')
     } finally {
@@ -147,11 +214,14 @@ struct Index {
   }
 
   private resolveLocal(platform: string, text: string): void {
-    if (this.raw !== text || this.tab !== 0) return
+    if (this.raw !== text || this.tab !== 0 || this.page || this.commandSheet || this.resolving) return
     try {
-      const share = localCloudCommand(platform, text)
-      this.fill(share.url)
-      this.links = [share]
+      if (platform === 'c139') {
+        this.resolvedCommand(platform, text, mobileCommand(text), CommandHistory.revision())
+      } else {
+        const share = localCloudCommand(platform, text)
+        this.resolvedCommand(platform, text, share.url, CommandHistory.revision(), share)
+      }
     } catch (err) { this.toast((err as Error).message) }
   }
 
@@ -164,10 +234,7 @@ struct Index {
       sheets: [
         { title: '夸克网盘', action: () => { this.resolveLocal('quark', text) } },
         { title: 'UC网盘', action: () => { this.resolveLocal('uc', text) } },
-        { title: '移动云盘', action: () => {
-          if (this.raw !== text) return
-          try { this.fill(mobileCommand(text)) } catch { this.toast('未能识别，请只粘贴一条移动云盘口令') }
-        } },
+        { title: '移动云盘', action: () => { this.resolveLocal('c139', text) } },
         { title: '发送给迅雷解析', action: () => { this.resolveThunder(text) } }
       ],
       confirm: { value: '取消', action: () => {} }
@@ -223,8 +290,9 @@ struct Index {
   private reload(): void {
     if (!this.library) return
     this.reloadFavorites()
-    this.history = this.library.read('history')
     this.remember = this.library.option('remember', true)
+    this.history = this.remember ? this.library.read('history') : []
+    if (!this.remember) this.eraseCommands().then((ok: boolean) => { if (!ok) this.toast('口令历史未能清除') })
     this.compact = this.library.option('compact', false)
     this.accent = this.library.color()
     this.changeMode(this.library.appearance(), false)
@@ -320,6 +388,7 @@ struct Index {
 
   private syncRoute(): void {
     const names = this.routes.getAllPathName()
+    if (!names.includes('cloud')) this.openingCommand = undefined
     if (!names.includes('media')) {
       this.releaseMedia?.()
       this.releaseMedia = undefined
@@ -332,6 +401,7 @@ struct Index {
       this.renewMedia = undefined
       this.downloading = undefined
       this.mediaFolder = undefined
+      this.downloadOriginal = undefined
       this.playlist = []
     }
     const page = names.includes('cloud') ? 'cloud' : names.includes('search') ? 'search' :
@@ -343,6 +413,7 @@ struct Index {
 
   onBackPress(): boolean {
     if (this.routes.size()) return false
+    if (this.commandSheet) { this.commandSheet = false; return true }
     if (this.accountSheet) { this.accountSheet = false; return true }
     if (this.layoutSheet) { this.layoutSheet = false; return true }
     if (this.managing) { this.managing = false; return true }
@@ -368,21 +439,50 @@ struct Index {
     } catch { this.toast('复制失败'); return false }
   }
 
-  private fill(text: string): void {
+  private fill(text: string, typing: boolean = false): void {
     this.openRevision++
     this.stopCommand()
+    this.commandSheet = false
+    this.reusedPlatform = ''
+    this.parsedCommand = undefined
+    this.openingCommand = undefined
+    this.codeDialog?.close()
+    this.codeDialog = undefined
     if (this.routes.size()) this.routes.clear()
     this.page = ''
     this.tab = 0
     this.raw = text.slice(0, 32768)
     this.parseRevision++
-    this.links = parseLinks(this.raw)
-    if (!this.links.length && this.raw.length <= 2000) {
+    let parsed = parseLinks(this.raw)
+    if (!parsed.length && this.raw.length <= 2000) {
       const app = /(quark|uc):\/\/share\/?\?/.exec(this.raw)
       if (app) {
-        try { this.links = [localCloudCommand(app[1], this.raw)] } catch {}
+        try { parsed = [localCloudCommand(app[1], this.raw)] } catch {}
       }
     }
+    this.links = typing ? retainShareCodes(parsed, this.parsedUrls, this.links) : parsed
+    this.parsedUrls = parsed.map((item: Link) => item.url)
+  }
+
+  private editCode(item: Link, index: number): void {
+    if (!correctShareCode(item, '', true)) return
+    const revision = ++this.openRevision
+    const parsed = this.parseRevision
+    this.codeDialog = new CustomDialogController({
+      builder: ShareCodeDialog({ platform: item.platform, label: item.label, original: item.code,
+        commit: (code: string) => {
+          if (!this.inputCurrent(revision) || parsed !== this.parseRevision || this.links[index]?.url !== item.url) return
+          const updated = correctShareCode(item, code, true)
+          if (!updated) { this.toast('请核对分享提取码'); return }
+          const next = this.links.slice()
+          next[index] = updated
+          this.parseRevision++
+          this.links = next
+          this.codeDialog = undefined
+        } }),
+      alignment: DialogAlignment.Center
+    })
+    this.codeDialog.open()
   }
 
   private inputCurrent(revision: number): boolean {
@@ -441,12 +541,13 @@ struct Index {
 
   private play(url: string, title: string, preview: boolean, headers?: Record<string, string>, bytes: number = 0,
     valid: () => boolean = () => true, refresh?: MediaRefresh, download?: DownloadPlayback,
-    folder?: FolderPlaylist, release?: () => void): void {
+    folder?: FolderPlaylist, release?: () => void, original?: (index: number) => Promise<boolean>): void {
     if (this.mediaUrl || !valid()) { release?.(); return }
     this.releaseMedia = release
     this.mediaValid = valid
     this.renewMedia = refresh
     this.downloading = download
+    this.downloadOriginal = original
     this.mediaHeaders = headers ?? {}
     this.mediaSize = bytes
     this.mediaCloud = headers !== undefined
@@ -525,14 +626,23 @@ struct Index {
     } finally { this.savingFavorite = false }
   }
 
-  private clearRecent(): void {
+  private clearRecent(item?: Link): void {
+    const history = this.history
+    const revision = ++this.openRevision
     this.getUIContext().showAlertDialog({
-      title: '清空最近打开？', message: '将移除全部打开记录，收藏和网盘文件会保留。',
+      title: item ? '删除这条打开记录？' : '清空最近打开？',
+      message: item ? '仅删除这条记录，收藏和网盘文件会保留。' : '将移除全部打开记录和口令历史，收藏和网盘文件会保留。',
       primaryButton: { value: '取消', action: () => {} },
-      secondaryButton: { value: '清空', fontColor: $r('app.color.warning'), action: () => {
-        this.library?.persist('history', [])
-        this.history = []
-        touchFeedback()
+      secondaryButton: { value: item ? '删除' : '清空', fontColor: $r('app.color.danger'), action: () => {
+        if (!this.inputCurrent(revision) || history !== this.history) return
+        if (!item) this.eraseCommands().then((ok: boolean) => { if (!ok) this.toast('口令历史未能清除') })
+        const next: Link[] = item ? history.filter((row: Link) => row.url !== item.url) : []
+        try {
+          if (!this.library) throw new Error('history')
+          this.library.persist('history', next, true)
+          this.history = next
+          touchFeedback()
+        } catch { this.toast('未能删除打开记录，请稍后重试') }
       } }
     })
   }
@@ -552,7 +662,8 @@ struct Index {
       return
     }
     const entry = libraryLink(link)
-    const stored = link.code ? undefined : this.saved(link)
+    const stored = link.code || link.manualCode ? undefined : this.saved(link)
+    const parsed = this.tab === 0 && !this.page && this.parsedCommand?.matches(link) ? this.parsedCommand : undefined
     let target = stored ?? link
     if (stored && !stored.code && this.library) {
       const previous = this.tab
@@ -567,11 +678,13 @@ struct Index {
         return
       }
     }
-    if (this.remember && entry) {
+    const deepCommand = this.tab === 0 && !this.page && /(?:quark|uc):\/\/share\/?\?/.test(this.raw)
+    if (this.remember && entry && !parsed && !deepCommand) {
       const recent: Link = { url: entry.url, name: entry.name, platform: entry.platform, label: entry.label, code: '' }
       this.history = [recent].concat(this.history.filter((item: Link) => item.url !== recent.url)).slice(0, 30)
       try { this.library?.persist('history', this.history) } catch { this.toast('未能保存打开记录') }
     }
+    this.openingCommand = parsed
     this.selected = target
     this.temporaryId = ''
     this.personal = false
@@ -657,9 +770,10 @@ struct Index {
 
   private clearAccounts(): void {
     this.getUIContext().showAlertDialog({
-      title: '退出所有网盘账号？', message: '将移除本机网盘账号、网页登录数据、跨盘复制恢复记录和账号内的文件收藏。收藏的分享链接和已下载文件会保留。',
+      title: '退出所有网盘账号？', message: '将清除本机网盘账号、网页登录数据、口令历史、网盘播放进度、复制进度和账号内的文件收藏。分享收藏和已下载文件会保留。',
       primaryButton: { value: '取消', action: () => {} },
       secondaryButton: { value: '全部退出', fontColor: $r('app.color.danger'), action: async () => {
+        const erased = this.eraseCommands()
         try {
           await AccountStore.clear()
           let copyCleared = true
@@ -672,8 +786,10 @@ struct Index {
           webview.WebStorage.deleteAllData()
           webview.WebCookieManager.clearAllCookiesSync(true)
           webview.WebStorage.deleteAllData(true)
-          this.toast(copyCleared ? '已退出所有网盘账号' : '已退出账号，部分复制记录未能清除')
-        } catch { this.toast('未能清除全部网页登录数据') }
+          const commandsCleared = await erased
+          this.toast(!commandsCleared ? '已退出账号，部分本机历史未能清除' :
+            copyCleared ? '已退出所有网盘账号' : '已退出账号，部分复制记录未能清除')
+        } catch { this.toast(await erased ? '未能清除全部网页登录数据' : '未能清除全部网页登录数据和口令历史') }
       } }
     })
   }
@@ -693,9 +809,24 @@ struct Index {
         }
       }
       if (text === '解析') {
+        if (this.remember) {
+          IconAction({ glyph: $r('sys.symbol.clock'), label: '口令历史', action: () => {
+            this.openRevision++
+            this.stopCommand()
+            this.commandSheet = true
+          } }).margin({ right: 8 }).bindSheet($$this.commandSheet, this.commandHistory(), {
+            height: SheetSize.LARGE, showClose: false, dragBar: false })
+        }
         IconAction({ glyph: $r('sys.symbol.barcode_viewfinder'), label: '扫码', action: () => { this.scan() } })
       }
     }.width('100%').height(48)
+  }
+
+  @Builder
+  private commandHistory() {
+    CommandHistoryPanel({ close: () => { this.commandSheet = false },
+      use: (item: CommandRecord) => this.reuseCommand(item),
+      copyToClipboard: (text: string) => { if (this.commandSheet && this.remember) this.copy(text, true) } })
   }
 
   @Builder
@@ -710,14 +841,14 @@ struct Index {
       MenuItem({ content: '修改收藏名称' }).onClick(() => this.nameFavorite(item))
       MenuItem({ content: '复制链接' }).onClick(() => this.copy(item.url))
       if (item.code) {
-        MenuItem({ content: '复制提取码' }).onClick(() => this.copy(item.code))
+        MenuItem({ content: '复制提取码' }).onClick(() => this.copy(item.code, true))
       }
       MenuItem({ content: '取消收藏' }).contentFontColor($r('app.color.danger')).onClick(() => { this.star(item) })
     }.width(208)
   }
 
   @Builder
-  private linkCard(item: Link) {
+  private linkCard(item: Link, index: number, recent: boolean) {
     Row({ space: 10 }) {
       if (nativeManagement(item.platform)) {
         Image(driveIcon(item.platform)).width(36).height(36).borderRadius(9).objectFit(ImageFit.Contain)
@@ -731,17 +862,25 @@ struct Index {
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
           if (item.code) {
             Text('提取码 ' + item.code).fontColor(sub).fontSize(12).maxLines(1)
-              .onClick(() => this.copy(item.code)).accessibilityText('复制提取码')
+              .constraintSize({ maxWidth: '58%' }).textOverflow({ overflow: TextOverflow.Ellipsis })
+              .onClick(() => this.copy(item.code, true)).accessibilityText('复制提取码')
           }
         }.width('100%')
         Text(displayUrl(item.url)).fontSize(13).fontColor(sub).width('100%').lineHeight(18)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).ellipsisMode(EllipsisMode.CENTER)
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       Row() {
+        if (index >= 0 && correctShareCode(item, '', true)) {
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.square_and_pencil')).fontSize(19).fontColor([ink])
+          }.attributeModifier(pressLight).width(40).height(40).backgroundColor(Color.Transparent)
+            .accessibilityText(item.code ? '修改提取码' : '填写提取码').onClick(() => this.editCode(item, index))
+        }
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.doc_text_on_doc_text')).fontSize(20).fontColor([ink])
         }.attributeModifier(pressLight).width(40).height(40).backgroundColor(Color.Transparent)
-          .accessibilityText('复制链接').onClick(() => this.copy(libraryLink(item)?.url ?? item.url))
+          .accessibilityText('复制链接').onClick(() => this.copy(libraryLink(item)?.url ?? item.url,
+            this.parsedCommand?.matches(item) === true || (item.platform === 'c139' && item.url.includes('?linkCode='))))
         if (libraryLink(item)) {
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph(this.starred(item) ? $r('sys.symbol.star_fill') : $r('sys.symbol.star')).fontSize(21)
@@ -750,6 +889,12 @@ struct Index {
             .accessibilityText(this.starred(item) ? '取消收藏' : '收藏').onClick(() => this.star(item))
         } else if (item.platform === 'direct' && kind(item.name) !== 'file') {
           IconAction({ glyph: $r('sys.symbol.arrow_down_circle'), label: '下载', action: () => { this.add(item.url, item.name) } })
+        }
+        if (recent) {
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.xmark')).fontSize(17).fontColor([sub])
+          }.attributeModifier(pressLight).width(40).height(40).backgroundColor(Color.Transparent)
+            .accessibilityText('删除这条打开记录').onClick(() => this.clearRecent(item))
         }
       }
     }.padding({ left: 14, right: 6, top: this.compact ? 6 : 11, bottom: this.compact ? 6 : 11 })
@@ -775,7 +920,7 @@ struct Index {
     Column({ space: 12 }) {
       TextArea({ text: this.raw, placeholder: '输入或粘贴分享链接、提取码或口令' })
         .height(this.wide ? Math.max(88, Math.min(this.screenHeight - 224, 208)) : 120).backgroundColor(Color.Transparent).fontSize(16).fontColor(ink)
-        .maxLength(32768).padding(4).onChange((v: string) => this.fill(v))
+        .maxLength(32768).padding(4).onChange((v: string) => this.fill(v, true))
       Row({ space: 8 }) {
         PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
           .height(40).fontSize(16).backgroundColor(this.accent)
@@ -798,15 +943,23 @@ struct Index {
         Blank()
         if (this.links.filter((l: Link) => l.platform === 'direct').length > 1) {
           this.action('下载全部直链', () => { this.batch() })
+        } else if (this.links.length === 1 && this.raw.length <= 2000 && !this.parsedCommand &&
+          ['quark', 'uc'].includes(this.links[0].platform) && this.raw.trim() !== this.links[0].url) {
+          this.action('解析口令', () => this.resolveLocal(this.links[0].platform, this.raw))
         }
       }.width('100%')
       // Bind the state directly. A by-value @Builder argument would keep the
       // first card and its click handler on the next same-length share.
-      ForEach(this.links, (item: Link) => { this.linkCard(item) },
+      ForEach(this.links, (item: Link, i: number) => { this.linkCard(item, i, false) },
         (_item: Link, i: number) => 'parse:' + this.parseRevision + ':' + i)
     } else if (this.raw.trim().length > 0) {
       if (this.resolving) {
         this.action('取消解析', () => this.stopCommand())
+      } else if (this.reusedPlatform === 'xunlei') {
+        this.action('发送给迅雷解析', () => { this.resolveThunder(this.raw) })
+      } else if (this.reusedPlatform) {
+        this.action('解析' + (this.reusedPlatform === 'quark' ? '夸克' : this.reusedPlatform === 'uc' ? 'UC' : '移动云盘') +
+          '口令', () => this.resolveLocal(this.reusedPlatform, this.raw))
       } else {
         Row({ space: 8 }) {
           if (this.raw.trim().length <= 80 && !/[\r\n]/.test(this.raw.trim())) {
@@ -826,7 +979,7 @@ struct Index {
           Blank()
           IconAction({ glyph: $r('sys.symbol.trash'), label: '清除记录', action: () => this.clearRecent() })
         }.width('100%').margin({ top: 10 })
-        ForEach(this.history, (item: Link) => { this.linkCard(item) }, (item: Link) => item.url)
+        ForEach(this.history, (item: Link) => { this.linkCard(item, -1, true) }, (item: Link) => item.url)
       }
     }
   }
@@ -1056,14 +1209,7 @@ struct Index {
         }.width('100%').backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted())).padding(16).borderRadius(20)
         this.groupTitle('数据与隐私')
         Column() {
-          this.setting('保留分享访问历史', () => this.remember, (v: boolean) => {
-            this.remember = v
-            this.library?.setOption('remember', v)
-            if (!v) {
-              this.library?.persist('history', [])
-              this.history = []
-            }
-          })
+          this.setting('保留分享和口令历史', () => this.remember, (v: boolean) => this.changeHistory(v))
           this.option('导出备份', () => { this.backup(true) })
           this.option('导入备份', () => { this.backup(false) })
           this.option('退出所有网盘账号', () => this.clearAccounts())
@@ -1073,7 +1219,7 @@ struct Index {
           EmptyList({ glyph: $r('sys.symbol.star'), label: '暂无收藏' })
         }
         ForEach(this.favorites, (item: Link) => {
-          Column() { this.linkCard(item) }.width('100%').borderRadius(18)
+          Column() { this.linkCard(item, -1, false) }.width('100%').borderRadius(18)
             .bindContextMenu(this.favoriteMenu(item), ResponseType.LongPress, { preview: MenuPreviewMode.IMAGE,
               hapticFeedbackMode: HapticFeedbackMode.AUTO })
         }, (_item: Link, i: number) => 'favorite:' + this.favoriteRevision + ':' + i)
@@ -1098,6 +1244,7 @@ struct Index {
     if (index === this.tab) return
     this.openRevision++
     this.stopCommand()
+    this.commandSheet = false
     this.tab = index
     this.layoutSheet = false
     this.managing = false
@@ -1167,14 +1314,17 @@ struct Index {
             reloginId: this.reloginId, temporaryId: this.temporaryId, onClose: () => this.routeBack('cloud'),
             shareStored: !!this.saved(this.selected), storedCode: this.saved(this.selected)?.code ?? '',
             onStarShare: (link: Link) => { this.star(link) },
+            onShareOpened: (link: Link, count: number) => this.shareOpened(link, count),
             onCapacity: (id: string, used: number, total: number) => this.setCapacity(id, used, total),
             onPresence: (id: string, state: Presence) => this.noteLogin(id, state),
             onBackReady: (handler: (() => boolean) | undefined) => { this.cloudBack = handler },
-            onCopy: (value: string, local?: boolean) => this.copy(value, local === true),
+            onCopy: (value: string, local?: boolean) =>
+              this.copy(value, local === true || this.parsedCommand?.matches(this.selected) === true),
             onDownload: (url: string, title: string) => { this.add(url, title) },
             onMedia: (url: string, title: string, preview: boolean, headers: Record<string, string>, bytes: number,
-              valid: () => boolean, refresh?: MediaRefresh, folder?: FolderPlaylist, release?: () => void) =>
-              this.play(url, title, preview, headers, bytes, valid, refresh, undefined, folder, release) })
+              valid: () => boolean, refresh?: MediaRefresh, folder?: FolderPlaylist, release?: () => void,
+              original?: (index: number) => Promise<boolean>) =>
+              this.play(url, title, preview, headers, bytes, valid, refresh, undefined, folder, release, original) })
         } else if (name === 'background') {
           BackdropEditor({ initial: this.backdrop, initialDark: this.night(), screenWidth: this.screenWidth,
             screenHeight: this.screenHeight, close: () => this.routeBack('background'),
@@ -1186,7 +1336,7 @@ struct Index {
           MediaPanel({ url: this.mediaUrl, title: this.mediaTitle, preview: this.preview, playlist: this.playlist,
             appearance: windowAppearance,
             headers: this.mediaHeaders, bytes: this.mediaSize, cloud: this.mediaCloud, valid: this.mediaValid,
-            refresh: this.renewMedia, download: this.downloading, folder: this.mediaFolder,
+            refresh: this.renewMedia, download: this.downloading, folder: this.mediaFolder, onOriginal: this.downloadOriginal,
             onBackReady: (handler: (() => boolean) | undefined) => { this.mediaBack = handler },
             onClose: () => this.routeBack('media') })
         }

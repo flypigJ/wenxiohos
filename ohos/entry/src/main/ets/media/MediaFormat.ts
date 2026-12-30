@@ -31,6 +31,17 @@ export interface FolderSource {
   title: string
   bytes: number
   refresh: MediaRefresh
+  // Position in the original sorted listing, used only while binding actions.
+  sourceIndex?: number
+  // Only an unambiguous match from a read-only resolver may be automatic.
+  automatic?: boolean
+}
+
+// A player only sees operations for the selected episode. It never needs the
+// account, share identifier, provider file ID or the key used by the store.
+export interface CloudMark {
+  read: (duration?: number) => number
+  write: (position: number, duration: number) => void
 }
 
 export interface FolderPlaylist {
@@ -38,6 +49,7 @@ export interface FolderPlaylist {
   initial: number
   episode: (index: number) => FolderSource | undefined
   subtitles: (index: number) => FolderSource[]
+  progress?: (index: number) => CloudMark | undefined
 }
 
 export interface Caption {
@@ -90,14 +102,14 @@ export function mimeOf(ext: string): string {
     'pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
   }
   if (['txt', 'md', 'json', 'log', 'srt', 'vtt', 'xml', 'csv', 'ini', 'm3u', 'tsv', 'js', 'ets',
-    'yaml', 'yml', 'nfo', 'ass', 'html', 'css', 'py', 'dart', 'java', 'c', 'cpp'].includes(ext)) {
+    'yaml', 'yml', 'nfo', 'ass', 'ssa', 'html', 'css', 'py', 'dart', 'java', 'c', 'cpp'].includes(ext)) {
     return 'text/plain'
   }
   return types[ext] ?? 'application/octet-stream'
 }
 
 function parseTimestamp(input: string): number {
-  const m = new RegExp('^(?:(\\d+):)?(\\d{1,2}):(\\d{2})[.,](\\d{1,3})$').exec(input)
+  const m = /^(?:(\d{1,4}):)?(\d{1,2}):(\d{2})[.,](\d{1,3})$/.exec(input)
   if (m === null || Number(m[3]) > 59 || Number(m[2]) > 59) {
     return -1
   }
@@ -105,29 +117,98 @@ function parseTimestamp(input: string): number {
     Number(m[4].padEnd(3, '0'))
 }
 
+// All subtitle text is rendered by ArkUI Text. Never pass styles, attachments,
+// positioning instructions, drawing commands or markup to a rich renderer.
+function captionText(raw: string, ass: boolean): string {
+  if (raw.length > 8192 || /<\s*(script|embed|object|iframe|svg|img)\b|\\p\s*[1-9]/i.test(raw)) return ''
+  let value = raw.replace(/\{[^{}\n]{0,512}\}/g, '').replace(/<[^<>\n]{1,160}>/g, '')
+  if (ass) {
+    value = value.replace(/\\[Nn]/g, '\n').replace(/\\h/g, ' ')
+    if (/[{}]|\\[A-Za-z]/.test(value)) return ''
+  }
+  return value.replace(/[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, '').trim()
+}
+
+// SSA v4 uses Marked in the first field, ASS uses Layer. Only parse
+// timestamps and the final text column, which may itself contain commas.
+function assCaptions(lines: string[]): Caption[] {
+  const cues: Caption[] = []
+  let events = false
+  let startIndex = 1
+  let endIndex = 2
+  let textIndex = 9
+  for (const value of lines) {
+    if (value.length > 16384) continue
+    const line = value.trim()
+    if (line.startsWith('[')) {
+      events = line.toLowerCase() === '[events]'
+      continue
+    }
+    if (!events) continue
+    if (/^Format:/i.test(line)) {
+      const format = line.substring(7).toLowerCase().split(',', 33).map((part: string) => part.trim())
+      startIndex = format.indexOf('start')
+      endIndex = format.indexOf('end')
+      textIndex = format.indexOf('text')
+      if (startIndex < 0 || endIndex < 0 || textIndex !== format.length - 1 || format.length > 32 ||
+        format.lastIndexOf('start') !== startIndex || format.lastIndexOf('end') !== endIndex) textIndex = -1
+      continue
+    }
+    if (textIndex < 2 || !/^Dialogue:/i.test(line)) continue
+    const fields = line.substring(9).split(',')
+    if (fields.length <= textIndex) continue
+    const start = parseTimestamp(fields[startIndex].trim())
+    const end = parseTimestamp(fields[endIndex].trim())
+    if (start < 0 || end <= start) continue
+    const text = captionText(fields.slice(textIndex).join(','), true)
+    if (text) cues.push({ start, end, text })
+    if (cues.length > 50000) return []
+  }
+  return cues
+}
+
 // SRT and WebVTT share the cue timing line. Ignore identifiers and placement hints.
-export function parseCaptions(input: string): Caption[] {
-  const lines = input.replace(new RegExp('\\r\\n?', 'g'), '\n').split('\n')
+function timedCaptions(lines: string[]): Caption[] {
   const cues: Caption[] = []
   for (let i = 0; i < lines.length; i++) {
+    if (/^(NOTE|STYLE|REGION)(\s|$)/i.test(lines[i])) {
+      while (i + 1 < lines.length && lines[i + 1].trim()) i++
+      continue
+    }
+    if (lines[i].length > 2048 || !lines[i].includes('-->')) continue
     const timing = lines[i].split('-->')
     if (timing.length !== 2) {
       continue
     }
     const start = parseTimestamp(timing[0].trim())
-    const end = parseTimestamp(timing[1].trim().split(new RegExp('\\s+'))[0])
+    const end = parseTimestamp(timing[1].trim().split(/\s+/)[0])
     if (start < 0 || end <= start) {
       continue
     }
-    let content: string[] = []
+    const content: string[] = []
+    let count = 0
     while (i + 1 < lines.length && lines[i + 1].trim().length > 0) {
       i++
-      content.push(lines[i].trim())
+      count += lines[i].length + 1
+      if (count <= 8192) content.push(lines[i].trim())
     }
-    if (content.length > 0) {
-      cues.push({ start: start, end: end, text: content.join('\n').replace(new RegExp('<[^>]{1,120}>', 'g'), '') })
-    }
+    if (count > 8192) continue
+    const text = captionText(content.join('\n'), false)
+    if (text) cues.push({ start, end, text })
+    if (cues.length > 50000) return []
   }
+  return cues
+}
+
+export function parseCaptions(input: string): Caption[] {
+  if (!input || input.length > 8 * 1024 * 1024 || input.includes('\x00')) return []
+  const text = input.trim().replace(/\r\n?/g, '\n')
+  if (/^(?:<[!?/a-z]|\{|#EXTM3U)/i.test(text)) return []
+  const ass = /^(?:\[(?:script info|events)\]|;)/i.test(text) && /^\[events\][ \t]*$/im.test(text)
+  if (!ass && (text.startsWith('[') || !text.includes('-->'))) return []
+  const lines = text.split('\n', 300001)
+  if (lines.length > 300000) return []
+  const cues = ass ? assCaptions(lines) : timedCaptions(lines)
   return cues.sort((a: Caption, b: Caption) => a.start - b.start)
 }
 

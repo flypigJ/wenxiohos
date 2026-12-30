@@ -1,4 +1,5 @@
 import { pressLight } from './TouchLight'
+import { validShareCode } from './Links'
 import { ColorMetrics, LengthMetrics, TabSegmentButtonV2, SegmentButtonV2Items, SegmentButtonV2ItemOptions } from '@kit.ArkUI'
 
 @Component
@@ -52,6 +53,50 @@ export struct EmptyList {
       SymbolGlyph(this.glyph).fontColor([$r('app.color.muted')]).fontSize(44)
       Text(this.label).fontSize(15).fontColor($r('app.color.muted')).textAlign(TextAlign.Center)
     }.width('100%').padding({ top: 40, bottom: 40, left: 16, right: 16 })
+  }
+}
+
+@CustomDialog
+export struct ShareCodeDialog {
+  controller?: CustomDialogController
+  platform: string = ''
+  label: string = ''
+  original: string = ''
+  commit: (code: string) => void = () => {}
+  @State private draft: string = ''
+
+  aboutToAppear(): void { this.draft = this.original }
+
+  private valid(): boolean {
+    const value = this.draft.trim()
+    return !value || validShareCode(this.platform, value)
+  }
+
+  private submit(): void {
+    if (!this.valid()) return
+    this.controller?.close()
+    this.commit(this.draft.trim())
+  }
+
+  build() {
+    Column({ space: 8 }) {
+      Text(this.label + '提取码').fontWeight(FontWeight.Bold).fontSize(20)
+        .fontColor($r('app.color.ink')).margin({ top: 14, bottom: 8 })
+      TextInput({ text: this.draft, placeholder: '请输入提取码' })
+        .maxLength(129).defaultFocus(true).enableAutoFill(false).enterKeyType(EnterKeyType.Done)
+        .width('86%').accessibilityText('分享提取码')
+        .onChange((value: string) => { this.draft = value }).onSubmit(() => this.submit())
+      Text(this.valid() ? '只修改这条解析结果，保留收藏中的提取码。' : '请核对提取码的长度和字符。')
+        .width('86%').fontSize(13).fontColor(this.valid() ? $r('app.color.muted') : $r('app.color.danger'))
+      Row() {
+        Button('取消').attributeModifier(pressLight).fontSize(16).fontColor($r('app.color.link')).backgroundColor(Color.Transparent)
+          .layoutWeight(1).onClick(() => this.controller?.close())
+        Divider().vertical(true).height(20).color($r('app.color.files_edge'))
+        Button(this.draft.trim() ? '确定' : '不使用提取码').attributeModifier(pressLight).fontSize(16)
+          .fontColor($r('app.color.link')).backgroundColor(Color.Transparent)
+          .layoutWeight(1).enabled(this.valid()).onClick(() => this.submit())
+      }.height(44).width('100%')
+    }.width('100%').padding({ bottom: 8, left: 8, right: 8 })
   }
 }
 

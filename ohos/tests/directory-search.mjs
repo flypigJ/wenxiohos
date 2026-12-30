@@ -195,6 +195,38 @@ test('searching all files from a subfolder visits sibling paths and uses the cor
   }
 })
 
+test('all-file search stays inside the chosen Aliyun drive or family root and retains it in every result path',async()=>{
+  for(const platform of ['aliyun','tianyi','c139','wopan']){
+    const id=platform==='aliyun'?'a:root':'@'+platform+':a'
+    const scope={...folder(id),spaceId:id,space:true,readOnly:platform!=='aliyun'}
+    const child={...folder('b'),spaceId:id}
+    const first={...file('c','same.jpg'),spaceId:id}
+    const second={...file('d','same.jpg'),spaceId:id}
+    for(const path of [[scope],[scope,child]]){
+      const calls=[]
+      const reader={async list(parent){
+        calls.push(parent)
+        if(parent===id)return [child,first]
+        if(parent===child.id)return [second]
+        return []
+      }}
+      const result=await new DirectorySearch(platform,reader).start(path,[],'','图片',undefined,true)
+      assert.deepEqual(calls,[id,child.id],platform)
+      assert.deepEqual(result.groups.map(group=>[group.parent,group.path.map(f=>f.id)]),[[id,[id]],[child.id,[id,child.id]]])
+      assert.deepEqual(result.groups.map(group=>group.files[0]),[first,second])
+    }
+    const local=await new DirectorySearch(platform,query()).start([scope,child],[second],'','图片')
+    assert.deepEqual(local.groups[0].path,[scope,child])
+  }
+})
+
+test('a changed workspace cannot redirect search to a personal or sibling drive',async()=>{
+  const scope={...folder('a:root'),space:true,spaceId:'a:root'}
+  const job=()=>new DirectorySearch('aliyun',{list:async()=>[{...file('c','same.jpg'),spaceId:'b:root'}]})
+  await assert.rejects(job().start([scope],[],'same','全部',undefined,true),/空间/)
+  await assert.rejects(job().start([{...scope,spaceId:'b:root'}],[],'same','全部',undefined,true),/空间/)
+})
+
 test('search selection preserves same-named files in different directories and removes children of selected folders',()=>{
   const a=folder('a','same'),b=folder('b','same'),sub=folder('sub')
   const hit=(path,file)=>({path,file,location:'ignored'})

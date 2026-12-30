@@ -229,18 +229,45 @@ export class TemporaryCopies {
     const id = util.generateRandomUUID(true).toLowerCase()
     const record: TemporaryRecord = { platform, id, owner, created: Date.now(), account: account(platform, owner, subject),
       space: '', base: '', folder: '', copy: '', ready: false }
-    const release = (): void => {
-      try { book.release(id) }
-      catch { Queue.cleanupWarning = pendingJournal }
-      TemporaryCopies.schedule()
+    // The player can hand a verified copy to the download queue. Its
+    // original hold may disappear while the new task is being reserved.
+    let references = 0
+    const borrow = (): (() => void) => {
+      references++
+      let active = true
+      return (): void => {
+        if (!active) return
+        active = false
+        if (--references) return
+        try { book.release(id) }
+        catch { Queue.cleanupWarning = pendingJournal }
+        TemporaryCopies.schedule()
+      }
     }
     book.hold(id)
+    const primary = borrow()
     try {
       const directory = new TemporaryDirectory(record, drive, digest, current)
       const item = await directory.create(request, (entry: TemporaryRecord) => book.stage(entry), beforeRestore)
-      return { id, item, confirmed: !!record.copy, release }
+      const issue = (drop: () => void): TemporaryLease => {
+        let closed = false
+        const release = (): void => { closed = true; drop() }
+        const retain = (): (() => void) => {
+          if (closed) throw new Error('临时副本已释放')
+          return borrow()
+        }
+        // No extra hold between episodes. Reacquire from an in-flight
+        // handoff or from the matching, still-pending queue receipt.
+        const available = (): boolean => closed && (references > 0 || book.canReclaim(record))
+        const reopen = (): TemporaryLease | undefined => {
+          if (!closed || !references && !book.reclaim(record)) return undefined
+          return issue(borrow())
+        }
+        return { id, item, confirmed: !!record.copy, release, retain, available, reopen }
+      }
+      return issue(primary)
     } catch (err) {
-      release()
+      primary()
       throw new Error((err as Error).message)
     }
   }
@@ -251,4 +278,7 @@ export interface TemporaryLease {
   confirmed: boolean
   item: TemporaryFile
   release: () => void
+  retain: () => (() => void)
+  available: () => boolean
+  reopen: () => TemporaryLease | undefined
 }

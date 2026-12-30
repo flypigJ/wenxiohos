@@ -37,7 +37,7 @@ interface QuarkData {
   list: QuarkFile[]
   detail_info?: QuarkList
 }
-interface QuarkEnvelope { code?: number | string, status?: number | string }
+interface QuarkEnvelope { code?: number | string, status?: number | string, success?: boolean | number | string }
 interface QuarkResponse extends QuarkEnvelope { data: QuarkData }
 
 function providerNumber(value: number | string | undefined, fallback: number): number {
@@ -45,6 +45,13 @@ function providerNumber(value: number | string | undefined, fallback: number): n
   if (typeof value === 'number' && Number.isSafeInteger(value)) return value
   if (typeof value === 'string' && /^\d{1,9}$/.test(value)) return Number(value)
   throw new Error('网盘返回的状态无效')
+}
+
+// A challenge can authorize a different operation in ShareDownload. A
+// contradictory payload must not be converted to an automatic private save.
+function challengeOnly(reply: QuarkEnvelope): boolean {
+  const data = (reply as Record<string, Object>)['data']
+  return data === undefined || data === null || (typeof data === 'object' && Object.keys(data).length === 0)
 }
 interface AliPermissions {
   can_download?: boolean
@@ -361,7 +368,8 @@ export class ShareSession {
     return rows
   }
 
-  async prepareDownload(parent: string, selected: DriveFile[], afterLogin: boolean, path: DriveFile[] = []): Promise<DriveFile[]> {
+  async prepareDownload(parent: string, selected: DriveFile[], afterLogin: boolean, path: DriveFile[] = [],
+    guestOnly: boolean = false): Promise<DriveFile[]> {
     if (this.restoreBinding) throw new Error('请重新打开分享')
     if (this.disposed) throw new Error('已停止')
     if (this.link.platform === 'aliyun' && !this.aliRoute) throw new Error(FAST_INVALID)
@@ -435,6 +443,13 @@ export class ShareSession {
       }
     }
     if (this.link.platform !== 'quark' && this.link.platform !== 'uc') return selected
+    if (guestOnly) {
+      if (this.identity) throw new Error('登录状态已变更')
+      this.loginRequired = false
+      // A fork of the displayed public listing already owns these grants.
+      // Opening a fresh session must not consult a browser login.
+      return this.token ? selected : this.guestSelection(selected, path, (): boolean => !this.disposed)
+    }
     const current = await this.loginPair(!afterLogin)
     if (this.identity && current !== this.identity) throw new Error('登录状态已变更，请重新打开分享')
     if (!current) return selected
@@ -468,8 +483,13 @@ export class ShareSession {
   }
 
   async guestOriginal(selected: DriveFile, path: DriveFile[], current: () => boolean): Promise<DriveFile> {
+    if (selected.folder) throw new Error('请重新打开分享')
+    return (await this.guestSelection([selected], path, current))[0]
+  }
+
+  private async guestSelection(selected: DriveFile[], path: DriveFile[], current: () => boolean): Promise<DriveFile[]> {
     const allowed = (): boolean => current() && !this.disposed && !this.identity && !this.restoreBinding
-    if (!['quark', 'uc'].includes(this.link.platform) || !allowed() || selected.folder || selected.downloadBlocked ||
+    if (!['quark', 'uc'].includes(this.link.platform) || !allowed() || selected.some((item: DriveFile) => !!item.downloadBlocked) ||
       path.length > 64 || this.token || this.sessionCookies.size) throw new Error('请重新打开分享')
     let rows = await this.list('')
     for (const old of path) {
@@ -477,9 +497,9 @@ export class ShareSession {
       if (!allowed() || !next.folder || next.downloadBlocked || old.downloadBlocked) throw new Error('该分享不允许下载')
       rows = await this.list(next.id)
     }
-    const file = this.reselect([selected], rows)[0]
-    if (!allowed() || file.downloadBlocked) throw new Error('该分享不允许下载')
-    return file
+    const files = this.reselect(selected, rows)
+    if (!allowed() || files.some((item: DriveFile) => !!item.downloadBlocked)) throw new Error('该分享不允许下载')
+    return files
   }
 
   // Files in a shared folder must be relisted in the same account before
@@ -620,9 +640,18 @@ export class ShareSession {
       const response = await client.fetch(req)
       if (this.disposed) throw new Error('已停止')
       if (response.statusCode === 401 || response.statusCode === 403) {
-        this.loginRequired = response.statusCode === 401 || !this.identity
-        if (this.identity && response.statusCode === 401) throw new Error('登录已过期，请重新登录')
-        throw new Error(this.identity ? '当前账号没有下载权限，请核对登录或在原网页下载' : '游客无法直接下载此文件，请登录后直下')
+        if (!this.identity) {
+          const text = (response.toString() ?? '').trim()
+          let reply: QuarkEnvelope = {}
+          if (text.length > 8 * 1024 * 1024) throw new Error('目录响应过大')
+          if (text) {
+            try { reply = JSON.parse(text) as QuarkEnvelope }
+            catch { throw new Error('网盘返回的状态无效') }
+          }
+          this.checkReply(reply, response.statusCode)
+        }
+        this.loginRequired = response.statusCode === 401
+        throw new Error(this.loginRequired ? '登录已过期，请重新登录' : '当前账号没有下载权限，请核对登录或在原网页下载')
       }
       if (response.statusCode === 429) throw new Error('请求过于频繁，请稍后重试')
       if (response.statusCode !== 200) throw new Error('网盘拒绝请求，状态码 ' + response.statusCode)
@@ -864,18 +893,35 @@ export class ShareSession {
     return this.cookieDownload(file, false)
   }
 
-  private checkReply(reply: QuarkEnvelope): void {
+  private checkReply(reply: QuarkEnvelope, httpStatus: number = 200): void {
+    if (!reply || typeof reply !== 'object' || Array.isArray(reply)) throw new Error('网盘返回的状态无效')
     const code = providerNumber(reply.code, 0)
     const status = providerNumber(reply.status, 200)
+    if (code === 429 || status === 429) throw new Error('请求过于频繁，请稍后重试')
+    if (code === 14001 || code === 41020) throw new Error('分享凭据已失效，请刷新目录')
     if (code === 23018 && this.identity) throw new Error('当前账号没有直接下载权限')
-    if (code === 401 || status === 401 || code === 31001 || code === 23018 ||
-      (!this.identity && (code === 403 || status === 403))) {
+    const loginCode = code === 401 || code === 31001 || code === 23018 || (!this.identity && code === 403)
+    const loginStatus = status === 401 || (!this.identity && status === 403)
+    if ((loginCode || loginStatus || httpStatus !== 200) && (loginCode || code === 0) && (loginStatus || status === 200)) {
+      if (!this.identity) {
+        if (!publicAllowed(reply) || !restoreAllowed(reply) || this.downloadDenied || this.restoreDenied) {
+          throw new Error('网盘未批准请求，请核对分享和文件权限')
+        }
+        if (!challengeOnly(reply)) {
+          // The user can still log in explicitly, but this is not a clean
+          // guest limitation and must not trigger an automatic restore.
+          this.loginRequired = httpStatus === 200
+          throw new Error('网盘登录状态未确认，请刷新目录')
+        }
+      }
       this.loginRequired = true
+      if (httpStatus !== 200) throw new Error('游客无法直接下载此文件，请登录后直下')
       throw new Error(this.identity ? '登录已过期，请重新登录' : '请先登录网盘')
     }
-    if (code === 14001 || code === 41020) throw new Error('分享凭据已失效，请刷新目录')
-    if (code === 429 || status === 429) throw new Error('请求过于频繁，请稍后重试')
-    if (code !== 0 || status !== 200) throw new Error('网盘未批准请求，请核对分享和文件权限')
+    if (code !== 0 || status !== 200 || httpStatus !== 200 ||
+      (reply.success !== undefined && !['true', '1'].includes(String(reply.success).toLowerCase()))) {
+      throw new Error('网盘未批准请求，请核对分享和文件权限')
+    }
   }
 
   private async renewGrant(file: DriveFile, origin: QuarkOrigin): Promise<DriveSource> {
@@ -920,21 +966,29 @@ export class ShareSession {
     const reply = JSON.parse(raw) as GuestResponse
     const code = providerNumber(reply.code, 0)
     if (!publicAllowed(reply)) throw new Error('该分享不允许下载')
-    const empty = code === 0 && Array.isArray(reply.data) && reply.data.length === 0
-    if (!renewed && providerNumber(reply.status, 200) === 200 && (code === 14001 || code === 41020 || empty)) {
+    const mismatch = '下载地址或文件信息不匹配，请刷新后重试'
+    if (Array.isArray(reply.data) && reply.data.length) {
+      if (reply.data.length !== 1 || reply.data[0]?.fid !== file.id) throw new Error(mismatch)
+      if (!publicAllowed(reply.data[0])) throw new Error('该分享不允许下载')
+    }
+    if (!renewed && providerNumber(reply.status, 200) === 200 && (code === 14001 || code === 41020)) {
       return this.renewGrant(file, issued)
     }
     this.checkReply(reply)
-    if (!Array.isArray(reply.data) || reply.data.length !== 1) {
+    if (!Array.isArray(reply.data)) throw new Error(mismatch)
+    if (!reply.data.length) {
+      if (!restoreAllowed(reply)) this.restoreDenied = true
+      if (!renewed) return this.renewGrant(file, issued)
+      if (!this.identity && (this.restoreDenied ||
+        reply.code === undefined && reply.status === undefined && reply.success === undefined)) throw new Error(mismatch)
       throw new Error(this.identity ? '当前账号未获得下载地址' : '网盘未提供游客直链')
     }
     const row = reply.data[0]
-    if (row && !publicAllowed(row)) throw new Error('该分享不允许下载')
     const url = row?.download_url || ''
-    if (row?.fid !== file.id || typeof url !== 'string' ||
+    if (typeof url !== 'string' ||
       (file.contentRevision && row.md5 !== undefined && contentMd5(row.md5) !== file.contentRevision) ||
       !/^https:\/\/[a-z0-9.-]+(?::443)?\//i.test(url) || !hostOf(url).endsWith(q ? '.quark.cn' : '.uc.cn')) {
-      throw new Error('下载地址或文件信息不匹配，请刷新后重试')
+      throw new Error(mismatch)
     }
     const bytes = ticketLength(row, file, true)
     await this.checkLogin()

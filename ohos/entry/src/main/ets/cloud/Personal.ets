@@ -2,7 +2,7 @@
 // The current app's ArkWeb session stays bound to a single HTTPS API origin.
 import { Login, Adapter, RestoreRequest } from './drives/Protocol'
 import { createAdapter } from './drives/Factory'
-import { WebDisk } from './WebDisk'
+import { LanzouEdit, WebDisk } from './WebDisk'
 import { CookieDrive } from './CookieDrive'
 import { QuarkFast } from './QuarkFast'
 import { UcContent, UcMedia, UcQuality, UcVersion, ucAllowed, ucSelect, ucVideo } from './UcContent'
@@ -452,20 +452,20 @@ export class Personal {
     return ids
   }
 
-  async move(items: DriveFile[], folder: string, destinationId: string = ''): Promise<void> {
+  async move(items: DriveFile[], folder: string, destinationId: string = '', edit?: LanzouEdit): Promise<void> {
     const ids = this.selection(items)
     if (!folder || ids.includes(folder)) throw new Error('目标目录无效')
     if (this.extra) return this.extra.change(items, folder)
-    if (this.disk) return this.disk.move(items, folder)
+    if (this.disk) return this.disk.move(items, folder, edit)
     if (this.other) return this.other.move(items, folder, destinationId)
     await this.finish(await this.send('file/move', '', { action_type: 1, to_pdir_fid: folder,
       filelist: ids, exclude_fids: [] }))
   }
 
-  async remove(items: DriveFile[]): Promise<void> {
+  async remove(items: DriveFile[], edit?: LanzouEdit): Promise<void> {
     const ids = this.selection(items)
     if (this.extra) return this.extra.change(items)
-    if (this.disk) return this.disk.remove(items)
+    if (this.disk) return this.disk.remove(items, edit)
     if (this.other) return this.other.remove(items)
     await this.finish(await this.send('file/delete', '', { action_type: 2, filelist: ids, exclude_fids: [] }))
   }

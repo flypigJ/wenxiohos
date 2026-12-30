@@ -80,7 +80,7 @@ function match(row: Json, fid: string): FileMatch {
   let mentions = false
   let conflict = false
   for (const item of [row, file, attached]) {
-    if (item['fid'] === undefined) continue
+    if (item['fid'] === undefined || item['fid'] === null) continue
     if (identifier(item['fid']) === fid) mentions = true
     else conflict = true
   }
@@ -104,7 +104,7 @@ function one(value: Object, fid: string): Json {
 
 function own(row: Json, conversation: string): boolean {
   for (const key of ['conversation_type', 'conv_type']) {
-    if (row[key] !== undefined && String(row[key]) !== '3') return false
+    if (row[key] !== undefined && row[key] !== null && String(row[key]) !== '3') return false
   }
   return row['conversation_id'] === undefined || identifier(row['conversation_id']) === conversation
 }

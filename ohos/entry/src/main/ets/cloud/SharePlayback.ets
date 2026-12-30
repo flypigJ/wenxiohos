@@ -2,22 +2,25 @@
 // Reopen only the episode or subtitle that the player actually requests.
 import { Link, kind } from '../core/Links'
 import { FolderPlaylist, MediaRefresh, MediaSourceTicket } from '../media/MediaFormat'
+import { captionName } from '../media/FolderCaptions'
 import { Options } from '../transfers/TransferModel'
 import { AccountStore } from './AccountStore'
 import { DriveFile } from './Files'
 import { folderPlaylist } from './FolderPlaylist'
 import { ShareDownload, ShareTicket } from './ShareDownload'
 import { ShareSession } from './ShareSession'
+import { TemporaryLease } from './TemporaryCopies'
 
 export interface SharePlayback {
   folder: FolderPlaylist
+  copyFor: (id: string) => TemporaryLease | undefined
   release: () => void
 }
 
 interface PlayingCopy {
   id: string
   refresh?: MediaRefresh
-  release?: () => void
+  lease?: TemporaryLease
 }
 
 function selectedIdentity(file: DriveFile, baidu: boolean): DriveFile {
@@ -33,6 +36,7 @@ class SharePlayer {
   private account: () => boolean
   private options: Options = new Options()
   private playing?: PlayingCopy
+  private queued = new Map<string, PlayingCopy>()
   private stopped: boolean = false
   private requests: Set<() => void> = new Set<() => void>()
   private sequence: number = 0
@@ -47,7 +51,7 @@ class SharePlayer {
     this.options.quarkGuest = options.quarkGuest
     this.options.ucGuest = options.ucGuest
     this.options.temporaryShares = options.temporaryShares
-    this.playing = { id: first.id, refresh: receipt.refresh, release: receipt.lease?.release }
+    this.playing = { id: first.id, refresh: receipt.refresh, lease: receipt.lease }
   }
 
   valid(): boolean {
@@ -61,8 +65,16 @@ class SharePlayer {
     this.stopped = true
     this.requests.forEach((cancel: () => void) => cancel())
     this.requests.clear()
-    this.playing?.release?.()
+    this.queued.clear()
+    this.playing?.lease?.release()
     this.playing = undefined
+  }
+
+  copyFor(id: string): TemporaryLease | undefined {
+    if (!this.valid() || !this.playing || this.playing.id !== id || this.unresolved.has(id)) {
+      throw new Error('请等待本集打开')
+    }
+    return this.playing.lease
   }
 
   bind(row: DriveFile): MediaRefresh | undefined {
@@ -76,7 +88,7 @@ class SharePlayer {
   private async resolve(selected: DriveFile, current: () => boolean,
     register?: (cancel: () => void) => void): Promise<MediaSourceTicket> {
     if (!current() || !this.valid()) throw new Error('已停止')
-    const caption = /\.(?:srt|vtt)$/i.test(selected.name)
+    const caption = captionName(selected.name)
     const turn = caption ? this.sequence : ++this.sequence
     let cancelled = false
     const active = (): boolean => !cancelled && this.sequence === turn && current() && this.valid()
@@ -91,8 +103,21 @@ class SharePlayer {
     // after submitting a restore does not authorize another server write.
     if (this.unresolved.has(selected.id)) throw new Error('转存结果未确认，请先核对网盘目录')
     if (!caption) {
-      this.playing?.release?.()
+      const previous = this.playing
       this.playing = undefined
+      previous?.lease?.release()
+      // Only a queue handoff keeps a relinquished copy reusable. Never
+      // cache a media URL or keep the queue's cleanup blocked off screen.
+      if (previous?.lease?.available?.()) this.queued.set(previous.id, previous)
+      const old = this.queued.get(selected.id)
+      this.queued.delete(selected.id)
+      const lease = old?.lease?.reopen()
+      if (old && lease) {
+        const renew = old.refresh
+        this.playing = { id: selected.id, refresh: renew, lease }
+        if (!renew) throw new Error('请重新打开此文件')
+        return renew(active, register)
+      }
     }
     const session = new ShareSession(this.link)
     const route = new ShareDownload(this.link, this.options, session, active, () => {
@@ -119,7 +144,7 @@ class SharePlayer {
         receipt.source.bytes !== undefined && receipt.source.bytes !== selected.bytes) throw new Error('文件或账号已变化')
       const ticket: MediaSourceTicket = { url: receipt.source.url, headers: receipt.source.headers, bytes: selected.bytes }
       if (caption) ticket.release = receipt.lease?.release
-      else this.playing = { id: selected.id, refresh: receipt.refresh, release: receipt.lease?.release }
+      else this.playing = { id: selected.id, refresh: receipt.refresh, lease: receipt.lease }
       this.unresolved.delete(selected.id)
       delivered = true
       return ticket
@@ -139,5 +164,6 @@ export function sharePlayback(link: Link, path: DriveFile[], rows: DriveFile[], 
   const player = new SharePlayer(link, path, options, first, receipt)
   if (!player.valid()) return undefined
   const folder = folderPlaylist(rows, first, true, (entry: DriveFile) => player.bind(entry))
-  return folder ? { folder, release: (): void => player.close() } : undefined
+  return folder ? { folder, copyFor: (id: string): TemporaryLease | undefined => player.copyFor(id),
+    release: (): void => player.close() } : undefined
 }

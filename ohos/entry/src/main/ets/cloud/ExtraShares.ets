@@ -20,7 +20,7 @@ import { recordField, planeTime, packShare, unpackShare, woHeader } from './Shar
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { util } from '@kit.ArkTS'
 import { hash } from '@kit.CoreFileKit'
-import { Link, hostOf, classify, publicShareRoute } from '../core/Links'
+import { Link, hostOf, classify, publicShareRoute, tianyiShareRoute } from '../core/Links'
 import { DriveFile, DriveSource, contentMd5, exactLength, fileKey, fileTime, pikpakRevision } from './Files'
 
 type Json = Record<string, Object>
@@ -514,9 +514,12 @@ export class ExtraShares {
       return this.baidu(shortId, folder || '/')
     }
     if (this.link.platform === 'tianyi') {
-      const code = /^\/t\/([A-Za-z0-9]+)\/?$/.exec(route)?.[1] || parameter(this.link.url, 'code')
-      if (!code || !/^\d*$/.test(folder)) throw new Error('请检查天翼分享编号')
-      return this.tianyi(code, folder)
+      const address = tianyiShareRoute(this.link.url)
+      if (!address || address.code && this.pass && address.code !== this.pass || !/^\d*$/.test(folder)) {
+        throw new Error('请检查天翼分享编号或访问码')
+      }
+      if (address.code) this.pass = address.code
+      return this.tianyi(address.id, folder)
     }
     if (this.link.platform === 'pan123') {
       const shareKey = /^\/(?:s|123pan)\/([a-zA-Z0-9_-]+)\/?$/.exec(route)?.[1] || parameter(this.link.url, 'sk')

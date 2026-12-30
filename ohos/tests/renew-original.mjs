@@ -121,7 +121,8 @@ function download({platform='quark', personal=false, account=true, selected=file
     constructor(link){state.seenLink=link}
     async list(parent,parents){record('list:'+parent);await state.wait;return state.rows.get(parent)}
     async listAfterLogin(parent,parents){record('account');return this.list(parent,parents)}
-    async prepareDownload(parent,items,auth,parents){
+    async prepareDownload(parent,items,auth,parents,guestOnly){
+      state.guestOnly=guestOnly
       record('prepare')
       assert.equal(parent,next)
       assert.deepEqual(parents.map(d=>d.id),path.map(d=>d.id))
@@ -150,7 +151,7 @@ function download({platform='quark', personal=false, account=true, selected=file
     close(){record('close')}
   }
   const login={async open(p){record('open');assert.equal(p,platform);await state.opening;return state.noLogin ? undefined:new Drive()}}
-  const {downloadRefresh}=build(Share,store,login,async()=>state.cookie,
+  const {downloadRefresh}=build(Share,store,login,async()=>{state.browserReads=(state.browserReads??0)+1;return state.cookie},
     cb=>{state.poll=cb;return 1},()=>{state.poll=undefined},async(url,headers,wifi,current)=>{
       record('length');assert.equal(current(),true);assert.equal(wifi,true);assert.equal(url,state.source.url)
       return state.length
@@ -260,12 +261,18 @@ test('share renewal never changes guest or account mode and stops on cancellatio
   assert.equal(downgraded.calls.includes('direct'),false)
 })
 
-test('guest renewal stops before preparation if a browser login appears while listing',async()=>{
+test('guest renewal never consults a Quark browser login and stops on a local profile change',async()=>{
   const s=download({account:false})
   s.until='list:abc'
   s.during=()=>s.cookie='new-user'
-  await assert.rejects(s.create()(s.valid))
-  assert.deepEqual(s.calls,['list:','list:abc','cancel'])
+  assert.deepEqual(await s.create()(s.valid),{...s.source,bytes:42})
+  assert.equal(s.guestOnly,true)
+  assert.equal(s.browserReads??0,0)
+  const changed=download({account:false})
+  changed.until='list:abc'
+  changed.during=()=>changed.local='selected-account'
+  await assert.rejects(changed.create()(changed.valid))
+  assert.deepEqual(changed.calls,['list:','list:abc','cancel'])
   const late=download({platform:'baidu'})
   late.route.url='https://pan.baidu.com/s/1abc'
   late.path[0].grant='123456'

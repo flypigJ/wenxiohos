@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
 const files = ['core/Providers.ts', 'cloud/drives/Protocol.ts', 'cloud/AccountCookies.ets',
-  'cloud/drives/Session.ets', 'cloud/AccountStore.ets', 'cloud/drives/Transport.ets',
+  'cloud/drives/Session.ets', 'media/CloudMarks.ets', 'cloud/AccountStore.ets', 'cloud/drives/Transport.ets',
   'cloud/drives/DriveV1.ts', 'cloud/drives/Factory.ets', 'cloud/ContentLinks.ts', 'cloud/Personal.ets', 'cloud/DriveLogin.ets']
 const read = file => readFileSync(new URL('../entry/src/main/ets/' + file, import.meta.url), 'utf8')
   .replace(/^import .+$/gm, '').replace(/^export /gm, '')
@@ -33,8 +33,8 @@ async function setup(rows = new Map()) {
         for (let i = 0; i < args.length; i += 2) rows.set(args[i], args[i + 1])
       }
     },
-    async querySql() {
-      const data = [...rows]
+    async querySql(sql) {
+      const data = sql.includes('cloud_marks') ? [] : [...rows]
       let i = -1
       return { goToNextRow: () => ++i < data.length, getString: col => data[i][col], close() {} }
     },

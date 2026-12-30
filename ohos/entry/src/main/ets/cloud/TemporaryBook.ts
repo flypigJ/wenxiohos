@@ -9,6 +9,7 @@ export class TemporaryBook {
   private persist: (rows: TemporaryRecord[]) => void
   private held: Set<string> = new Set<string>()
   private pinned?: Set<string>
+  private reusable: Set<string> = new Set<string>()
   private releasing: Set<string> = new Set<string>()
 
   constructor(rows: TemporaryRecord[], persist: (rows: TemporaryRecord[]) => void) {
@@ -25,6 +26,7 @@ export class TemporaryBook {
   // or damaged row at startup is never evidence of successful deletion.
   saved(items: Download[]): void {
     const pending = new Set<string>()
+    const reusable = new Set<string>()
     const finished = new Set<string>()
     const linked = new Map<string, TemporaryRecord>()
     for (const row of this.rows) linked.set(row.id, row)
@@ -34,12 +36,17 @@ export class TemporaryBook {
       if (item.phase === Phase.Done && receipt && item.owner === receipt.owner && item.platform === receipt.platform &&
         item.tid && item.file && item.received === item.total && item.received > 0 &&
         (!item.expectedSize || item.received === item.expectedSize)) finished.add(item.temporary)
-      else pending.add(item.temporary)
+      else {
+        pending.add(item.temporary)
+        if (receipt && item.owner === receipt.owner && item.platform === receipt.platform &&
+          item.phase !== Phase.Done && item.tid && item.file) reusable.add(item.temporary)
+      }
     }
     const previous = this.pinned
     // A failed ledger write must not lose an observed removal. Pin every
     // live task immediately, including tasks added during storage pressure.
     this.pinned = pending
+    this.reusable = reusable
     for (const row of this.rows) {
       if (pending.has(row.id)) this.releasing.delete(row.id)
       else if (!row.ready && (finished.has(row.id) || previous?.has(row.id))) this.releasing.add(row.id)
@@ -65,6 +72,22 @@ export class TemporaryBook {
       throw new Error('未能开始临时转存')
     }
     this.held.add(id)
+  }
+
+  // A player may return to an episode after giving its copy to the
+  // queue. A stale or damaged task still blocks deletion, but cannot
+  // authorize taking a new playback hold.
+  canReclaim(record: TemporaryRecord): boolean {
+    return this.reusable.has(record.id) && !this.held.has(record.id) &&
+      this.rows.some((r: TemporaryRecord) => !r.ready && r.id === record.id &&
+        r.owner === record.owner && r.platform === record.platform && r.account === record.account &&
+        r.folder === record.folder && r.base === record.base && r.space === record.space && r.copy === record.copy)
+  }
+
+  reclaim(record: TemporaryRecord): boolean {
+    if (!this.canReclaim(record)) return false
+    this.held.add(record.id)
+    return true
   }
 
   stage(record: TemporaryRecord): void {

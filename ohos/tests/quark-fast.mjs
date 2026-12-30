@@ -122,6 +122,20 @@ test('quoted history, empty optional fields and a later valid record retain the 
   }
 })
 
+test('nullable envelope metadata does not override an exact self attachment or authorize a foreign conversation',async()=>{
+  for(const mode of ['history','receipt','ticket','conflict','foreign']){
+    const {s,replies,old}=fixture(mode!=='receipt')
+    if(mode==='history')Object.assign(old,{fid:null,conv_type:null})
+    if(mode==='receipt')replies.send.send_msg_list[0].fid=null
+    if(mode==='ticket')Object.assign(replies.ticket[0],{fid:null,file:{fid:file.id}})
+    if(mode==='conflict')Object.assign(replies.ticket[0],{fid:null,file:{fid:'other'}})
+    if(mode==='foreign')Object.assign(replies.list.conversations[1],{conversation_type:2})
+    const result=await s.start()
+    assert.equal(result.url,['conflict','foreign'].includes(mode)?origin:fast,mode)
+    assert.equal(s.steps().filter(v=>v==='send').length,mode==='receipt'?1:0,mode)
+  }
+})
+
 test('an explicit ban anywhere in the selected file history or receipt cannot be retried as an ordinary download',async()=>{
   for(const mode of ['row','payload','extra','custom','file','earlier','receipt','ticket']){
     const {s,replies,old}=fixture(mode!=='receipt')

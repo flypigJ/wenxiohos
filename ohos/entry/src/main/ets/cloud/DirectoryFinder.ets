@@ -23,6 +23,7 @@ export struct DirectoryFinder {
   recent: DirectoryHistory = new DirectoryHistory()
   downloadable: boolean = false
   canCopy: boolean = false
+  favoriteAction: (path: DriveFile[], file: DriveFile) => string = () => ''
   close: () => void = () => {}
   choose: (action: string, path: DriveFile[], file: DriveFile) => void = () => {}
   batch: (action: string, groups: DirectoryGroup[]) => void = () => {}
@@ -188,6 +189,11 @@ export struct DirectoryFinder {
   private menu(hit: DirectoryHit, index: number) {
     Menu() {
       MenuItem({ content: '打开所在目录' }).onClick(() => this.open('定位', hit))
+      if (this.favoriteAction(hit.path, hit.file) === '收藏') {
+        MenuItem({ content: '收藏' }).onClick(() => this.open('收藏', hit))
+      } else if (this.favoriteAction(hit.path, hit.file) === '取消收藏') {
+        MenuItem({ content: '取消收藏' }).onClick(() => this.open('取消收藏', hit))
+      }
       if (this.eligible(hit)) {
         MenuItem({ content: '下载' }).onClick(() => this.open('下载', hit))
         if (this.canCopy && (this.owner ? copySelection(hit.file, this.platform) : shareCopySelection(hit.file, this.platform))) {

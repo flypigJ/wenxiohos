@@ -9,6 +9,19 @@ import { hostOf } from '../core/Links'
 
 type Fields = Record<string, Object>
 
+// One confirmation covers one immutable source selection. Lanzou has no
+// batch receipt, so a lost response must stop the remaining submissions.
+export interface LanzouEdit {
+  source: DriveFile[]
+  destination: DriveFile[]
+  current: () => boolean
+  submitted: number
+  confirmed: number
+  consumed?: boolean
+  cancelled?: boolean
+  progress?: (confirmed: number, total: number) => void
+}
+
 function field(row: Fields, key: string): string {
   const v = row[key]
   return typeof v === 'number' || typeof v === 'string' ? String(v) : ''
@@ -38,7 +51,7 @@ const SHARE_INVALID = '分享信息未确认，请到网盘官网核对'
 const SHARE_SPACE = '仅可在本人可写的城通空间中分享'
 const SHARE_ACCOUNT = '登录状态已变更，请重新打开网盘'
 
-function webReply(row: Fields): boolean {
+function webReply(row: Fields, listing: boolean = false): boolean {
   if (!row || typeof row !== 'object' || Array.isArray(row) || row['error'] ||
     (row['errors'] && (!Array.isArray(row['errors']) || (row['errors'] as Object[]).length))) return false
   for (const key of ['success', 'ok', 'state']) {
@@ -49,7 +62,7 @@ function webReply(row: Fields): boolean {
   }
   if (['error', 'failed', 'failure', 'rejected', 'cancelled', 'canceled'].includes(field(row, 'status').toLowerCase())) return false
   return (row['code'] === undefined || ['200', '0'].includes(field(row, 'code'))) &&
-    (row['zt'] === undefined || field(row, 'zt') === '1')
+    (row['zt'] === undefined || field(row, 'zt') === '1' || (listing && field(row, 'zt') === '2'))
 }
 
 function checkCtPacket(data: Fields, content?: Fields): void {
@@ -144,6 +157,27 @@ function lanReceipt(data: Fields, folder: boolean, id: string): Fields {
   return info
 }
 
+function lanItemId(item: DriveFile): string {
+  if (item.space || item.readOnly || !item.name || typeof item.folder !== 'boolean' ||
+    !(item.folder ? /^d:[1-9]\d{0,23}$/ : /^f:[1-9]\d{0,23}$/).test(item.id)) throw new Error(SHARE_STALE)
+  return fileId(item, false)
+}
+
+function lanMatch(rows: Map<string, DriveFile>, item: DriveFile): DriveFile {
+  lanItemId(item)
+  const live = rows.get(item.id)
+  if (!live || live.name !== item.name || live.folder !== item.folder || live.readOnly || live.space ||
+    (!live.folder && (live.bytes !== item.bytes || live.modified !== item.modified ||
+      live.exactBytes !== item.exactBytes))) throw new Error(SHARE_STALE)
+  return live
+}
+
+function lanIndex(rows: DriveFile[]): Map<string, DriveFile> {
+  const entries = new Map<string, DriveFile>()
+  for (const row of rows) entries.set(row.id, row)
+  return entries
+}
+
 export class WebDisk {
   private readonly pinned?: string
   private readonly binding?: CopyBinding
@@ -162,6 +196,7 @@ export class WebDisk {
   private lanContent?: LanzouContent
   private issued?: LanzouTicket
   private sharing: boolean = false
+  private editing: boolean = false
   name: string
   used: number = 0
   total: number = 0
@@ -423,7 +458,7 @@ export class WebDisk {
       if (before) {
         before()
         if ((result['folder_id'] !== undefined && field(result, 'folder_id') !== folder) ||
-          (!this.ct && !['1', '2'].includes(field(result, 'zt')))) throw new Error(SHARE_STALE)
+          (!this.ct && (result['zt'] === undefined || !webReply(result, true)))) throw new Error(SHARE_STALE)
       }
       const entries = result[this.ct ? 'results' : 'text'] as Fields[]
       if (!Array.isArray(entries)) {
@@ -514,25 +549,121 @@ export class WebDisk {
     } else await this.call('', { 'task': 46, 'file_id': id, 'file_name': name, 'type': 2 })
   }
 
-  async move(items: DriveFile[], parent: string): Promise<void> {
+  async move(items: DriveFile[], parent: string, edit?: LanzouEdit): Promise<void> {
     const dest = folderId(parent, this.ct)
     if (this.ct) {
       const ids = items.map((item: DriveFile) => this.writableId(item)).join(',')
       return this.change('move', { 'ids': ids, 'target_folder_id': dest })
     }
-    if (items.length !== 1 || items[0].folder) throw new Error('蓝奏云仅支持逐个移动文件')
-    await this.call('', { 'task': 20, 'file_id': fileId(items[0], false), 'folder_id': dest })
+    await this.lanChange(items, edit, parent)
   }
 
-  async remove(items: DriveFile[]): Promise<void> {
+  async remove(items: DriveFile[], edit?: LanzouEdit): Promise<void> {
     if (this.ct) return this.change('delete', { 'ids': items.map((item: DriveFile) => this.writableId(item)).join(',') })
-    if (items.length !== 1) throw new Error('蓝奏云仅支持逐项删除')
-    const item = items[0]
-    const id = fileId(item, false)
-    if (item.folder) {
-      if ((await this.list(item.id)).length) throw new Error('请先清空蓝奏文件夹')
-      await this.call('', { 'task': 3, 'folder_id': id })
-    } else await this.call('', { 'task': 6, 'file_id': id })
+    await this.lanChange(items, edit)
+  }
+
+  private async lanPath(root: DriveFile[], path: DriveFile[], guard: () => void): Promise<DriveFile[]> {
+    const seen = new Set<string>()
+    let rows = root
+    for (const folder of path) {
+      guard()
+      if (!folder.folder || seen.has(folder.id) || seen.size >= 128) throw new Error(SHARE_STALE)
+      seen.add(folder.id)
+      lanMatch(lanIndex(rows), folder)
+      rows = await this.readList(folder.id, guard)
+    }
+    return rows
+  }
+
+  // Build the complete postorder plan first. A failed page, shared child
+  // or cycle anywhere in the selection must leave all selected roots intact.
+  private async lanCollect(items: DriveFile[], depth: number, seen: Set<string>, ordered: DriveFile[],
+    guard: () => void): Promise<void> {
+    for (const item of items) {
+      guard()
+      lanItemId(item)
+      if (seen.has(item.id)) throw new Error('蓝奏目录重复或包含已选子项，请重新选择')
+      if (depth >= 128 || seen.size >= 10000) throw new Error('所选目录过大，请分批删除')
+      seen.add(item.id)
+      if (item.folder) {
+        const children = await this.readList(item.id, guard)
+        await this.lanCollect(children, depth + 1, seen, ordered, guard)
+      }
+      ordered.push(item)
+    }
+  }
+
+  private async lanChange(items: DriveFile[], edit?: LanzouEdit, target?: string): Promise<void> {
+    if (!edit || this.binding || this.editing || this.sharing || edit.consumed || edit.submitted || edit.confirmed ||
+      !items.length || items.length > 100 || new Set(items.map((file: DriveFile) => file.id)).size !== items.length) {
+      throw new Error(SHARE_STALE)
+    }
+    edit.consumed = true
+    const source = edit.source.slice()
+    const destination = edit.destination.slice()
+    const parent = source.length ? source[source.length - 1].id : '0'
+    if (target !== undefined && (target === parent || target !== (destination.length ?
+      destination[destination.length - 1].id : '0') || items.some((row: DriveFile) => row.folder))) {
+      throw new Error('请选择文件并移动到其他文件夹')
+    }
+    const current = AccountStore.watching('lanzou')
+    const guard = (): void => {
+      this.ensureActive()
+      if (!current() || !edit.current()) throw new Error(SHARE_ACCOUNT)
+      // Let a dispatched write finish its receipt check before stopping.
+      if (edit.cancelled && edit.submitted === edit.confirmed) throw new Error('已停止操作')
+    }
+    this.editing = true
+    try {
+      guard()
+      const root = await this.readList('0', guard)
+      const user = await this.identify()
+      guard()
+      if (!user || user !== /(?:^|;\s*)ylogin=([1-9]\d{0,19})(?:;|$)/.exec(this.cookie)?.[1]) {
+        throw new Error('无法确认蓝奏登录账号，请重新打开网盘')
+      }
+      const rows = lanIndex(await this.lanPath(root, source, guard))
+      const selection = items.map((item: DriveFile) => lanMatch(rows, item))
+      const ordered: DriveFile[] = []
+      if (target === undefined) {
+        const ancestors = new Set<string>(source.map((row: DriveFile) => row.id))
+        await this.lanCollect(selection, 0, ancestors, ordered, guard)
+      } else {
+        const entries = await this.lanPath(root, destination, guard)
+        const names = new Set<string>(entries.map((row: DriveFile) => row.name.normalize('NFC').toLowerCase()))
+        const ids = new Set<string>(entries.map((row: DriveFile) => row.id))
+        for (const file of selection) {
+          const name = file.name.normalize('NFC').toLowerCase()
+          if (ids.has(file.id) || names.has(name)) throw new Error('存在同名项目，请重新选择')
+          names.add(name)
+          ordered.push(file)
+        }
+      }
+      edit.progress?.(0, ordered.length)
+      for (const item of ordered) {
+        guard()
+        const id = lanItemId(item)
+        if (item.folder && (await this.readList(item.id, guard)).length) {
+          throw new Error('文件夹仍有内容，请刷新后核对')
+        }
+        const body: Fields = target !== undefined ? { 'task': 20, 'file_id': id, 'folder_id': folderId(target, false) } :
+          item.folder ? { 'task': 3, 'folder_id': id } : { 'task': 6, 'file_id': id }
+        const result = await this.call('', body, () => {
+          guard()
+          edit.submitted++
+        })
+        guard()
+        const info = lanReceipt(result, item.folder, id)
+        if (target !== undefined && [result, info].some((row: Fields) =>
+          row['folder_id'] !== undefined && field(row, 'folder_id') !== body['folder_id'])) throw new Error(SHARE_STALE)
+        const cookie = await accountCookie(this.endpoint, this.pinned)
+        guard()
+        if (!cookie || cookie !== this.cookie) throw new Error(SHARE_ACCOUNT)
+        edit.confirmed++
+        edit.progress?.(edit.confirmed, ordered.length)
+      }
+    } finally { this.editing = false }
   }
 
   private async workspaces(guard?: () => void): Promise<Fields[]> {
@@ -582,7 +713,7 @@ export class WebDisk {
   // defaults. Lanzou normally reads an existing link, even for a folder.
   async shareLink(parent: string, item: DriveFile, code: string, changePassword: boolean): Promise<string> {
     this.ensureActive()
-    if (this.sharing) throw new Error('正在核对分享，请勿重复操作')
+    if (this.sharing || this.editing) throw new Error('正在核对分享，请勿重复操作')
     if (this.ct && (code !== '' || changePassword !== false)) throw new Error('城通分享使用账号默认设置')
     if (!this.ct && (changePassword === true ? typeof code !== 'string' || !/^[A-Za-z0-9]{2,12}$/.test(code) :
       changePassword !== false || code !== '')) throw new Error('蓝奏提取码需为 2 至 12 位字母或数字')

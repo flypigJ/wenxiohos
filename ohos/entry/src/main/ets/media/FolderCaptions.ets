@@ -1,8 +1,8 @@
-import { Caption, MediaRefresh, parseCaptions } from './MediaFormat'
+import { Caption, FolderSource, MediaRefresh, parseCaptions } from './MediaFormat'
 import { OnlineReader } from './OnlineReader'
 import { decodeBytes } from './Preview'
 
-const MAX_CAPTION_BYTES = 2 * 1024 * 1024
+export const MAX_CAPTION_BYTES = 8 * 1024 * 1024
 const LABELS: string[] = [
   'chs', 'cht', 'zh', 'cn', 'tw', 'hans', 'hant', 'zhcn', 'zhtw', 'chi', 'zho', 'sc', 'tc',
   'en', 'eng', 'english', 'ja', 'jpn', 'jp', '简体', '繁体', '簡體', '繁體', '简体中文', '繁体中文',
@@ -14,45 +14,61 @@ const RELEASE: string[] = [
   'bdrip', 'webrip', 'webdl', 'hdr', '10bit'
 ]
 
-// Keep every episode number and every interior word. Only complete trailing
-// labels may differ, never an arbitrary prefix such as "Show.1" vs "Show.10".
-function words(name: string): string[] {
-  return name.toLowerCase().split(/[\s._\-\[\]()（）【】]+/).filter((word: string) => !!word)
+export function captionName(name: string): boolean {
+  return typeof name === 'string' && name.length <= 1024 && /\.(srt|vtt|ass|ssa)$/i.test(name) &&
+    !/[\x00-\x1f\x7f\\/\u202a-\u202e\u2066-\u2069]|%2f|%5c/i.test(name)
+}
+
+// Adapted from lib/playback/subtitle_matching.dart. Preserve the complete
+// title and every episode number, never match on a prefix or on language alone.
+function captionStem(name: string, keepEnglish: boolean): string {
+  return name.toLowerCase().replace(/\.(srt|vtt|ass|ssa|mp4|m4v|mkv|mov|avi|ts|flv|webm|3gp|mp3|m4a|wav|ogg|flac|aac|ape|opus|amr)$/i, '')
+    .split(/[\s._\-\[\]()（）【】]+/).filter((word: string) => !!word &&
+      (!LABELS.includes(word) || keepEnglish && word === 'english') &&
+      !RELEASE.includes(word) && word !== 'web' && word !== 'dl' && !/^(2160|1080|720|480)[pi]$/.test(word)).join(' ')
 }
 
 export function captionMatches(title: string, candidate: string): boolean {
-  if (typeof title !== 'string' || typeof candidate !== 'string' || !title || title.length > 1024 || candidate.length > 1024 ||
-    !/\.(srt|vtt)$/i.test(candidate)) return false
-  for (const name of [title, candidate]) {
-    if (/[\x00-\x1f\x7f\\/\u202a-\u202e\u2066-\u2069]|%2f|%5c/i.test(name)) return false
+  if (typeof title !== 'string' || !title || title.length > 1024 || !captionName(candidate) ||
+    /[\x00-\x1f\x7f\\/\u202a-\u202e\u2066-\u2069]|%2f|%5c/i.test(title)) return false
+  // A word such as "English" in the video's own title may be significant.
+  const keepEnglish = /\benglish\b/i.test(title)
+  const video = captionStem(title, keepEnglish)
+  return !!video && video === captionStem(candidate, keepEnglish)
+}
+
+// Input is alphabetized once per folder. Ties at the highest score must
+// stay manual, even if they would appear on different picker pages.
+export function orderedCaptions(title: string, tracks: FolderSource[], allowAuto: boolean): FolderSource[] {
+  const preferred: FolderSource[] = []
+  const matches: FolderSource[] = []
+  const others: FolderSource[] = []
+  for (const track of tracks) {
+    if (!captionMatches(title, track.title)) others.push(track)
+    else if (/(?:\b(?:chs|zh|zhcn|chi|zho|sc)\b|简|中)/i.test(track.title)) preferred.push(track)
+    else matches.push(track)
   }
-  const video = words(title.replace(/\.(mp4|m4v|mkv|mov|avi|ts|flv|webm|3gp|mp3|m4a|wav|ogg|flac|aac|ape|opus|amr)$/i, ''))
-  const subtitle = words(candidate.slice(0, -4))
-  let same = 0
-  while (same < video.length && video[same] === subtitle[same]) same++
-  if (!same || !subtitle.slice(same).every((label: string) => LABELS.includes(label))) return false
-  // Release metadata is optional only on the video side. A language word
-  // inside the title ("The English") must never be removed from the title.
-  for (let i = same; i < video.length; i++) {
-    if (video[i] === 'web' && video[i + 1] === 'dl') i++
-    else if (!RELEASE.includes(video[i]) && !/^(2160|1080|720|480)[pi]$/.test(video[i])) return false
+  const sorted = preferred.concat(matches, others)
+  const top = preferred.length ? preferred : matches
+  if (allowAuto && top.length === 1 && top[0].bytes > 0 && top[0].bytes <= MAX_CAPTION_BYTES) {
+    const best = top[0]
+    sorted[0] = { title: best.title, bytes: best.bytes, refresh: best.refresh, automatic: true }
   }
-  return true
+  return sorted
 }
 
 function failure(reason: string): Error {
   if (reason === 'cancelled') return new Error('cancelled')
-  if (reason === 'limit') return new Error('字幕文件不能超过 2 MiB')
+  if (reason === 'limit') return new Error('字幕文件不能超过 8 MiB')
   if (reason === 'changed') return new Error('字幕文件已变化，请重新打开目录')
-  if (reason === 'format') return new Error('未识别到有效的 SRT 或 WebVTT 字幕')
+  if (reason === 'format') return new Error('未识别到有效字幕')
   return new Error('无法读取字幕，请检查网络和文件权限')
 }
 
 function cues(data: ArrayBuffer, type: string): Caption[] {
   if (!data.byteLength || /html|json|xml|mpegurl|^(audio|video|image)\//i.test(type)) throw new Error('format')
   const text = decodeBytes(new Uint8Array(data)).trimStart()
-  if (!text.includes('-->') || text.includes('\x00') || /^(?:<[!?/a-z]|[{\[]|#EXTM3U)/i.test(text)) throw new Error('format')
-  const entries = parseCaptions(text).filter((cue: Caption) => !!cue.text.trim())
+  const entries = parseCaptions(text)
   if (!entries.length) throw new Error('format')
   return entries
 }

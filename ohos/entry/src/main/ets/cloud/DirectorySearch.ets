@@ -13,6 +13,7 @@ const MAX_RESULTS = 5000
 const MAX_DEPTH = 64
 const STOPPED = '搜索已停止'
 const CHANGED = '登录状态已变更，请重新打开网盘'
+const SPACE_CHANGED = '存储空间已变化，请重新选择空间'
 
 function parentId(path: DriveFile[], root: string): string {
   return path.length ? path[path.length - 1].id : root
@@ -90,7 +91,14 @@ export class DirectorySearch {
     if (!term && type === '全部') return state
     const root = this.owner ? '0' : ''
     const fromRoot = all && stack.length > 0
-    const first: DriveFile[] = fromRoot ? [] : stack.slice()
+    // An explicit drive or family space is the session root. Listing "0"
+    // instead can enumerate sibling drives or the user's personal files.
+    const scope = this.owner && stack[0]?.space ? stack[0] : undefined
+    if (scope && (scope.id !== scope.spaceId ||
+      stack.some((dir: DriveFile, index: number) => dir.spaceId !== scope.id || (index > 0 && !!dir.space)))) {
+      throw new Error(SPACE_CHANGED)
+    }
+    const first: DriveFile[] = fromRoot ? stack.slice(0, scope ? 1 : 0) : stack.slice()
     const known: Set<string> = new Set<string>(['', '0', '/'])
     for (const folder of first) {
       if (!usable(folder) || !folder.folder || known.has(folder.id)) throw new Error('请重新打开目录')
@@ -144,6 +152,7 @@ export class DirectorySearch {
             this.check()
           }
           if (!usable(file)) { state.partial = true; continue }
+          if (scope && (file.space || file.spaceId !== scope.id)) throw new Error(SPACE_CHANGED)
           const key = fileKey(file)
           if (seen.has(key)) continue
           seen.add(key)

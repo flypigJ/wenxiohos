@@ -6,19 +6,20 @@ import { stripTypeScriptTypes } from 'node:module'
 
 const read=name=>readFileSync(new URL('../entry/src/main/ets/cloud/'+name,import.meta.url),'utf8')
 const panel=read('CloudPanel.ets')
-const ui=['confirmUc','downloadUc','action','finishScan','stopBatch','clearSelection'].map(name=>{
+const ui=['confirmUc','downloadUc','canUcShare','action','finishScan','stopBatch','clearSelection','liveFile'].map(name=>{
   const start=panel.search(new RegExp('^  private (?:async )?'+name+'\\(', 'm'))
   assert.ok(start>=0,name)
   return panel.slice(start,panel.indexOf('\n  }',start)+4)
 }).join('\n')
 const source=['../core/Links.ts','Files.ts','ContentLinks.ts','UcContent.ets','Personal.ets','UcPlayable.ets']
   .map(read).join('\n').replace(/^import .+$/gm,'').replace(/^export /gm,'')
-const load=new Function('AccountStore','accountCookie','rcp','DriveLogin','Queue','FolderJob','touchFeedback','displaySize',
+const load=new Function('AccountStore','accountCookie','rcp','DriveLogin','Queue','FolderJob','touchFeedback','displaySize','ShareDownload','Options',
   stripTypeScriptTypes(source+'\nclass Panel {\n'+ui+'\n}',{mode:'transform'})+'\nreturn {Personal,UcPlayable,Panel}')
 
 const cookie='__pus=fixture; __puus=session; __pugs=other; __puuid=device'
 const cdn='https://file.uc.cn/video?id=fixture'
 const file={id:'movie',name:'测试 #2.MKV',folder:false,bytes:16384,modified:1723399999000,download:''}
+const folder={id:'folder',name:'演示',folder:true,bytes:0,download:''}
 const original={fid:file.id,size:file.bytes,download_url:cdn}
 const page={list:[{fid:file.id,file_name:file.name,size:file.bytes,updated_at:file.modified}]}
 const sample=(total=16384)=>({status:206,headers:{'Content-Range':'bytes 0-0/'+total,
@@ -62,11 +63,13 @@ function fixture(replies) {
   state.dialogs=[]
   state.messages=[]
   state.failures=[]
-  const queue={async add(url,name,headers,batch,bytes,platform,owner,valid,refresh) {
+  state.options={temporaryShares:true,ucGuest:true}
+  const queue={options:()=>state.options,async add(url,name,headers,batch,bytes,platform,owner,valid,refresh,fast,temporary) {
     if(state.enqueue) await state.enqueue()
-    if(valid()) state.tasks.push({url,name,headers,batch,bytes,platform,owner,refresh})
+    if(valid()) state.tasks.push({url,name,headers,batch,bytes,platform,owner,refresh,fast,temporary})
   }}
-  const api=load(store,async()=>state.cookie,rcp,login,queue,class{cancel(){}},()=>{},n=>n+' B')
+  const api=load(store,async()=>state.cookie,rcp,login,queue,class{cancel(){}},()=>{},n=>n+' B',
+    class{constructor(...args){return state.route(...args)}},class{temporaryShares=true;ucGuest=true})
   const drive=new api.Personal('uc',undefined,cookie)
   state.panel=Object.assign(new api.Panel(),{
     account:drive,stack:[],folderStamp:0,listingCurrent:store.watching(),link:{platform:'uc'},drive:true,
@@ -243,7 +246,6 @@ test('a changed source, transcode, or actual MP4 length cannot substitute for th
 })
 
 test('a rendition renews only for its original account, directory path and exact quality',async()=>{
-  const folder={id:'folder',name:'演示',folder:true,bytes:0,download:''}
   const root={list:[{fid:'folder',file_name:'演示',dir:true}]}
   const rendition={resolution:'high',width:1280,height:720,size:4096}
   const fresh='https://file.uc.cn/updated.mp4'
@@ -298,4 +300,160 @@ test('a late metadata result from a dismissed read never reopens the quality dia
   await pending
   assert.equal(s.dialogs.length,0)
   assert.equal(s.panel.scanning,false)
+})
+
+// Only exercise ownership of a temporary receipt here. ShareDownload and
+// TemporaryCopies exercise their own providers in the dedicated suites.
+function sharedUc(replies=[tracks(track()),page,tracks(track()),sample(4096)]){
+  const s=fixture(replies)
+  const selected={...file,id:'selected'}
+  const child={cancel(){}}
+  s.restores=0
+  s.releases=0
+  s.logins=0
+  s.lease={id:'receipt',confirmed:true,item:{file,path:[folder]},release:()=>s.releases++}
+  s.ticket={lease:s.lease,owner:s.owner,source:{bytes:file.bytes,url:'original'}}
+  s.route=(link,options,session,valid)=>{
+    assert.equal(link.platform,'uc')
+    assert.notEqual(options,s.options)
+    assert.equal(options.ucGuest,false)
+    assert.equal(options.temporaryShares,true)
+    assert.equal(session,child)
+    return {
+      async select(items,path){
+        assert.deepEqual(items,[selected])
+        assert.deepEqual(path,[])
+        return items
+      },
+      async ticket(item,path,playback=false){
+        assert.equal(valid(),true)
+        assert.equal(item.id,selected.id)
+        assert.equal(playback,false)
+        s.restores++
+        await s.preparing?.promise
+        return s.ticket
+      },
+      hasSubmitted(){return !!s.restores},close(){}
+    }
+  }
+  Object.assign(s.panel,{account:undefined,drive:false,items:[selected],session:{fork:()=>child},requestLogin:()=>s.logins++})
+  s.start=()=>s.panel.action('下载可播放版本',[selected])
+  s.approve=async()=>{
+    const dialog=s.dialogs.at(-1)
+    dialog.secondaryButton.action()
+    dialog.secondaryButton.action()
+    await tick()
+  }
+  return s
+}
+
+test('UC shared rendition requires two choices, holds one verified copy and queues the MP4 with its receipt',async()=>{
+  const s=sharedUc()
+  s.start()
+  s.start()
+  assert.equal(s.dialogs.length,1)
+  assert.match(s.dialogs[0].message,/临时转存/)
+  assert.equal(s.restores,0)
+  await s.approve()
+  assert.equal(s.restores,1)
+  assert.equal(s.releases,0)
+  assert.equal(s.tasks.length,0)
+  assert.match(s.dialogs[1].message,/高清 1280×720/)
+  const gate=Promise.withResolvers()
+  s.enqueue=()=>gate.promise
+  await s.approve()
+  assert.equal(s.releases,0)
+  gate.resolve()
+  await tick()
+  assert.deepEqual(s.failures,[])
+  assert.equal(s.releases,1)
+  assert.equal(s.tasks.length,1)
+  assert.equal(s.tasks[0].temporary,s.lease.id)
+  assert.equal(s.tasks[0].url,cdn)
+  assert.equal(s.tasks[0].bytes,4096)
+  assert.equal(s.tasks[0].owner,s.owner)
+  assert.equal(typeof s.tasks[0].refresh,'function')
+  assert.equal(s.options.ucGuest,true)
+  assert.equal(s.restores,1)
+})
+
+test('UC share cannot create a copy on missing login, disabled consent, blocked items or stale first approval',async()=>{
+  for(const stop of ['login','setting','file','path','cancel','changed','switch','disabled']){
+    const s=sharedUc()
+    if(stop==='login')s.owner=''
+    if(stop==='setting')s.options.temporaryShares=false
+    if(stop==='file')s.panel.items[0].restoreBlocked=true
+    if(stop==='path')s.panel.stack=[{...folder,downloadBlocked:true}]
+    s.start()
+    if(stop==='login')assert.equal(s.logins,1)
+    if(['cancel','changed','switch','disabled'].includes(stop)){
+      if(stop==='cancel')s.dialogs[0].primaryButton.action()
+      if(stop==='changed')s.panel.items=[{...s.panel.items[0],name:'changed'}]
+      if(stop==='switch')s.version++
+      if(stop==='disabled')s.options.temporaryShares=false
+      await s.approve()
+    }else assert.equal(s.dialogs.length,0)
+    assert.equal(s.restores,0,stop)
+    assert.equal(s.calls.length,0,stop)
+  }
+})
+
+test('UC share rejects uncertain originals or playback denials without queuing an original or retrying a copy',async()=>{
+  for(const stop of ['guest','receipt','account','length','identity','digest','denied','pending']){
+    const s=sharedUc(stop==='denied'?[tracks({...track(),accessable:false})]:undefined)
+    if(stop==='guest')s.ticket.lease=undefined
+    if(stop==='receipt')s.lease.confirmed=false
+    if(stop==='account')s.ticket.owner=''
+    if(stop==='length')s.ticket.source.bytes=1
+    if(stop==='identity')s.lease.item.file=s.panel.items[0]
+    if(stop==='digest'){
+      s.panel.items[0].contentRevision='a'.repeat(32)
+      s.lease.item.file={...file,md5:'b'.repeat(32)}
+    }
+    if(stop==='pending')s.preparing=Promise.withResolvers()
+    s.start()
+    await s.approve()
+    if(stop==='pending'){s.panel.stopBatch();s.preparing.resolve();await tick()}
+    assert.equal(s.dialogs.length,1,stop)
+    assert.equal(s.restores,1,stop)
+    assert.equal(s.releases,stop==='guest'?0:1,stop)
+    assert.equal(s.tasks.length,0,stop)
+  }
+})
+
+test('UC sharing keeps the same receipt on renewal after creating the child updates the parent date',async()=>{
+  const root={list:[{fid:folder.id,file_name:folder.name,dir:true,updated_at:file.modified}]}
+  const s=sharedUc([tracks(track()),page,tracks(track()),sample(4096),root,page,tracks(track()),sample(4096)])
+  s.start()
+  await s.approve()
+  await s.approve()
+  const ticket=await s.tasks[0].refresh(()=>true)
+  assert.equal(ticket.bytes,4096)
+  assert.equal(s.restores,1)
+  assert.equal(s.releases,1)
+})
+
+test('UC share releases its copy exactly once on dismiss, stale confirmation or failed queue handoff',async()=>{
+  for(const stop of ['cancel','back','close','switch','folder','queue','during']){
+    const s=sharedUc()
+    s.start()
+    await s.approve()
+    const dialog=s.dialogs[1]
+    if(stop==='cancel')dialog.primaryButton.action()
+    if(stop==='back'){
+      let dismissed=false
+      dialog.onWillDismiss({dismiss(){dismissed=true}})
+      assert.ok(dismissed)
+    }
+    if(stop==='close')s.panel.stopBatch()
+    if(stop==='switch')s.version++
+    if(stop==='folder')s.panel.folderStamp++
+    if(stop==='queue')s.enqueue=()=>{throw Error('queue')}
+    if(stop==='during')s.enqueue=()=>{s.panel.stopBatch();assert.equal(s.releases,0)}
+    await s.approve()
+    assert.equal(s.restores,1,stop)
+    assert.equal(s.releases,1,stop)
+    assert.equal(s.tasks.length,0,stop)
+    assert.equal(s.panel.scanning,false,stop)
+  }
 })

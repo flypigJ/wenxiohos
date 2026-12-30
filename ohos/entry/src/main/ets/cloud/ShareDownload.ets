@@ -24,14 +24,20 @@ function video(item: DriveFile): boolean {
 }
 
 export function shareRoute(platform: string, signed: boolean, options: Options, direct: boolean,
-  baiduMedia: boolean): string {
+  baiduMedia: boolean, purposeCopy: boolean = false): string {
   if (!temporaryDownload(platform)) return 'direct'
-  const guest = platform === 'quark' && options.quarkGuest || platform === 'uc' && options.ucGuest
-  if (!options.temporaryShares) return direct && (signed || guest || platform !== 'uc' && platform !== 'quark') ?
-    'direct' : direct ? 'login' : 'disabled'
+  // The guest preference controls priority when an account was selected.
+  // With no selected account always try the public share first.
+  if (!signed && (platform === 'quark' || platform === 'uc')) {
+    // A cross-drive job may create destination directories before opening
+    // its first source. Preserve its stricter guest opt-in at preflight.
+    const enabled = platform === 'quark' ? options.quarkGuest : options.ucGuest
+    return purposeCopy && !enabled ? 'login' : 'direct'
+  }
+  if (!options.temporaryShares) return direct ? 'direct' : 'disabled'
   if (platform === 'guangya' || platform === 'baidu' && (baiduMedia || !signed) ||
     !signed && platform === 'pan123' && direct) return 'direct'
-  if (!signed) return guest ? 'direct' : 'login'
+  if (!signed) return 'login'
   return 'copy'
 }
 
@@ -41,10 +47,10 @@ export class ShareDownload {
   private session: ShareSession
   private current: () => boolean
   private beforeRestore?: () => void
-  private submitted: boolean = false
   private wrote: boolean = false
   private closed: boolean = false
   private copying: boolean = false
+  private guestOnly: boolean = false
   private source?: ShareSession
   private scan?: ShareSession
   private drive?: Personal
@@ -93,9 +99,11 @@ export class ShareDownload {
     this.check()
     const platform = this.link.platform
     const directPikpak = purposeCopy && platform === 'pikpak' && items.length === 1 && !items[0].folder && !!items[0].download
-    const route = directPikpak ? 'direct' : shareRoute(platform, this.signed(), this.options,
+    const signed = this.signed()
+    this.guestOnly = !signed && (platform === 'quark' || platform === 'uc')
+    const route = directPikpak ? 'direct' : shareRoute(platform, signed, this.options,
       shareDownload(platform) || items.every((item: DriveFile) => !!item.download),
-      items.every((item: DriveFile) => video(item)))
+      items.every((item: DriveFile) => video(item)), purposeCopy)
     if (route === 'disabled') throw new Error('此分享需开启临时转存下载')
     if (route === 'login') this.login()
     this.copying = route === 'copy'
@@ -110,7 +118,7 @@ export class ShareDownload {
       }
     }
     const parent = path.length ? path[path.length - 1].id : ''
-    return this.session.prepareDownload(parent, items, afterLogin, path)
+    return this.session.prepareDownload(parent, items, afterLogin, path, this.guestOnly)
   }
 
   async list(parent: string): Promise<DriveFile[]> {
@@ -168,7 +176,6 @@ export class ShareDownload {
       lease = await TemporaryCopies.create(request, this.owner, this.subject, drive, valid, () => {
         this.check()
         this.beforeRestore?.()
-        this.submitted = true
         this.wrote = true
       })
       this.check()
@@ -199,7 +206,7 @@ export class ShareDownload {
     }
   }
 
-  private async guest(item: DriveFile, path: DriveFile[]): Promise<ShareTicket> {
+  private async guest(item: DriveFile, path: DriveFile[], playback: boolean): Promise<ShareTicket | undefined> {
     const guest = new ShareSession(this.link)
     this.source = guest
     try {
@@ -208,7 +215,15 @@ export class ShareDownload {
       const source = await guest.direct(fresh)
       this.check()
       if (guest.usesAccount()) throw new Error('登录状态已变更')
-      return { source, owner: '' }
+      return { source, owner: '', refresh: downloadRefresh(this.link, fresh, path, false, false, '', '', playback) }
+    } catch (error) {
+      this.check()
+      // Only an explicit guest limitation can switch to the selected
+      // account. A changed file, access denial or rate limit must stop.
+      const message = (error as Error).message
+      if (message === '网盘未提供游客直链' || guest.loginRequired &&
+        (message === '请先登录网盘' || message === '游客无法直接下载此文件，请登录后直下')) return undefined
+      throw new Error(message)
     } finally {
       guest.cancel()
       this.source = undefined
@@ -219,7 +234,14 @@ export class ShareDownload {
     purposeCopy: boolean = false): Promise<ShareTicket> {
     this.check()
     const platform = this.link.platform
-    if (item.folder || item.downloadBlocked) throw new Error('此项目不允许下载')
+    if (item.folder || item.downloadBlocked || path.some((dir: DriveFile) => !!dir.downloadBlocked)) {
+      throw new Error('此项目不允许下载')
+    }
+    if (this.copying && (platform === 'uc' && this.options.ucGuest || platform === 'quark' && this.options.quarkGuest)) {
+      const direct = await this.guest(item, path, playback)
+      if (direct) return direct
+      this.check()
+    }
     if (this.copying && platform === 'baidu' && video(item)) {
       const fresh = new ShareSession(this.link)
       this.source = fresh
@@ -244,27 +266,22 @@ export class ShareDownload {
         const source = await originalFile(platform, item, this.session)
         this.check()
         const authenticated = this.session.usesAccount()
+        if (this.guestOnly && authenticated) throw new Error('登录状态已变更')
         const owner = authenticated ? await AccountStore.downloadOwner(platform) : ''
         this.check()
         return { source, owner, refresh: downloadRefresh(this.link, item, path, false, authenticated, owner, '', playback) }
       } catch (err) {
+        if (this.guestOnly && (err as Error).message === '网盘未提供游客直链') this.login()
         if (platform !== 'guangya' || !this.options.temporaryShares ||
           (err as Error).message !== '光鸭要求先转存，此文件无法直接下载') throw new Error((err as Error).message)
         if (purposeCopy && !contentMd5(item.md5 ?? '')) throw new Error('copy-save-first')
         if (!this.signed()) this.login()
       }
     }
-    this.submitted = false
     try { return await this.copy(item, path, playback, purposeCopy) }
     catch (error) {
       const reason = (error as Error).message
       if (DriveLogin.expired(error as Error) || reason.startsWith('请先登录')) this.session.loginRequired = true
-      const fallback = platform === 'uc' && this.options.ucGuest || platform === 'quark' && this.options.quarkGuest
-      if (fallback && !this.submitted && !this.session.loginRequired && this.valid() &&
-        !(purposeCopy && /限流|rate-limit|HTTP 429/.test(reason)) &&
-        !/拒绝|不允许|权限|变化|变更|频繁|未确认|停止|取消|不一致|失效/.test(reason)) {
-        try { return await this.guest(item, path) } catch {}
-      }
       throw new Error(reason)
     }
   }

@@ -14,10 +14,10 @@ const method = name => {
   return page.slice(start,page.indexOf('\n  }',start)+4)
 }
 const code = ['core/Providers.ts','core/Links.ts','cloud/Files.ts','cloud/Capabilities.ts',
-  'cloud/Personal.ets','cloud/Original.ets'].map(read).join('\n')+
-  '\nclass Panel {\n'+['preview','previous'].map(method).join('\n')+'\n}'
+  'cloud/Personal.ets','cloud/Original.ets','cloud/PreviewDownload.ets'].map(read).join('\n')+
+  '\nconst withCloudProgress = folder => folder\nclass Panel {\n'+['preview','previous'].map(method).join('\n')+'\n}'
 const create = new Function('CookieDrive','DriveLogin','AccountStore','ShareSession',
-  stripTypeScriptTypes(code,{mode:'transform'})+';return {Personal,Panel,originalFile,downloadRefresh}')
+  stripTypeScriptTypes(code,{mode:'transform'})+';return {Personal,Panel,originalFile,downloadRefresh,previewDownload}')
 
 const file = { id:'/offline.mp4',grant:'23456789012345678',bytes:64000,name:'offline.mp4',
   folder:false,download:'',modified:121 }
@@ -52,6 +52,16 @@ test('a Baidu personal video tap and retry select the media route, while downloa
   assert.equal(s.events.length,1)
   assert.equal(s.events[0][0],'https://d.pcs.baidu.com/movie')
   assert.equal((await s.events[0][6](()=>true)).url,s.events[0][0])
+  let originals=0
+  panel.downloadBatch=async ([selected])=>{
+    originals++
+    const src=await api.originalFile('baidu',selected,undefined,panel.account)
+    assert.equal(src.url,'https://d.pcs.baidu.com/raw')
+    return true
+  }
+  assert.equal(await s.events[0][9](-1),true)
+  assert.equal(await s.events[0][9](-1),true)
+  assert.equal(originals,1)
   const item=await api.originalFile('baidu',file,undefined,panel.account)
   assert.equal(item.url,'https://d.pcs.baidu.com/raw')
   const source=await api.downloadRefresh(link,file,[],true,true,'local')(()=>true)
@@ -59,6 +69,26 @@ test('a Baidu personal video tap and retry select the media route, while downloa
   const again=await api.downloadRefresh(link,file,[],true,true,'local','',true)(()=>true)
   assert.equal(again.url,s.events[0][0])
   assert.ok(s.calls.every(row=>!row[1]))
+})
+
+test('original action follows the actual playlist index, blocks stale accounts and ignores repeated taps',async()=>{
+  const {api}=fixture()
+  const rows=[file,{...file,id:'/other',grant:'23456789012345679'}]
+  const selected=[]
+  let active=true
+  const folder={items:rows,initial:1,episode:n=>({sourceIndex:n===0?1:0,title:file.name,bytes:file.bytes})}
+  const save=api.previewDownload({first:file,rows,folder,valid:()=>active,download:async row=>{
+    selected.push(row.id)
+    return true
+  }})
+  assert.equal(await save(2),false)
+  assert.equal(await save(-1),false)
+  assert.deepEqual(await Promise.all([save(0),save(0)]),[true,false])
+  assert.equal(await save(0),true)
+  assert.equal(await save(1),true)
+  active=false
+  assert.equal(await save(0),false)
+  assert.deepEqual(selected,[rows[1].id,file.id])
 })
 
 test('back during a Baidu opening cancels its request and keeps the browsing account and next file alive',async()=>{

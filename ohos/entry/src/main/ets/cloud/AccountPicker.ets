@@ -92,7 +92,7 @@ export struct AccountPicker {
   }
 
   private async rename(row: AccountRow): Promise<void> {
-    if (!this.current(this.round) || this.working || !this.draft.trim()) return
+    if (!this.current(this.round) || this.working || this.editing !== row.id) return
     const round = this.round
     this.working = true
     this.error = ''
@@ -100,6 +100,7 @@ export struct AccountPicker {
       await AccountStore.rename(this.platform, row.id, this.draft.trim())
       if (!this.current(round)) return
       this.editing = ''
+      touchFeedback()
       await this.refresh()
     } catch { if (this.current(round)) this.error = '请输入不同的账号备注' }
     finally { if (this.current(round)) this.working = false }
@@ -126,7 +127,7 @@ export struct AccountPicker {
     const round = this.round
     this.getUIContext().showAlertDialog({
       title: '退出“' + row.title + '”？',
-      message: '将从本机移除此账号的登录信息和文件收藏。其他账号、收藏的分享链接和已下载文件会保留。',
+      message: '将移除此账号的本机登录信息、播放进度和文件收藏。其他账号、分享收藏和已下载文件会保留。',
       primaryButton: { value: '取消', action: () => {} },
       secondaryButton: { value: '退出', fontColor: $r('app.color.warning'), action: () => {
         if (this.current(round)) this.forget(row)
@@ -159,7 +160,8 @@ export struct AccountPicker {
   private account(row: AccountRow) {
     Row({ space: 6 }) {
       if (this.editing === row.id) {
-        TextInput({ text: this.draft, placeholder: '账号备注' }).layoutWeight(1).maxLength(32)
+        TextInput({ text: this.draft, placeholder: row.nickname || '清空后恢复默认名称' })
+          .layoutWeight(1).maxLength(32).cancelButton({ style: CancelButtonStyle.INPUT })
           .onChange((v: string) => { this.draft = v }).onSubmit(() => this.rename(row))
         IconAction({ glyph: $r('sys.symbol.xmark'), label: '取消', action: () => { this.editing = '' } })
         IconAction({ glyph: $r('sys.symbol.checkmark'), label: '保存备注', action: () => this.rename(row) })
@@ -169,7 +171,8 @@ export struct AccountPicker {
             SymbolGlyph(row.selected ? $r('sys.symbol.checkmark_circle') : $r('sys.symbol.person'))
               .fontSize(22).fontColor([row.selected ? $r('app.color.link') : $r('app.color.muted')])
             Column({ space: 2 }) {
-              Text(row.title).fontSize(16).fontColor($r('app.color.ink')).maxLines(1)
+              Text(row.nickname && row.nickname !== row.title ? row.title + '（' + row.nickname + '）' : row.title)
+                .fontSize(16).fontColor($r('app.color.ink')).maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
               if (row.expired || row.selected) {
                 Text(row.expired ? '已过期，点按重新登录' : '当前账号')

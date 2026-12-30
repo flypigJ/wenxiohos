@@ -37,8 +37,10 @@ function matchOriginal(rows: DriveFile[], selected: DriveFile, strict: boolean =
   const row = matches[0]
   if (matches.length !== 1 || !selected.id || row.downloadBlocked || row.name !== selected.name ||
     row.spaceId !== selected.spaceId || selected.grant && row.grant !== selected.grant ||
+    // A child write can advance its parent's mtime. Verify folder identity,
+    // name, permissions and space above, and the actual file version below.
     (strict && (!!row.space !== !!selected.space || !!row.readOnly !== !!selected.readOnly ||
-      row.modified !== selected.modified || row.contentRevision !== selected.contentRevision ||
+      !selected.folder && row.modified !== selected.modified || row.contentRevision !== selected.contentRevision ||
       row.md5 !== selected.md5)) ||
     (!selected.folder && (row.bytes !== selected.bytes || (selected.exactBytes !== false && row.exactBytes === false) ||
     selected.md5 && row.md5 !== selected.md5 || selected.modified && row.modified !== selected.modified ||
@@ -46,12 +48,34 @@ function matchOriginal(rows: DriveFile[], selected: DriveFile, strict: boolean =
   return row
 }
 
+// Reopen the whole path before accepting a renewed authorization or
+// downloading an existing playback copy. Never trust the old media URL.
+export async function verifiedPersonalFile(drive: Personal, platform: string, path: DriveFile[],
+  selected: DriveFile, check: () => void): Promise<DriveFile> {
+  check()
+  if (platform === 'ctfile') {
+    await drive.connect(false, selected.spaceId)
+    if (drive.readWorkspace() !== selected.spaceId) throw new Error('存储空间已变更，请重新选择')
+  } else await drive.connect()
+  check()
+  let rows = await drive.list(path[0]?.space ? '@spaces' : '0')
+  check()
+  for (const ancestor of path) {
+    const folder = matchOriginal(rows, fileIdentity(ancestor, platform === 'baidu'), true)
+    rows = await drive.list(folder.id)
+    check()
+  }
+  return matchOriginal(rows, fileIdentity(selected, platform === 'baidu'), true)
+}
+
 async function shareOriginal(session: ShareSession, path: DriveFile[], selected: DriveFile, authenticated: boolean,
-  check: () => void, download: string = ''): Promise<DriveFile> {
+  check: () => void, download: string = '', guestOnly: boolean = false): Promise<DriveFile> {
   // Some providers bind a login only in prepareDownload. Once present it
   // must never disappear; a guest may not be promoted at any point.
   const strict = !!download
-  const guest = !authenticated && strict ? checkFor(download) : undefined
+  // A guest Quark/UC grant is independent of the browser profile. It
+  // can neither consume that profile nor turn into an account grant.
+  const guest = !authenticated && strict && !guestOnly ? checkFor(download) : undefined
   let bound = false
   const verify = (ready: boolean): void => {
     check()
@@ -81,7 +105,7 @@ async function shareOriginal(session: ShareSession, path: DriveFile[], selected:
     check()
   }
   const prepared = await session.prepareDownload(parents.length ? parents[parents.length - 1].id : '',
-    [fresh], authenticated, parents)
+    [fresh], authenticated, parents, guestOnly)
   verify(true)
   return matchOriginal(prepared, selected, strict)
 }
@@ -104,7 +128,9 @@ export function mediaRefresh(link: Link, file: DriveFile, stack: DriveFile[], dr
         check()
         fresh = matchOriginal(rows, selected)
       } else {
-        fresh = await shareOriginal(session, path, selected, authenticated, check)
+        const guestOnly = !authenticated && (link.platform === 'quark' || link.platform === 'uc')
+        fresh = await shareOriginal(session, path, selected, authenticated, check, '', guestOnly)
+        if (guestOnly && session.usesAccount()) throw new Error('登录状态已变更')
         check()
       }
       const source = await originalFile(link.platform, fresh, session, drive, baidu && kind(fresh.name) === 'media')
@@ -144,7 +170,10 @@ export function downloadRefresh(link: Link, file: DriveFile, stack: DriveFile[],
   // Preserve guest verification and revoke the resolver on any profile change.
   if (publicViewer && (platform !== 'pan123' || personal || authenticated || owner ||
     !publicContent(platform, file.download))) return undefined
-  const profile = publicViewer || owner
+  const guestOnly = !personal && !authenticated && (platform === 'quark' || platform === 'uc')
+  // The viewer invalidates the operation on account switch. It grants
+  // no authority to use credentials for an anonymously issued ticket.
+  const profile = guestOnly ? AccountStore.downloadId(platform) : publicViewer || owner
   if (!nativeManagement(platform) || !stableEntry(file, false, baidu, personal, !!measured) || stack.length > 64 ||
     (personal ? !owner : authenticated !== !!owner || classify(hostOf(link.url)) !== platform) ||
     (personal && platform === 'wopan' && !file.contentRevision)) return undefined
@@ -159,7 +188,7 @@ export function downloadRefresh(link: Link, file: DriveFile, stack: DriveFile[],
   // A browser-profile download ID does not prove that its underlying
   // browser cookies still identify the same user. Only use a stored owner.
   const active = (): boolean => watching() && !AccountStore.expired(platform) &&
-    AccountStore.downloadId(platform) === profile && AccountStore.ownerId(platform) === profile
+    AccountStore.downloadId(platform) === profile && (guestOnly || AccountStore.ownerId(platform) === profile)
   if (!active()) return undefined
   const route: Link = { platform, url: personal ? '' : link.url, code: personal ? '' : link.code, name: '', label: '' }
   const path = stack.map((row: DriveFile): DriveFile => fileIdentity(row, baidu))
@@ -191,19 +220,7 @@ export function downloadRefresh(link: Link, file: DriveFile, stack: DriveFile[],
         // before checking so even that late handle is closed in finally.
         release = (): void => drive.close()
         check()
-        if (platform === 'ctfile') {
-          await drive.connect(false, selected.spaceId)
-          if (drive.readWorkspace() !== selected.spaceId) throw new Error('存储空间已变更，请重新选择')
-        } else await drive.connect()
-        check()
-        let rows = await drive.list(path[0]?.space ? '@spaces' : '0')
-        check()
-        for (const ancestor of path) {
-          const folder = matchOriginal(rows, ancestor, true)
-          rows = await drive.list(folder.id)
-          check()
-        }
-        const fresh = matchOriginal(rows, selected, true)
+        const fresh = await verifiedPersonalFile(drive, platform, path, selected, check)
         ticket = reuse ?
           await drive.download(fresh, true, (): boolean => !closed && current() && active(), false) :
           await drive.direct(fresh, baidu && playback && kind(fresh.name) === 'media')
@@ -211,7 +228,7 @@ export function downloadRefresh(link: Link, file: DriveFile, stack: DriveFile[],
       } else {
         const session = new ShareSession(route)
         release = (): void => session.cancel()
-        const fresh = await shareOriginal(session, path, selected, authenticated, check, platform)
+        const fresh = await shareOriginal(session, path, selected, authenticated, check, platform, guestOnly)
         check()
         ticket = await originalFile(platform, fresh, session)
         check()

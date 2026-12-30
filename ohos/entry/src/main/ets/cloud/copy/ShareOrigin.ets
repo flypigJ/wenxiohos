@@ -110,7 +110,7 @@ export class ShareOrigin {
     if (!this.owner && (['pan115', 'tianyi', 'wopan'].includes(platform) ||
       platform === 'baidu' && !baiduMedia(row.download))) throw new Error('copy-login')
     const direct = shareDownload(platform) || !!row.download
-    const route = shareRoute(platform, !!this.owner, this.options, direct, false)
+    const route = shareRoute(platform, !!this.owner, this.options, direct, false, true)
     if (route === 'login') throw new Error('copy-login')
     if (route === 'disabled' || route === 'direct' && !direct) throw new Error('copy-denied')
   }

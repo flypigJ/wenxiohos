@@ -429,6 +429,60 @@ function wifiNetwork() {
     async setAppNet(net){state.pins.push(net.netId);state.id=net.netId} }
 }
 
+test('system scheduling bounds verified interval repairs without parallel TCP retries',async()=>{
+  const {DriveRanges,Download,RangeRetries}=load()
+  for(const [lanes,reason,expected] of [[8,'interval',1],[32,'interval',2],[64,'interval',4],[64,'transient',1]]){
+    const state=Object.assign(new Download(),{total:500000,expectedSize:500000,retryLimit:2})
+    const job=new DriveRanges(null,{},state,lanes)
+    job.validator='"same"'
+    job.systemLanes=lanes
+    job.retry=new RangeRetries(state,()=>job.done)
+    const attempted=new Set()
+    let active=0,peak=0
+    job.scheduledRange=async (_fd,index,piece)=>{
+      const start=(index+1)*1000
+      assert.deepEqual(piece,{first:start,last:start+999})
+      if(!attempted.has(index)){
+        attempted.add(index)
+        if(reason==='transient')throw new Error('transient')
+        job.accepts({statusCode:206,headers:new Map([
+          ['content-range',['bytes '+(start+100)+'-'+piece.last+'/500000']],['etag',['"same"']]])},piece)
+        throw new Error('mismatched range was accepted')
+      }
+      peak=Math.max(peak,++active)
+      await new Promise(done=>setImmediate(done))
+      active--
+    }
+    const count=Math.min(lanes,19)
+    await Promise.all(Array.from({length:count},(_,i)=>job.fetch(0,i,{first:(i+1)*1000,last:(i+2)*1000-1})))
+    assert.equal(peak,expected,lanes+' '+reason)
+    assert.equal(state.retries,count)
+    assert.equal(job.complete.size,0)
+  }
+})
+
+test('system scheduling cancels every outstanding repair timer before a pause can issue more requests',async()=>{
+  const timers=new Map()
+  let calls=0,id=0
+  const {DriveRanges,Download,RangeRetries}=load(null,null,null,null,null,{
+    timeout(fn){timers.set(++id,fn);return id},clear(i){timers.delete(i)}
+  })
+  const state=Object.assign(new Download(),{total:500000,expectedSize:500000,retryLimit:2})
+  const job=new DriveRanges(null,{},state,64)
+  job.validator='"same"'
+  job.systemLanes=64
+  job.retry=new RangeRetries(state,()=>job.done)
+  job.scheduledRange=async()=>{calls++;throw new Error('wrong-interval')}
+  const pending=Promise.allSettled(Array.from({length:19},(_,i)=>job.fetch(0,i,{first:100,last:999})))
+  await new Promise(done=>setImmediate(done))
+  assert.equal(timers.size,4)
+  job.retry.cancel()
+  assert.ok((await pending).every(p=>p.status==='rejected'))
+  assert.equal(timers.size,0)
+  assert.equal(calls,19)
+  assert.equal(state.retries,0)
+})
+
 test('system scheduling reissues one refused interval only for the same confirmed entity',async()=>{
   for(const mode of ['offset','persistent','tag','total','encoding','disabled','malformed','status']) {
     const {DriveRanges,Download,RangeRetries}=load()
@@ -1666,4 +1720,23 @@ test('seeking near EOF reuses the existing workers, never duplicates a slot and 
   await Queue.remove(row)
   assert.equal(view.valid(), false)
   await assert.rejects(view.read(0, 4, () => true), /changed/)
+})
+
+test('system scheduling moves an interval repair onto the shared lane if TCP then fails',async()=>{
+  const {RangeRetries,Download}=load()
+  const state=Object.assign(new Download(),{retryLimit:2})
+  const retry=new RangeRetries(state,()=>0)
+  let active=0,peak=0
+  await Promise.all(Array.from({length:4},(_,index)=>{
+    let calls=0
+    return retry.request(index,async()=>{
+      if(++calls===1)throw Error('wrong-interval')
+      if(calls===2)throw Error('transient')
+      peak=Math.max(peak,++active)
+      await new Promise(resolve=>setImmediate(resolve))
+      active--
+    },64)
+  }))
+  assert.equal(peak,1)
+  assert.equal(state.retries,8)
 })

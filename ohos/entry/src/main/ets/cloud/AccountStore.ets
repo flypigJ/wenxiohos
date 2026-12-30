@@ -6,6 +6,7 @@ import { providers, Provider } from '../core/Providers'
 import { accountFields, browserCookie, checkFor, cookieOwner, forgetWeb } from './AccountCookies'
 import { cookieSignal, loginSites } from './drives/Session'
 import { Login } from './drives/Protocol'
+import { CloudMarks } from '../media/CloudMarks'
 
 // The pre-multi-account browser stays separate. Selecting or removing a new
 // account must never import its authorization into that browser.
@@ -14,6 +15,8 @@ const LEGACY = 'web'
 interface StoredAccount {
   id: string
   label: string
+  nickname?: string
+  custom?: boolean
   login: Login
 }
 
@@ -26,6 +29,7 @@ interface ReloginTarget {
 export interface AccountRow {
   id: string
   title: string
+  nickname?: string
   selected: boolean
   expired: boolean
 }
@@ -83,16 +87,27 @@ function decode(id: string, data: string): Book {
   const book = JSON.parse(data) as Book
   if (!book || !Array.isArray(book.entries) || book.entries.some((a: StoredAccount) =>
     !a || !a.id || typeof a.label !== 'string' || !a.login || a.login.platform !== id ||
+    (a.nickname !== undefined && typeof a.nickname !== 'string') ||
+    (a.custom !== undefined && typeof a.custom !== 'boolean') ||
     typeof a.login.access !== 'string' || typeof a.login.cookie !== 'boolean') ||
     (book.active === LEGACY && book.webRemoved)) throw new Error('本机账号信息不可用')
   return book
 }
 
-function caption(name: string, platform: string, count: number): string {
+function nicknameOf(name: string, platform: string): string {
   const display = name.trim().replace(/[\x00-\x1f\x7f]/g, '').slice(0, 60)
   const p = providers.find((v: Provider) => v.id === platform)
-  if (!display || display.replace(/\s/g, '') === p?.label.replace(/\s/g, '')) return '账号 ' + count
+  if (!display || display.replace(/\s/g, '') === p?.label.replace(/\s/g, '')) return ''
   return display
+}
+
+function availableLabel(book: Book, id: string, base: string): string {
+  let label = base
+  let count = 1
+  while (book.entries.some((item: StoredAccount) => item.id !== id && item.label === label)) {
+    label = base + ' (' + (++count) + ')'
+  }
+  return label
 }
 
 export class AccountStore {
@@ -134,6 +149,9 @@ export class AccountStore {
         if (supported(id)) books.set(id, decode(id, rows.getString(1)))
       }
     } finally { rows.close() }
+    await CloudMarks.attach(db, (operation: () => Promise<void>): void => {
+      AccountStore.queue = AccountStore.queue.then(operation).catch(() => {})
+    })
     AccountStore.books = books
     AccountStore.db = db
   }
@@ -255,9 +273,12 @@ export class AccountStore {
     AccountStore.revoked = callback
   }
 
-  private static notifyRevoked(platform: string, localId: string): void {
+  private static notifyRevoked(platform: string, localId: string, keepProgress: boolean = false): void {
     // The encrypted transaction has already committed. A listener failure
     // must not report a successful sign-out as a failed database operation.
+    // Expiration invalidates the current generation. Only a new login
+    // verified as the same owner may recover their existing positions.
+    if (!keepProgress) CloudMarks.revoke(platform, localId)
     try { AccountStore.revoked?.(platform, localId) } catch {}
   }
 
@@ -294,6 +315,7 @@ export class AccountStore {
       await tx.execute(sql, values)
       if (owner) await tx.execute('DELETE FROM file_favorites WHERE provider=? AND owner=?', [platform, owner])
       else await tx.execute('DELETE FROM file_favorites')
+      await CloudMarks.erase(tx, platform, owner)
       await tx.commit()
     } catch {
       await tx.rollback()
@@ -429,16 +451,22 @@ export class AccountStore {
       if (target && (!known || known.id !== target.id || known.login.cookie !== auth.cookie)) {
         throw new Error('登录账号不符，请使用所选账号重新登录')
       }
+      const display = nicknameOf(name, platform)
       if (known) {
+        // Older books cannot distinguish a nickname from a user note.
+        // Keep their label until the user chooses to reset it.
+        if (display) {
+          if (known.custom === undefined) known.custom = known.label !== display
+          known.nickname = display
+          if (!known.custom) known.label = availableLabel(next, known.id, display)
+        }
         known.login = auth
         next.active = known.id
       } else {
         const id = util.generateRandomUUID(true)
-        let label = caption(name, platform, next.entries.length + 1)
-        let n = 1
-        const base = label
-        while (next.entries.some((entry: StoredAccount) => entry.label === label)) label = base + ' (' + (++n) + ')'
-        next.entries.push({ id, label, login: auth })
+        const nickname = display || '账号 ' + (next.entries.length + 1)
+        const label = availableLabel(next, id, nickname)
+        next.entries.push({ id, label, nickname, custom: false, login: auth })
         next.active = id
       }
     }, alive)
@@ -547,7 +575,8 @@ export class AccountStore {
       if (present) rows.push({ id: LEGACY, title: '原网页登录账号', selected: book.active === LEGACY, expired: book.webExpired })
     }
     for (const entry of book.entries) {
-      rows.push({ id: entry.id, title: entry.label, selected: entry.id === book.active, expired: !entry.login.access })
+      rows.push({ id: entry.id, title: entry.label, nickname: entry.custom ? entry.nickname : undefined,
+        selected: entry.id === book.active, expired: !entry.login.access })
     }
     return rows
   }
@@ -556,9 +585,13 @@ export class AccountStore {
     const name = label.trim()
     await AccountStore.edit(platform, (book: Book) => {
       const row = book.entries.find((e: StoredAccount) => e.id === id)
-      if (!row || !name || name.length > 32 || /[\x00-\x1f\x7f]/.test(name) ||
-        book.entries.some((e: StoredAccount) => e.id !== id && e.label === name)) throw new Error('备注重复或无效')
-      row.label = name
+      if (!row || name.length > 32 || /[\x00-\x1f\x7f]/.test(name) ||
+        !!name && book.entries.some((e: StoredAccount) => e.id !== id && e.label === name)) {
+        throw new Error('备注重复或无效')
+      }
+      const base = row.nickname || '账号 ' + (book.entries.indexOf(row) + 1)
+      row.custom = !!name && name !== base
+      row.label = row.custom ? name : availableLabel(book, id, base)
     }, () => true, '', true)
   }
 
@@ -592,7 +625,7 @@ export class AccountStore {
       }
     }, valid)
     const owner = current.active === LEGACY ? current.webDownload : current.active
-    if (owner) AccountStore.notifyRevoked(platform, owner)
+    if (owner) AccountStore.notifyRevoked(platform, owner, AccountStore.canRelogin(platform, owner))
   }
 
   static async forget(platform: string, id: string): Promise<void> {

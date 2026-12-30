@@ -395,9 +395,9 @@ export class DriveRanges {
           if ((err as Error).message !== 'wrong-interval') throw err as Error
           if (repeated || !this.item.retryLimit || this.changed || this.stopped || this.failed) throw new Error('invalid')
           repeated = true
-          throw new Error('transient')
+          throw new Error('wrong-interval')
         }
-      })
+      }, this.systemLanes)
       if (repeated && !this.failed && !this.changed && this.item.rangeReason === 'range-mismatch') {
         this.item.rangeReason = previous === 'range-mismatch' ? '' : previous
       }

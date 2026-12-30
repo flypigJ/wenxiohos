@@ -6,7 +6,7 @@ import { BoostControl, RateQueue, FIXED_RATES, PLAYER_RATES, boostDefaults, orde
   preferredRate, resumeAt } from './PlaybackModel'
 import { pressLight } from '../core/TouchLight'
 import { CloudPlayback } from './CloudPlayback'
-import { FolderCaptions } from './FolderCaptions'
+import { FolderCaptions, MAX_CAPTION_BYTES } from './FolderCaptions'
 import { OnlineReader, privateSource, previewError } from './OnlineReader'
 import { avSession } from '@kit.AVSessionKit'
 import { saveFrame } from './Capture'
@@ -18,7 +18,7 @@ import { common, ApplicationStateChangeCallback } from '@kit.AbilityKit'
 import { preferences } from '@kit.ArkData'
 import { PiPWindow, window, LengthMetrics } from '@kit.ArkUI'
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit'
-import { DownloadPlayback, FolderPlaylist, FolderSource, MediaItem, MediaRefresh, MediaSourceTicket, Caption, clock, extension, mimeOf, parseCaptions,
+import { CloudMark, DownloadPlayback, FolderPlaylist, FolderSource, MediaItem, MediaRefresh, MediaSourceTicket, Caption, clock, extension, mimeOf, parseCaptions,
   captionAt } from './MediaFormat'
 import { DocumentPreview, online, openOutside, readBytes, decodeBytes } from './Preview'
 
@@ -51,6 +51,9 @@ export struct MediaPanel {
   refresh?: MediaRefresh
   download?: DownloadPlayback
   folder?: FolderPlaylist
+  onOriginal?: (index: number) => Promise<boolean>
+  @State private reservingOriginal: boolean = false
+  @State private originalTasks: number[] = []
   appearance?: WindowAppearance
   private displayId: number = 0
   private controlsTimer: number = -1
@@ -63,9 +66,17 @@ export struct MediaPanel {
   private captionReader?: FolderCaptions
   private sidecars: FolderSource[] = []
   @State private sidecarNames: string[] = []
+  @State private captionPage: number = 0
+  @State private captionPages: number = 0
+  @State private autoCaptions: boolean = true
+  @State private autoAvailable: boolean = false
+  private pendingAuto: boolean = false
+  private automaticRead: boolean = false
   @State private loadingCaption: number = -1
   @State private sidecar: number = -1
   private checkAccount: () => boolean = () => true
+  private activeMark?: CloudMark
+  private restoringMark: number = 0
   private accountTimer: number = -1
   private expired: boolean = false
   onClose: () => void = () => {}
@@ -115,6 +126,9 @@ export struct MediaPanel {
   @State private panel: string = ''
   @State private caption: string = ''
   @State private subtitleSize: number = 17
+  @State private subtitleDelay: number = 0
+  @State private subtitleBottom: number = 4
+  @State private screenHeight: number = 0
   @State private audioTracks: Track[] = []
   @State private subTracks: Track[] = []
   @State private zoom: number = 1
@@ -192,6 +206,7 @@ export struct MediaPanel {
       return
     }
     this.stream?.resume()
+    this.startAutoCaptions()
     if (!this.ready || this.playing || !this.player) return
     this.resumeOnShow = false
     this.playCurrent()
@@ -241,6 +256,11 @@ export struct MediaPanel {
       this.episodeOrder = order === 1 || order === 2 ? order : 0
       this.resumeEnabled = this.prefs.getSync('resumeEnabled', true) === true
       this.autoRotate = this.prefs.getSync('autoRotate', true) === true
+      this.autoCaptions = this.prefs.getSync('autoCaptions', true) === true
+      const size = Number(this.prefs.getSync('subtitleSize', 17))
+      if (Number.isInteger(size) && size >= 12 && size <= 36) this.subtitleSize = size
+      const bottom = Number(this.prefs.getSync('subtitleBottom', 4))
+      if (Number.isInteger(bottom) && bottom >= 0 && bottom <= 40) this.subtitleBottom = bottom
     } catch (_) {}
     this.activeRate = this.speed
     if (!this.download && this.cloud && this.folder) {
@@ -290,6 +310,19 @@ export struct MediaPanel {
     if (!this.gone) {
       this.getUIContext().getPromptAction().showToast({ message: text })
     }
+  }
+
+  private async saveOriginal(): Promise<void> {
+    const index = this.currentIndex
+    if (!this.onOriginal || this.reservingOriginal || !this.cloud || this.download ||
+      this.originalTasks.includes(index) || !this.authorized()) return
+    this.reservingOriginal = true
+    try {
+      const accepted = await this.onOriginal(index)
+      if (!this.gone && accepted) this.originalTasks = this.originalTasks.concat([index])
+      else if (!accepted) this.tip('未能加入下载，请返回目录检查文件和账号')
+    } catch { this.tip('未能获取原文件，请返回目录重试') }
+    finally { if (!this.gone) this.reservingOriginal = false }
   }
 
   private autoHideControls(): void {
@@ -345,9 +378,13 @@ export struct MediaPanel {
   }
 
   private persist(value: number): void {
-    if (this.preview || !this.ready || this.prefs === undefined) {
-      return
+    if (this.preview || !this.ready) return
+    // Persist the episode bound to the current decoder, not the index a tap
+    // has just selected. Early zero-time events must not erase a pending seek.
+    if (this.cloud && !this.download && this.activeMark && this.resumeEnabled && !this.expired && !this.restoringMark) {
+      try { if (this.checkAccount()) this.activeMark.write(value, this.duration) } catch {}
     }
+    if (this.prefs === undefined) return
     try {
       if (this.resumeEnabled && !this.protectedMedia()) {
         this.prefs.putSync(this.progressKey(), resumeAt(value, this.duration))
@@ -357,6 +394,9 @@ export struct MediaPanel {
       this.prefs.putSync('episodeOrder', this.episodeOrder)
       this.prefs.putSync('resumeEnabled', this.resumeEnabled)
       this.prefs.putSync('autoRotate', this.autoRotate)
+      this.prefs.putSync('autoCaptions', this.autoCaptions)
+      this.prefs.putSync('subtitleSize', this.subtitleSize)
+      this.prefs.putSync('subtitleBottom', this.subtitleBottom)
       this.prefs.putSync('intro', this.intro)
       this.prefs.putSync('outro', this.outro)
       this.prefs.flush().catch(() => {})
@@ -408,8 +448,13 @@ export struct MediaPanel {
   private episodeProgress(index: number): string {
     if (this.currentIndex === index) return this.playing ? '播放中' : clock(this.playhead)
     const item = this.playlist[index]
-    if (!this.resumeEnabled || !item || privateSource(item.url, this.headers, this.cloud)) return ''
+    if (!this.resumeEnabled || !item) return ''
     try {
+      if (this.cloud && !this.download) {
+        const position = this.folder?.progress?.(index)?.read() ?? 0
+        return position ? clock(position) : ''
+      }
+      if (privateSource(item.url, this.headers, this.cloud)) return ''
       const last = Number(this.prefs?.getSync(this.itemKey(item.title, item.url), 0) ?? 0)
       return last > 0 ? clock(last) : ''
     } catch { return '' }
@@ -559,6 +604,8 @@ export struct MediaPanel {
     // Preserve a failed seek across unsuccessful manual attempts, in memory only.
     this.retryAt = retry && (refresh || download) ? this.playhead || this.retryAt : 0
     this.persist(this.playhead)
+    this.activeMark = this.cloud && !download ? this.folder?.progress?.(this.currentIndex) : undefined
+    this.restoringMark = 0
     this.ready = false
     this.playing = false
     this.keepOn(false)
@@ -587,8 +634,12 @@ export struct MediaPanel {
     this.selectedSubtitle = -1
     this.localSubtitle = false
     this.sidecar = -1
+    if (!retry) this.subtitleDelay = 0
+    this.pendingAuto = false
     this.sidecars = this.cloud && !download && this.folder ? this.folder.subtitles(this.currentIndex) : []
-    this.sidecarNames = this.sidecars.map((source: FolderSource) => source.title)
+    this.autoAvailable = this.sidecars[0]?.automatic === true && !this.isAudio
+    this.captionPages = Math.ceil(this.sidecars.length / 16)
+    this.showCaptionPage(0)
     this.integratedSubtitles = true
     await this.release()
     if (serial !== this.generation || this.ticketState === 'deferred' || !this.authorized()) {
@@ -660,7 +711,7 @@ export struct MediaPanel {
         }
         this.playhead = Math.max(0, ms)
         if (this.captions.length > 0) {
-          this.caption = captionAt(this.captions, ms)
+          this.caption = captionAt(this.captions, ms - this.subtitleDelay)
         }
         if (Date.now() - this.savedAt > 10000) {
           this.persist(ms)
@@ -675,8 +726,10 @@ export struct MediaPanel {
         if (serial !== this.generation) return
         if (p.state === 'paused') this.stream?.suspend()
         if (this.scrubbing || !this.ready || ms < 0 || !Number.isFinite(ms)) return
+        if (this.restoringMark > 0 && ms === this.restoringMark) this.showHint('已续播至 ' + clock(ms))
+        this.restoringMark = 0
         this.playhead = ms
-        if (this.captions.length) this.caption = captionAt(this.captions, ms)
+        if (this.captions.length) this.caption = captionAt(this.captions, ms - this.subtitleDelay)
         this.syncSession()
         this.persist(ms)
       })
@@ -725,8 +778,12 @@ export struct MediaPanel {
     const position = this.retryAt
     this.retryAt = 0
     if (position > 0 && position < this.duration) {
-      this.seek(position)
-      this.showHint('已续播至 ' + clock(position))
+      if (!this.seek(position)) {
+        // A non-seekable stream cannot confirm the old progress. Do not
+        // overwrite it with initial zero events from this decoder.
+        this.restoringMark = 0
+        this.activeMark = undefined
+      } else if (!this.activeMark) this.showHint('已续播至 ' + clock(position))
     }
   }
 
@@ -743,13 +800,17 @@ export struct MediaPanel {
       if (!this.isAudio) {
         try { this.videoSize(p.width, p.height) } catch {}
       }
-      const saved = this.protectedMedia() || !this.resumeEnabled ? 0 :
-        resumeAt(Number(this.prefs?.getSync(this.progressKey(), 0) ?? 0), this.duration)
+      const saved = !this.resumeEnabled ? 0 : this.protectedMedia() ?
+        this.activeMark?.read(this.duration) ?? 0 : resumeAt(Number(this.prefs?.getSync(this.progressKey(), 0) ?? 0), this.duration)
       const start = Math.max(this.intro * 1000, saved)
+      if (this.activeMark && saved && !this.retryAt && start < this.duration - 2000) {
+        // restoreRetry also handles a player prepared while backgrounded.
+        this.retryAt = start
+      }
+      if (this.activeMark && this.retryAt > 0 && this.retryAt < this.duration) this.restoringMark = this.retryAt
       if (this.retryAt) this.restoreRetry()
       else if (start > 0 && start < this.duration - 2000) {
-        this.seek(start)
-        if (saved === start) this.showHint('已续播至 ' + clock(saved))
+        if (this.seek(start) && saved === start) this.showHint('已续播至 ' + clock(saved))
       }
       this.readTracks(p, serial)
       this.bindSession(serial)
@@ -813,12 +874,17 @@ export struct MediaPanel {
       if (serial !== this.generation || change !== this.trackChange) return
       this.selectedAudio = this.audioTracks.find((track: Track) => selected.includes(track.index))?.index ?? -1
       this.selectedSubtitle = this.subTracks.find((track: Track) => selected.includes(track.index))?.index ?? -1
+      this.pendingAuto = true
+      this.startAutoCaptions()
     } catch (_) {}
   }
 
   private async selectTrack(index: number, subtitle: boolean): Promise<void> {
     if (!this.player || !this.ready) return
-    if (subtitle) this.cancelCaptions()
+    if (subtitle) {
+      this.pendingAuto = false
+      this.cancelCaptions()
+    }
     const serial = this.generation
     const change = ++this.trackChange
     try {
@@ -840,6 +906,7 @@ export struct MediaPanel {
   private finish(): void {
     this.cancelScrub()
     this.clearBoost()
+    this.restoringMark = 0
     this.playhead = 0
     this.persist(0)
     const index = this.adjacent(1)
@@ -874,13 +941,14 @@ export struct MediaPanel {
     } else this.playCurrent()
   }
 
-  private seek(ms: number): void {
-    if (this.duration > 0 && this.ready && !this.hidden() && this.authorized()) {
-      this.stream?.resume()
-      this.playhead = Math.max(0, Math.min(this.duration, Math.floor(ms)))
-      this.syncSession()
-      try { this.player?.seek(this.playhead) } catch (_) { this.tip('当前媒体不支持跳转') }
-    }
+  private seek(ms: number): boolean {
+    if (!this.player || this.duration <= 0 || !this.ready || this.hidden() || !this.authorized()) return false
+    this.stream?.resume()
+    const target = Math.max(0, Math.min(this.duration, Math.floor(ms)))
+    try { this.player.seek(target) } catch (_) { this.tip('当前媒体不支持跳转'); return false }
+    this.playhead = target
+    this.syncSession()
+    return true
   }
 
   private updateRate(): void {
@@ -1015,48 +1083,86 @@ export struct MediaPanel {
     this.playhead = this.startTime
   }
 
+  private showCaptionPage(page: number): void {
+    this.captionPage = Math.max(0, Math.min(page, this.captionPages - 1))
+    const start = this.captionPage * 16
+    this.sidecarNames = this.sidecars.slice(start, start + 16).map((source: FolderSource) => source.title)
+  }
+
+  private captionIndex(index: number): number {
+    return this.captionPage * 16 + index
+  }
+
+  private changeSubtitleDelay(ms: number): void {
+    if (!Number.isFinite(ms)) return
+    this.subtitleDelay = Math.min(10000, Math.max(-10000, Math.round(ms / 100) * 100))
+    if (this.captions.length) this.caption = captionAt(this.captions, this.playhead - this.subtitleDelay)
+  }
+
+  private delayLabel(): string {
+    return (this.subtitleDelay > 0 ? '+' : '') + (this.subtitleDelay / 1000).toFixed(1) + ' 秒'
+  }
+
+  private startAutoCaptions(): void {
+    if (!this.pendingAuto || !this.ready || this.hidden()) return
+    this.pendingAuto = false
+    if (this.autoAvailable && this.autoCaptions && this.integratedSubtitles && this.selectedSubtitle < 0 &&
+      !this.captionReader && !this.localSubtitle && this.sidecar < 0) this.chooseSidecar(0, true)
+  }
+
   private cancelCaptions(): void {
     const previous = this.captionReader
     this.captionReader = undefined
+    this.automaticRead = false
     this.loadingCaption = -1
     previous?.close()
   }
 
   private useCaptions(data: Caption[], index: number): void {
     this.trackChange++
+    this.pendingAuto = false
     this.integratedSubtitles = false
     this.sidecar = index
     this.localSubtitle = index === -1 && data.length > 0
     this.captions = data
-    this.caption = data.length ? captionAt(data, this.playhead) : ''
+    this.caption = data.length ? captionAt(data, this.playhead - this.subtitleDelay) : ''
   }
 
-  private async chooseSidecar(index: number): Promise<void> {
+  private async chooseSidecar(index: number, automatic: boolean = false): Promise<void> {
     const item = this.sidecars[index]
-    if (!this.cloud || !this.folder || !item || !this.ready || this.hidden() || !this.authorized()) return
+    if (!this.cloud || this.download || !this.folder || !item || !this.ready || this.hidden() || !this.authorized()) return
+    if (automatic && (index !== 0 || !item.automatic || !this.autoCaptions || this.isAudio ||
+      !this.integratedSubtitles || this.selectedSubtitle >= 0 || this.captionReader)) return
     const stop = index === this.loadingCaption
+    this.pendingAuto = false
+    if (!automatic) this.trackChange++
     this.cancelCaptions()
     if (stop) return
     const reader = new FolderCaptions()
     const serial = this.generation
     const episode = this.currentIndex
     this.captionReader = reader
+    this.automaticRead = automatic
     this.loadingCaption = index
     const current = (): boolean => this.captionReader === reader && this.generation === serial &&
-      this.currentIndex === episode && this.ready && !this.hidden() && this.authorized()
+      this.currentIndex === episode && this.ready && !this.hidden() && (!automatic || this.autoCaptions) && this.authorized()
     try {
-      const data = await reader.load(item.refresh, current, item.bytes)
+      const read: MediaRefresh = (valid: () => boolean, register?: (cancel: () => void) => void) =>
+        item.refresh(valid, register, false)
+      const data = await reader.load(read, current, item.bytes)
       if (!current()) return
       this.useCaptions(data, index)
-      if (this.panel === '字幕') this.closePanel()
+      if (!automatic && this.panel === '字幕') this.closePanel()
     } catch (error) {
-      if (current() && (error as Error).message !== 'cancelled') this.tip((error as Error).message)
+      if (!automatic && current() && (error as Error).message !== 'cancelled') this.tip((error as Error).message)
     } finally {
       if (this.captionReader === reader) this.cancelCaptions()
     }
   }
 
   private async chooseSubtitle(): Promise<void> {
+    if (!this.ready || this.hidden() || !this.authorized()) return
+    this.pendingAuto = false
     this.cancelCaptions()
     const serial = this.generation
     const change = ++this.trackChange
@@ -1064,20 +1170,20 @@ export struct MediaPanel {
     try {
       const options = new picker.DocumentSelectOptions()
       options.maxSelectNumber = 1
-      options.fileSuffixFilters = ['字幕|.srt,.vtt']
+      options.fileSuffixFilters = ['字幕|.srt,.vtt,.ass,.ssa']
       const picked = await new picker.DocumentViewPicker(this.context()).select(options)
       if (picked.length > 0 && current()) {
-        const bytes = await readBytes(picked[0], 2097153)
+        const bytes = await readBytes(picked[0], MAX_CAPTION_BYTES + 1)
         if (!current()) {
           return
         }
-        if (bytes.length > 2097152) {
-          this.tip('请选择 2 MiB 以内的字幕文件')
+        if (bytes.length > MAX_CAPTION_BYTES) {
+          this.tip('请选择 8 MiB 以内的字幕文件')
           return
         }
         const data = parseCaptions(decodeBytes(bytes))
         if (data.length === 0) {
-          this.tip('未识别到有效的 SRT 或 WebVTT 字幕')
+          this.tip('未识别到有效字幕')
           return
         }
         this.useCaptions(data, -1)
@@ -1192,13 +1298,13 @@ export struct MediaPanel {
           available: this.adjacent(-1) >= 0, action: () => this.stepEpisode(-1) })
       }
       PlayerIcon({ label: '后退 10 秒', glyph: $r('sys.symbol.gobackward_10'),
-        available: this.duration > 0, action: () => this.seek(this.playhead - 10000) })
+        available: this.duration > 0, action: () => { this.seek(this.playhead - 10000) } })
       Button({ type: ButtonType.Circle }) {
         SymbolGlyph(this.playing ? $r('sys.symbol.pause') : $r('sys.symbol.play_fill')).fontSize(24).fontColor([Color.Black])
       }.attributeModifier(pressLight).height(52).width(52).backgroundColor(Color.White)
         .accessibilityText(this.playing ? '暂停' : '播放').onClick(() => this.toggle())
       PlayerIcon({ label: '前进 10 秒', glyph: $r('sys.symbol.goforward_10'),
-        available: this.duration > 0, action: () => this.seek(this.playhead + 10000) })
+        available: this.duration > 0, action: () => { this.seek(this.playhead + 10000) } })
       if (this.hasEpisodes()) {
         PlayerIcon({ label: '下一集', glyph: $r('sys.symbol.forward_end_fill'),
           available: this.adjacent(1) >= 0, action: () => this.stepEpisode(1) })
@@ -1215,6 +1321,13 @@ export struct MediaPanel {
         if (this.hasEpisodes()) {
           PlayerIcon({ label: '选集', glyph: $r('sys.symbol.list_bullet'),
             selected: this.panel === '选集', action: () => this.flip('选集') })
+        }
+        if (this.cloud && !this.download && this.onOriginal) {
+          PlayerIcon({ label: this.originalTasks.includes(this.currentIndex) ? '已加入下载' : '下载原件',
+            glyph: this.originalTasks.includes(this.currentIndex) ? $r('sys.symbol.checkmark_circle') :
+              $r('sys.symbol.arrow_down_circle'),
+            available: !this.reservingOriginal && !this.originalTasks.includes(this.currentIndex),
+            action: () => this.saveOriginal() })
         }
         PlayerIcon({ label: '音轨与字幕', glyph: $r('sys.symbol.speaker_wave_2'),
           selected: this.panel === '字幕', action: () => this.flip('字幕') })
@@ -1388,7 +1501,7 @@ export struct MediaPanel {
                 })
             }.width('100%')
           }
-          if (!this.protectedMedia()) {
+          if (!this.protectedMedia() || this.activeMark) {
             Row() {
               Text('记住播放进度').layoutWeight(1).fontColor(Color.White)
               Toggle({ type: ToggleType.Switch, isOn: this.resumeEnabled }).accessibilityText('记住播放进度')
@@ -1428,7 +1541,7 @@ export struct MediaPanel {
               PlayerChip({ label: t.name, selected: this.integratedSubtitles && this.selectedSubtitle === t.index,
                 action: () => { this.selectTrack(t.index, true) } })
             })
-            PlayerChip({ label: '打开 SRT / VTT', selected: this.localSubtitle, action: () => { this.chooseSubtitle() } })
+            PlayerChip({ label: '本地字幕', selected: this.localSubtitle, action: () => { this.chooseSubtitle() } })
             PlayerChip({ label: '关闭字幕', selected: !this.localSubtitle && this.sidecar < 0 &&
               (!this.integratedSubtitles || this.selectedSubtitle < 0),
               action: () => {
@@ -1436,35 +1549,79 @@ export struct MediaPanel {
                 this.useCaptions([], -1)
               } })
           }
+          if (this.localSubtitle || this.sidecar >= 0) {
+            Row({ space: 8 }) {
+              Text('时间校正').fontSize(15).fontColor(Color.White)
+              Slider({ min: -10000, max: 10000, value: this.subtitleDelay, step: 100 }).layoutWeight(1)
+                .selectedColor('#82A8FF').trackColor('#434348').blockColor(Color.White)
+                .accessibilityText('字幕时间校正 ' + this.delayLabel())
+                .onChange((ms: number) => this.changeSubtitleDelay(ms))
+              Text(this.delayLabel()).fontSize(14).fontColor('#BCBCC3').width(68).textAlign(TextAlign.End)
+            }.width('100%').constraintSize({ minHeight: 44 })
+          }
+          Row({ space: 8 }) {
+            Text('距底部').fontSize(15).fontColor(Color.White)
+            Slider({ min: 0, max: 40, value: this.subtitleBottom, step: 1 }).layoutWeight(1)
+              .selectedColor('#82A8FF').trackColor('#434348').blockColor(Color.White)
+              .accessibilityText('字幕距底部 ' + this.subtitleBottom + '%')
+              .onChange((percent: number) => { this.subtitleBottom = Math.round(percent) })
+            Text(this.subtitleBottom + '%').fontSize(14).fontColor('#BCBCC3').width(44).textAlign(TextAlign.End)
+          }.width('100%').constraintSize({ minHeight: 44 })
+          Row({ space: 8 }) {
+            Text('字号').fontSize(15).fontColor(Color.White)
+            Slider({ min: 12, max: 36, value: this.subtitleSize, step: 1 }).layoutWeight(1)
+              .selectedColor('#82A8FF').trackColor('#434348').blockColor(Color.White)
+              .accessibilityText('字幕字号 ' + this.subtitleSize)
+              .onChange((n: number) => { this.subtitleSize = Math.round(n) })
+            Text(this.subtitleSize.toString()).fontSize(14).fontColor('#BCBCC3').width(44).textAlign(TextAlign.End)
+          }.width('100%').constraintSize({ minHeight: 44 })
+          if (this.autoAvailable) {
+            Row() {
+              Text('自动匹配同目录字幕').layoutWeight(1).fontSize(15).fontColor(Color.White)
+              Toggle({ type: ToggleType.Switch, isOn: this.autoCaptions }).accessibilityText('自动匹配同目录字幕')
+                .onChange((value: boolean) => {
+                  this.autoCaptions = value
+                  if (!value && this.automaticRead) this.cancelCaptions()
+                  if (value) {
+                    this.pendingAuto = true
+                    this.startAutoCaptions()
+                  }
+                })
+            }.width('100%').constraintSize({ minHeight: 44 })
+          }
           if (this.sidecarNames.length > 0) {
-            Text('同目录字幕').fontSize(14).fontColor('#BCBCC3')
+            Row({ space: 4 }) {
+              Text('同目录字幕').layoutWeight(1).fontSize(14).fontColor('#BCBCC3')
+              if (this.captionPages > 1) {
+                PlayerIcon({ label: '上一页字幕', glyph: $r('sys.symbol.chevron_left'), available: this.captionPage > 0,
+                  action: () => this.showCaptionPage(this.captionPage - 1) })
+                Text((this.captionPage + 1) + ' / ' + this.captionPages).fontSize(14).fontColor('#BCBCC3')
+                PlayerIcon({ label: '下一页字幕', glyph: $r('sys.symbol.chevron_right'),
+                  available: this.captionPage + 1 < this.captionPages, action: () => this.showCaptionPage(this.captionPage + 1) })
+              }
+            }.width('100%')
             ForEach(this.sidecarNames, (name: string, index: number) => {
               Button({ type: ButtonType.Normal }) {
                 Row({ space: 10 }) {
-                  if (this.loadingCaption === index) {
+                  if (this.loadingCaption === this.captionIndex(index)) {
                     LoadingProgress().width(20).height(20).color('#97B9FF')
                   } else {
-                    SymbolGlyph(this.sidecar === index ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.doc_text'))
-                      .fontSize(20).fontColor([this.sidecar === index ? '#97B9FF' : Color.White])
+                    SymbolGlyph(this.sidecar === this.captionIndex(index) ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.doc_text'))
+                      .fontSize(20).fontColor([this.sidecar === this.captionIndex(index) ? '#97B9FF' : Color.White])
                   }
                   Text(name).fontSize(15).fontColor(Color.White).layoutWeight(1).maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis }).ellipsisMode(EllipsisMode.CENTER)
-                  if (this.loadingCaption === index) {
+                  if (this.loadingCaption === this.captionIndex(index)) {
                     SymbolGlyph($r('sys.symbol.xmark')).fontSize(16).fontColor(['#BCBCC3'])
                   }
                 }.width('100%')
-              }.attributeModifier(pressLight).height(44).width('100%').borderRadius(12)
+              }.attributeModifier(pressLight).height(48).width('100%').borderRadius(12)
                 .padding({ left: 12, right: 12 })
-                .backgroundColor(this.sidecar === index ? '#385B8B' : '#303033')
-                .accessibilityText((this.loadingCaption === index ? '取消载入 ' : this.sidecar === index ? '已选中 ' : '') + name)
-                .onClick(() => this.chooseSidecar(index))
-            }, (name: string, index: number) => index + ':' + name)
-          }
-          Row() {
-            Text('字号').fontColor(Color.White)
-            Slider({ min: 12, max: 36, value: this.subtitleSize, step: 1 }).layoutWeight(1)
-              .onChange((n: number) => { this.subtitleSize = n })
-            Text(this.subtitleSize.toString()).fontColor(Color.White)
+                .backgroundColor(this.sidecar === this.captionIndex(index) ? '#385B8B' : '#303033')
+                .accessibilityText((this.loadingCaption === this.captionIndex(index) ? '取消载入 ' :
+                  this.sidecar === this.captionIndex(index) ? '已选中 ' : '') + name)
+                .onClick(() => this.chooseSidecar(this.captionIndex(index)))
+            }, (name: string, index: number) => this.captionIndex(index) + ':' + name)
           }
         }
       }.padding(16).width('100%').alignItems(HorizontalAlign.Start)
@@ -1520,7 +1677,7 @@ export struct MediaPanel {
         Column() {
           Text(this.caption).fontColor(Color.White).fontSize(this.subtitleSize).padding(5)
             .backgroundColor('#99000000').textAlign(TextAlign.Center)
-            .margin({ bottom: 20 })
+            .margin({ bottom: Math.round(this.screenHeight * this.subtitleBottom / 100) })
         }.width('100%').height('100%').justifyContent(FlexAlign.End)
       }
       if (this.error.length > 0) {
@@ -1539,6 +1696,10 @@ export struct MediaPanel {
         this.playbackOverlay()
       }
     }.layoutWeight(1).width('100%').backgroundColor(Color.Black).clip(true)
+    .onAreaChange((_old: Area, area: Area) => {
+      const height = Number(area.height)
+      if (height > 0) this.screenHeight = height
+    })
     .onTouch((event: TouchEvent) => this.screenTouch(event))
     .gesture(GestureGroup(GestureMode.Exclusive,
       PinchGesture().onActionStart(() => { this.startZoom = this.zoom })
@@ -1569,7 +1730,9 @@ export struct MediaPanel {
   build() {
     if (this.preview && !this.download) {
       DocumentPreview({ title: this.title, url: this.url, headers: this.headers, bytes: this.bytes, cloud: this.cloud,
-        valid: this.checkAccount, refresh: this.refresh, onClose: this.onClose })
+        valid: this.checkAccount, refresh: this.refresh, onClose: this.onClose,
+        canDownload: this.cloud && !!this.onOriginal, saving: this.reservingOriginal,
+        added: this.originalTasks.includes(-1), onOriginal: () => this.saveOriginal() })
     } else {
       Row() {
         Column() {
