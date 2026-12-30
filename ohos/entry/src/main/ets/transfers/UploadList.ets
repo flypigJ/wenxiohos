@@ -545,7 +545,8 @@ export struct UploadList {
         }
       }, (view: UploadView, i: number) => view.key + ':' + i)
     }.width('100%').height('100%').scrollBar(BarState.Off).contentEndOffset(this.inset)
-      .bindSheet($$this.inspecting, this.details(), { systemMaterial: sheetMaterial(), height: this.results ? '86%' : SheetSize.FIT_CONTENT,
+      .bindSheet($$this.inspecting, this.details(), { systemMaterial: sheetMaterial(),
+        height: this.results && this.results.items.length > 3 ? '86%' : SheetSize.FIT_CONTENT,
         title: { title: this.detail?.item.copying ? '复制详情' : '上传详情' },
         showClose: true, onDisappear: () => this.dismissed() })
   }

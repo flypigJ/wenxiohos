@@ -19,8 +19,8 @@ const body = (file, methods) => {
 const code = ['core/Providers.ts','core/Links.ts','core/Library.ets','cloud/QuarkCommand.ets',
   'cloud/Commands.ets','core/CommandHistory.ets'].map(read)
 code.push('class Index {', body('pages/Index.ets', 'fill copy stopCommand resolveLocal resolvedCommand resolveThunder ' +
-  'shareOpened open go saved inputCurrent receive clearRecent reuseCommand eraseCommands changeHistory clearAccounts'), '}',
-  'class CommandHistoryPanel {',body('core/CommandHistoryPanel.ets','load current confirmRemoval'),'}',
+  'shareOpened open go saved inputCurrent receive clearRecent reuseCommand eraseCommands changeHistory clearAccounts librarySheetLimit'), '}',
+  'class CommandHistoryPanel {',body('core/CommandHistoryPanel.ets','load current confirmRemoval bodyLimit'),'}',
   'class CloudPanel {',body('cloud/CloudPanel.ets','load'),'}')
 const moduleSource = stripTypeScriptTypes(code.join('\n').replace(/^import .+$/gm, '').replace(/^export /gm, ''),
   { mode:'transform' }) + '\nreturn {Index, CloudPanel, CommandHistory, ParsedCommand, parseLinks, Library, ThunderCommand, CommandHistoryPanel}'
@@ -176,6 +176,18 @@ test('original text can be reused without automatically sending or writing it', 
   assert.deepEqual(s.calls,['「口令」'])
   assert.equal((await s.list()).length,3)
   assert.equal(s.preferences.size,0)
+})
+
+test('history sheets leave a scrollable body beneath the close button in short and tall windows', t => {
+  const s=setup(t)
+  const sheet=new s.CommandHistoryPanel()
+  Object.assign(s.view,{edgeTop:24,edgeBottom:12})
+  for (const height of [180,328,780,1600]) {
+    s.view.screenHeight=height
+    sheet.limit=s.view.librarySheetLimit()
+    assert.equal(sheet.bodyLimit()+96,sheet.limit)
+    assert.ok(sheet.bodyLimit()>=84)
+  }
 })
 
 test('history sheet confirms deletion, preserves rows on storage failure and copies only on demand', async t => {

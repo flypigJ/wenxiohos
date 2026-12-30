@@ -46,6 +46,7 @@ export struct DirectoryFinder {
   @State private issues: DirectoryIssue[] = []
   @State private issueCount: number = 0
   @State private issuesOpen: boolean = false
+  @State private compactIssues: boolean = false
   private orders: FileOrder[] = ['名称', '时间', '大小', '类型']
   private localResult: boolean = false
   @State private everywhere: boolean = true
@@ -116,6 +117,14 @@ export struct DirectoryFinder {
     if (this.adding) this.stopAdding()
     else if (this.running) this.stop()
     else if (!this.endSelection()) this.close()
+  }
+
+  private showIssues(): void {
+    if (this.closed || this.running || this.adding || !this.issues.length || !this.cache?.valid() ||
+      (this.task && !this.task.valid())) return
+    // Keep the chosen height through dismissal, even if a retry clears the rows.
+    this.compactIssues = this.issueCount <= 2
+    this.issuesOpen = true
   }
 
   private filter(readCurrent: boolean = false): void {
@@ -621,31 +630,53 @@ export struct DirectoryFinder {
   }
 
   @Builder
+  private issueCard(issue: DirectoryIssue) {
+    Column({ space: 6 }) {
+      Text(issue.location).fontSize(16).fontColor($r('app.color.ink'))
+      Text(issue.reason).fontSize(14).fontColor($r('app.color.muted'))
+    }.alignItems(HorizontalAlign.Start).padding(16).width('100%').borderRadius(16)
+      .backgroundColor($r('app.color.surface'))
+  }
+
+  @Builder
+  private retrySearch() {
+    Button('重新搜索').attributeModifier(pressLight).width('100%').height(44).enabled(!this.running)
+      .onClick(() => {
+        this.issuesOpen = false
+        if (this.cache?.valid()) this.submit(true, this.localResult)
+      })
+  }
+
+  @Builder
   private issueList() {
-    Column({ space: 12 }) {
-      List({ space: 8 }) {
-        ForEach(this.issues, (issue: DirectoryIssue) => {
-          ListItem() {
-            Column({ space: 6 }) {
-              Text(issue.location).fontSize(16).fontColor($r('app.color.ink'))
-              Text(issue.reason).fontSize(14).fontColor($r('app.color.muted'))
-            }.alignItems(HorizontalAlign.Start).padding(16).width('100%').borderRadius(16)
-              .backgroundColor($r('app.color.surface'))
+    if (this.compactIssues) {
+      Column({ space: 12 }) {
+        Scroll() {
+          Column({ space: 8 }) {
+            ForEach(this.issues, (issue: DirectoryIssue) => {
+              this.issueCard(issue)
+            }, (issue: DirectoryIssue, index: number) => index + ':' + issue.location + issue.reason)
+          }.width('100%')
+        }.width('100%').constraintSize({ maxHeight: 320 })
+          .nestedScroll({ scrollForward: NestedScrollMode.PARENT_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
+        this.retrySearch()
+      }.padding({ top: 8, left: 16, right: 16, bottom: 24 }).width('100%')
+    } else {
+      Column({ space: 12 }) {
+        List({ space: 8 }) {
+          ForEach(this.issues, (issue: DirectoryIssue) => {
+            ListItem() { this.issueCard(issue) }
+          }, (issue: DirectoryIssue, index: number) => index + ':' + issue.location + issue.reason)
+          if (this.issueCount > this.issues.length) {
+            ListItem() {
+              Text('共 ' + this.issueCount + ' 个问题，仅显示前 ' + this.issues.length + ' 个')
+                .fontSize(13).fontColor($r('app.color.muted')).width('100%').textAlign(TextAlign.Center)
+            }
           }
-        }, (issue: DirectoryIssue, index: number) => index + ':' + issue.location + issue.reason)
-        if (this.issueCount > this.issues.length) {
-          ListItem() {
-            Text('共 ' + this.issueCount + ' 个问题，仅显示前 ' + this.issues.length + ' 个')
-              .fontSize(13).fontColor($r('app.color.muted')).width('100%').textAlign(TextAlign.Center)
-          }
-        }
-      }.layoutWeight(1).width('100%')
-      Button('重新搜索').attributeModifier(pressLight).width('100%').height(44).enabled(!this.running)
-        .onClick(() => {
-          this.issuesOpen = false
-          if (this.cache?.valid()) this.submit(true, this.localResult)
-        })
-    }.padding({ top: 8, left: 16, right: 16, bottom: 24 }).width('100%').height('100%')
+        }.layoutWeight(1).width('100%')
+        this.retrySearch()
+      }.padding({ top: 8, left: 16, right: 16, bottom: 24 }).width('100%').height('100%')
+    }
   }
 
   @Builder
@@ -713,9 +744,7 @@ export struct DirectoryFinder {
               SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(13).fontColor([$r('app.color.link')])
             }
           }.layoutWeight(1).height(40).padding(0).backgroundColor(Color.Transparent).attributeModifier(pressLight)
-            .accessibilityText('查看搜索问题，共 ' + this.issueCount + ' 个').onClick(() => {
-              if (this.cache?.valid() && (!this.task || this.task.valid())) this.issuesOpen = true
-            })
+            .accessibilityText('查看搜索问题，共 ' + this.issueCount + ' 个').onClick(() => this.showIssues())
         } else {
           Text(this.status || (this.refreshLocal ? (this.partial ? '搜索将读取完整目录' : '当前目录需刷新') : '本目录 ' + this.total + ' 项'))
             .fontColor($r('app.color.muted')).fontSize(13).layoutWeight(1).maxLines(2)
@@ -785,7 +814,9 @@ export struct DirectoryFinder {
         }.width('100%').height(64).justifyContent(FlexAlign.Center).enabled(!this.adding)
       }
     }.width('100%').height('100%')
-      .bindSheet($$this.issuesOpen, this.issueList(), { systemMaterial: sheetMaterial(), height: '65%', detents: ['65%', SheetSize.LARGE],
+      .bindSheet($$this.issuesOpen, this.issueList(), { systemMaterial: sheetMaterial(),
+        height: this.compactIssues ? SheetSize.FIT_CONTENT : '65%',
+        detents: this.compactIssues ? [SheetSize.FIT_CONTENT] : ['65%', SheetSize.LARGE],
         title: { title: '搜索问题' }, showClose: true })
   }
 }

@@ -18,14 +18,14 @@ const privateSource = source('OnlineReader.ets').split('export function previewE
   .replace(/^import .+$/gm, '').replace(/^export /gm, '')
 const clock = source('MediaFormat.ts').replace(/^export /gm, '')
 const build = new Function('deviceInfo', 'media', 'TouchType', 'Scroller', 'XComponentController', 'touchFeedback',
-  'online', stripTypeScriptTypes([model, privateSource, clock, panel].join('\n'), { mode: 'transform' }) + '\nreturn MediaPanel')
+  'online', 'PiPWindow', stripTypeScriptTypes([model, privateSource, clock, panel].join('\n'), { mode: 'transform' }) + '\nreturn MediaPanel')
 
-function setup(version = 26) {
+function setup(version = 26, pip) {
   const speeds = [], saved = new Map(), actions = [], loads = []
   const PlaybackSpeed = Object.fromEntries(FIXED_RATES.map((value, i) =>
     ['SPEED_FORWARD_' + value.toFixed(2).replace('.', '_') + '_X', i]))
   const Panel = build({ sdkApiVersion: version }, { PlaybackSpeed, SeekMode: { SEEK_CLOSEST: 2 }, VideoScaleType: { VIDEO_SCALE_TYPE_SCALED_ASPECT: 2 } }, { Down: 0, Move: 1, Up: 2, Cancel: 3 },
-    class {}, class {}, () => {}, url => /^https?:/.test(url))
+    class {}, class {}, () => {}, url => /^https?:/.test(url), pip)
   const p = new Panel()
   p.player = {
     state: 'playing', setPlaybackRate: value => speeds.push(value), setSpeed: i => speeds.push(FIXED_RATES[i]),
@@ -604,4 +604,157 @@ test('the PuraPily surface stays mounted through resize, waits past a zero id an
   const fallback=new PlayerSurfaceHost(new PlayerSurface(controller))
   assert.equal(fallback.makeNode({}),null)
   assert.equal(await fallback.waitSurface(()=>true),'')
+})
+
+test('player subpanels return to their entry point and never resize the video', async () => {
+  const {p,dispose} = setup()
+  try {
+    p.safeTop = 18
+    p.safeBottom = 12
+    p.resizePlayer({width:814, height:365})
+    p.videoSize(1920,1080)
+    const original = p.frame
+    p.flip('设置')
+    p.flip('画面')
+    assert.equal(p.panelTitle(),'画面')
+    assert.equal(p.backFromPlayer(),true)
+    assert.equal(p.panel,'设置')
+    assert.equal(p.backFromPlayer(),true)
+    assert.equal(p.panel,'')
+    assert.equal(p.backFromPlayer(),false)
+    p.flip('画面')
+    assert.equal(p.backFromPlayer(),true)
+    assert.equal(p.panel,'')
+    assert.deepEqual(p.frame,original)
+    p.flip('速度')
+    p.chooseRate(2.5,true)
+    assert.equal(p.panelTitle(),'倍速')
+    assert.equal(p.speed,1)
+    assert.equal(p.holdRate,2.5)
+    p.chooseRate(1.5,false)
+    assert.equal(p.speed,1.5)
+    assert.equal(p.panel,'')
+    assert.deepEqual(p.frame,original)
+  } finally { await dispose() }
+})
+
+test('back exits episode search first and restores the sorted list in portrait and landscape', async () => {
+  const {p,dispose} = setup()
+  try {
+    p.playlist = [{title:'02.mp4'}, {title:'01.mp4'}, {title:'03.mp4'}]
+    p.currentIndex = 0
+    p.reorder(1)
+    const ordered = p.ordered.slice()
+    p.resizePlayer({width:814,height:365})
+    p.flip('选集')
+    p.toggleEpisodeSearch()
+    p.searchEpisodes('03')
+    assert.deepEqual(p.episodeRows,[2])
+    p.resizePlayer({width:365,height:814})
+    assert.equal(p.findingEpisode,true)
+    assert.equal(p.backFromPlayer(),true)
+    assert.deepEqual(p.episodeRows,ordered)
+    assert.equal(p.episodeQuery,'')
+    assert.equal(p.panel,'选集')
+    assert.equal(p.findingEpisode,false)
+    assert.equal(p.backFromPlayer(),true)
+    assert.equal(p.panel,'')
+  } finally { await dispose() }
+})
+
+test('an unsupported normal rate is not re-selected or persisted on the next play', async () => {
+  const {p,saved,dispose} = setup()
+  const calls = [], notices = []
+  p.tip = label => notices.push(label)
+  p.player.setPlaybackRate = rate => { calls.push(rate); throw Error('unsupported') }
+  try {
+    p.chooseRate(3,false)
+    assert.equal(p.speed,1)
+    assert.equal(p.activeRate,1)
+    p.persist(30000)
+    assert.equal(saved.get('playbackRate'),1)
+    await p.onState(p.player,'playing',0)
+    assert.deepEqual(calls,[3])
+    assert.equal(notices.length,1)
+  } finally { await dispose() }
+})
+
+test('a failed boost restores the last ordinary rate even after a previous boost was accepted', async () => {
+  const {p,touch,speeds,saved,dispose} = setup()
+  p.tip = () => {}
+  try {
+    p.chooseRate(1.5,false)
+    p.acknowledgeRate(0,1.5)
+    touch(0,80,120)
+    p.beginHold()
+    p.acknowledgeRate(0,2)
+    p.boost.rate=3
+    p.updateRate()
+    p.player.getPlaybackRate = async () => 2
+    await p.verifyRate(0,3)
+    assert.deepEqual(speeds,[1.5,2,3,1.5])
+    assert.equal(p.speed,1.5)
+    assert.equal(p.activeRate,1.5)
+    assert.equal(p.boost.active,false)
+    p.persist(30000)
+    assert.equal(saved.get('playbackRate'),1.5)
+    touch(2)
+  } finally { await dispose() }
+})
+
+function pipFixture() {
+  const calls = [], callbacks = new Map(), created = Promise.withResolvers(), started = Promise.withResolvers()
+  const instance = {
+    on(event,handler) { callbacks.set(event,handler) },
+    off(event) { callbacks.delete(event) },
+    updateContentSize(w,h) { calls.push([w,h]) },
+    async startPiP() { calls.push('start'); await started.promise; callbacks.get('stateChange')?.(2) },
+    async stopPiP() { calls.push('stop'); callbacks.get('stateChange')?.(4) }
+  }
+  const {p} = setup(26,{
+    PiPState:{ABOUT_TO_START:1,STARTED:2,ABOUT_TO_STOP:3,STOPPED:4,ERROR:6},
+    PiPTemplateType:{VIDEO_PLAY:1},isPiPEnabled:()=>true,
+    create() { calls.push('create'); return created.promise }
+  })
+  p.tip = assert.fail
+  p.context = () => ({})
+  p.videoSize(1920,1080)
+  return {p,calls,callbacks,create:()=>created.resolve(instance),start:()=>started.resolve()}
+}
+
+test('rapid PiP taps create a single window, follow the next aspect ratio and release listeners', async () => {
+  const {p,calls,callbacks,create,start} = pipFixture()
+  try {
+    const a = p.pictureInPicture(), b = p.pictureInPicture()
+    create()
+    start()
+    await Promise.all([a,b])
+    assert.deepEqual(calls.filter(v=>typeof v==='string'),['create','start'])
+    assert.equal(p.pipActive,true)
+    p.videoSize(1080,1920)
+    assert.deepEqual(calls.at(-1),[1080,1920])
+    await Promise.all([p.pictureInPicture(),p.pictureInPicture()])
+    assert.equal(p.pipActive,false)
+    assert.equal(calls.filter(v=>v==='stop').length,1)
+  } finally { p.aboutToDisappear() }
+  assert.equal(callbacks.size,0)
+})
+
+test('a pending PiP request cannot start for the next episode or remain open after navigation', async () => {
+  for (const when of ['create','start']) {
+    const {p,calls,callbacks,create,start} = pipFixture()
+    const opening = p.pictureInPicture()
+    if (when === 'start') {
+      create()
+      await new Promise(resolve=>setImmediate(resolve))
+      p.aboutToDisappear()
+    } else p.generation++
+    create()
+    start()
+    await opening
+    assert.deepEqual(calls.filter(v=>typeof v==='string'),when === 'create' ? ['create'] : ['create','start','stop'])
+    assert.equal(callbacks.size,0)
+    assert.equal(p.pipActive,false)
+    if (!p.gone) p.aboutToDisappear()
+  }
 })

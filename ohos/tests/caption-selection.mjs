@@ -123,3 +123,69 @@ test('positive and negative subtitle delay recalculate the visible cue immediate
   p.changeSubtitleDelay(11000)
   assert.equal(p.subtitleDelay, 10000)
 })
+
+// Native selection promises can resolve after a more recent input.
+function delayedTracks() {
+  const { p } = controllerState()
+  const calls = [], inflight = new Map(), actual = new Set([1,5]), errors = []
+  p.tip = value => errors.push(value)
+  p.selectedAudio = 1
+  p.selectedSubtitle = 5
+  p.audioTracks = [{index:1}, {index:2}, {index:3}]
+  p.subTracks = [{index:5}, {index:6}]
+  p.player.getSelectedTracks = async () => [...actual]
+  p.player.selectTrack = index => new Promise((resolve,reject) => {
+    calls.push(index)
+    inflight.set(index, (fail = false) => {
+      inflight.delete(index)
+      if (fail) { reject(new Error('no decoder')); return }
+      for (const value of actual) if ((value >= 5) === (index >= 5)) actual.delete(value)
+      actual.add(index)
+      resolve()
+    })
+  })
+  return {p,calls,errors,actual,complete: async (index,fail) => {
+    assert.ok(inflight.has(index), 'missing dispatch of track ' + index)
+    inflight.get(index)(fail)
+    await flush()
+  }}
+}
+
+test('audio and embedded subtitles settle independently even when the later selection completes first', async () => {
+  const { p, complete, actual } = delayedTracks()
+  const audio = p.selectTrack(2,false)
+  const sub = p.selectTrack(6,true)
+  await complete(6)
+  await complete(2)
+  await Promise.all([audio,sub])
+  assert.equal(p.selectedAudio,2)
+  assert.equal(p.selectedSubtitle,6)
+  assert.deepEqual(actual,new Set([2,6]))
+})
+
+test('rapid track taps reconcile the last choice with the player, including tapping the original again', async () => {
+  const { p, calls, complete, actual } = delayedTracks()
+  const requests = [2,3,1].map(index => p.selectTrack(index,false))
+  await complete(2)
+  assert.deepEqual(calls,[2,1])
+  await complete(1)
+  await Promise.all(requests)
+  assert.deepEqual(actual,new Set([1,5]))
+  assert.equal(p.selectedAudio,1)
+})
+
+test('disabling captions beats an old subtitle switch without discarding a concurrent audio change', async () => {
+  const { p, complete, calls } = delayedTracks()
+  p.selectTrack(2,false)
+  p.selectTrack(6,true)
+  p.useCaptions([], -1)
+  await complete(6)
+  await complete(2)
+  assert.equal(p.selectedAudio,2)
+  assert.equal(p.integratedSubtitles,false)
+  p.selectTrack(5,true)
+  assert.deepEqual(calls,[2,6,5])
+  await complete(5)
+  assert.equal(p.integratedSubtitles,true)
+  assert.equal(p.selectedSubtitle,5)
+})

@@ -8,6 +8,7 @@ import { pressLight, rowPress } from './TouchLight'
 
 @Component
 export struct CommandHistoryPanel {
+  @Prop limit: number = 640
   close: () => void = () => {}
   use: (entry: CommandRecord) => void = () => {}
   copyToClipboard: (text: string) => void = () => {}
@@ -77,6 +78,11 @@ export struct CommandHistoryPanel {
     return (provider?.label ?? '网盘') + '  ' + item.count + ' 项'
   }
 
+  private bodyLimit(): number {
+    // Top and bottom insets, title and gap are outside the scrollable area.
+    return Math.max(80, this.limit - 12 - 24 - 48 - 12)
+  }
+
   @Builder
   private menu(item: CommandRecord) {
     Menu() {
@@ -93,23 +99,33 @@ export struct CommandHistoryPanel {
     Column({ space: 12 }) {
       Row({ space: 8 }) {
         Text('口令历史').fontSize(20).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink')).layoutWeight(1)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         if (this.items.length > 0) {
           Button('清空').attributeModifier(pressLight).height(40).fontSize(14).fontColor($r('app.color.danger'))
             .backgroundColor(Color.Transparent).onClick(() => this.confirmRemoval())
         }
         IconAction({ glyph: $r('sys.symbol.xmark'), label: '关闭口令历史', action: this.close })
       }.width('100%').height(48)
-      if (this.failed) {
-        EmptyList({ glyph: $r('sys.symbol.clock'), label: '未能读取口令历史' })
-        Button('重试').attributeModifier(pressLight).onClick(() => this.load())
-      } else if (this.busy && this.items.length === 0) {
-        LoadingProgress().width(32).height(32)
-      } else if (this.items.length === 0) {
-        EmptyList({ glyph: $r('sys.symbol.clock'), label: '暂无口令历史\n解析口令并成功打开分享后，会在本机加密保存' })
-      } else {
-        Text('点按回填口令，长按可复制分享链接。跨设备粘贴由系统设置控制。')
-          .fontSize(14).fontColor($r('app.color.muted')).width('100%')
-        List({ space: 8 }) {
+      List({ space: 8 }) {
+        if (this.failed) {
+          ListItem() { EmptyList({ glyph: $r('sys.symbol.clock'), label: '未能读取口令历史' }) }
+          ListItem() {
+            Button('重试').attributeModifier(pressLight).height(44).width('100%').onClick(() => this.load())
+          }
+        } else if (this.busy && this.items.length === 0) {
+          ListItem() {
+            Row() { LoadingProgress().width(32).height(32).accessibilityText('正在读取口令历史') }
+              .width('100%').justifyContent(FlexAlign.Center)
+          }
+        } else if (this.items.length === 0) {
+          ListItem() {
+            EmptyList({ glyph: $r('sys.symbol.clock'), label: '暂无口令历史\n已打开的口令仅在本机加密保存' })
+          }
+        } else {
+          ListItem() {
+            Text('轻点填入口令，长按复制链接。\n跨设备粘贴遵循系统设置。')
+              .fontSize(14).fontColor($r('app.color.muted')).width('100%')
+          }
           ForEach(this.items, (item: CommandRecord) => {
             ListItem() {
               Row({ space: 4 }) {
@@ -128,13 +144,14 @@ export struct CommandHistoryPanel {
                   .bindContextMenu(this.menu(item), ResponseType.LongPress, longPressMenu())
                 IconAction({ glyph: $r('sys.symbol.doc_text_on_doc_text'), label: '复制口令',
                   action: () => { if (this.current(item)) this.copyToClipboard(item.text) } })
-                IconAction({ glyph: $r('sys.symbol.xmark'), label: '删除这条口令', action: () => this.confirmRemoval(item) })
+                IconAction({ glyph: $r('sys.symbol.trash'), label: '删除这条口令', action: () => this.confirmRemoval(item) })
               }.width('100%').padding({ top: 12, bottom: 12, left: 12, right: 4 })
                 .backgroundColor($r('app.color.surface')).borderRadius(16)
             }
           }, (item: CommandRecord) => 'command:' + item.id)
-        }.layoutWeight(1).width('100%')
-      }
-    }.width('100%').height('100%').padding({ top: 12, bottom: 24, left: 16, right: 16 })
+        }
+      }.constraintSize({ maxHeight: this.bodyLimit() }).width('100%')
+        .nestedScroll({ scrollForward: NestedScrollMode.PARENT_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
+    }.width('100%').padding({ top: 12, bottom: 24, left: 16, right: 16 })
   }
 }

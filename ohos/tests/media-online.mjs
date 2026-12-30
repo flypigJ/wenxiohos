@@ -1285,3 +1285,43 @@ test('native callbacks ignore superseded streams, update late durations, and mer
     assert.deepEqual([p.duration,p.videoWidth,p.error],[0,0,''])
   } finally { p.aboutToDisappear() }
 })
+
+test('late resume confirmation and native position updates unlock cloud progress without erasing it at zero', async t => {
+  t.mock.timers.enable({apis:['setTimeout','Date'],now:40000})
+  for (const reason of ['timeout','background','timeOnly','newer']) {
+    const {p} = playerFixture(fixture())
+    const writes = []
+    try {
+      await p.load(p.url,p.title)
+      const first = p.player
+      p.activeMark = { read: () => 22000, write: value => writes.push(value) }
+      await p.onState(first,'prepared',p.generation)
+      assert.equal(p.seeking,22000)
+      if (reason === 'background') {
+        p.foreground = false
+        p.pauseHidden()
+        p.foreground = true
+      } else t.mock.timers.tick(1550)
+      assert.equal(p.seeking,-1)
+      first.events.timeUpdate(0)
+      p.persist(0)
+      assert.deepEqual(writes,[])
+      if (reason === 'newer') {
+        p.seek(47000)
+        first.events.seekDone(22000)
+        assert.equal(p.seeking,47000)
+        assert.equal(p.playhead,47000)
+        assert.deepEqual(writes,[])
+        first.events.seekDone(47000)
+      } else if (reason !== 'timeOnly') {
+        first.events.seekDone(22000)
+        assert.equal(p.restoringMark,0,reason)
+      }
+      t.mock.timers.tick(11000)
+      first.events.timeUpdate(58000)
+      assert.equal(writes.at(-1),58000,reason)
+      first.events.seekDone(22000)
+      assert.equal(p.playhead,58000)
+    } finally { await p.release() }
+  }
+})

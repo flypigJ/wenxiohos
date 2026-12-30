@@ -1143,16 +1143,21 @@ struct Index {
             this.commandSheet = true
           } }).margin({ right: 8 }).bindSheet($$this.commandSheet, this.commandHistory(), {
             systemMaterial: sheetMaterial(),
-            height: SheetSize.LARGE, showClose: false, dragBar: false })
+            height: SheetSize.FIT_CONTENT, showClose: false, dragBar: false })
         }
         IconAction({ glyph: $r('sys.symbol.barcode_viewfinder'), label: '扫码', action: () => { this.scan() } })
       }
     }.width('100%').height(48)
   }
 
+  private librarySheetLimit(): number {
+    return Math.max(180, Math.min(720, this.screenHeight - this.edgeTop - this.edgeBottom - 32))
+  }
+
   @Builder
   private sharedFavorites() {
-    SharedFavoritesPanel({ close: () => { this.sharedSelection = undefined; this.sharedSheet = false },
+    SharedFavoritesPanel({ limit: this.librarySheetLimit(),
+      close: () => { this.sharedSelection = undefined; this.sharedSheet = false },
       onBackReady: (back: () => boolean) => { this.sharedBack = back },
       copyName: (name: string) => { this.copy(name, true) },
       use: (item: FavoriteEntry) => {
@@ -1165,7 +1170,8 @@ struct Index {
 
   @Builder
   private commandHistory() {
-    CommandHistoryPanel({ close: () => { this.commandSheet = false },
+    CommandHistoryPanel({ limit: this.librarySheetLimit(),
+      close: () => { this.commandSheet = false },
       use: (item: CommandRecord) => this.reuseCommand(item),
       copyToClipboard: (text: string) => { if (this.commandSheet && this.remember) this.copy(text, true) } })
   }
@@ -1914,7 +1920,7 @@ struct Index {
       }.width('100%').height('100%').backgroundColor(paper)
       .bindSheet($$this.sharedSheet, this.sharedFavorites(), {
         systemMaterial: sheetMaterial(),
-        height: SheetSize.LARGE, showClose: false, dragBar: false,
+        height: SheetSize.FIT_CONTENT, showClose: false, dragBar: false,
         onWillDismiss: (event: DismissSheetAction) => { if (!this.sharedBack?.()) event.dismiss() },
         onDisappear: () => { this.openShared() }
       })

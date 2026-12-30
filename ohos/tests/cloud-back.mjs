@@ -8,6 +8,9 @@ const read = file => readFileSync(new URL('../entry/src/main/ets/' + file, impor
 const index = read('pages/Index.ets')
 const cloud = read('cloud/CloudPanel.ets')
 const finder = read('cloud/DirectoryFinder.ets')
+const favorites = read('cloud/SavedFiles.ets').split('  @Builder')[0].replace(/^import .+$/gm, '')
+  .replace(/@Component\s+export struct SavedFiles/, 'class SavedFiles').replace(/@(State|Link) /g, '') + '}'
+const SavedFiles = new Function(stripTypeScriptTypes(favorites,{mode:'transform'})+'\nreturn SavedFiles')()
 const methods = (source, names) => names.split(' ').map(name => {
   const start = source.search(new RegExp('^  (?:private )?(?:async )?' + name + '\\(', 'm'))
   assert.notEqual(start, -1, name)
@@ -140,6 +143,50 @@ test('sheet subpages, selection and search consume back before the directory cha
   assert.equal(page.onBackPress(),true)
   assert.equal(view.stack.length,0)
   assert.deepEqual(popped,[])
+})
+
+test('only the folder browser and the full favorites library start large, compact editors preserve draft and write locks',async()=>{
+  const {page,mount}=host()
+  const view=await mount(true)
+  for (const [mode,target,large] of [['目标',undefined,true],['复制到',{},false],['详情',{},false],['收藏',{},false]]) {
+    view.target=target
+    view.presentSheet(mode)
+    assert.equal(view.largeSheet,large,mode)
+    view.closeSheet()
+    assert.equal(view.largeSheet,large,'do not replace the sheet during dismissal')
+    view.finishSheet()
+  }
+  view.presentSheet('收藏')
+  assert.equal(view.largeSheet,true)
+  let release
+  const changes=[]
+  const saved=Object.assign(new SavedFiles(),{folders:[],rows:[],
+    onBrowse:value=>{view.largeSheet=value},onBackReady:handler=>{view.destinationBack=handler},
+    change:async op=>{changes.push(op);return new Promise(resolve=>{release=resolve})}})
+  saved.aboutToAppear()
+  saved.edit({id:'file',note:'keep me'})
+  assert.equal(view.largeSheet,false)
+  saved.editFolder()
+  assert.equal(view.largeSheet,false)
+  page.onBackPress()
+  assert.equal(saved.page,'edit')
+  assert.equal(saved.draft,'keep me')
+  const write=saved.confirm()
+  page.onBackPress()
+  await saved.confirm()
+  assert.equal(changes.length,1)
+  assert.equal(view.sheetVisible,true)
+  assert.equal(view.largeSheet,false)
+  release(true)
+  await write
+  assert.equal(saved.page,'list')
+  assert.equal(view.largeSheet,true)
+  saved.edit({id:'file',note:''},true)
+  assert.equal(view.largeSheet,false)
+  page.onBackPress()
+  assert.equal(view.largeSheet,true)
+  page.onBackPress()
+  assert.equal(view.sheetVisible,false)
 })
 
 test('late disposal of another panel cannot unregister the current drive, nor can covered routes consume its back',async()=>{

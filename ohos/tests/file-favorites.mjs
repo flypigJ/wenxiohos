@@ -835,14 +835,14 @@ test('Tianyi and Wopan share bookmarks survive a runtime restart but cannot foll
 function favoriteHome(FileFavorites,tab=0){
   const read=path=>readFileSync(new URL('../entry/src/main/ets/'+path,import.meta.url),'utf8')
   const source=read('pages/Index.ets')
-  const page=['showFiles','sharedFavorites','openShared','open','go','drive','switchTab','onBackPress'].map(name=>{
+  const page=['showFiles','librarySheetLimit','sharedFavorites','openShared','open','go','drive','switchTab','onBackPress'].map(name=>{
     const start=source.search(new RegExp('^  (?:private )?(?:async )?'+name+'\\(','m'))
     assert.notEqual(start,-1,name)
     return source.slice(start,source.indexOf('\n  }',start)+4)
   })
   const body=[read('core/Providers.ts'),read('core/Links.ts'),read('cloud/Capabilities.ts'),read('cloud/DirectoryRows.ets'),
     read('cloud/SharedFavoritesPanel.ets').split('  @Builder')[0]
-      .replace(/@Component\s+export struct SharedFavoritesPanel/,'class Panel').replaceAll('@State ',''),
+      .replace(/@Component\s+export struct SharedFavoritesPanel/,'class Panel').replace(/@(State|Prop) /g,''),
     '}', 'class Index {',...page,'}'].join('\n').replace(/^import .+$/gm,'').replace(/^export /gm,'')
   const routes=[],messages=[],copies=[]
   let bindings
@@ -851,6 +851,7 @@ function favoriteHome(FileFavorites,tab=0){
     FileFavorites,args=>{bindings=args},()=>true,key=>key)
   const toast=message=>messages.push(message)
   const index=Object.assign(new Index(),{tab,page:'',mediaUrl:'',raw:'',openRevision:0,remember:true,history:[],
+    screenHeight:780,edgeTop:24,edgeBottom:12,
     routes:{getAllPathName:()=>routes.slice(),pushPathByName:key=>routes.push(key),size:()=>routes.length},
     stopCommand(){},toast,copy:(title,local)=>copies.push([title,local]),
     parsedCommand:{matches:()=>true}})
@@ -863,6 +864,38 @@ function favoriteHome(FileFavorites,tab=0){
   return {panel,index,routes,messages,copies}
 }
 const homeTick=()=>new Promise(done=>setImmediate(done))
+
+test('shared favorites resize on rotation, keep a small editor, and ignore late page callbacks', async t=>{
+  const {login,FileFavorites,database}=await setup()
+  t.after(()=>database.close())
+  const shelf=await login('first')
+  await shelf.save([],file())
+  const {panel,index}=favoriteHome(FileFavorites)
+  await homeTick()
+  assert.equal(panel.limit,712)
+  assert.equal(panel.bodyLimit(),632)
+  panel.organize(panel.shown[0])
+  const round=panel.revision
+  const short=panel.editorBounds()
+  assert.ok(short.minHeight>0 && short.minHeight===short.maxHeight && short.maxHeight<300)
+  panel.editorRows=Array(30).fill(panel.editorRows[0])
+  assert.equal(panel.editorBounds().maxHeight,panel.limit)
+  index.screenHeight=360
+  panel.limit=index.librarySheetLimit()
+  assert.equal(panel.bodyLimit(),212)
+  assert.equal(panel.editorBounds().maxHeight,292)
+  panel.browseEditor(round,false)
+  assert.equal(panel.editorBounds().minHeight,0)
+  assert.equal(panel.editorBounds().maxHeight,undefined)
+  panel.browseEditor(round,true)
+  assert.equal(panel.editorBounds().maxHeight,292)
+  panel.leaveEditor()
+  await homeTick()
+  panel.organize(panel.shown[0])
+  panel.browseEditor(round,false)
+  assert.deepEqual(panel.editorBounds(),short)
+  panel.aboutToDisappear()
+})
 
 test('home file favorites find names, locations, providers and categories without fetching a share code',async t=>{
   const {login,FileFavorites,database,store}=await setup()

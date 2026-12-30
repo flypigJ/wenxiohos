@@ -19,6 +19,8 @@ export struct IconAction {
 @Component
 export struct Sections {
   @Prop labels: string[] = []
+  // Player controls sit on a dark surface even when app resources resolve in light mode.
+  @Prop darkSurface: boolean = false
   @Prop selected: number = 0
   choose: (index: number) => void = () => {}
 
@@ -35,10 +37,10 @@ export struct Sections {
       buttonBorderRadius: LengthMetrics.vp(22), itemBorderRadius: LengthMetrics.vp(20),
       itemFontSize: LengthMetrics.fp(14), itemSelectedFontSize: LengthMetrics.fp(14),
       itemSelectedFontWeight: FontWeight.Medium, itemFontWeight: FontWeight.Regular,
-      itemFontColor: ColorMetrics.resourceColor($r('app.color.muted')),
-      itemSelectedFontColor: ColorMetrics.resourceColor($r('app.color.ink')),
-      buttonBackgroundColor: ColorMetrics.resourceColor($r('app.color.segment_track')),
-      itemSelectedBackgroundColor: ColorMetrics.resourceColor($r('app.color.segment_selection')),
+      itemFontColor: ColorMetrics.resourceColor(this.darkSurface ? '#B3B3B3' : $r('app.color.muted')),
+      itemSelectedFontColor: ColorMetrics.resourceColor(this.darkSurface ? '#F1F3F5' : $r('app.color.ink')),
+      buttonBackgroundColor: ColorMetrics.resourceColor(this.darkSurface ? '#242426' : $r('app.color.segment_track')),
+      itemSelectedBackgroundColor: ColorMetrics.resourceColor(this.darkSurface ? '#545457' : $r('app.color.segment_selection')),
       $selectedIndex: (index: number) => this.choose(index) }).width('100%')
   }
 }

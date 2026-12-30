@@ -13,6 +13,7 @@ export struct SavedFiles {
   drive: string = ''
   adding: string = ''
   close: () => void = () => {}
+  onBrowse: (large: boolean) => void = () => {}
   onBackReady: (back: () => boolean) => void = () => {}
   locate: (id: string) => void = () => {}
   copyName: (id: string) => void = () => {}
@@ -38,13 +39,19 @@ export struct SavedFiles {
 
   aboutToDisappear(): void { this.disposed = true }
 
+  private showPage(page: string): void {
+    if (this.disposed || this.busy) return
+    this.page = page
+    this.onBrowse(page === 'list')
+  }
+
   private back(): boolean {
     if (this.disposed) return false
     if (this.busy) return true
-    if (this.page === 'folder') this.page = this.previousPage
-    else if (this.page === 'choose') this.page = 'edit'
+    if (this.page === 'folder') this.showPage(this.previousPage)
+    else if (this.page === 'choose') this.showPage('edit')
     else if (this.page === 'edit' && this.adding) return false
-    else if (this.page !== 'list') this.page = 'list'
+    else if (this.page !== 'list') this.showPage('list')
     else if (this.organizing) this.organizing = false
     else return false
     return true
@@ -108,26 +115,26 @@ export struct SavedFiles {
     this.draft = item.note
     this.editing = item.id
     this.destination = item.folderId ?? ''
-    this.page = move ? 'move' : 'edit'
+    this.showPage(move ? 'move' : 'edit')
   }
 
   private editFolder(folder?: FavoriteFolder): void {
     this.folderDraft = folder?.name ?? ''
     this.folderId = folder?.id ?? ''
     this.previousPage = this.page
-    this.page = 'folder'
+    this.showPage('folder')
   }
 
   private async selectFolder(id: string): Promise<void> {
     if (this.busy || this.disposed) return
     if (this.page === 'choose') {
       this.destination = id
-      this.page = 'edit'
+      this.showPage('edit')
     } else if (this.page === 'move') {
-      if (await this.update({ kind: 'edit', id: this.editing, folderId: id })) this.page = 'list'
+      if (await this.update({ kind: 'edit', id: this.editing, folderId: id })) this.showPage('list')
     } else if (this.page === 'folders') {
       this.filter = id
-      this.page = 'list'
+      this.showPage('list')
     }
   }
 
@@ -135,8 +142,8 @@ export struct SavedFiles {
     if (this.page === 'folder') {
       const name = this.folderDraft.trim()
       if (!name || !await this.update({ kind: this.folderId ? 'rename' : 'create', id: this.folderId, name })) return
-      this.page = this.previousPage
-      if (!this.folderId && this.page === 'choose') {
+      this.showPage(this.previousPage)
+      if (!this.folderId && this.previousPage === 'choose') {
         const folder = this.folders.find((entry: FavoriteFolder) => entry.name === name)
         if (folder) await this.selectFolder(folder.id)
       }
@@ -144,7 +151,7 @@ export struct SavedFiles {
       if (!await this.update({ kind: this.adding ? 'add' : 'edit', id: this.editing, name: this.draft,
         folderId: this.destination })) return
       if (this.adding) this.close()
-      else this.page = 'list'
+      else this.showPage('list')
     }
   }
 
@@ -255,7 +262,7 @@ export struct SavedFiles {
           SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(12).fontColor([$r('app.color.link')])
         }
       }.attributeModifier(pressLight).backgroundColor($r('app.color.surface')).height(40).flexShrink(1)
-        .accessibilityText('筛选分类 ' + this.category(this.filter)).onClick(() => { this.page = 'folders' })
+        .accessibilityText('筛选分类 ' + this.category(this.filter)).onClick(() => this.showPage('folders'))
       Blank()
       Button() {
         Row({ space: 6 }) {
@@ -331,7 +338,8 @@ export struct SavedFiles {
       ForEach(this.folders, (folder: FavoriteFolder) => {
         ListItem() { this.folderOption(folder.id, folder) }
       }, (folder: FavoriteFolder) => folder.id + ':' + folder.name)
-    }.layoutWeight(1).width('100%')
+    }.width('100%').height(Math.min(6, this.folders.length + (this.page === 'folders' ? 2 : 1)) * 52)
+      .nestedScroll({ scrollForward: NestedScrollMode.PARENT_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
       .divider({ strokeWidth: 0.5, startMargin: 34, endMargin: 8, color: $r('app.color.files_divider') })
   }
 
@@ -354,38 +362,48 @@ export struct SavedFiles {
           .fontColor($r('app.color.muted')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(15).fontColor([$r('app.color.muted')])
       }.width('100%').height(52).padding({ left: 14, right: 14 }).backgroundColor($r('app.color.surface'))
-        .borderRadius(16).attributeModifier(rowPress).accessibilityGroup(true).onClick(() => { this.page = 'choose' })
+        .borderRadius(16).attributeModifier(rowPress).accessibilityGroup(true).onClick(() => this.showPage('choose'))
     }
   }
 
-  build() {
-    Column({ space: 8 }) {
-      Row({ space: 8 }) {
-        if (this.page !== 'list') {
-          FileAction({ title: '返回', icon: $r('sys.symbol.chevron_left'), action: () => { if (!this.back()) this.close() } })
-        }
-        Text(this.title()).fontSize(20).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink')).layoutWeight(1)
-        if (this.page === 'edit' || this.page === 'folder') {
-          FileAction({ title: '保存', icon: $r('sys.symbol.checkmark'), active: this.page === 'edit' || !!this.folderDraft.trim(),
-            action: () => { this.confirm() } })
-        } else if (this.page !== 'list') {
-          FileAction({ title: '新建分类', icon: $r('sys.symbol.folder_badge_plus'), action: () => this.editFolder() })
-        } else {
-          if (this.organizing || this.matches().length > 1) {
-            FileAction({ title: this.organizing ? '完成' : '整理', pill: true, action: () => { this.organizing = !this.organizing } })
-          }
-          if (!this.organizing) {
-            FileAction({ title: '关闭', icon: $r('sys.symbol.xmark'), action: () => this.close() })
-          }
-        }
-      }.width('100%')
-      if (this.page === 'list') {
-        this.files()
-      } else if (this.page === 'edit' || this.page === 'folder') {
-        this.editor()
-      } else {
-        this.categories()
+  @Builder
+  private header() {
+    Row({ space: 8 }) {
+      if (this.page !== 'list') {
+        FileAction({ title: '返回', icon: $r('sys.symbol.chevron_left'), action: () => { if (!this.back()) this.close() } })
       }
-    }.width('100%').height('100%').padding({ left: 20, right: 16, top: 8, bottom: 16 }).enabled(!this.busy)
+      Text(this.title()).fontSize(20).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink')).layoutWeight(1)
+      if (this.page === 'edit' || this.page === 'folder') {
+        FileAction({ title: '保存', icon: $r('sys.symbol.checkmark'), active: this.page === 'edit' || !!this.folderDraft.trim(),
+          action: () => { this.confirm() } })
+      } else if (this.page !== 'list') {
+        FileAction({ title: '新建分类', icon: $r('sys.symbol.folder_badge_plus'), action: () => this.editFolder() })
+      } else {
+        if (this.organizing || this.matches().length > 1) {
+          FileAction({ title: this.organizing ? '完成' : '整理', pill: true, action: () => { this.organizing = !this.organizing } })
+        }
+        if (!this.organizing) {
+          FileAction({ title: '关闭', icon: $r('sys.symbol.xmark'), action: () => this.close() })
+        }
+      }
+    }.width('100%')
+  }
+
+  build() {
+    if (this.page === 'list') {
+      Column({ space: 8 }) {
+        this.header()
+        this.files()
+      }.width('100%').height('100%').padding({ left: 20, right: 16, top: 8, bottom: 16 }).enabled(!this.busy)
+    } else {
+      Column({ space: 8 }) {
+        this.header()
+        if (this.page === 'edit' || this.page === 'folder') {
+          this.editor()
+        } else {
+          this.categories()
+        }
+      }.width('100%').padding({ left: 20, right: 16, top: 8, bottom: 16 }).enabled(!this.busy)
+    }
   }
 }

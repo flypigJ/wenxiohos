@@ -108,7 +108,7 @@ function finderView(platform,rows,reader,path=[],session,recent=new DirectoryHis
     'private readHistory','private showHistory','private saveHistory','private chooseHistory','private async changeHistory',
     'private async rememberTerm','private scope','private removeTerm','private useTerm',
     'private identified','private eligible','private restorable','private copyable','private locationBelowShortcuts','private splitSelection','private selectFor','private allowed',
-    'private endSelection','private cancelAction','private begin','private toggle','private open','private apply','aboutToDisappear'].map(prefix=>{
+    'private endSelection','private cancelAction','private begin','private toggle','private open','private apply','private showIssues','aboutToDisappear'].map(prefix=>{
     const start=finder.indexOf('  '+prefix+'(')
     assert.ok(start>=0,prefix)
     return finder.slice(start,finder.indexOf('\n  }',start)+4)
@@ -1103,6 +1103,23 @@ test('personal search menus recheck live access before acting, while share resul
     ui.open('重命名',hit)
     assert.deepEqual(ui.actions,personal?['重命名']:[])
     ui.aboutToDisappear()
+  }
+})
+
+test('one or two issue cards fit their content, longer lists expand and back preserves the search',async()=>{
+  for (const count of [1,2,3]) {
+    const blocked=Array.from({length:count},(_,i)=>({...folder(String(i+1)),downloadBlocked:true}))
+    const ui=finderView('quark',blocked,{async list(){throw Error('blocked')}})
+    await ui.submit()
+    ui.showIssues()
+    assert.equal(ui.issuesOpen,true)
+    assert.equal(ui.compactIssues,count<=2)
+    assert.equal(ui.back(),true)
+    assert.equal(ui.issuesOpen,false)
+    assert.equal(ui.issues.length,count)
+    ui.aboutToDisappear()
+    ui.showIssues()
+    assert.equal(ui.issuesOpen,false)
   }
 })
 

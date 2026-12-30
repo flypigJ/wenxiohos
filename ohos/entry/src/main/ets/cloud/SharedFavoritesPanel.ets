@@ -9,6 +9,7 @@ import { SavedFiles } from './SavedFiles'
 
 @Component
 export struct SharedFavoritesPanel {
+  @Prop limit: number = 640
   close: () => void = () => {}
   use: (item: FavoriteEntry) => void = () => {}
   onBackReady: (back: () => boolean) => void = () => {}
@@ -23,6 +24,7 @@ export struct SharedFavoritesPanel {
   @State private category: string | undefined = undefined
   @State private choosing: boolean = false
   @State private editing: string = ''
+  @State private editorBrowsing: boolean = false
   @State private editorRows: FileFavorite[] = []
   @State private editorFolders: FavoriteFolder[] = []
   @State private editorSort: FavoriteSort = 'manual'
@@ -168,6 +170,7 @@ export struct SharedFavoritesPanel {
   private clearEditor(): void {
     this.editor = undefined
     this.editorBack = undefined
+    this.editorBrowsing = false
     this.editorRows = []
     this.editorFolders = []
     this.editorSort = 'manual'
@@ -192,7 +195,27 @@ export struct SharedFavoritesPanel {
     if (!this.current(item)) return
     this.revision++
     this.showEditor(item.organize())
+    this.editorBrowsing = true
     this.editing = item.label + (item.personal ? ' · 个人网盘' : ' · 分享文件')
+  }
+
+  private bodyLimit(): number {
+    // The header stays reachable while the list shrinks on rotation.
+    return Math.max(80, this.limit - 48 - 8 - 8 - 16)
+  }
+
+  private browseEditor(round: number, browsing: boolean): void {
+    if (this.active && this.editor && this.revision === round) this.editorBrowsing = browsing
+  }
+
+  private editorBounds(): ConstraintSizeOptions {
+    if (!this.editorBrowsing) return { minHeight: 0 }
+    // SavedFiles uses a weighted list only on its collection page. Give it
+    // a finite viewport without imposing a height on its editor and pickers.
+    const controls = 24 + 3 * 40 + 3 * 8
+    const content = this.editorRows.length ? Math.min(this.editorRows.length * 68,
+      Math.max(68, this.limit - controls)) : 160
+    return { minHeight: controls + content, maxHeight: controls + content }
   }
 
   private currentEditor(round: number): boolean {
@@ -240,12 +263,17 @@ export struct SharedFavoritesPanel {
 
   @Builder
   private organizer(round: number) {
-    SavedFiles({ rows: $editorRows, folders: $editorFolders, order: $editorSort, drive: this.editing,
-      close: () => { if (this.revision === round) this.leaveEditor() },
-      onBackReady: (back: () => boolean) => { if (this.revision === round) this.editorBack = back },
-      locate: (id: string) => this.locate(round, id, false),
-      copyName: (id: string) => this.locate(round, id, true),
-      change: (operation: FavoriteChange) => this.update(round, operation) })
+    Scroll() {
+      Column() {
+        SavedFiles({ rows: $editorRows, folders: $editorFolders, order: $editorSort, drive: this.editing,
+          close: () => { if (this.revision === round) this.leaveEditor() },
+          onBrowse: (large: boolean) => this.browseEditor(round, large),
+          onBackReady: (back: () => boolean) => { if (this.revision === round) this.editorBack = back },
+          locate: (id: string) => this.locate(round, id, false),
+          copyName: (id: string) => this.locate(round, id, true),
+          change: (operation: FavoriteChange) => this.update(round, operation) })
+      }.width('100%').constraintSize(this.editorBounds())
+    }.width('100%').constraintSize({ maxHeight: this.limit }).align(Alignment.TopStart)
   }
 
   @Builder
@@ -341,39 +369,18 @@ export struct SharedFavoritesPanel {
   }
 
   @Builder
-  private overview() {
+  private catalog() {
     Column({ space: 8 }) {
-      Row({ space: 8 }) {
-        if (this.choosing) {
-          FileAction({ title: '返回', icon: $r('sys.symbol.chevron_left'), action: () => { this.back() } })
-        }
-        Text(this.choosing ? '收藏分类' : '文件收藏').fontSize(20).fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.ink')).layoutWeight(1)
-        if (!this.choosing && this.expired && this.hasItems && !this.busy) {
-          FileAction({ title: '刷新收藏', icon: $r('sys.symbol.arrow_clockwise'), action: () => { this.load() } })
-        }
-        FileAction({ title: '关闭文件收藏', icon: $r('sys.symbol.xmark'),
-          action: () => { this.active = false; this.close() } })
-      }.width('100%').height(48)
-      if (this.choosing) {
-        List() {
-          ListItem() { this.categoryRow() }
-          ListItem() { this.categoryRow('') }
-          LazyForEach(this.categories, (name: string) => {
-            ListItem() { this.categoryRow(name) }
-          }, (_name: string, index: number) => this.categories.key(index))
-        }.layoutWeight(1).width('100%')
-          .divider({ strokeWidth: 0.5, startMargin: 34, endMargin: 8, color: $r('app.color.files_divider') })
-      } else if (this.busy && !this.hasItems) {
+      if (this.busy && !this.hasItems) {
         LoadingProgress().width(32).height(32).accessibilityText('正在读取收藏')
       } else if (this.failed) {
         EmptyList({ glyph: $r('sys.symbol.star'), label: '未能读取文件收藏' })
-        Button('重试').attributeModifier(pressLight).onClick(() => { this.load() })
+        Button('重试').attributeModifier(pressLight).height(44).width('100%').onClick(() => { this.load() })
       } else if (!this.hasItems) {
         EmptyList({ glyph: $r('sys.symbol.star'),
           label: this.expired ? '账号状态已变化，请重新登录后刷新' : '暂无文件收藏' })
         if (this.expired) {
-          Button('刷新').attributeModifier(pressLight).onClick(() => { this.load() })
+          Button('刷新').attributeModifier(pressLight).height(44).width('100%').onClick(() => { this.load() })
         }
       } else {
         this.tools()
@@ -392,11 +399,46 @@ export struct SharedFavoritesPanel {
                 }.width('100%')
               }
             }, (_item: FavoriteEntry, index: number) => this.data.key(index))
-          }.layoutWeight(1).width('100%').enabled(!this.busy)
-          .divider({ strokeWidth: 0.5, startMargin: 52, endMargin: 8, color: $r('app.color.files_divider') })
+          }.width('100%').constraintSize({ maxHeight: Math.max(68, this.bodyLimit() - 2 * 40 - 2 * 8) })
+            .enabled(!this.busy)
+            .nestedScroll({ scrollForward: NestedScrollMode.PARENT_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
+            .divider({ strokeWidth: 0.5, startMargin: 52, endMargin: 8, color: $r('app.color.files_divider') })
         }
       }
-    }.width('100%').height('100%').padding({ left: 20, right: 16, top: 8, bottom: 16 })
+    }.width('100%')
+  }
+
+  @Builder
+  private overview() {
+    Column({ space: 8 }) {
+      Row({ space: 8 }) {
+        if (this.choosing) {
+          FileAction({ title: '返回', icon: $r('sys.symbol.chevron_left'), action: () => { this.back() } })
+        }
+        Text(this.choosing ? '收藏分类' : '文件收藏').fontSize(20).fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.ink')).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (!this.choosing && this.expired && this.hasItems && !this.busy) {
+          FileAction({ title: '刷新收藏', icon: $r('sys.symbol.arrow_clockwise'), action: () => { this.load() } })
+        }
+        FileAction({ title: '关闭文件收藏', icon: $r('sys.symbol.xmark'),
+          action: () => { this.active = false; this.close() } })
+      }.width('100%').height(48)
+      if (this.choosing) {
+        List() {
+          ListItem() { this.categoryRow() }
+          ListItem() { this.categoryRow('') }
+          LazyForEach(this.categories, (name: string) => {
+            ListItem() { this.categoryRow(name) }
+          }, (_name: string, index: number) => this.categories.key(index))
+        }.constraintSize({ maxHeight: this.bodyLimit() }).width('100%')
+          .nestedScroll({ scrollForward: NestedScrollMode.PARENT_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
+          .divider({ strokeWidth: 0.5, startMargin: 34, endMargin: 8, color: $r('app.color.files_divider') })
+      } else {
+        Scroll() {
+          this.catalog()
+        }.width('100%').constraintSize({ maxHeight: this.bodyLimit() }).align(Alignment.TopStart)
+      }
+    }.width('100%').padding({ left: 20, right: 16, top: 8, bottom: 16 })
   }
 
   build() {

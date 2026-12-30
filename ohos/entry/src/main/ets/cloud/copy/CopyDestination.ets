@@ -49,6 +49,7 @@ export struct CopyDestination {
   close: () => void = () => {}
   onQueued: (count: number) => void = () => {}
   onPending: (pending: boolean) => void = () => {}
+  onBrowse: (large: boolean) => void = () => {}
   onBackReady: (handler: () => boolean) => void = () => {}
   @State private entries: TargetAccount[] = []
   @State private opening: string = ''
@@ -125,6 +126,7 @@ export struct CopyDestination {
     this.binding = undefined
     this.browsing = false
     this.choosingSpace = false
+    this.onBrowse(false)
   }
 
   // The same reader may browse a different space next. Retire the entire
@@ -157,6 +159,7 @@ export struct CopyDestination {
     this.back = undefined
     this.visit = visit
     this.choosingSpace = spaces
+    this.onBrowse(!spaces)
   }
 
   private notify(message: string): void {
@@ -315,7 +318,11 @@ export struct CopyDestination {
     } else {
       Column() {
         Row({ space: 8 }) {
-          FileAction({ title: '取消', icon: $r('sys.symbol.xmark'), action: () => this.close() })
+          FileAction({ title: '取消', icon: $r('sys.symbol.xmark'), action: () => {
+            if (this.disposed || this.submitting || this.browsing) return
+            this.reset()
+            this.close()
+          } })
           Text('选择目标账号').fontSize(20).fontWeight(FontWeight.Bold)
             .fontColor($r('app.color.ink')).layoutWeight(1)
         }.width('100%').height(68)
@@ -328,7 +335,6 @@ export struct CopyDestination {
             '此网盘暂不支持同盘账号间复制，请先登录其他网盘。' :
             '没有可用的目标账号。请先在“网盘”中登录其他账号。').fontSize(15)
             .fontColor($r('app.color.muted')).margin(24)
-          Blank()
         } else {
           List() {
             ForEach(this.entries, (row: TargetAccount) => {
@@ -352,10 +358,11 @@ export struct CopyDestination {
                   .attributeModifier(rowPress).accessibilityGroup(true).onClick(() => this.choose(row))
               }
             }, (row: TargetAccount) => row.platform + ':' + row.id)
-          }.width('100%').layoutWeight(1).enabled(!this.opening)
+          }.width('100%').height(Math.min(this.entries.length, 5) * 68).enabled(!this.opening)
+            .nestedScroll({ scrollForward: NestedScrollMode.PARENT_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
             .divider({ strokeWidth: 0.5, color: $r('app.color.files_divider'), startMargin: 60, endMargin: 12 })
         }
-      }.width('100%').height('100%').padding({ left: 16, right: 16 })
+      }.width('100%').padding({ left: 16, right: 16, bottom: 20 })
         .backgroundColor($r('app.color.files_sheet'))
     }
   }

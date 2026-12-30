@@ -221,6 +221,7 @@ export struct CloudPanel {
   // actually dismissed. Replacing a large tree with an empty fit-content
   // builder during its exit can leave an invisible sheet intercepting touches.
   @State private sheetVisible: boolean = false
+  @State private largeSheet: boolean = false
   @State private mode: string = ''
   @State private text: string = ''
   @State private target?: DriveFile = undefined
@@ -2146,6 +2147,7 @@ export struct CloudPanel {
 
   private presentSheet(page: string): void {
     if (page === '复制到') this.copyCurrent = this.listingCurrent ?? (() => false)
+    this.largeSheet = page === '目标' || (page === '收藏' && !this.target)
     this.mode = page
     this.sheetVisible = true
   }
@@ -3144,6 +3146,7 @@ export struct CloudPanel {
   private favoriteSheet(owner: FileFavorites) {
     SavedFiles({ rows: $savedFiles, folders: $favoriteFolders, order: $favoriteSort, drive: this.link.label,
       adding: this.target?.name ?? '', close: () => this.closeSheet(),
+      onBrowse: (large: boolean) => { if (this.sheetVisible && this.mode === '收藏') this.largeSheet = large },
       onBackReady: (back: () => boolean) => { this.destinationBack = back },
       locate: (id: string) => { if (owner === this.shelf) this.locateFavorite(id) },
       change: (change: FavoriteChange) => this.updateFavorite(change, owner),
@@ -3189,6 +3192,7 @@ export struct CloudPanel {
     } else if (this.mode === '复制到') {
       CopyDestination({ platform: this.link.platform, parent: this.parent(), selection: this.targets, sourcePaths: this.copyPaths,
         familyCurrent: this.copyCurrent,
+        onBrowse: (large: boolean) => { if (this.sheetVisible && this.mode === '复制到') this.largeSheet = large },
         share: this.drive ? undefined : this.link, sharePath: this.drive ? [] : this.stack.slice(),
         close: () => this.closeSheet(), onBackReady: (back: () => boolean) => { this.destinationBack = back },
         onPending: (value: boolean) => { this.pending = value },
@@ -3732,8 +3736,7 @@ export struct CloudPanel {
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       .bindSheet($$this.sheetVisible, this.operations(), {
         systemMaterial: sheetMaterial(),
-        height: this.mode === '目标' || this.mode === '复制到' || this.mode === '收藏' ?
-          SheetSize.LARGE : SheetSize.FIT_CONTENT,
+        height: this.largeSheet ? SheetSize.LARGE : SheetSize.FIT_CONTENT,
         showClose: false, dragBar: this.mode !== '目标' && this.mode !== '复制到',
         onWillDismiss: (event: DismissSheetAction) => {
           // Drag and mask dismissal must respect the same write lock as Back.

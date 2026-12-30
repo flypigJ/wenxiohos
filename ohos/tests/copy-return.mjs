@@ -13,7 +13,7 @@ const space = id => ({ space: true, folder: true, spaceId: id, id: '@ctfile:' + 
 const next = () => new Promise(resolve => setImmediate(resolve))
 
 async function mounted(platform = 'ctfile') {
-  const s = { source: true, target: true, bound: true, opened: [] }
+  const s = { source: true, target: true, bound: true, opened: [], large: false }
   const store = {
     ownerId: () => 'source', watching: p => () => p === platform ? s.target : s.source,
     copyRows: () => [{ id: 'target', selected: true }],
@@ -31,6 +31,7 @@ async function mounted(platform = 'ctfile') {
   const Picker = build(store, login, [{ id: platform }], { supports: () => true })
   const picker = Object.assign(new Picker(), {
     platform: 'quark', onBackReady(fn) { s.back = fn },
+    onBrowse(large) { s.large = large },
     getUIContext: () => ({ getPromptAction: () => ({ showToast() {} }) })
   })
   picker.aboutToAppear()
@@ -40,21 +41,27 @@ async function mounted(platform = 'ctfile') {
 }
 
 test('CTFile copy goes up a directory, then to spaces, recipients and finally the source', async () => {
-  const { picker, back, opened } = await mounted()
+  const s = await mounted()
+  const { picker, back, opened } = s
+  assert.equal(s.large, true)
   let depth = 1
   picker.visit.back(() => depth-- > 0)
   assert.equal(back(), true)
   assert.equal(picker.choosingSpace, false)
+  assert.equal(s.large, true)
   assert.equal(back(), true)
   assert.equal(picker.choosingSpace, true)
+  assert.equal(s.large, false)
   assert.equal(picker.owner, opened[0])
   assert.equal(picker.back, undefined)
   await picker.selectSpace(space('3'))
   assert.equal(picker.owner.uploadSpace(), '3')
+  assert.equal(s.large, true)
   assert.equal(back(), true)
   assert.equal(picker.choosingSpace, true)
   assert.equal(back(), true)
   assert.equal(picker.browsing, false)
+  assert.equal(s.large, false)
   assert.equal(opened[0].closed, true)
   assert.equal(back(), false)
 })
@@ -62,9 +69,11 @@ test('CTFile copy goes up a directory, then to spaces, recipients and finally th
 test('invalidated CTFile bindings and ordinary drives return directly to recipients', async () => {
   for (const expired of ['bound', 'source', 'target', 'ordinary']) {
     const s = await mounted(expired === 'ordinary' ? 'uc' : 'ctfile')
+    assert.equal(s.large, true)
     s[expired] = false
     assert.equal(s.back(), true)
     assert.equal(s.picker.browsing, false)
+    assert.equal(s.large, false)
     assert.equal(s.opened[0].closed, true)
     assert.equal(s.opened.length, 1)
     assert.equal(s.back(), false)

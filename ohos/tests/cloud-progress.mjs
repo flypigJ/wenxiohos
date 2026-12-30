@@ -204,7 +204,7 @@ test('same display label, skipped rows and reordered episodes keep distinct cloc
   assert.deepEqual(seeks, [20200])
   p.persist(0)
   assert.equal(p.activeMark.read(), 20200)
-  p.restoringMark = 0
+  p.observePosition(20200)
   p.persist(44400)
   rows.reverse()
   const reversed = buildList()
@@ -241,7 +241,7 @@ test('background prepare waits for foreground and an invalid owner cannot update
   p.foreground = true
   p.restoreRetry()
   assert.deepEqual(seeks, [20100])
-  p.restoringMark = 0
+  p.observePosition(20100)
   p.checkAccount = () => false
   p.persist(35000)
   await flush()
