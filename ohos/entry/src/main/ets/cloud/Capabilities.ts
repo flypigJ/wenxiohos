@@ -19,3 +19,9 @@ export function shareRestore(platform: string): boolean {
 export function shareDownload(platform: string): boolean {
   return ['quark', 'uc', 'baidu', 'pan115', 'lanzou', 'xunlei', 'ctfile', 'guangya', 'tianyi', 'wopan', 'feijipan'].includes(platform)
 }
+
+// Share transfer is a separate capability. Never treat every "save"
+// implementation (e.g. 115 and Tianyi) as permission to create copies.
+export function temporaryDownload(platform: string): boolean {
+  return ['quark', 'uc', 'baidu', 'aliyun', 'pan123', 'c139', 'xunlei', 'pikpak', 'guangya'].includes(platform)
+}

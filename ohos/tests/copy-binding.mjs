@@ -7,7 +7,7 @@ import { stripTypeScriptTypes } from 'node:module'
 
 const files = ['core/Providers.ts', 'cloud/drives/Protocol.ts', 'cloud/AccountCookies.ets',
   'cloud/drives/Session.ets', 'cloud/AccountStore.ets', 'cloud/drives/Transport.ets',
-  'cloud/drives/DriveV1.ts', 'cloud/drives/Factory.ets', 'cloud/Personal.ets', 'cloud/DriveLogin.ets']
+  'cloud/drives/DriveV1.ts', 'cloud/drives/Factory.ets', 'cloud/ContentLinks.ts', 'cloud/Personal.ets', 'cloud/DriveLogin.ets']
 const read = file => readFileSync(new URL('../entry/src/main/ets/' + file, import.meta.url), 'utf8')
   .replace(/^import .+$/gm, '').replace(/^export /gm, '')
 // These two modules each have their own "field" / "value" helpers.
@@ -448,4 +448,24 @@ test('copy destination cannot create folders in shared or read-only CTFile works
     assert.ok(!state.calls.some(req => req.url.pathname.endsWith('/create-folder')))
     target.close()
   }
+})
+
+test('share copy may start from a public link but cannot grant source account access or write to the same drive', async () => {
+  const { store, add } = await setup()
+  const dst = await add('quark', 'target')
+  assert.equal(store.ownerId('uc'), '')
+  assert.deepEqual(store.copyRows('quark','uc'), [])
+  assert.deepEqual(store.copyRows('quark','uc',true).map(row => row.id), [dst])
+  assert.deepEqual(store.copyRows('quark','quark',true), [])
+  assert.throws(() => store.bindCopy('quark',dst,'quark',true))
+  assert.throws(() => store.bindCopy('quark',dst,'github',true))
+  const binding = store.bindCopy('quark',dst,'uc',true)
+  assert.equal(binding.valid(), true)
+  assert.equal(store.verifyCopy(binding,'id-target',true), false)
+  assert.throws(() => store.copyLogin(binding,'uc'))
+  await add('uc','source')
+  assert.equal(binding.valid(), false)
+  const again = store.bindCopy('quark',dst,'uc',true)
+  await store.expire('quark')
+  assert.equal(again.valid(), false)
 })

@@ -107,16 +107,16 @@ async function setup(storage=new Map()) {
 
 const panelSource = readFileSync(new URL('../entry/src/main/ets/cloud/CloudPanel.ets', import.meta.url), 'utf8')
 function loginPanel(fixture) {
-  const methods = ['watchLogin', 'stopLogin', 'previous', 'closeWeb', 'endLogin'].map(name => {
+  const methods = ['loginContext', 'watchLogin', 'stopLogin', 'previous', 'closeWeb', 'endLogin'].map(name => {
     const head = panelSource.search(new RegExp('^  private (?:async )?' + name + '\\(', 'm'))
     assert.ok(head >= 0, name)
     return panelSource.slice(head, panelSource.indexOf('\n  }', head) + 4)
   })
   const code = 'class Panel {\n' + methods.join('\n') + '\n}'
-  const panel = new Function('AccountStore', 'DriveLogin', 'Presence', 'providers', 'hostOf', 'needsPage', 'loginUrl',
+  const panel = new Function('AccountStore', 'DriveLogin', 'Presence', 'providers', 'hostOf', 'needsPage', 'loginUrl', 'webview',
     stripTypeScriptTypes(code, { mode: 'transform' }) + '; return new Panel()')(
     fixture.store, fixture.DriveLogin, fixture.Presence, [{id:'quark', home:quark, hosts:['quark.cn']}],
-    url=>new URL(url).hostname, ()=>false, (_,home)=>home)
+      url=>new URL(url).hostname, ()=>false, (_,home)=>home, {WebviewController:class {}})
   const events = []
   return Object.assign(panel, {
     link:{ platform:'quark' }, web:true, accountPage:true, isolated:true, loginPage:false, stack:[],
@@ -124,7 +124,7 @@ function loginPanel(fixture) {
     onPresence:(_,status)=>events.push(status), onCapacity(){}, accountInfo:()=>'', bindFavorites(){},
     capacity:()=>events.push('native'), restorePath:(_,path)=>events.push(path[0].name), resumeStack:[],
     controller:{ accessBackward:()=>false, backward:()=>events.push('back') },
-    onClose:()=>events.push('close')
+    onClose:()=>events.push('close'), toast:message=>events.push(message)
   })
 }
 
@@ -525,6 +525,168 @@ test('a new login without a subject never inherits an expired profile or its ali
   assert.ok(live.selected && live.id!==row.id && live.title!=='Original')
   await store.forget('quark',row.id)
   assert.equal(await accountCookie(quark),'__pus=new; __puus=b')
+})
+
+test('targeted re-login replaces only the verified local owner, preserving its label and other profiles', async()=>{
+  for(const expired of [false,true]) {
+    const {store,add,state,DriveLogin}=await setup()
+    await add(login('quark','__pus=a; __puus=old','one'),'Work')
+    const target=store.ownerId('quark')
+    if (expired) await store.expire('quark')
+    await add(login('quark','__pus=b; __puus=other','two'),'Personal')
+    const original=store.ownerId('quark')
+    const watching=store.watching('quark')
+    await store.prepareLogin('quark',target)
+    assert.equal(store.ownerId('quark'),original)
+    assert.equal(watching(),true)
+    state.isolated.set(quark,'__pus=c; __puus=new')
+    state.verifiedSubject='one'
+    let opened=0
+    new DriveLogin().start('quark',()=>opened++,undefined,true)
+    await flush()
+    assert.equal(opened,1)
+    assert.equal(store.ownerId('quark'),target)
+    assert.equal(store.active('quark').access,'__pus=c; __puus=new')
+    assert.equal(watching(),false)
+    assert.deepEqual((await store.list('quark')).map(x=>[x.id,x.title,x.expired]),
+      [[target,'Work',false],[original,'Personal',false]])
+    await store.select('quark',original)
+    assert.equal(store.active('quark').access,'__pus=b; __puus=other')
+  }
+})
+
+test('the isolated panel keeps the chosen owner across a profile outage and a subsequent wrong sign-in', async()=>{
+  const f=await setup()
+  const {store,state,add}=f
+  await add(login('quark','__pus=first; __puus=old','first'))
+  const id=store.ownerId('quark')
+  await add(login('quark','__pus=second; __puus=other','second'))
+  const current=store.watching('quark')
+  const panel=loginPanel(f)
+  panel.reloginId=id
+  assert.equal(await panel.loginContext(false),true)
+  state.isolated.set(quark,'__pus=wrong; __puus=incoming')
+  state.profileError='请求超时'
+  panel.watchLogin()
+  await flush()
+  assert.match(panel.events[0],/无法核验/)
+  state.profileError=''
+  state.verifiedSubject='second'
+  await state.advance()
+  assert.match(panel.events[1],/账号不符/)
+  await state.advance()
+  assert.equal(state.connects,2)
+  assert.equal(panel.web,true)
+  assert.equal(panel.loginRetry,true)
+  assert.equal(current(),true)
+  state.isolated.set(quark,'__pus=first; __puus=updated')
+  state.verifiedSubject='first'
+  await state.advance(1600)
+  assert.equal(panel.web,false)
+  assert.equal(panel.reloginId,'')
+  assert.equal(store.ownerId('quark'),id)
+  assert.equal(store.active('quark').access,'__pus=first; __puus=updated')
+})
+
+test('a page token cannot contradict the verified subject or reuse another local authorization',async()=>{
+  const {store,state,add,DriveLogin}=await setup()
+  await add(login('pan123','first','first'))
+  const id=store.ownerId('pan123')
+  await add(login('pan123','second','second'))
+  const current=store.watching('pan123')
+  await store.prepareLogin('pan123',id)
+  let incoming=login('pan123','new','second')
+  state.verifiedSubject='first'
+  let accepted=0
+  new DriveLogin().start('pan123',()=>accepted++,async()=>({...incoming}),true)
+  await flush()
+  assert.equal(accepted,0)
+  incoming=login('pan123','second','first')
+  await state.advance()
+  assert.equal(accepted,0)
+  assert.equal(current(),true)
+  incoming=login('pan123','new','first')
+  await state.advance()
+  assert.equal(accepted,1)
+  assert.equal(store.ownerId('pan123'),id)
+  assert.equal(store.active('pan123').access,'new')
+})
+
+test('wrong or unknown identities never select, add, or overwrite a profile during targeted re-login', async()=>{
+  for (const identity of ['two','new','','unknown','offline']) {
+    const {store,add,state,storage,DriveLogin}=await setup()
+    await add(login('quark','__pus=a; __puus=one','one'),'Work')
+    const target=store.ownerId('quark')
+    await add(login('quark','__pus=b; __puus=two','two'),'Personal')
+    const original=store.ownerId('quark')
+    const watch=store.watching('quark')
+    const before=storage.get('quark')
+    await store.prepareLogin('quark',target)
+    state.isolated.set(quark,'__pus=c; __puus=wrong')
+    if(identity==='offline') state.profileError='请求超时'
+    else state.verifiedSubject=identity
+    const loginPage=new DriveLogin()
+    const warnings=[]
+    let opened=0
+    loginPage.start('quark',()=>opened++,undefined,true,(available,reason)=>{
+      if(available&&reason) warnings.push(reason)
+    })
+    await flush()
+    assert.equal(opened,0,identity)
+    assert.equal(store.ownerId('quark'),original)
+    assert.equal(watch(),true)
+    assert.equal(storage.get('quark'),before)
+    assert.equal(warnings.length,1)
+    assert.doesNotMatch(warnings[0],/wrong|cookie|__pus|two|new|Work|Personal/i)
+    state.profileError=''
+    state.verifiedSubject='one'
+    state.isolated.set(quark,'__pus=d; __puus=right')
+    await state.advance()
+    assert.equal(opened,1)
+    assert.equal(store.ownerId('quark'),target)
+  }
+})
+
+test('targeted re-login does not bind a legacy profile, a target without proof, or a removed or changed account',async()=>{
+  const {store,add}=await setup()
+  await add(login('quark','__pus=a; __puus=one',''),'Unverified')
+  const unknown=store.ownerId('quark')
+  for (const id of ['web',unknown,'unavailable']) {
+    await assert.rejects(store.prepareLogin('quark',id))
+    assert.equal(store.ownerId('quark'),unknown)
+  }
+  await add(login('quark','__pus=b; __puus=two','two'),'Work')
+  const target=store.ownerId('quark')
+  await store.prepareLogin('quark',target)
+  assert.throws(()=>store.begin(login('uc','__pus=b; __puus=two','two')))
+  await store.select('quark',unknown)
+  assert.throws(()=>store.begin(login('quark','__pus=b; __puus=new','two')))
+  await store.prepareLogin('quark',target)
+  await store.forget('quark',target)
+  assert.throws(()=>store.begin(login('quark','__pus=b; __puus=new','two')))
+  assert.equal(store.ownerId('quark'),unknown)
+})
+
+test('return during a pending re-login rolls back authorization without invalidating existing transfers', async()=>{
+  const {store,add,state,storage}=await setup()
+  await add(login('quark','__pus=a; __puus=old','one'),'Work')
+  const target=store.ownerId('quark')
+  const current=store.active('quark')
+  const before=storage.get('quark')
+  const wait=Promise.withResolvers()
+  state.beforeSave=async()=>{state.beforeSave=undefined;await wait.promise}
+  await store.prepareLogin('quark',target)
+  const auth=login('quark','__pus=b; __puus=new','one')
+  const accepting=store.accept(store.begin(auth),auth,'new','one')
+  await flush()
+  store.finishLogin()
+  wait.resolve()
+  await assert.rejects(accepting)
+  assert.equal(store.valid(current),true)
+  assert.equal(store.ownerId('quark'),target)
+  assert.equal(storage.get('quark'),before)
+  await add(login('quark','__pus=c; __puus=another','two'),'Personal')
+  assert.notEqual(store.ownerId('quark'),target)
 })
 
 test('an account switch cancels a pending private login before it can replace the new selection',async()=>{

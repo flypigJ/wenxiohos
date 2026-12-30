@@ -1,12 +1,14 @@
 import { pressLight } from '../core/TouchLight'
 import { DriveFile, fileKey } from './Files'
 import { copySelection } from './copy/CopyPolicy'
+import { shareCopySelection } from './copy/ShareCopy'
 import { DirectoryRows } from './DirectoryRows'
 import { FileGlyph } from './FileIcons'
 import { ThumbnailSession } from './ThumbnailSession'
 import { ActionTile, fileCommandIcon, fileMaterial, fileMenuOptions, fileMenuPreview, fileSummary } from './FileControls'
 import { kind } from '../core/Links'
 import { EmptyList } from '../core/Controls'
+import { ucVideo } from './UcContent'
 
 @Component
 export struct DirectoryList {
@@ -58,7 +60,8 @@ export struct DirectoryList {
   }
 
   private direct(file: DriveFile): boolean {
-    return !file.space && !file.downloadBlocked && (this.downloadable || !!file.download || (file.folder && this.platform === 'github'))
+    return !file.space && !file.downloadBlocked && (this.downloadable || !!file.download ||
+      this.platform === 'ilanzou' && file.folder)
   }
 
   private movable(file: DriveFile): boolean {
@@ -66,7 +69,7 @@ export struct DirectoryList {
   }
 
   private copyShortcut(item: DriveFile): boolean {
-    return this.drive && this.canCopy && copySelection(item)
+    return this.canCopy && (this.drive ? copySelection(item, this.platform) : this.direct(item) && shareCopySelection(item, this.platform))
   }
 
   @Builder
@@ -102,6 +105,9 @@ export struct DirectoryList {
       MenuItemGroup() {
         if (this.copyShortcut(item) && this.direct(item)) {
           this.command('下载', $r('sys.symbol.arrow_down_circle'), item)
+        }
+        if (this.drive && this.platform === 'uc' && this.direct(item) && ucVideo(item)) {
+          this.command('下载可播放版本', $r('sys.symbol.film'), item)
         }
         if (!item.folder && this.direct(item) && kind(item.name) !== 'file') {
           this.command(kind(item.name) === 'media' ? '播放' : '预览', $r('sys.symbol.eye'), item)

@@ -179,3 +179,23 @@ test('a pending body is closed on a newer selection, closure or revoked account 
     assert.equal(f.timers.size,0)
   }
 })
+
+test('a subtitle copy is released after its read, including cancellation, an invalid ticket and failed parsing', async()=>{
+  for (const mode of ['normal','bad-length','bad-url','invalid','cancel']) {
+    let freed=0, live=true
+    const s=fixture(req=>{
+      assert.equal(freed,0)
+      if(mode==='invalid') return reply(req,Buffer.from('not a subtitle'))
+      return reply(req)
+    })
+    const read=s.captions.load(async()=>{
+      const issued=ticket('lease',mode==='bad-length'?1:srt.length)
+      if(mode==='bad-url') issued.url='http://media.test/failed'
+      if(mode==='cancel') live=false
+      return {...issued,release:()=>freed++}
+    },()=>live,srt.length)
+    if(mode==='normal') assert.equal((await read).length,1)
+    else await assert.rejects(read)
+    assert.equal(freed,1,mode)
+  }
+})

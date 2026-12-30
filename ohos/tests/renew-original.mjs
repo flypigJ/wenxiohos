@@ -7,7 +7,7 @@ const code=['core/Providers.ts','core/Links.ts','cloud/Capabilities.ts','cloud/C
   'cloud/AccountCookies.ets','cloud/Original.ets'].map(name =>
   readFileSync(new URL('../entry/src/main/ets/'+name,import.meta.url),'utf8')
     .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
-const build=new Function('ShareSession','AccountStore','DriveLogin','accountCookie','setInterval','clearInterval',
+const build=new Function('ShareSession','AccountStore','DriveLogin','accountCookie','setInterval','clearInterval','driveLength',
   stripTypeScriptTypes(code,{mode:'transform'})+'; return {mediaRefresh,originalFile,downloadRefresh}')
 
 const file={id:'123',name:'sample.mp4',folder:false,bytes:42,modified:90,contentRevision:'1',
@@ -143,8 +143,11 @@ function download({platform='quark', personal=false, account=true, selected=file
   }
   const login={async open(p){record('open');assert.equal(p,platform);await state.opening;return state.noLogin ? undefined:new Drive()}}
   const {downloadRefresh}=build(Share,store,login,async()=>state.cookie,
-    cb=>{state.poll=cb;return 1},()=>{state.poll=undefined})
-  state.create=(owner=local,auth=account&&!personal)=>downloadRefresh(state.route,state.selected,state.path,personal,auth,owner)
+    cb=>{state.poll=cb;return 1},()=>{state.poll=undefined},async(url,headers,wifi,current)=>{
+      record('length');assert.equal(current(),true);assert.equal(wifi,true);assert.equal(url,state.source.url)
+      return state.length
+    })
+  state.create=(owner=local,auth=account&&!personal,measured)=>downloadRefresh(state.route,state.selected,state.path,personal,auth,owner,'',false,false,measured)
   return state
 }
 
@@ -388,5 +391,25 @@ test('Baidu personal and shared paths are tied to the original exact fs_ids',asy
       ok.selected.grant=undefined
       assert.equal(ok.create(),undefined)
     }
+  }
+})
+
+test('a rounded entry is renewable only with two matching byte probes on the same listing',async()=>{
+  for (const platform of ['ilanzou','feijipan','ctfile','lanzou']) {
+    const task=download({platform,personal:true,selected:{...file,exactBytes:false,bytes:4096}})
+    assert.equal(task.create(),undefined)
+    const measured={bytes:4011,wifi:true}
+    const renew=task.create(undefined,undefined,measured)
+    assert.equal(typeof renew,'function')
+    task.length=4011
+    assert.equal((await renew(task.valid)).bytes,4011)
+    for(const size of [undefined,4012]) {
+      task.length=size
+      await assert.rejects(renew(task.valid),/原文件/)
+    }
+    task.length=4011
+    task.fresh.modified++
+    await assert.rejects(renew(task.valid),/原文件/)
+    assert.equal(task.calls.filter(step=>step==='length').length,3)
   }
 })

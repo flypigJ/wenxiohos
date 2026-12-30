@@ -34,13 +34,18 @@ function copyEntry(file: DriveFile): boolean {
     file.id.length <= 8192 && !/[\x00-\x1f\x7f]/.test(file.id) && validName(file.name)
 }
 
-export function copySelection(file: DriveFile): boolean {
-  return file.folder ? copyEntry(file) : copyable(file)
+export function copySelection(file: DriveFile, platform: string = ''): boolean {
+  return file.folder ? copyEntry(file) : copyable(file, platform)
 }
 
-export function copyable(file: DriveFile): boolean {
-  return !file.folder && copyEntry(file) && !/\.(?:m3u8|mpd)$/i.test(file.name) && file.exactBytes !== false &&
-    Number.isSafeInteger(file.bytes) && file.bytes > 0
+export function copyable(file: DriveFile, platform: string = ''): boolean {
+  if (file.folder || !copyEntry(file) || /\.(?:m3u8|mpd)$/i.test(file.name) ||
+    !Number.isSafeInteger(file.bytes) || file.bytes < 0) return false
+  if (file.exactBytes !== false && file.bytes > 0) return true
+  // CTFile folder rows omit the length. A declared empty file is never a
+  // measurement candidate, and rounded listings are not upload lengths.
+  return platform === 'ctfile' && file.bytes === 0 && file.exactBytes === undefined ||
+    file.exactBytes === false && ['lanzou', 'ilanzou', 'feijipan', 'ctfile'].includes(platform)
 }
 
 export function checkCopyContent(name: string, type: string, bytes: ArrayBuffer, first: boolean): void {

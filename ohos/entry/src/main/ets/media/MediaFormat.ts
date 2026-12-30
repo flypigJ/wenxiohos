@@ -13,6 +13,8 @@ export interface DownloadPlayback {
 // A ticket applies to just one attempt. Never merge it with an earlier
 // request's credentials or put it in a playlist or preferences.
 export interface MediaSourceTicket {
+  // A sidecar can own a separate temporary file until its bounded read finishes.
+  release?: () => void
   url: string
   headers: Record<string, string>
   bytes: number

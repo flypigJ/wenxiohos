@@ -3,6 +3,7 @@
 // single checked HTTPS endpoint and must not forward credentials on redirect.
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { baiduMedia } from './ContentLinks'
+import { DriveSource, exactLength } from './Files'
 
 type BaiduHeaders = Record<string, string>
 
@@ -30,16 +31,55 @@ export function baiduOriginal(url: string): boolean {
 }
 
 function responseField(headers: rcp.ResponseHeaders, key: string): string {
-  for (const name of Object.keys(headers)) {
-    if (name.toLowerCase() !== key) continue
-    const raw = headers[name]
-    if (Array.isArray(raw)) {
-      if (raw.length !== 1) throw new Error('百度返回的文件信息不完整')
-      return raw[0].trim()
-    }
-    if (typeof raw === 'string') return raw.trim()
-  }
-  return ''
+  const keys = Object.keys(headers).filter((name: string) => name.toLowerCase() === key)
+  if (!keys.length) return ''
+  const raw = headers[keys[0]]
+  if (keys.length === 1 && typeof raw === 'string') return raw.trim()
+  if (keys.length === 1 && Array.isArray(raw) && raw.length === 1 && typeof raw[0] === 'string') return raw[0].trim()
+  throw new Error('百度返回的文件信息不完整')
+}
+
+function baiduLocation(url: string, fields: rcp.ResponseHeaders): string {
+  const next = responseField(fields, 'location')
+  if (/^\/(?!\/)/.test(next)) return (url.match(/^https:\/\/[^/]+/i)?.[0] ?? '') + next
+  if (next.startsWith('?')) return url.split('?')[0] + next
+  return next
+}
+
+const baiduSample = 1024
+const badVideo = '百度未返回有效的原始视频，请刷新后重试'
+const badBaiduFile = '百度未返回有效的原文件，请刷新后重试'
+
+interface BaiduProbe {
+  reply: rcp.Response
+  prefix: Uint8Array
+  used: number
+}
+
+function baiduPrefix(probe: BaiduProbe): string {
+  let text = ''
+  for (let i = 0; i < probe.used; i++) text += String.fromCharCode(probe.prefix[i])
+  if (/^(?:\xff\xfe|\xfe\xff)/.test(text)) text = text.slice(2).replace(/\x00/g, '')
+  return text.replace(/^(?:\xef\xbb\xbf)?\s*/, '')
+}
+
+function baiduProbeLength(probe: BaiduProbe, expected: number): number {
+  const status = probe.reply.statusCode
+  const fields = probe.reply.headers
+  const used = probe.used
+  if ((status !== 200 && status !== 206) || !used || used > baiduSample) throw new Error(badBaiduFile)
+  const encoding = responseField(fields, 'content-encoding').toLowerCase()
+  const length = responseField(fields, 'content-length')
+  if ((encoding && encoding !== 'identity') || (length && exactLength(length) !== used)) throw new Error(badBaiduFile)
+  const range = responseField(fields, 'content-range')
+  let total = used
+  if (status === 206) {
+    const match = /^bytes 0-(\d+)\/(\d+)$/i.exec(range)
+    total = exactLength(match?.[2]) ?? 0
+    if (!total || Number(match?.[1]) !== used - 1 || used !== Math.min(total, baiduSample)) throw new Error(badBaiduFile)
+  } else if (range || !length) throw new Error(badBaiduFile)
+  if (total !== expected) throw new Error('文件大小已变化，请刷新目录')
+  return total
 }
 
 export class BaiduContent {
@@ -51,8 +91,70 @@ export class BaiduContent {
     try { this.client?.cancel() } catch {}
   }
 
+  private async peek(client: rcp.Session, url: string, headers: BaiduHeaders): Promise<BaiduProbe> {
+    const fields: BaiduHeaders = { 'Range': 'bytes=0-' + (baiduSample - 1) }
+    for (const name of Object.keys(headers)) fields[name] = headers[name]
+    const request = new rcp.Request(url, 'GET', fields)
+    const prefix = new Uint8Array(baiduSample)
+    let used = 0
+    request.destination = (chunk: ArrayBuffer): void => {
+      if (this.stopped || used > baiduSample) return
+      if (used + chunk.byteLength > baiduSample) {
+        used = baiduSample + 1
+        try { client.cancel(request) } catch {}
+        return
+      }
+      prefix.set(new Uint8Array(chunk), used)
+      used += chunk.byteLength
+    }
+    const reply = await client.fetch(request)
+    if (this.stopped) throw new Error('已停止')
+    if (used > baiduSample) throw new Error(badBaiduFile)
+    return { reply, prefix, used }
+  }
+
+  async video(start: string, bytes: number, web: boolean, check: () => Promise<void>): Promise<DriveSource | undefined> {
+    if (this.stopped || !baiduOriginal(start)) throw new Error(badVideo)
+    const headers: BaiduHeaders = { 'User-Agent': web ? 'netdisk' :
+      'com.android.chrome/131.0.6778.200 (Linux;Android 10) AndroidXMedia3/1.5.1', 'Accept-Encoding': 'identity' }
+    const client = rcp.createSession({ requestConfiguration: {
+      transfer: { autoRedirect: false, timeout: { connectMs: 8000, transferMs: 12000 } }
+    } })
+    this.client = client
+    try {
+      const seen = new Set<string>()
+      let url = start
+      for (let step = 0; step <= 5; step++) {
+        if (!baiduOriginal(url) || seen.has(url)) throw new Error('百度视频地址跳转异常')
+        await check()
+        if (this.stopped) throw new Error('已停止')
+        seen.add(url)
+        const probe = await this.peek(client, url, headers)
+        const reply = probe.reply
+        if ([301, 302, 303, 307, 308].includes(reply.statusCode)) {
+          url = baiduLocation(url, reply.headers)
+          continue
+        }
+        if (![200, 206].includes(reply.statusCode) || !probe.used) throw new Error(badVideo)
+        const type = responseField(reply.headers, 'content-type').split(';')[0].trim().toLowerCase()
+        const head = baiduPrefix(probe)
+        if (/html|json|xml/.test(type) || /^(?:[<\[{]|HTTP\/)/i.test(head)) throw new Error(badVideo)
+        // A playlist can prompt another official VideoURL lookup, never a segment fetch.
+        if (/mpegurl/.test(type) || /^#EXTM3U/i.test(head)) return undefined
+        if (type && !type.startsWith('video/') && !['application/octet-stream', 'application/mp4',
+          'application/x-matroska', 'binary/octet-stream'].includes(type)) throw new Error(badVideo)
+        const size = baiduProbeLength(probe, bytes)
+        return { url, headers, bytes: size }
+      }
+      throw new Error('百度视频地址跳转过多')
+    } finally {
+      this.client = undefined
+      client.close()
+    }
+  }
+
   async resolve(start: string, bytes: number, headers: BaiduHeaders, name: string,
-    check: () => Promise<void>, lengthKnown: boolean = bytes > 0): Promise<string> {
+    check: () => Promise<void>, lengthKnown: boolean = bytes > 0, personal: boolean = false): Promise<string> {
     if (!baiduOriginal(start) || this.stopped) throw new Error('百度未提供可信的下载地址')
     const client = rcp.createSession({ requestConfiguration: {
       transfer: { autoRedirect: false, timeout: { connectMs: 8000, transferMs: 18000 } }
@@ -66,25 +168,32 @@ export class BaiduContent {
         await check()
         if (this.stopped) throw new Error('已停止')
         seen.add(url)
-        const reply = await client.fetch(new rcp.Request(url, 'HEAD', headers))
+        // The signed PCS dispatcher serves GETs and may route HEAD differently.
+        const dispatcher = /^https:\/\/(?:[a-z0-9.-]+\.)?(?:pcs\.baidu\.com|baidupcs\.com)(?::443)?\/(?:file\/|rest\/2\.0\/pcs\/file(?:\?|$))/i
+        const probe = personal && bytes > 0 && dispatcher.test(url) ? await this.peek(client, url, headers) : undefined
+        const reply = probe ? probe.reply : await client.fetch(new rcp.Request(url, 'HEAD', headers))
         if (this.stopped) throw new Error('已停止')
         const status = reply.statusCode
         if ([301, 302, 303, 307, 308].includes(status)) {
-          url = responseField(reply.headers, 'location')
+          url = baiduLocation(url, reply.headers)
           continue
         }
         if (status === 401) throw new Error('登录已过期，请重新登录')
         if (status === 429) throw new Error('请求过于频繁，请稍后重试')
         // Some object stores explicitly disallow HEAD. An unredirected GET
         // is safe for the same, already validated download endpoint.
-        if (status === 405 || status === 501) return url
-        if (status !== 200) throw new Error('百度未允许直接读取该文件')
-        const length = responseField(reply.headers, 'content-length')
+        if (!probe && (status === 405 || status === 501)) return url
+        if (status !== 200 && !(probe && status === 206)) throw new Error('百度未允许直接读取该文件')
+        const length = probe ? String(baiduProbeLength(probe, bytes)) : responseField(reply.headers, 'content-length')
         if (length && (!/^\d+$/.test(length) || (lengthKnown && Number(length) !== bytes))) {
           throw new Error('文件大小已变化，请刷新目录')
         }
         const mime = responseField(reply.headers, 'content-type').split(';')[0].trim().toLowerCase()
         if (mime === 'application/problem+json') throw new Error('百度未返回原始文件')
+        if (probe && !/\.(?:html?|xhtml|json)$/i.test(name) &&
+          /^(?:<!doctype\s+html|<html\b|\{\s*"(?:errno|error_code|error|code)")/i.test(baiduPrefix(probe))) {
+          throw new Error(badBaiduFile)
+        }
         if (['text/html', 'application/xhtml+xml', 'application/json'].includes(mime)) {
           const expected = mime === 'application/json' ? /\.json$/i.test(name) : /\.(?:html?|xhtml)$/i.test(name)
           const attachment = /^attachment(?:;|$)/i.test(responseField(reply.headers, 'content-disposition'))

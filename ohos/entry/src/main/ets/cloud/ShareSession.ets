@@ -1,8 +1,9 @@
 // Browse anonymously. A download tap can use the provider's current ArkWeb session.
 import { XunleiShare } from './shares/XunleiShare'
 import { ShareContent } from './shares/ShareContent'
+import { WopanShare } from './shares/WopanShare'
 import { ExtraShares, canList } from './ExtraShares'
-import { accountCookie } from './AccountStore'
+import { accountCookie, CopyBinding } from './AccountStore'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { http } from '@kit.NetworkKit'
 import { util } from '@kit.ArkTS'
@@ -14,20 +15,8 @@ import { BaiduContent } from './BaiduContent'
 import { RestoreRequest } from './drives/Protocol'
 import { shareRestore } from './Capabilities'
 import { baiduMedia, publicAllowed, publicContent, restoreAllowed, thumbnailUrl } from './ContentLinks'
-import { DriveFile, DriveSource, QuarkMetadata, contentMd5, githubRoute, fileTime, quarkFolder, quarkLength, ticketLength } from './Files'
+import { DriveFile, DriveSource, QuarkMetadata, contentMd5, fileTime, quarkFolder, quarkLength, ticketLength } from './Files'
 
-interface HubItem {
-  updated_at?: string
-  type?: string
-  name: string
-  path: string
-  size: number
-  download_url?: string
-  browser_download_url?: string
-}
-interface Release {
-  assets: HubItem[]
-}
 interface QuarkOrigin { folder: string, name: string, bytes: number, blocked: boolean, revision?: string, modified?: number }
 interface QuarkFile extends QuarkMetadata {
   md5?: string
@@ -198,6 +187,7 @@ interface QuarkRequest {
 export class ShareSession {
   private xunlei?: XunleiShare
   private content?: ShareContent
+  private unicom?: WopanShare
   private extra?: ExtraShares
   private baiduContent?: BaiduContent
   private panContent?: Pan115Content
@@ -216,7 +206,9 @@ export class ShareSession {
   private restoreDenied: boolean = false
   grant(): string { return this.token }
   usesAccount(): boolean {
-    return !!this.identity || !!this.xunlei?.usesAccount() || !!this.content?.usesAccount()
+    return !!this.identity || !!this.xunlei?.usesAccount() || !!this.content?.usesAccount() ||
+      this.link.platform === 'tianyi' && !!this.extra?.skyAuthenticated() ||
+      this.link.platform === 'c139' && !!this.shareId
   }
 
   async listAfterLogin(folder: string, path: DriveFile[] = []): Promise<DriveFile[]> {
@@ -236,8 +228,13 @@ export class ShareSession {
   private receipts: Map<string, PublicReceipt> = new Map<string, PublicReceipt>()
   private request?: http.HttpRequest
   private disposed: boolean = false
-  constructor(link: Link) {
+  private readonly restoreBinding?: CopyBinding
+
+  constructor(link: Link, restoreBinding?: CopyBinding) {
     this.link = link
+    // A manual save may target a second account without changing the active
+    // drive. Its share grants must be minted by that same account.
+    this.restoreBinding = restoreBinding
     if (link.platform === 'aliyun') {
       const route = aliyunShareRoute(link.url)
       if (route && !(route.fast && link.code) && !(route.code && link.code && route.code !== link.code)) {
@@ -252,10 +249,12 @@ export class ShareSession {
   }
   // Directory scans must not change the parent used for a later save.
   fork(): ShareSession {
+    if (this.restoreBinding) throw new Error('请重新打开分享')
     const copy = new ShareSession(this.link)
     copy.fastVersion = this.fastVersion
     if (this.xunlei) copy.xunlei = this.xunlei.fork()
     if (this.link.platform === 'baidu' && this.extra) copy.extra = this.extra.forkBaidu()
+    if (this.link.platform === 'c139' && this.shareId && this.extra) copy.extra = this.extra.forkMobile()
     copy.token = this.token
     copy.restoreDenied = this.restoreDenied
     copy.identity = this.identity
@@ -267,12 +266,15 @@ export class ShareSession {
     this.receipts.forEach((value: PublicReceipt, key: string) => copy.receipts.set(key, value))
     copy.shareId = this.shareId
     copy.home = this.home
+    copy.unicom = this.unicom?.fork()
     return copy
   }
   cancel(): void {
     this.xunlei?.cancel()
     this.content?.cancel()
     this.extra?.cancel()
+    this.unicom?.cancel()
+    this.unicom = undefined
     this.baiduContent?.cancel()
     this.panContent?.cancel()
     this.pan123Content?.cancel()
@@ -299,7 +301,7 @@ export class ShareSession {
   private async loginPair(optional: boolean = false): Promise<string> {
     if (this.link.platform !== 'quark' && this.link.platform !== 'uc') throw new Error('该网盘不支持账号直下')
     const base = this.link.platform === 'quark' ? 'https://drive-pc.quark.cn/' : 'https://pc-api.uc.cn/'
-    const raw = await accountCookie(base + '1/clouddrive/')
+    const raw = await accountCookie(base + '1/clouddrive/', undefined, this.restoreBinding)
     if (this.disposed) throw new Error('已停止')
     const pus = /(?:^|;\s*)__pus=([^;\s]+)/.exec(raw)?.[1] ?? ''
     const puus = /(?:^|;\s*)__puus=([^;\s]+)/.exec(raw)?.[1] ?? ''
@@ -360,6 +362,7 @@ export class ShareSession {
   }
 
   async prepareDownload(parent: string, selected: DriveFile[], afterLogin: boolean, path: DriveFile[] = []): Promise<DriveFile[]> {
+    if (this.restoreBinding) throw new Error('请重新打开分享')
     if (this.disposed) throw new Error('已停止')
     if (this.link.platform === 'aliyun' && !this.aliRoute) throw new Error(FAST_INVALID)
     if (this.aliRoute?.fast) throw new Error(FAST_ONLY)
@@ -391,6 +394,7 @@ export class ShareSession {
       } catch (error) { throw this.contentError((error as Error).message, afterLogin) }
     }
     if (this.link.platform === 'pan115') {
+      if (!selected.length || selected.some((file: DriveFile) => !!file.downloadBlocked)) throw new Error('该分享不允许下载')
       const cookie = await accountCookie('https://webapi.115.com/')
       if (this.disposed) throw new Error('已停止')
       if (!cookie) {
@@ -454,7 +458,8 @@ export class ShareSession {
     return selected.map((original: DriveFile) => {
       const found = refreshed.filter((f: DriveFile) => f.id === original.id && f.folder === original.folder)
       if (found.length !== 1 || found[0].bytes !== original.bytes || found[0].name !== original.name ||
-        (['feijipan', 'quark', 'uc'].includes(this.link.platform) && original.modified !== undefined &&
+        (['wopan', 'tianyi'].includes(this.link.platform) && !!original.grant && original.grant !== found[0].grant) ||
+        (['ilanzou', 'feijipan', 'quark', 'uc'].includes(this.link.platform) && original.modified !== undefined &&
           original.modified !== found[0].modified) || (original.contentRevision && original.contentRevision !== found[0].contentRevision)) {
         throw new Error('分享内容已变化，请刷新目录后重新选择')
       }
@@ -462,16 +467,66 @@ export class ShareSession {
     })
   }
 
-  // Called only from the destination sheet after explicit confirmation.
+  async guestOriginal(selected: DriveFile, path: DriveFile[], current: () => boolean): Promise<DriveFile> {
+    const allowed = (): boolean => current() && !this.disposed && !this.identity && !this.restoreBinding
+    if (!['quark', 'uc'].includes(this.link.platform) || !allowed() || selected.folder || selected.downloadBlocked ||
+      path.length > 64 || this.token || this.sessionCookies.size) throw new Error('请重新打开分享')
+    let rows = await this.list('')
+    for (const old of path) {
+      const next = this.reselect([old], rows)[0]
+      if (!allowed() || !next.folder || next.downloadBlocked || old.downloadBlocked) throw new Error('该分享不允许下载')
+      rows = await this.list(next.id)
+    }
+    const file = this.reselect([selected], rows)[0]
+    if (!allowed() || file.downloadBlocked) throw new Error('该分享不允许下载')
+    return file
+  }
+
+  // Files in a shared folder must be relisted in the same account before
+  // walking them. No remote mutation is allowed during this scan.
+  async temporarySelection(selected: DriveFile[], path: DriveFile[], current: () => boolean): Promise<DriveFile[]> {
+    if (this.restoreBinding) throw new Error('请重新打开分享')
+    if (this.aliRoute?.fast || this.disposed || !current() || path.length > 64) throw new Error('请重新打开分享')
+    if (!selected.some((row: DriveFile) => row.folder)) return selected.slice()
+    if (this.link.platform === 'baidu') {
+      this.identity = await accountCookie('https://pan.baidu.com/api/')
+      if (!current() || this.disposed) throw new Error('已停止')
+      if (!/(?:^|;\s*)BDUSS=[^;\s]+/.test(this.identity)) throw new Error('请先登录百度网盘')
+    }
+    let rows = await this.listAfterLogin('')
+    for (const dir of path) {
+      if (!current() || this.disposed) throw new Error('已停止')
+      const next = this.reselect([dir], rows)[0]
+      if (!next.folder || next.downloadBlocked || next.restoreBlocked || dir.downloadBlocked || dir.restoreBlocked ||
+        (this.link.platform === 'baidu' && dir.grant && next.grant !== dir.grant)) throw new Error('此目录不允许转存下载')
+      rows = await this.list(next.id)
+    }
+    if (!current() || this.disposed) throw new Error('已停止')
+    const fresh = this.reselect(selected, rows)
+    for (let i = 0; i < fresh.length; i++) {
+      if (selected[i].downloadBlocked || fresh[i].restoreBlocked || selected[i].restoreBlocked) fresh[i].downloadBlocked = true
+      if (this.link.platform === 'baidu' && selected[i].grant && selected[i].grant !== fresh[i].grant) {
+        throw new Error('分享内容已变化，请刷新后重新选择')
+      }
+    }
+    return fresh
+  }
+
+  // Used by manual saves and the selected temporary-download route.
   // Rebuild the path in a new session. Never authorize a write from a
   // cached directory, download URL, preview or a shared folder's owner id.
-  async prepareRestore(selected: DriveFile[], path: DriveFile[], current: () => boolean): Promise<RestoreRequest> {
+  async prepareRestore(selected: DriveFile[], path: DriveFile[], current: () => boolean,
+    forDownload: boolean = false): Promise<RestoreRequest> {
     const platform = this.link.platform
+    const binding = this.restoreBinding
+    if (binding && (forDownload || binding.platform !== platform || !binding.valid())) throw new Error('请重新选择转存账号')
     const changed = '分享内容已变化，请刷新后重新选择'
+    if (forDownload && (this.aliRoute?.fast || selected.length !== 1 || selected[0].folder ||
+      selected.concat(path).some((row: DriveFile) => row.downloadBlocked))) throw new Error('此项目不允许下载')
     if (!shareRestore(platform) || !selected.length || selected.length > 100 || path.length > 64 ||
       this.disposed || !current()) throw new Error(changed)
     const verify = (): void => {
-      if (this.disposed || !current()) throw new Error('账号已变更，请重新选择')
+      if (this.disposed || !current() || (binding && !binding.valid())) throw new Error('账号已变更，请重新选择')
     }
     if (this.aliRoute?.fast) {
       const id = this.aliRoute.id
@@ -490,7 +545,7 @@ export class ShareSession {
     }
     const snapshot = (file: DriveFile): DriveFile => ({ id: file.id, name: file.name, bytes: file.bytes,
       folder: file.folder, modified: file.modified, grant: platform === 'baidu' ? file.grant : undefined,
-      restoreBlocked: file.restoreBlocked, download: '' })
+      restoreBlocked: file.restoreBlocked, contentRevision: file.contentRevision, download: '' })
     const targets = selected.map(snapshot)
     const route = path.map(snapshot)
     const select = (items: DriveFile[], rows: DriveFile[]): DriveFile[] => {
@@ -498,6 +553,7 @@ export class ShareSession {
       for (let i = 0; i < matches.length; i++) {
         const old = items[i]
         const fresh = matches[i]
+        if (forDownload && fresh.downloadBlocked) throw new Error('此项目不允许下载')
         if (old.restoreBlocked || fresh.restoreBlocked) throw new Error('此分享不允许转存')
         if (!old.id || (old.modified !== undefined && old.modified !== fresh.modified) ||
           (old.grant && old.grant !== fresh.grant)) throw new Error(changed)
@@ -505,7 +561,7 @@ export class ShareSession {
       return matches
     }
     if (platform === 'baidu') {
-      this.identity = await accountCookie('https://pan.baidu.com/api/')
+      this.identity = await accountCookie('https://pan.baidu.com/api/', undefined, binding)
       verify()
       if (!/(?:^|;\s*)BDUSS=[^;\s]+/.test(this.identity)) throw new Error('请先登录百度网盘')
     }
@@ -540,7 +596,7 @@ export class ShareSession {
   private async checkLogin(): Promise<void> {
     if (this.identity && (this.link.platform === 'baidu' || this.link.platform === 'pan115')) {
       const base = this.link.platform === 'baidu' ? 'https://pan.baidu.com/api/' : 'https://webapi.115.com/'
-      if (this.identity !== await accountCookie(base)) throw new Error('登录状态已变更，请重新打开分享')
+      if (this.identity !== await accountCookie(base, undefined, this.restoreBinding)) throw new Error('登录状态已变更，请重新打开分享')
       return
     }
     if (this.identity && await this.loginPair() !== this.identity) throw new Error('登录状态已变更，请重新打开分享')
@@ -631,12 +687,18 @@ export class ShareSession {
       throw new Error('网盘没有返回可用的文件地址')
     }
     const headers: Record<string, string> = {}
-    if (this.link.platform === 'github') return { url: file.download, headers }
     const receipt = this.receipts.get(file.id)
     if (!receipt || receipt.name !== file.name || receipt.size !== file.bytes || receipt.url !== file.download) {
       throw new Error('分享内容已变化，请刷新目录后重新选择')
     }
     if (this.link.platform === 'pan123') return { url: receipt.url, headers: pan123Headers() }
+    if (this.link.platform === 'ilanzou') {
+      headers['Origin'] = 'https://www.ilanzou.com'
+      headers['Referer'] = 'https://www.ilanzou.com/'
+      headers['Accept-Language'] = 'zh-CN'
+      headers['User-Agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+        '(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36'
+    }
     if (this.link.platform === 'aliyun') {
       headers['Referer'] = 'https://www.aliyundrive.com/'
       headers['User-Agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -677,6 +739,16 @@ export class ShareSession {
       finally { this.loginRequired = this.xunlei.loginRequired }
     }
     if (canList(this.link.platform)) {
+      if (this.link.platform === 'c139' && /[?&]linkCode=/.test(this.link.url)) {
+        if (this.disposed) throw new Error('已停止')
+        if (!this.extra) this.extra = new ExtraShares(this.link, '', undefined, this.restoreBinding)
+        try {
+          const rows = await this.extra.list(folder)
+          if (this.disposed) throw new Error('已停止')
+          this.shareId = this.extra.mobileId()
+          return rows
+        } catch (err) { throw this.contentError((err as Error).message) }
+      }
       if (this.link.platform === 'pan115') {
         this.shareId = /\/s\/([a-z0-9]+)(?:[/?#]|$)/i.exec(this.link.url)?.[1] ?? ''
       }
@@ -684,47 +756,34 @@ export class ShareSession {
         await this.checkLogin()
         if (this.disposed) throw new Error('已停止')
         if (folder && path.length && !this.extra?.knowsBaidu(folder)) return this.baiduPath(folder, path, false)
-        if (!this.extra) this.extra = new ExtraShares(this.link, this.identity)
+        if (!this.extra) this.extra = new ExtraShares(this.link, this.identity, undefined, this.restoreBinding)
         const rows = await this.extra.list(folder)
         await this.checkLogin()
         if (this.disposed) throw new Error('已停止')
         return rows
       }
       if (this.disposed) throw new Error('已停止')
+      if (this.link.platform === 'wopan') {
+        // Keep the same resolved share when browsing children or creating
+        // a fresh download session. A short link must not change its target.
+        this.unicom = this.unicom?.fork() ?? new WopanShare(this.link.url, this.link.code)
+      }
       this.extra?.cancel()
       try {
         if (this.link.platform === 'wopan' && folder && !this.content) this.content = new ShareContent(this.link)
-        this.extra = new ExtraShares(this.link, '', this.content)
+        if (this.link.platform === 'tianyi') this.loginRequired = false
+        this.extra = new ExtraShares(this.link, '', this.content, this.restoreBinding, this.unicom)
         return this.register(folder, await this.extra.list(folder))
       } catch (error) {
         const message = (error as Error).message
-        if (this.link.platform === 'wopan') throw this.contentError(message)
+        if (this.link.platform === 'wopan' || this.link.platform === 'tianyi') throw this.contentError(message)
         throw new Error(message)
       }
     }
-    if (this.link.platform === 'github') return this.github(folder)
     const share = /\/s\/([a-z0-9_-]+)/i.exec(this.link.url)
     if (!share) throw new Error('此地址需在网盘网页中打开')
     if (this.link.platform === 'quark' || this.link.platform === 'uc') return this.quark(share[1], folder)
     throw new Error('请使用网盘网页打开')
-  }
-  private async github(dir: string): Promise<DriveFile[]> {
-    const route = githubRoute(this.link.url)
-    const folder = (dir || route.root).split('/').map((part: string) => encodeURIComponent(part)).join('/')
-    const url = route.release ? route.base + '/releases/' + route.root :
-      route.base + '/contents/' + folder + (route.ref ? '?ref=' + encodeURIComponent(route.ref) : '')
-    const result = await this.read(url, { 'User-Agent': 'WenxiOHOS', 'Accept': 'application/vnd.github+json' })
-    let items: HubItem[] = []
-    if (route.release) items = (JSON.parse(result) as Release).assets
-    else if (result.trim().startsWith('[')) items = JSON.parse(result) as HubItem[]
-    else items.push(JSON.parse(result) as HubItem)
-    const out: DriveFile[] = []
-    for (const item of items) {
-      const download = item.browser_download_url || item.download_url || ''
-      out.push({ name: item.name, id: item.path || item.name, folder: item.type === 'dir',
-        bytes: item.size || 0, modified: fileTime(item.updated_at), download: hostOf(download) ? download : '' })
-    }
-    return out
   }
   // Resolving a download never calls a save API.
   private async baiduDownload(file: DriveFile): Promise<DriveSource> {
@@ -763,6 +822,7 @@ export class ShareSession {
   }
 
   async direct(file: DriveFile): Promise<DriveSource> {
+    if (this.restoreBinding) throw new Error('请重新打开分享')
     if (this.disposed) throw new Error('已停止')
     if (this.aliRoute?.fast) throw new Error(FAST_ONLY)
     if (this.xunlei) {

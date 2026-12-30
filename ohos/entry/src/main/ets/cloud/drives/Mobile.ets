@@ -5,6 +5,7 @@ import { packShare } from '../ShareCodec'
 import { RestoreRequest } from './Protocol'
 import { checkRestoreSelection, RestoreTransport, restoreFlags } from './RestoreTransport'
 import { shareReceipt } from '../ShareCapabilities'
+import { publicAllowed } from '../ContentLinks'
 import { FamilyEntry, FamilyRoot, FamilySpaces } from './FamilySpaces'
 import { cookieValue } from './Session'
 import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, record } from './Protocol'
@@ -41,6 +42,31 @@ async function signature(body: string): Promise<string> {
   const digest = await md5(new util.Base64Helper().encodeToStringSync(bytes(ordered)))
   const value = await md5(digest + await md5(time + ':' + random))
   return time + ',' + random + ',' + value.toUpperCase()
+}
+
+// Command lookup, family downloads and share saves use the same account
+// field. Never infer it from user-supplied command text or a family ID.
+export function mobileAccount(cookie: string): string {
+  try {
+    const header = auth(cookie)
+    if (/^Basic [A-Za-z0-9+/]+={0,2}$/.test(header)) {
+      const raw = new util.Base64Helper().decodeSync(header.slice(6))
+      const account = util.TextDecoder.create('utf-8').decodeToString(raw).split(':')[1]
+      if (account && /^[+a-zA-Z0-9_.@-]{1,128}$/.test(account)) return account
+    }
+  } catch {}
+  throw new Error('移动云盘缺少必要的账号信息，请在官网确认授权')
+}
+
+export async function mobileCommandHeaders(cookie: string, plain: string): Promise<Fields> {
+  const authorization = auth(cookie)
+  if (!/^Basic [A-Za-z0-9+/]+={0,2}$/.test(authorization)) throw new Error('请先登录网盘')
+  return { 'Authorization': authorization, 'mcloud-sign': await signature(plain) }
+}
+
+export function mobileLoginExpired(code: string): boolean {
+  return ['401', '1809111401', '200000401', '200000413', '1909011501', '200050432',
+    '1010010002', '200000415', '04000005', '01000003', '01000002', '04510001'].includes(code)
 }
 
 function mobileSaveId(value: string): boolean {
@@ -179,8 +205,18 @@ export class Mobile extends Adapter {
       family ? '/orchestration/familyCloud-rebuild/' : quota ? '/user/disk/' : '/hcy/'
     const reply = await this.http.send({ method: 'POST', path: base + action, body, headers })
     const code = field(reply, ['resultCode', 'code'])
+    if (mobileLoginExpired(code)) throw new Error('移动云盘登录已过期，请重新登录')
+    if (quota && action === 'quota/detail' && code === '04000013' && Object.keys(reply).length === 1) return {}
     if (reply['success'] === false || !['', '0', '0000', '200'].includes(code)) throw new Error('移动云盘拒绝操作')
-    return record(reply['data'])
+    const data = record(reply['data'])
+    if ((action === 'file/list' || action === 'content/v1.2/queryContentList') && !publicAllowed(reply)) {
+      data['CanDownload'] = false
+    }
+    if ((action === 'file/getDownloadUrl' || action === 'content/v1.0/getFileDownLoadURL') &&
+      (!publicAllowed(reply) || !publicAllowed(data) || data['success'] === false || data['error'])) {
+      throw new Error('移动云盘不允许下载此文件')
+    }
+    return data
   }
 
   async share(items: DriveFile[], pass: string, days: number): Promise<string> {
@@ -239,17 +275,7 @@ export class Mobile extends Adapter {
     if (!download && domain && /^[A-Za-z0-9_-]{1,128}$/.test(domain)) {
       return { 'userDomainId': domain, 'accountType': 1 }
     }
-    // The official download route uses the account form. Do not derive
-    // account IDs from paths, filenames or a manually supplied family ID.
-    try {
-      const header = auth(this.login.access)
-      if (/^Basic\s+/.test(header)) {
-        const raw = new util.Base64Helper().decodeSync(header.replace(/^Basic\s+/, ''))
-        const account = util.TextDecoder.create('utf-8').decodeToString(raw).split(':')[1]
-        if (account && /^[+a-zA-Z0-9_.@-]{1,128}$/.test(account)) return { 'account': account, 'accountType': 1 }
-      }
-    } catch {}
-    throw new Error('移动云盘缺少必要的账号信息，请在官网确认授权')
+    return { 'account': mobileAccount(this.login.access), 'accountType': 1 }
   }
 
   private async familyApi(action: string, args: Json): Promise<Json> {
@@ -258,6 +284,7 @@ export class Mobile extends Adapter {
     if (data['result'] !== undefined && data['result'] !== null) {
       const inner = record(data['result'])
       const code = field(inner, ['resultCode', 'code'])
+      if (mobileLoginExpired(code)) throw new Error('移动云盘登录已过期，请重新登录')
       if (inner['success'] === false || !['', '0', '0000', '200'].includes(code)) {
         throw new Error('移动家庭云暂不可用，请重新选择空间')
       }
@@ -308,6 +335,7 @@ export class Mobile extends Adapter {
 
   private async familyFiles(scope: FamilyEntry): Promise<DriveFile[]> {
     const listing = new Listing()
+    let restricted = false
     let current = ''
     for (let page = 1; page <= 100; page++) {
       const info: Json = { 'pageNum': page, 'pageSize': 100 }
@@ -315,6 +343,7 @@ export class Mobile extends Adapter {
         'cloudID': scope.family, 'cloudType': 1, 'catalogID': scope.id, 'pageInfo': info,
         'contentSortType': 0, 'sortDirection': 1 })
       const path = this.checkedPath(scope, field(data, ['path']))
+      if (!publicAllowed(data)) restricted = true
       if (current && current !== path) throw new Error('移动家庭目录已变化，请刷新列表')
       current = path
       const total = this.total(data)
@@ -331,11 +360,13 @@ export class Mobile extends Adapter {
           if (!/^\d+$/.test(size) || !Number.isSafeInteger(Number(size))) throw new Error('移动家庭云文件大小无效')
           listing.add(id, field(row, [dir ? 'catalogName' : 'contentName']), dir, size,
             field(row, ['lastUpdateTime', 'createTime']), thumbnail(this.login.platform, row))
+          if (!publicAllowed(row)) listing.files[listing.files.length - 1].downloadBlocked = true
         }
       }
       const count = listing.files.length - start
       if (total !== undefined && listing.files.length > total) throw new Error('移动家庭云文件数量不一致')
       if (total === undefined ? count < 100 : listing.files.length === total) {
+        if (restricted) listing.files.forEach((file: DriveFile) => { file.downloadBlocked = true })
         return this.spaces.children(listing.files, scope, path)
       }
       if (!count) throw new Error('移动家庭云目录不完整')
@@ -348,20 +379,24 @@ export class Mobile extends Adapter {
     const scope = this.spaces.locate(parent, true)
     if (scope) return this.familyFiles(scope)
     const listing = new Listing()
+    let restricted = false
     let cursor = ''
     do {
       const info: Json = { 'pageSize': 100 }
       if (cursor) info['pageCursor'] = cursor
       const data = await this.api('file/list', { 'pageInfo': info, 'orderBy': 'updated_at', 'orderDirection': 'DESC',
         'parentFileId': parent === '0' ? 'root' : parent, 'imageThumbnailStyleList': ['Small', 'Large'] })
+      if (!publicAllowed(data)) restricted = true
       for (const row of dataRows(data['items'])) {
         listing.add(field(row, ['fileId']), field(row, ['name']), row['type'] === 'folder' ||
           row['isFolder'] === true || Number(row['isFolder']) === 1, field(row, ['size']), field(row, ['updatedAt']), thumbnail(this.login.platform, row))
+        if (!publicAllowed(row)) listing.files[listing.files.length - 1].downloadBlocked = true
       }
       cursor = field(data, ['nextPageCursor'])
       if (cursor.toLowerCase() === 'null') cursor = ''
       if (cursor) listing.next(cursor)
     } while (cursor)
+    if (restricted) listing.files.forEach((file: DriveFile) => { file.downloadBlocked = true })
     return this.spaces.children(listing.files)
   }
 
@@ -392,7 +427,7 @@ export class Mobile extends Adapter {
       'fileId': fileId, 'uploadId': uploadId })
   }
 
-  async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {
+  async writeName(parent: string, name: string, target?: DriveFile, created?: (id: string) => void): Promise<void> {
     this.spaces.writable(target ? [target] : [], parent)
     if (target) await this.api('file/update', { 'fileId': target.id, 'name': name })
     else {
@@ -400,6 +435,7 @@ export class Mobile extends Adapter {
       const result = await this.api('file/create', { 'parentFileId': dest, 'name': name, 'description': '',
         'type': 'folder', 'fileRenameMode': 'force_rename' })
       if (!field(result, ['fileId']) || result['fileId'] === dest) throw new Error('未确认新建文件夹')
+      created?.(field(result, ['fileId']))
     }
   }
 
@@ -425,15 +461,23 @@ export class Mobile extends Adapter {
   }
 
   async direct(item: DriveFile): Promise<string> {
+    if (item.folder || item.downloadBlocked) throw new Error('请选择可下载的文件')
     const scope = this.spaces.locate(item.id, false, item)
-    if (scope) {
-      const data = await this.familyApi('content/v1.0/getFileDownLoadURL', { 'catalogType': 3,
-        'cloudID': scope.family, 'cloudType': 1, 'contentID': scope.id, 'path': scope.path })
-      if (data['contentID'] && field(data, ['contentID']) !== scope.id) throw new Error('移动家庭云文件已变化')
-      return checkLink(field(data, ['downloadURL', 'url']))
+    const data = scope ? await this.familyApi('content/v1.0/getFileDownLoadURL', { 'catalogType': 3,
+      'cloudID': scope.family, 'cloudType': 1, 'contentID': scope.id, 'path': scope.path }) :
+      await this.api('file/getDownloadUrl', { 'fileId': item.id })
+    const id = scope ? 'contentID' : 'fileId'
+    const size = scope ? 'contentSize' : 'size'
+    if ((data[id] !== undefined && field(data, [id]) !== (scope?.id ?? item.id)) ||
+      (item.bytes > 0 && data[size] !== undefined && field(data, [size]) !== String(item.bytes))) {
+      throw new Error(scope ? '移动家庭云文件已变化' : '移动云盘文件已变化，请刷新后再下载')
     }
-    return checkLink(field(await this.api('file/getDownloadUrl', { 'fileId': item.id }), ['downloadUrl', 'url']))
+    return checkLink(field(data, [scope ? 'downloadURL' : 'downloadUrl', 'url']))
   }
 
-  downloadHeaders(_url: string): Fields { return { 'Referer': 'https://yun.139.com/' } }
+  downloadHeaders(_url: string): Fields {
+    return { 'Referer': 'https://yun.139.com/',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+        '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' }
+  }
 }

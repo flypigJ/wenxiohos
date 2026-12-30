@@ -1,5 +1,6 @@
 // The Xunlei and PikPak web clients share the drive/v1 file contract.
-import { DriveFile, contentMd5 } from '../Files'
+import { DriveFile, contentMd5, fileKey } from '../Files'
+import { publicAllowed } from '../ContentLinks'
 import { shareReceipt, wrongShareItems } from '../ShareCapabilities'
 import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, RestoreRequest, checkLink, dataRows, field, query, record } from './Protocol'
 
@@ -28,17 +29,24 @@ function v1RestoreReply(response: Json): Json {
 
 // Xunlei's trace is a JSON string keyed by the original share IDs. Do not
 // mistake a single receipt or a partial trace for a successful multi-select.
-function tracedFiles(result: Json, ids: string[]): string[] {
+function tracedFiles(result: Json, ids: string[], destination: string): string[] {
   const message = '迅雷未确认全部转存结果，请刷新目标目录核对'
   if (result['restore_status'] !== undefined && result['restore_status'] !== 'RESTORE_COMPLETE') throw new Error(message)
+  const target = (id: string): boolean => v1RestoreId(id) && id !== destination && !ids.includes(id)
+  const raw = result['file_id']
+  if (typeof raw === 'number' && !Number.isSafeInteger(raw)) throw new Error(message)
   const single = field(result, ['file_id'])
   const params = result['params'] === undefined ? undefined : record(result['params'])
   const trace = params?.['trace_file_ids']
   if (trace === undefined) {
-    if (ids.length === 1 && v1RestoreId(single)) return [single]
+    if (ids.length === 1 && target(single)) return [single]
     throw new Error(message)
   }
-  if (typeof trace !== 'string' || trace.length > 1024 * 1024) throw new Error(message)
+  // This is a flat ID map. No valid ID contains a colon, and JSON.parse
+  // alone silently keeps only the last occurrence of a duplicate key.
+  if (typeof trace !== 'string' || trace.length > 1024 * 1024 || trace.match(/:/g)?.length !== ids.length) {
+    throw new Error(message)
+  }
   let mapping: Json
   try { mapping = record(JSON.parse(trace) as Object) } catch { throw new Error(message) }
   const saved = ids.map((id: string) => {
@@ -47,7 +55,7 @@ function tracedFiles(result: Json, ids: string[]): string[] {
     return field(mapping, [id])
   })
   if (Object.keys(mapping).length !== ids.length || new Set<string>(saved).size !== ids.length ||
-    saved.some((id: string) => !v1RestoreId(id)) || (ids.length === 1 && single && single !== saved[0])) {
+    saved.some((id: string) => !target(id)) || (ids.length === 1 && single && single !== saved[0])) {
     throw new Error(message)
   }
   return saved
@@ -93,6 +101,7 @@ export class DriveV1 extends Adapter {
 
   async list(parent: string): Promise<DriveFile[]> {
     const result = new Listing()
+    let restricted = false
     const xunlei = this.login.platform === 'xunlei'
     let cursor = ''
     do {
@@ -100,15 +109,17 @@ export class DriveV1 extends Adapter {
         'limit': xunlei ? '100' : '500', 'with_audit': String(xunlei), 'filters': '{"trashed":{"eq":false}}' }
       params['thumbnail_size'] = xunlei ? 'SIZE_LARGE' : 'SIZE_SMALL'
       const response = await this.call('GET', FILES + '?' + query(params))
+      if (!publicAllowed(response)) restricted = true
       for (const row of dataRows(response['files'])) {
         const kind = field(row, ['kind'])
         if (kind !== 'drive#file' && kind !== 'drive#folder') throw new Error('无法确认项目类型')
         if (row['trashed'] === true) continue
         const container = row['parent_id']
-        if (xunlei && container !== undefined && (typeof container !== 'string' && container !== 0 ||
+        if (container !== undefined && (typeof container !== 'string' && container !== 0 ||
           (String(container) || '0') !== (parent || '0'))) throw new Error('文件所在目录已变化，请刷新')
         result.add(field(row, ['id']), field(row, ['name']), kind === 'drive#folder',
           field(row, ['size']), field(row, ['modified_time', 'updated_time', 'created_time']), thumbnail(this.login.platform, row))
+        if (!publicAllowed(row)) result.files[result.files.length - 1].downloadBlocked = true
         if (xunlei && kind === 'drive#file') {
           let digest = ''
           for (const key of ['hash', 'hashes']) {
@@ -126,6 +137,7 @@ export class DriveV1 extends Adapter {
       cursor = field(response, ['next_page_token'])
       if (cursor) result.next(cursor)
     } while (cursor)
+    if (restricted) result.files.forEach((file: DriveFile) => { file.downloadBlocked = true })
     return result.files
   }
 
@@ -194,13 +206,13 @@ export class DriveV1 extends Adapter {
         'share_id': share, 'pass_code_token': token, 'file_ids': ids.slice(start, start + size),
         'ancestor_ids': ancestors, 'parent_id': parent, 'specify_parent_id': true
       }))
-      if (!pikpak) return tracedFiles(result, ids)
+      if (!pikpak) return tracedFiles(result, ids, destination)
       await this.waitForRestore(field(result, ['restore_task_id']))
     }
     return []
   }
 
-  async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {
+  async writeName(parent: string, name: string, target?: DriveFile, created?: (id: string) => void): Promise<void> {
     if (target) {
       await this.call('PATCH', FILES + '/' + encodeURIComponent(target.id), { 'name': name })
       return
@@ -212,6 +224,7 @@ export class DriveV1 extends Adapter {
     if (!field(folder, ['id']) || folder['kind'] && folder['kind'] !== 'drive#folder') {
       throw new Error('创建结果未确认，请刷新目录')
     }
+    created?.(field(folder, ['id']))
   }
 
   async change(items: DriveFile[], destination?: string): Promise<void> {
@@ -223,19 +236,44 @@ export class DriveV1 extends Adapter {
       if (xunlei) target['space'] = ''
       body['to'] = target
     }
-    await this.call('POST', FILES + (destination ? ':batchMove' : ':batchTrash'), body)
+    const expected = xunlei && destination ? items.map(fileKey) : []
+    const receipt = await this.call('POST', FILES + (destination ? ':batchMove' : ':batchTrash'), body)
+    if (!xunlei || !destination) return
+    if (receipt['success'] === false) throw new Error('迅雷拒绝移动，请核对文件和目标目录')
+    // Acceptance is asynchronous. Confirm a single target snapshot, never
+    // replay the write or combine hits from different poll attempts.
+    for (let attempt = 0; attempt < 8; attempt++) {
+      if (attempt) await new Promise<void>((resolve) => setTimeout(resolve, 750))
+      const found = new Set<string>((await this.list(destination)).map(fileKey))
+      if (expected.every((key: string) => found.has(key))) return
+    }
+    throw new Error('迅雷已受理移动，列表尚未更新，请稍后刷新确认')
   }
 
   async direct(item: DriveFile): Promise<string> {
+    if (!item.id || item.folder || item.space || item.downloadBlocked) throw new Error('请选择可下载的文件')
     const params = this.login.platform === 'xunlei' ?
       '_magic=2021&usage=PLAY&thumbnail_size=SIZE_LARGE&with=hdr10&with=subtitle_files&with=task&with=public_share_tag' :
       'thumbnail_size=SIZE_SMALL'
     const data = await this.call('GET', FILES + '/' + encodeURIComponent(item.id) + '?' + params)
-    if (data['id'] && data['id'] !== item.id || item.bytes > 0 && data['size'] && Number(data['size']) !== item.bytes) {
+    if (!publicAllowed(data) || data['success'] === false || data['trashed'] === true) throw new Error('网盘不允许下载此文件')
+    if ((data['id'] !== undefined && field(data, ['id']) !== item.id) ||
+      (data['kind'] !== undefined && data['kind'] !== 'drive#file') ||
+      (item.bytes > 0 && data['size'] !== undefined && field(data, ['size']) !== String(item.bytes))) {
       throw new Error('文件已发生变化，请刷新后再下载')
     }
     const links = data['links'] ? record(data['links']) : undefined
     const download = links ? links['application/octet-stream'] : undefined
+    if (download && !publicAllowed(download)) throw new Error('网盘不允许下载此文件')
     return checkLink((download ? field(record(download), ['url']) : '') || field(data, ['web_content_link']))
+  }
+
+  downloadHeaders(_url: string): Fields {
+    // These are the upstream download profiles. No web account fields or
+    // device verification headers accompany the resulting CDN request.
+    return { 'User-Agent': this.login.platform === 'pikpak' ? 'ANDROID-com.pikcloud.pikpak/1.21.0' :
+      'ANDROID-com.xunlei.downloadprovider/8.31.0.9726 netWorkType/5G appid/40 deviceName/Xiaomi_M2004j7ac ' +
+      'deviceModel/M2004J7AC OSVersion/12 protocolVersion/301 platformVersion/10 sdkVersion/512000 ' +
+      'Oauth2Client/0.9 (Linux 4_14_186-perf-gddfs8vbb238b) (JAVA 0)' }
   }
 }

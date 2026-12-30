@@ -3,7 +3,9 @@ import { SymbolGlyphModifier } from '@kit.ArkUI'
 import { pressLight } from '../core/TouchLight'
 import { touchFeedback } from '../core/Feedback'
 import { kind } from '../core/Links'
+import { TemporaryCopies, TemporaryReview } from '../cloud/TemporaryCopies'
 import { FileGlyph } from '../cloud/FileIcons'
+import { UploadQueue } from '../cloud/uploads/UploadQueue'
 import { IconAction, EmptyList, Sections } from '../core/Controls'
 import { common } from '@kit.AbilityKit'
 import { extension, mimeOf } from '../media/MediaFormat'
@@ -17,6 +19,137 @@ import { limitsFor, active, canPause, canResume, displaySize, Download, isMedia,
 
 interface TaskView { item: Download }
 interface GroupView { group: TransferSection }
+interface ConnectionProfile { id: string; label: string }
+interface TransferFact { title: string; value: string }
+
+function connectionProfiles(): ConnectionProfile[] {
+  const profiles: ConnectionProfile[] = [{ id: '', label: '全局默认' }]
+  for (const p of providers) {
+    if (!limitsFor(p.id).length) continue
+    profiles.push({ id: p.id, label: p.id === 'quark' ? '夸克直链' : p.label })
+    if (p.id === 'quark') profiles.push({ id: 'quark_fast', label: '夸克快传' })
+  }
+  return profiles
+}
+
+function settingNumber(text: string, min: number, max: number, allowZero: boolean): number {
+  if (!/^\d{1,8}$/.test(text)) return -1
+  const n = Number(text)
+  if (n === 0 && allowZero) return 0
+  return n >= min && n <= max ? n : -1
+}
+
+function rangeNote(reason: string): string {
+  switch (reason) {
+    case 'manual-single': return '已选择单路'
+    case 'rate-cap': return '已设置限速'
+    case 'small-file': return '文件小于 16 MB'
+    case 'unknown-size': return '文件大小未知'
+    case 'unsupported': return '此来源不支持分片'
+    case 'insecure-url': return '直链未使用 HTTPS'
+    case 'pool-unavailable': return '流式连接不可用'
+    case 'range-ignored': return '服务器返回了完整文件'
+    case 'no-validator': return '缺少可靠的文件版本标识'
+    case 'version-changed': return '远端文件版本已变化'
+    case 'range-mismatch': return '响应范围不匹配'
+    case 'content-encoding': return '服务器压缩了分片'
+    case 'limited': return '服务器限制请求'
+    case 'denied': return '下载地址已失效'
+    case 'transient': return '传输中断'
+    case 'offline': return '网络连接中断'
+    case 'storage': return '文件写入失败'
+    case 'system-owned': return '已由系统接管'
+    case 'reservation-mismatch':
+    case 'reservation-unavailable': return '原任务无法恢复'
+    case 'request-failed': return '分片请求失败'
+    case 'invalid': return '分片校验失败'
+    default: return ''
+  }
+}
+
+// Display only measured numbers and known labels. Task titles, URLs, account
+// identifiers, temporary object keys and raw provider errors stay outside.
+function transferFacts(item: Download): TransferFact[] {
+  const facts: TransferFact[] = []
+  if (item.platform === 'quark') facts.push({ title: '下载方式', value: item.fast ? '夸克快传' : '夸克直链' })
+  if (item.platform) facts.push({ title: '临时转存', value: item.temporary ? '是' : '否' })
+  const mode = item.transport === 'stream' ? '流式分片' : item.transport === 'agent-ranges' ? '系统分片' :
+    item.transport === 'public' ? '公开直链分片' : item.transport === 'system' ? '系统下载' : ''
+  if (mode) facts.push({ title: '传输方式', value: mode })
+  const note = rangeNote(item.rangeReason)
+  if (note) facts.push({ title: '分片状态', value: note })
+  if (item.phase === Phase.Running) facts.push({ title: '当前速度', value: displaySize(item.rate) + '/s' })
+  facts.push({ title: '限速', value: item.limit > 0 ? displaySize(item.limit * 1024) + '/s' : '不限速' })
+  if (Number.isInteger(item.peakLanes) && item.peakLanes > 0) {
+    facts.push({ title: '本次请求并发峰值', value: item.peakLanes + ' 路' })
+    facts.push({ title: '本次接收并发峰值', value: Number.isInteger(item.usedLanes) && item.usedLanes > 0 ?
+      item.usedLanes + ' 路' : '暂无数据' })
+  }
+  if (['1.0', '1.1', '2', '2.0', '3', '3.0'].includes(item.httpVersion)) {
+    facts.push({ title: '探测协议', value: 'HTTP/' + item.httpVersion })
+  }
+  if (Number.isInteger(item.httpStatus) && item.httpStatus >= 100 && item.httpStatus <= 599) {
+    facts.push({ title: '探测状态码', value: item.httpStatus.toString() })
+  }
+  if (Number.isInteger(item.timedRanges) && item.timedRanges > 0 && Number.isInteger(item.tlsRanges) &&
+    item.tlsRanges >= 0 && item.tlsRanges <= item.timedRanges) {
+    facts.push({ title: '有 TLS 握手耗时的分片', value: item.tlsRanges + ' / ' + item.timedRanges })
+  }
+  if (Number.isInteger(item.retries) && item.retries >= 0) {
+    facts.push({ title: '应用累计重试', value: item.retries + ' 次' })
+  }
+  return facts
+}
+
+@Component
+struct TransferNumber {
+  @Prop title: string = ''
+  @Prop hint: string = ''
+  @Prop min: number = 0
+  @Prop max: number = 0
+  @Prop allowZero: boolean = false
+  @Prop @Watch('resetDraft') value: number = 0
+  @State private draft: string = ''
+  private pending: boolean = false
+  change: (value: number) => void = () => {}
+
+  aboutToAppear(): void { this.resetDraft() }
+
+  private resetDraft(): void {
+    if (!this.pending) this.draft = this.value.toString()
+  }
+
+  private applyValue(): void {
+    // Done can be followed by a blur. Commit the same edit exactly once.
+    if (!this.pending) return
+    this.pending = false
+    const n = settingNumber(this.draft, this.min, this.max, this.allowZero)
+    if (n < 0) {
+      this.resetDraft()
+      this.getUIContext().getPromptAction().showToast({ message: '请输入' + (this.allowZero ? ' 0 或' : '') +
+        ' ' + this.min + ' 至 ' + this.max + ' 的整数' })
+      return
+    }
+    this.draft = n.toString()
+    if (n !== this.value) this.change(n)
+  }
+
+  build() {
+    Row({ space: 8 }) {
+      Column({ space: 2 }) {
+        Text(this.title).fontSize(16).fontColor($r('app.color.ink'))
+        Text(this.hint).fontSize(12).fontColor($r('app.color.muted'))
+      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      TextInput({ text: this.draft }).type(InputType.Number).selectAll(true).enterKeyType(EnterKeyType.Done)
+        .width(this.max > 100 ? 112 : 76).height(40).padding({ left: 8, right: 8 })
+        .backgroundColor($r('app.color.soft')).fontColor($r('app.color.ink')).fontSize(16)
+        .textAlign(TextAlign.Center).accessibilityText(this.title)
+        .onChange((value: string) => { this.pending = true; this.draft = value })
+        .onSubmit(() => this.applyValue())
+        .onEditChange((editing: boolean) => { if (!editing) this.applyValue() })
+    }.width('100%').constraintSize({ minHeight: 72 }).padding({ top: 8, bottom: 8 })
+  }
+}
 
 @Component
 struct TransferChoice {
@@ -47,16 +180,27 @@ export struct TransferPanel {
   @State private expanded: string[] = []
   @State private selected: string[] = []
   @State private settings: boolean = false
+  @State private reviews: TemporaryReview[] = []
+  private viewCopy?: TemporaryReview
+  onTemporary: (platform: string, id: string) => void = () => {}
+  @State private inspecting: boolean = false
+  @State private facts: TransferFact[] = []
+  private inspectedId: string = ''
   @State @Watch('groupDownloads') private tab: number = 0
   @State private uploads: boolean = false
   @State private concurrent: number = 3
+  @State private crossConcurrent: number = 3
   @State private limit: number = 0
-  private readonly rates: number[] = [0, 256, 1024, 4096]
+  @State private retries: number = 64
   @State private lanes: number = 0
   @State private profile: number = 0
-  private readonly profiles: Provider[] = providers.filter((p: Provider) => limitsFor(p.id).length > 0)
+  private readonly profiles: ConnectionProfile[] = connectionProfiles()
   @State private parallel: boolean = false
   @State private wifi: boolean = false
+  @State private quarkFast: boolean = true
+  @State private quarkGuest: boolean = false
+  @State private ucGuest: boolean = true
+  @State private temporaryShares: boolean = true
   @State private throughput: number = 0
   @State private warning: string = ''
   @State private exporting: string = ''
@@ -102,12 +246,24 @@ export struct TransferPanel {
   private refresh(): void {
     const config = Queue.options()
     this.concurrent = config.concurrency
+    this.crossConcurrent = config.crossTransferConcurrent
     this.limit = config.limit
+    this.retries = config.retryLimit
     this.wifi = config.wifi
     this.parallel = config.parallel
+    this.quarkFast = config.quarkFast
+    this.quarkGuest = config.quarkGuest
+    this.ucGuest = config.ucGuest
+    this.temporaryShares = config.temporaryShares
     this.lanes = Queue.connectionSetting(this.profileId())
-    this.warning = Queue.warning
+    this.warning = Queue.warning || Queue.cleanupWarning
+    if (this.settings) this.refreshReviews()
     this.rows = Queue.all()
+    if (this.inspecting) {
+      const current = this.rows.find((row: Download) => row.tid === this.inspectedId)
+      if (current) this.facts = transferFacts(current)
+      else this.inspecting = false
+    }
     this.groupDownloads()
     let total = 0
     for (const item of this.rows) {
@@ -210,9 +366,26 @@ export struct TransferPanel {
     return this.rows.filter((row: Download) => this.selected.includes(row.tid))
   }
 
-  private update(max: number, wifi: boolean, limit: number): void {
-    Queue.configure(max, wifi, limit, this.parallel, Queue.options().driveConnections)
+  private update(max: number, wifi: boolean, limit: number, parallel: boolean, retries: number): void {
+    Queue.configure(max, wifi, limit, parallel, Queue.options().driveConnections, retries)
     this.refresh()
+  }
+
+  private updateUploads(count: number): void {
+    Queue.configureCrossTransfer(count)
+    this.crossConcurrent = Queue.options().crossTransferConcurrent
+    UploadQueue.setConcurrency(this.crossConcurrent)
+  }
+
+  private sources(fast: boolean, quark: boolean, uc: boolean, temporary: boolean): void {
+    Queue.configureSources(fast, quark, uc, temporary)
+    this.refresh()
+  }
+
+  private inspect(item: Download): void {
+    this.inspectedId = item.tid
+    this.facts = transferFacts(item)
+    this.inspecting = true
   }
 
   private exportable(group: TransferSection): boolean {
@@ -288,21 +461,15 @@ export struct TransferPanel {
         .onClick(() => { this.save(item) })
       MenuItem({ content: '用其他应用打开', symbolEndIcon: this.menuIcon($r('sys.symbol.share')) })
         .onClick(() => { this.open(item, true) })
+      MenuItem({ content: '下载详情', symbolEndIcon: this.menuIcon($r('sys.symbol.doc_text')) })
+        .onClick(() => this.inspect(item))
       MenuItem({ content: '多选', symbolEndIcon: this.menuIcon($r('sys.symbol.checkmark_circle')) })
         .onClick(() => this.toggle(item.tid))
     }
   }
 
   private profileId(): string {
-    return this.profiles[this.profile - 1]?.id ?? ''
-  }
-
-  private profileLabels(): string[] {
-    return ['全局默认'].concat(this.profiles.map((item: Provider) => item.label))
-  }
-
-  private rateName(value: number): string {
-    return !value ? '不限速' : value % 1024 === 0 ? (value / 1024) + ' MB/s' : value + ' KB/s'
+    return this.profiles[this.profile]?.id ?? ''
   }
 
   private laneName(lanes: number): string {
@@ -311,27 +478,34 @@ export struct TransferPanel {
   }
 
   @Builder
-  preferences() {
+  private divider() {
+    Divider().strokeWidth(0.5).color($r('app.color.files_divider'))
+  }
+
+  @Builder
+  private settingSwitch(title: string, hint: string, read: () => boolean, change: (value: boolean) => void) {
+    Row({ space: 12 }) {
+      Column({ space: 2 }) {
+        Text(title).fontSize(16).fontColor($r('app.color.ink'))
+        if (hint) {
+          Text(hint).fontSize(12).fontColor($r('app.color.muted'))
+        }
+      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      Toggle({ type: ToggleType.Switch, isOn: read() }).selectedColor('#0A59F7')
+        .accessibilityText(title).onChange(change)
+    }.width('100%').constraintSize({ minHeight: hint ? 72 : 52 }).padding({ top: 6, bottom: 6 })
+  }
+
+  @Builder
+  private connections() {
     Column({ space: 10 }) {
-      Row() {
-        Text('同时下载').fontColor($r('app.color.ink')).layoutWeight(1)
-        IconAction({ glyph: $r('sys.symbol.minus'), label: '减少', action: () => this.update(this.concurrent - 1, this.wifi, this.limit) })
-        Text(this.concurrent.toString()).width(40).textAlign(TextAlign.Center).fontColor($r('app.color.ink'))
-        IconAction({ glyph: $r('sys.symbol.plus'), label: '增加', action: () => this.update(this.concurrent + 1, this.wifi, this.limit) })
-      }.width('100%')
-      Row() {
-        Text('仅 Wi-Fi 下载').fontColor($r('app.color.ink')).layoutWeight(1)
-        Toggle({ type: ToggleType.Switch, isOn: this.wifi })
-          .selectedColor('#0A59F7')
-          .onChange((value: boolean) => this.update(this.concurrent, value, this.limit))
-      }.width('100%')
-      Text('单文件并发上限').fontColor($r('app.color.ink'))
+      Text('单文件并发上限').fontSize(16).fontColor($r('app.color.ink'))
       Row({ space: 8 }) {
-        Select(this.profileLabels().map((label: string): SelectOption => { return { value: label } }))
-          .selected(this.profile).value(this.profileLabels()[this.profile]).font({ size: 14 })
+        Select(this.profiles.map((p: ConnectionProfile): SelectOption => { return { value: p.label } }))
+          .selected(this.profile).value(this.profiles[this.profile].label).font({ size: 14 })
           .layoutWeight(1).accessibilityText('选择网盘')
           .onSelect((idx: number) => {
-            if (idx < 0 || idx > this.profiles.length) return
+            if (idx < 0 || idx >= this.profiles.length) return
             this.profile = idx
             this.lanes = Queue.connectionSetting(this.profileId())
           })
@@ -346,30 +520,117 @@ export struct TransferPanel {
             this.lanes = Queue.connectionSetting(id)
           })
       }.width('100%')
-      Row() {
-        Text('公开直链分片').fontColor($r('app.color.ink')).layoutWeight(1)
-        Toggle({ type: ToggleType.Switch, isOn: this.parallel })
-          .selectedColor('#0A59F7')
-          .onChange((value: boolean) => {
-            this.parallel = value
-            this.update(this.concurrent, this.wifi, this.limit)
-          })
-      }.width('100%')
-      Row() {
-        Text('每项限速').fontColor($r('app.color.ink')).layoutWeight(1)
-        Select(this.rates.map((rate: number): SelectOption => { return { value: this.rateName(rate) } }))
-          .selected(this.rates.indexOf(this.limit)).value(this.rateName(this.limit)).font({ size: 14 })
-          .accessibilityText('每项限速').onSelect((idx: number) => {
-            if (idx >= 0 && idx < this.rates.length) this.update(this.concurrent, this.wifi, this.rates[idx])
-          })
-      }.width('100%')
-      Text('网络、并发上限和限速设置对新任务生效。').fontSize(12).fontColor($r('app.color.muted'))
-    }
-    .padding(16)
-    .width('100%')
-    .alignItems(HorizontalAlign.Start)
-    .backgroundColor($r('app.color.surface'))
-    .borderRadius(18)
+    }.alignItems(HorizontalAlign.Start).width('100%').padding({ top: 14, bottom: 14 })
+  }
+
+  private refreshReviews(): void {
+    const next = TemporaryCopies.reviews()
+    if (this.reviews.length !== next.length || next.some((r: TemporaryReview, i: number) =>
+      r.id !== this.reviews[i].id || r.ready !== this.reviews[i].ready)) this.reviews = next
+  }
+
+  @Builder
+  private retained(row: TemporaryReview) {
+    Row({ space: 6 }) {
+      Column({ space: 3 }) {
+        Text(providers.find((p: Provider) => p.id === row.platform)?.label ?? '网盘').fontSize(15)
+          .fontColor($r('app.color.ink')).maxLines(1)
+        Text(row.path).fontColor($r('app.color.muted')).fontSize(12)
+          .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      if (row.ready) {
+        IconAction({ glyph: $r('sys.symbol.arrow_clockwise'), label: '重新检查临时副本', action: () => {
+          if (TemporaryCopies.recheck(row.id)) this.toast('正在重新核对')
+          else this.refreshReviews()
+        } })
+      }
+      IconAction({ glyph: $r('sys.symbol.folder'), label: '查看临时目录', action: () => {
+        this.viewCopy = row
+        this.settings = false
+      } })
+    }.width('100%').padding({ top: 8, bottom: 8 })
+  }
+
+  @Builder
+  preferences() {
+    Column({ space: 12 }) {
+      Column() {
+        this.settingSwitch('仅 Wi-Fi 下载', '', () => this.wifi, (value: boolean) => {
+          this.update(this.concurrent, value, this.limit, this.parallel, this.retries)
+        })
+        this.divider()
+        TransferNumber({ title: '同时下载', hint: '1 至 32 个任务', min: 1, max: 32, value: this.concurrent,
+          change: (n: number) => this.update(n, this.wifi, this.limit, this.parallel, this.retries) })
+        this.divider()
+        TransferNumber({ title: '同时上传与复制', hint: '上传与跨网盘复制合计 1 至 8 个任务', min: 1, max: 8,
+          value: this.crossConcurrent, change: (n: number) => this.updateUploads(n) })
+        this.divider()
+        TransferNumber({ title: '每项限速 (KB/s)', hint: '0 不限速，最低 16 KB/s', min: 16, max: 10000000,
+          allowZero: true, value: this.limit,
+          change: (n: number) => this.update(this.concurrent, this.wifi, n, this.parallel, this.retries) })
+        this.divider()
+        TransferNumber({ title: '分片重试上限', hint: '每个分片 0 至 64 次', min: 0, max: 64, value: this.retries,
+          change: (n: number) => this.update(this.concurrent, this.wifi, this.limit, this.parallel, n) })
+        this.divider()
+        this.connections()
+      }.width('100%').padding({ left: 12, right: 12 }).borderRadius(16)
+        .backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
+      Text('下载方式').fontSize(14).fontColor($r('app.color.muted')).padding({ left: 12 })
+      Column() {
+        this.settingSwitch('夸克快传', '仅用于夸克个人网盘文件', () => this.quarkFast, (value: boolean) => {
+          this.sources(value, this.quarkGuest, this.ucGuest, this.temporaryShares)
+        })
+        this.divider()
+        this.settingSwitch('夸克游客直下', '适用于不超过 50 MB 的分享文件', () => this.quarkGuest, (value: boolean) => {
+          this.sources(this.quarkFast, value, this.ucGuest, this.temporaryShares)
+        })
+        this.divider()
+        this.settingSwitch('UC 游客直下', '', () => this.ucGuest, (value: boolean) => {
+          this.sources(this.quarkFast, this.quarkGuest, value, this.temporaryShares)
+        })
+        this.divider()
+        this.settingSwitch('分享临时转存', '下载或预览结束后，自动清理已核实的副本', () => this.temporaryShares,
+          (value: boolean) => { this.sources(this.quarkFast, this.quarkGuest, this.ucGuest, value) })
+        this.divider()
+        this.settingSwitch('公开直链分片', '', () => this.parallel, (value: boolean) => {
+          this.update(this.concurrent, this.wifi, this.limit, value, this.retries)
+        })
+      }.width('100%').padding({ left: 12, right: 12 }).borderRadius(16)
+        .backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
+      if (this.reviews.length > 0) {
+        Column() {
+          Text('待核对的临时副本').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+            .margin({ top: 12, bottom: 4 })
+          ForEach(this.reviews, (row: TemporaryReview) => {
+            this.retained(row)
+          }, (row: TemporaryReview) => row.id + String(row.ready))
+        }.alignItems(HorizontalAlign.Start).width('100%').padding({ left: 12, right: 12 }).borderRadius(16)
+          .backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
+      }
+      Text('网络、并发上限、限速和重试设置对新任务生效。').fontSize(12).fontColor($r('app.color.muted'))
+        .padding({ left: 12, right: 12 })
+    }.width('100%').alignItems(HorizontalAlign.Start).padding({ top: 8, left: 16, right: 16, bottom: 24 })
+  }
+
+  @Builder
+  private diagnostics() {
+    Column({ space: 12 }) {
+      Column() {
+        ForEach(this.facts, (fact: TransferFact, index: number) => {
+          if (index) { this.divider() }
+          Row({ space: 12 }) {
+            Text(fact.title).fontSize(15).fontColor($r('app.color.ink')).layoutWeight(1)
+            Text(fact.value).fontSize(14).fontColor($r('app.color.muted')).textAlign(TextAlign.End)
+              .constraintSize({ maxWidth: '55%' })
+          }.width('100%').constraintSize({ minHeight: 48 }).padding({ top: 6, bottom: 6 })
+        }, (fact: TransferFact, index: number) => index + ':' + fact.title + ':' + fact.value)
+      }.padding({ left: 12, right: 12 }).width('100%').borderRadius(16)
+        .backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
+      TransferChoice({ title: '多选', tap: () => {
+        this.inspecting = false
+        this.toggle(this.inspectedId)
+      } })
+    }.width('100%').padding({ top: 8, left: 16, right: 16, bottom: 24 })
   }
 
   @Builder
@@ -391,7 +652,12 @@ export struct TransferPanel {
         })
     } else {
       Column() { this.taskRow({ item: view.item }) }.width('100%')
-        .gesture(LongPressGesture().onAction(() => { touchFeedback(); this.toggle(view.item.tid) }))
+        .accessibilityDescription(this.selected.length ? '长按切换选中状态' : '长按查看下载详情')
+        .gesture(LongPressGesture().onAction(() => {
+          touchFeedback()
+          if (this.selected.length) this.toggle(view.item.tid)
+          else this.inspect(view.item)
+        }))
     }
   }
 
@@ -554,11 +820,17 @@ export struct TransferPanel {
               })
             })
         }
-        if (!this.uploads && !this.selected.length) {
+        if (!this.selected.length) {
           IconAction({ glyph: this.settings ? $r('sys.symbol.xmark') : $r('sys.symbol.gearshape'),
-            label: this.settings ? '收起' : '下载设置', action: () => { this.settings = !this.settings } })
+            label: this.settings ? '收起' : '传输设置', action: () => { this.refreshReviews(); this.settings = !this.settings } })
         }
       }.width('100%').height(48)
+        .bindSheet($$this.settings, this.preferences(), { height: SheetSize.LARGE,
+          title: { title: '传输设置' }, showClose: true, onDisappear: () => {
+            const row = this.viewCopy
+            this.viewCopy = undefined
+            if (row && this.activeTab && !this.settings) this.onTemporary(row.platform, row.id)
+          } })
       if (this.selected.length > 0) {
         Row({ space: 6 }) {
           TransferChoice({ title: '取消 ' + this.selected.length, tap: () => { this.selected = [] } })
@@ -575,8 +847,8 @@ export struct TransferPanel {
       }
     }.width('100%').height('100%').backgroundColor(Color.Transparent)
       .padding({ left: 16, right: 16, top: 16 })
-      .bindSheet($$this.settings, this.preferences(), { height: SheetSize.FIT_CONTENT,
-        title: { title: '下载设置' }, showClose: true })
+      .bindSheet($$this.inspecting, this.diagnostics(), { height: SheetSize.FIT_CONTENT,
+        title: { title: '下载详情' }, showClose: true })
   }
 
   @Builder

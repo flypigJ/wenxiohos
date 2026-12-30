@@ -41,7 +41,7 @@ export class DirectorySearch {
   constructor(platform: string, owner?: Personal, share?: ShareSession) {
     this.owner = owner
     this.source = share
-    this.current = platform === 'github' ? (): boolean => true : AccountStore.watching(platform)
+    this.current = AccountStore.watching(platform)
   }
 
   valid(): boolean {

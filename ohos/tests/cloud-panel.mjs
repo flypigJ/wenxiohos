@@ -22,7 +22,7 @@ test('multi-select download follows the selected rows, independent of unselected
     { id:'denied', downloadBlocked:true, download:'https://example.invalid/no' },
     { id:'space', folder:true, space:true }, { id:'folder', folder:true }
   ]
-  for (const platform of ['github','quark']) {
+  for (const platform of ['aliyun','quark']) {
     for (const supported of [false,true]) {
       const view = Object.assign(new P(), { items:rows, visible:rows, link:{platform}, downloadable:()=>supported })
       const rowMenu = Object.assign(new List(), { downloadable:supported, platform })

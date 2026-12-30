@@ -76,7 +76,7 @@ test('share scans only list through an independent fork, preserving the viewport
   const share={fork(){forks++
     return {list:async id=>{assert.equal(id,'d'); return [file('f','name.txt')]},cancel:()=>{cancels++}}
   }}
-  const task=new DirectorySearch('github',undefined,share)
+  const task=new DirectorySearch('quark',undefined,share)
   const result=await task.start([],[file('h','name.txt'),folder('d')],'name')
   assert.equal(forks,1)
   assert.equal(cancels,1)

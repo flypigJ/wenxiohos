@@ -49,6 +49,23 @@ function scenario(replies,probes=[],version=26) {
 }
 const ticket=()=>success({list:[grant(v2)]})
 
+test('Wopan suppresses denied personal downloads and honors a final refusal on a share',async()=>{
+  for(const patch of [{canDownload:false},{fid:''},{restricted:true},{parentDirectoryId:'wrong'}]) {
+    const s=scenario([listing({...row,...patch})])
+    const [file]=await s.drive.list('rootdir')
+    assert.equal(file.downloadBlocked,true)
+    await assert.rejects(s.drive.direct(file),/对应文件/)
+    assert.deepEqual(s.operations(),['QueryAllFiles'])
+  }
+  for(const data of [{list:[grant(v2,{canDownload:false})]},{list:[grant(v2)],success:false},
+      {list:[grant(v2,{status:'denied'})]},{list:[grant(v2,{code:403})]}]){
+    const s=scenario([success(data)])
+    await assert.rejects(s.drive.downloadByFid(row.fid),/未授权/)
+    assert.deepEqual(s.operations(),['GetDownloadUrlV2'])
+    assert.equal(s.edge.length,0)
+  }
+})
+
 test('Wopan retries a verified personal file only after a terminal node outage, preserving the returned signed URL',async()=>{
   for(const legacy of [[grant(replacement)],JSON.stringify([grant(replacement)]),{list:[grant(replacement)]}]){
     const s=scenario([listing(),ticket(),listing(),success(legacy)],[unavailable,range()])

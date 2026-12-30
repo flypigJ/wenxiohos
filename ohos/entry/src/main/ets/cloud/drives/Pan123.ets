@@ -3,6 +3,7 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { contentMd5, DriveFile, fileKey } from '../Files'
 import { publicAllowed } from '../ContentLinks'
 import { Pan123Content, pan123Headers, pan123Original } from '../Pan123Content'
+import { Pan123Listing } from '../Pan123Listing'
 import { RestoreRequest, RestoreDetail } from './Protocol'
 import { checkRestoreSelection, RestoreTransport } from './RestoreTransport'
 import { shareReceipt, wrongExpiry } from '../ShareCapabilities'
@@ -141,10 +142,12 @@ function checkPanTask(data: Json, task: string, source: PanSave, target: string)
 export class Pan123 extends Adapter {
   private restoring?: RestoreTransport
   private content?: Pan123Content
+  private pages?: Pan123Listing
   private retired: boolean = false
 
   close(): void {
     this.retired = true
+    this.pages?.close()
     this.restoring?.close()
     this.content?.cancel()
     super.close()
@@ -168,7 +171,9 @@ export class Pan123 extends Adapter {
         tasks.add(task)
         checkPanTask(created, task, job, destination)
         const result = await this.pollSave(port, uuid, task, job, destination)
-        if (result && saved.includes(result)) throw new Error('123 转存结果编号重复，请核对目录')
+        if (result && (result === destination || saved.includes(result) || jobs.some((source: PanSave) => source.id === result))) {
+          throw new Error('123 转存结果编号不明确，请核对目录')
+        }
         saved.push(result)
       }
       return saved
@@ -198,8 +203,10 @@ export class Pan123 extends Adapter {
         id = value
       }
       if (data['finished'] !== undefined && !['1', 'true'].includes(String(data['finished']))) continue
+      // The task endpoint also uses generic file IDs to signal completion.
+      // Only newFileId explicitly identifies the copy for later removal.
       if (data['finished'] !== undefined || ['2', '3'].includes(status) ||
-        ['success', 'done', '2'].includes(state) || id) return id
+        ['success', 'done', '2'].includes(state) || id) return data['newFileId'] === undefined ? '' : id
     }
     throw new Error('123 转存任务超时，请稍后刷新网盘确认')
   }
@@ -218,13 +225,16 @@ export class Pan123 extends Adapter {
     const response = await this.http.send({ method: body ? 'POST' : 'GET', path: route + (params ? '?' + query(params) : ''),
       headers, body: body ? JSON.stringify(body) : undefined })
     const code = field(response, ['code'])
+    if (route === '/b/api/file/list/new' && !body && (code === '429' || code === '100011')) throw Pan123Listing.limited
     if (code === '401' || code === '20101') throw new Error('123 登录已失效，请重新登录')
     if (code !== '0' || response['success'] === false) {
       throw new Error('123 网盘拒绝请求，请检查登录和文件状态')
     }
     if (route === '/b/api/file/upload_request') checkPanUploadEnvelope(response)
     const data: Json = response['data'] ? record(response['data']) : {}
-    if (route === '/api/file/download_info' && (!publicAllowed(response) || !publicAllowed(data))) {
+    if (route === '/api/file/download_info' && (!publicAllowed(response) || !publicAllowed(data) ||
+      response['error'] || data['error'] || data['success'] === false ||
+      data['code'] !== undefined && field(data, ['code']) !== '0')) {
       throw new Error('网盘不允许下载此文件')
     }
     if (route === '/b/api/file/list/new' && !publicAllowed(response)) data['CanDownload'] = false
@@ -263,17 +273,24 @@ export class Pan123 extends Adapter {
   }
 
   async list(parent: string): Promise<DriveFile[]> {
+    if (this.retired) throw new Error('已停止')
+    if (!this.pages) this.pages = new Pan123Listing()
+    const pages = this.pages
     const result = new Listing()
     const locations: Location[] = []
     let restricted = false
     let cursor = '0'
     do {
-      result.next(cursor)
-      const data = await this.call('/b/api/file/list/new', undefined, {
+      // An explicitly empty continuation token is distinct from both
+      // the initial "0" and an absent Next field on the final page.
+      result.next('cursor:' + cursor)
+      const params: Fields = {
         'driveId': '0', 'limit': '100', 'next': cursor, 'orderBy': 'update_time', 'orderDirection': 'desc',
         'parentFileId': parent, 'trashed': 'false', 'SearchData': '', 'Page': '1', 'OnlyLookAbnormalFile': '0',
         'event': 'homeListFile', 'operateType': '1', 'inDirectSpace': 'false'
-      })
+      }
+      const data = await pages.page(() => this.call('/b/api/file/list/new', undefined, params))
+      if (this.retired) throw new Error('已停止')
       if (!publicAllowed(data)) restricted = true
       const raw = data['InfoList'] ?? data['infoList']
       const rows = dataRows(Array.isArray(raw) ? raw : record(raw)['list'])
@@ -290,7 +307,7 @@ export class Pan123 extends Adapter {
         if (panFileMatches(row, parent, file.id, file.bytes, md5)) file.md5 = md5
       }
       cursor = field(data, ['Next'])
-      if (!rows.length || !cursor || cursor === '-1') {
+      if (!rows.length || data['Next'] === undefined || data['Next'] === null || cursor === '-1') {
         result.files.forEach((file: DriveFile, index: number) => {
           const meta = locations[index]
           if (restricted) meta.blocked = true
@@ -299,7 +316,7 @@ export class Pan123 extends Adapter {
         })
         return result.files
       }
-      await new Promise<void>((resolve) => setTimeout(resolve, 200))
+      if (!cursor && data['Next'] !== '') throw new Error('123 网盘分页异常，请刷新')
     } while (true)
   }
 
@@ -329,7 +346,7 @@ export class Pan123 extends Adapter {
     }
   }
 
-  async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {
+  async writeName(parent: string, name: string, target?: DriveFile, created?: (id: string) => void): Promise<void> {
     if (target) await this.call('/b/api/file/rename', { 'driveId': 0, 'fileId': idNumber(target.id),
       'fileName': name, 'duplicate': 1, 'event': 'fileRename', 'operatePlace': 'right' })
     else {
@@ -338,6 +355,7 @@ export class Pan123 extends Adapter {
         'duplicate': 1, 'NotReuse': true })
       const detail = result['Info'] ? record(result['Info']) : result
       if (!field(detail, ['FileId', 'fileId'])) throw new Error('未确认新建文件夹，请刷新核对')
+      created?.(field(detail, ['FileId', 'fileId']))
     }
   }
 
@@ -370,6 +388,13 @@ export class Pan123 extends Adapter {
     const data = await this.call('/api/file/download_info', { 'driveId': 0, 'type': 0, 'etag': meta.etag,
       'fileId': idNumber(item.id), 's3keyFlag': meta.s3, 'fileName': item.name, 'size': item.bytes })
     if (this.retired || this.content || this.location(item) !== meta) throw new Error('请重新打开文件')
+    if (['FileId', 'fileId'].some((key: string) => data[key] !== undefined && field(data, [key]) !== item.id) ||
+      (data['FileName'] !== undefined && field(data, ['FileName']) !== item.name) ||
+      (data['Type'] !== undefined && field(data, ['Type']) !== '0') ||
+      (item.bytes > 0 && data['Size'] !== undefined && field(data, ['Size']) !== String(item.bytes)) ||
+      (meta.etag && data['Etag'] !== undefined && field(data, ['Etag']) !== meta.etag)) {
+      throw new Error('123 网盘文件已变化，请刷新后再下载')
+    }
     const content = new Pan123Content()
     this.content = content
     try {

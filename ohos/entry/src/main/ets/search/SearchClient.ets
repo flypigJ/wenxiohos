@@ -4,8 +4,6 @@ import { SearchJob, SearchRow } from './SearchFlow'
 import { Probe, probeFor, probeResult, SEARCH_BATCH, SearchHealth } from './SearchProbe'
 import { hits, Query, queryFor, SearchHit, Source } from './Lookup'
 
-const RULE_GROUP = 'https://raw.githubusercontent.com/gudianxingkongmeng/wenxi-OH/main/rules/search-rules.json'
-
 interface ProbeJob {
   row: SearchRow
   probe: Probe
@@ -63,11 +61,6 @@ export class SearchClient {
       this.sessions.delete(session)
       session.close()
     }
-  }
-
-  group(): Promise<string> {
-    const req: Query = { url: RULE_GROUP, timeout: 12000, post: false, data: '' }
-    return this.fetch(req, 512 * 1024)
   }
 
   // Up to three providers at once, only one request per provider. Never

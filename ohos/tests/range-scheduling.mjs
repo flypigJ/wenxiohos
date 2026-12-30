@@ -96,7 +96,7 @@ test('only providers with an upstream profile and precise sizes receive range wo
   const {Queue,add}=fixture()
   await Queue.init(ctx)
   for (const [platform,cap] of Object.entries({pan123:64,c139:64,wopan:64,weiyun:64,tianyi:64,
-    guangya:64,pan115:16,ilanzou:64,xunlei:8,pikpak:8,feijipan:8,aliyun:8,baidu:8,ctfile:8,github:8})) {
+    guangya:64,pan115:16,ilanzou:64,xunlei:8,pikpak:8,feijipan:8,aliyun:8,baidu:8,ctfile:8})) {
     assert.equal((await add(platform)).rangeLanes,cap,platform)
     assert.equal((await add(platform,0,false,0)).rangeLanes,0,platform)
   }

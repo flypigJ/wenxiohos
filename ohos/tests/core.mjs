@@ -8,13 +8,13 @@ const source = 'function canList(id) {return false}\n' + ['core/Providers.ts', '
   .map(f => readFileSync(new URL('../entry/src/main/ets/'+f,import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
 const load = new Function('http','fs','picker','preferences','hash','util','rcp','accountCookie','Secrets',
-  stripTypeScriptTypes(source,{ mode: 'transform' }) + '\nreturn { parseLinks, publicHistory, libraryLink, correctShareCode, displayUrl, providers, githubRoute, filterFiles, fileTime, ShareSession, Library }')
-const {parseLinks,publicHistory,providers,githubRoute,filterFiles} = load()
+  stripTypeScriptTypes(source,{ mode: 'transform' }) + '\nreturn { parseLinks, publicHistory, libraryLink, correctShareCode, displayUrl, providers, filterFiles, fileTime, ShareSession, Library }')
+const {parseLinks,publicHistory,providers,filterFiles} = load()
 test('domain boundaries, aliases, mixed pasted shares and distinct passcodes', () => {
-  assert.equal(providers.length,18)
+  assert.equal(providers.length,17)
   for(const p of providers) for(const host of p.hosts) {
     const [link] = parseLinks('https://'+host+'/s/abc')
-    assert.equal(link.platform, host==='raw.githubusercontent.com'||host==='codeload.github.com'?'direct':p.id)
+    assert.equal(link.platform, p.id)
   }
   const links = parseLinks('一起看 pan.baidu.com/s/one 提取码：2xQC ， https://pan.quark.cn/s/two?pwd=0123。\nhttps://www.123684.com/s/ABC')
   assert.deepEqual(links.map(v=>[v.platform,v.code]),[['baidu','2xQC'],['quark','0123'],['pan123','']])
@@ -30,7 +30,11 @@ test('do not rewrite signed downloads, duplicate shares, links with unicode sepa
   const raw = 'https://删pan.quark.cn/删s/one\nhttps://pan.quark.cn/s/one 提取码: 34fe'
   assert.deepEqual(parseLinks(raw).map(v=>v.code),['34fe'])
   assert.deepEqual(parseLinks('magnet:?xt=urn:btih:'+'a'.repeat(40)+'\ned2k://|file|x|20|'+'1'.repeat(32)+'|/').map(v=>v.platform),['magnet','ed2k'])
-  assert.equal(parseLinks('https://github.com/example/repo/releases/download/v1/x.zip')[0].platform,'direct')
+  for (const url of ['https://github.com/example/repo/releases/download/v1/x.zip','https://github.com/z7786/wenxi',
+    'https://raw.githubusercontent.com/example/repo/main/file','https://codeload.github.com/example/repo/zip/main']) {
+    assert.deepEqual(parseLinks(url),[])
+    assert.equal(load().libraryLink({platform:'github',url,name:'test',code:'',label:'GitHub'}),undefined)
+  }
 })
 test('public fragment routes retain their IDs while credentials and untrusted paths are never stored',()=>{
   const {libraryLink,displayUrl}=load()
@@ -81,10 +85,7 @@ test('public fragment routes retain their IDs while credentials and untrusted pa
   }
 })
 
-test('GitHub tree, release tags, local sort and directory priority',()=>{
-  assert.equal(githubRoute('https://github.com/a/b/releases/tag/v1%2B2').root,'tags/v1%2B2')
-  assert.equal(githubRoute('https://github.com/a/b/tree/main/a%20b/c').root,'a b/c')
-  assert.throws(()=>githubRoute('https://git.example/a/b'))
+test('local sort and directory priority',()=>{
   const rows = [{name:'a',bytes:1,folder:false},{name:'b',bytes:3,folder:false},{name:'c',bytes:0,folder:true}]
   assert.deepEqual(filterFiles(rows,'','大小',true).map(i=>i.name),['c','b','a'])
   assert.equal(filterFiles(rows,'B','名称',false)[0].name,'b')
@@ -128,15 +129,11 @@ test('Quark and UC use different origins, support nested directory and never att
     await assert.rejects(session.list('1'))
   }
 })
-test('Aliyun cursor loops fail, missing share token errors, GitHub assets bind without credentials',async()=>{
+test('Aliyun cursor loops fail, missing share token errors',async()=>{
   const a=mock([{share_token:'abc'},{items:[],next_marker:'x'},{items:[],next_marker:'x'}])
   await assert.rejects(new a.ShareSession(parseLinks('https://www.alipan.com/s/abc')[0]).list(''),/分页/)
   const b=mock([{}])
   await assert.rejects(new b.ShareSession(parseLinks('https://pan.quark.cn/s/a')[0]).list(''),/提取码/)
-  const c=mock([{assets:[{name:'asset',size:345,browser_download_url:'https://github.com/a/b/releases/download/v1/file'}]}])
-  const items=await new c.ShareSession(parseLinks('https://github.com/a/b/releases')[0]).list('')
-  assert.equal(items[0].bytes,345)
-  assert.equal(c.calls[0].url,'https://api.github.com/repos/a/b/releases/latest')
 })
 test('imports only share URLs from classified v2 backups, rejects a bad checksum and never stores secrets',async()=>{
   const data = {package:'com.asterlink.app',schema:1,categories:{favorites:{cloudFavorites:[
@@ -417,7 +414,7 @@ test('retrying a protected share replaces only the code, never a host, signed qu
   for(const code of ['','\u202e','abc\nxyz','token=secret','strange%20value']){
     assert.equal(correctShareCode(bad,code),undefined)
   }
-  for(const url of ['https://cdn.example/file?sig=one','https://github.com/z7786/wenxi','https://pan.baidu.com/s/a?secret=abc']){
+  for(const url of ['https://cdn.example/file?sig=one','https://pan.baidu.com/s/a?secret=abc']){
     assert.equal(correctShareCode(parseLinks(url)[0],'B3tg'),undefined)
   }
 })

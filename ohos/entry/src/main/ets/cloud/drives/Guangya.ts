@@ -1,6 +1,7 @@
 import { contentMd5, DriveFile } from '../Files'
+import { publicAllowed } from '../ContentLinks'
 import { shareReceipt, wrongShareItems } from '../ShareCapabilities'
-import { Adapter, Capacity, capacityOf, thumbnail, Json, Listing, RestoreRequest, checkLink, dataRows, field, record } from './Protocol'
+import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, RestoreRequest, checkLink, dataRows, field, record } from './Protocol'
 
 function duckResult(row: Json): void {
   if (row['error'] || (row['success'] !== undefined && !['true', '1'].includes(String(row['success']))) ||
@@ -10,8 +11,22 @@ function duckResult(row: Json): void {
   }
 }
 
+function checkDuckLogin(row: Json): void {
+  if (row['error'] === 'unauthenticated' || (!row['error'] && field(row, ['code']) === '401')) {
+    throw new Error('光鸭登录已过期，请重新登录')
+  }
+}
+
 function duckRestoreId(value: string): boolean {
   return /^[a-zA-Z0-9_-]{1,256}$/.test(value) && !['0', 'null', 'undefined'].includes(value)
+}
+
+function duckParentMatches(row: Json, parent: string): boolean {
+  for (const key of ['parentId', 'parentFileId', 'parent_id', 'parent_file_id']) {
+    if (row[key] === undefined || (parent === '0' && row[key] === '')) continue
+    if (field(row, [key]) !== parent) return false
+  }
+  return true
 }
 
 // The ordinary browser can display a sparse row. A rapid-transfer receipt
@@ -26,10 +41,7 @@ export function duckFileMatches(row: Json, parent: string, id: string, bytes: nu
   for (const key of keys) {
     if (row[key] !== undefined && contentMd5(field(row, [key])) !== digest) return false
   }
-  for (const key of ['parentId', 'parentFileId', 'parent_id', 'parent_file_id']) {
-    if (row[key] === undefined || (parent === '0' && row[key] === '')) continue
-    if (field(row, [key]) !== parent) return false
-  }
+  if (!duckParentMatches(row, parent)) return false
   for (const key of ['fileId', 'file_id', 'id', 'resId', 'resourceId']) {
     if (row[key] !== undefined && (!id || field(row, [key]) !== id)) return false
   }
@@ -47,10 +59,16 @@ export class Guangya extends Adapter {
     const response = await this.http.send({ method: 'POST', path: (assets ? '/assets/v1/' : '/userres/v1/') + route,
       headers: { 'Authorization': 'Bearer ' + this.login.access, 'did': this.login.device, 'dt': '4' },
       body: JSON.stringify(body) })
+    checkDuckLogin(response)
     if (response['error'] || response['success'] === false || Number(response['code'] ?? 0) !== 0) {
       throw new Error('光鸭云盘拒绝请求，请检查授权和文件状态')
     }
     const data = response['data'] ? record(response['data']) : response
+    if (route === 'file/get_file_list' && body['page'] === 0 && field(response, ['code']) === '0' &&
+      data !== response && !Object.keys(data).length) return { 'list': new Array<Json>() }
+    if (route === 'file/get_file_list' && !publicAllowed(response)) data['CanDownload'] = false
+    if (route === 'get_res_download_url' && (!publicAllowed(response) || !publicAllowed(data) ||
+      data['success'] === false || data['error'])) throw new Error('光鸭云盘不允许下载此文件')
     if (restoring) {
       duckResult(response)
       if (data !== response) duckResult(data)
@@ -65,6 +83,7 @@ export class Guangya extends Adapter {
       'X-Device-Id': encodeURIComponent(this.login.device), 'X-Device-Model': 'chrome%2F131.0.0.0',
       'X-Device-Name': 'PC-Chrome', 'X-Os-Version': 'Win32', 'X-Platform-Version': '1'
     } })
+    checkDuckLogin(reply)
     if (reply['error'] || reply['success'] === false || Number(reply['code'] ?? 0) !== 0) return ''
     return field(reply['data'] ? record(reply['data']) : reply, ['sub', 'user_id', 'userId'])
   }
@@ -76,11 +95,14 @@ export class Guangya extends Adapter {
 
   async list(parent: string): Promise<DriveFile[]> {
     const result = new Listing()
+    let restricted = false
     for (let page = 0; page < 200; page++) {
       const data = await this.request('file/get_file_list', { 'parentId': parent === '0' ? '' : parent,
         'pageSize': 100, 'orderBy': 0, 'sortType': 0, 'page': page })
+      if (!publicAllowed(data)) restricted = true
       const rows = dataRows(data['list'] ?? data['items'] ?? data['files'] ?? data['records'] ?? data['content'])
       for (const row of rows) {
+        if (!duckParentMatches(row, parent)) throw new Error('文件所在目录已变化，请刷新')
         const type = field(row, ['resType', 'res_type'])
         const folder = type === '2' || (type !== '1' && (!!row['dirName'] ||
           ['dir', 'directory', 'folder', '0'].includes(field(row, ['type', 'fileType']).toLowerCase()) ||
@@ -89,6 +111,7 @@ export class Guangya extends Adapter {
           field(row, ['fileName', 'name', 'filename', 'dirName', 'title']), folder,
           field(row, ['fileSize', 'size', 'file_size']), field(row, ['updatedAt', 'updateAt', 'updated_at', 'updateTime', 'mtime']), thumbnail(this.login.platform, row))
         const file = result.files[result.files.length - 1]
+        if (!publicAllowed(row)) file.downloadBlocked = true
         if (!folder && file.bytes > 0 && (!type || type === '1')) {
           const algorithm = field(row, ['contentHashAlgorithm', 'content_hash_name']).toLowerCase().replace(/-/g, '')
           const md5 = contentMd5(field(row, algorithm === 'md5' ? ['contentHash', 'content_hash'] : ['md5']))
@@ -96,7 +119,10 @@ export class Guangya extends Adapter {
         }
       }
       const total = Number(data['total'] ?? data['totalCount'] ?? 0)
-      if (total > 0 ? result.files.length >= total : rows.length < 100) return result.files
+      if (total > 0 ? result.files.length >= total : rows.length < 100) {
+        if (restricted) result.files.forEach((file: DriveFile) => { file.downloadBlocked = true })
+        return result.files
+      }
       if (rows.length === 0) break
     }
     throw new Error('光鸭云盘未返回完整目录')
@@ -112,17 +138,16 @@ export class Guangya extends Adapter {
       return
     }
     if (restoring && !duckRestoreId(task)) throw new Error('光鸭转存任务标识无效，请刷新目标目录核对')
-    for (let attempt = 0; attempt < (restoring ? 80 : 30); attempt++) {
-      await new Promise<void>((resolve) => setTimeout(resolve, restoring ? 750 : 800))
+    for (let attempt = 0; attempt < 80; attempt++) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 750))
       const state = await this.request('get_task_status', { 'taskId': task }, false, restoring)
-      if (restoring && (state['status'] === undefined || (state['taskId'] !== undefined &&
-        field(state, ['taskId']) !== task))) throw new Error('光鸭转存任务不匹配')
-      const status = Number(state['status'])
-      if (status === 2) {
+      if (state['taskId'] !== undefined && field(state, ['taskId']) !== task) throw new Error('光鸭任务不匹配')
+      const status = field(state, ['status'])
+      if (status === '2') {
         const detail = record(state['detail'])
-        if (restoring ? field(detail, ['code']) === '0' : Number(detail['code'] ?? 0) === 0) return
+        if (field(detail, ['code']) === '0' && !detail['error'] && detail['success'] !== false) return
       }
-      if (status !== 0 && status !== 1) throw new Error('光鸭云盘操作未成功，请刷新核对')
+      if (status !== '0' && status !== '1') throw new Error('光鸭云盘操作未成功，请刷新核对')
     }
     throw new Error('网盘仍在处理，请稍后刷新，勿重复提交')
   }
@@ -157,12 +182,13 @@ export class Guangya extends Adapter {
     })
   }
 
-  async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {
+  async writeName(parent: string, name: string, target?: DriveFile, created?: (id: string) => void): Promise<void> {
     if (target) await this.wait(await this.request('file/rename', { 'fileId': target.id, 'newName': name }))
     else {
       const result = await this.request('file/create_dir', { 'parentId': parent === '0' ? '' : parent,
         'dirName': name, 'failIfNameExist': true })
       if (!field(result, ['fileId', 'id']) || Number(result['resType']) === 1) throw new Error('网盘未确认新目录')
+      created?.(field(result, ['fileId', 'id']))
     }
   }
 
@@ -173,7 +199,19 @@ export class Guangya extends Adapter {
   }
 
   async direct(item: DriveFile): Promise<string> {
+    if (!item.id || item.folder || item.space || item.downloadBlocked) throw new Error('请选择可下载的文件')
     const data = await this.request('get_res_download_url', { 'fileId': item.id })
+    if (['fileId', 'file_id'].some((key: string) => data[key] !== undefined && field(data, [key]) !== item.id) ||
+      (item.bytes > 0 && ['fileSize', 'size'].some((key: string) =>
+        data[key] !== undefined && field(data, [key]) !== String(item.bytes)))) {
+      throw new Error('光鸭云盘文件已变化，请刷新后再下载')
+    }
     return checkLink(field(data, ['signedURL', 'signedUrl', 'downloadUrl', 'download_url', 'url', 'cdnUrl']))
+  }
+
+  downloadHeaders(_url: string): Fields {
+    return { 'Referer': 'https://www.guangyapan.com/',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+        '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' }
   }
 }

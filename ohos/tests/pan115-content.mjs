@@ -1,97 +1,58 @@
-// Provider protocol fixtures only. Requests never leave this process.
+// The provider codec is an opaque boundary. Only synthetic, decoded receipts
+// and synthetic response cookies are passed into the download adapter.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
-import { constants, createPublicKey, publicEncrypt } from 'node:crypto'
 
-const source = ['ContentLinks.ts','Pan115Content.ets'].map(name =>
-  readFileSync(new URL('../entry/src/main/ets/cloud/' + name, import.meta.url), 'utf8')
-    .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
-const build = new Function('util','cryptoFramework','rcp',stripTypeScriptTypes(source,{mode:'transform'}) +
-  '\nreturn {Pan115Content,Pan115Codec}')
-const api = {
-  Base64Helper: class {
-    decodeSync(value) { return new Uint8Array(Buffer.from(value,'base64')) }
-    encodeToStringSync(bytes) { return Buffer.from(bytes).toString('base64') }
-  },
-  TextEncoder: class { encodeInto(value) {return new TextEncoder().encode(value)} }
-}
+const source=name=>readFileSync(new URL('../entry/src/main/ets/cloud/'+name,import.meta.url),'utf8')
+const content=source('Pan115Content.ets')
+const wire=[source('Files.ts'),source('ContentLinks.ts'),content.slice(content.indexOf('interface Pan115Spec'))]
+  .join('\n').replace(/^import .+$/gm,'').replace(/^export /gm,'')
+const build=new Function('rcp','Pan115Codec','desktop115',stripTypeScriptTypes(wire,{mode:'transform'})+
+  '\nreturn Pan115Content')
+const original={id:'42',name:'clip.mp4',bytes:700,grant:'pick',folder:false}
+const target='https://dl.115cdn.com/file?c=1'
+const row={file_size:'700',url:{url:target}}
 
-test('Pan115 interoperates with the upstream independent Go request vector using the bundled public key',async()=>{
-  const {Pan115Codec}=build(api,{
-    CryptoMode:{ENCRYPT_MODE:1},
-    createRandom:()=>({generateRandomSync:n=>({data:Uint8Array.from({length:n},(_,i)=>i)})}),
-    createAsyKeyGenerator:algo=>{
-      assert.equal(algo,'RSA1024')
-      return {convertKey:async(pub,priv)=>{
-        assert.equal(priv,null)
-        return {pubKey:createPublicKey({key:pub.data,format:'der',type:'spki'})}
-      }}
-    },
-    createCipher(kind){
-      let key
-      return {
-        async init(mode,pub) { assert.equal(mode,1);key=pub },
-        async doFinal({data}) {
-          // Fixed padding only in the upstream test vector. The device uses the system PKCS1 mode.
-          const block=kind==='RSA1024|PKCS1'?
-            Buffer.concat([Buffer.of(0,2),Buffer.alloc(125-data.length,1),Buffer.of(0),data]):data
-          return {data:new Uint8Array(publicEncrypt({key,padding:constants.RSA_NO_PADDING},block))}
-        }
-      }
-    }
-  })
-  const codec=new Pan115Codec()
-  assert.equal(await codec.encode({pickcode:'pick123'}),
-    'Vcf/MlC0eTWJOdJLuTVhFT/bk8gzpW1DZZn2MQcFeORxVFuZHyoEG5MEPYLso5Q+y+fNQoeYdYv+BB+2jGLQsrW+rvxXHyrnjlXuBX+PWN/lZvJsoGMDBXmnJPwJj3H7ZjV7igSRd+sUdIujVQg+RawCVDeCuZ3t7z5opcj/bCY=')
-  await assert.rejects(codec.read(''),/大小异常/)
-  await assert.rejects(codec.read('AA=='),/不完整/)
-  await assert.rejects(codec.read(Buffer.alloc(128).toString('base64')),/无效/)
-})
-
-test('115 scopes account grants to the API, recognizes both download shapes and checks the selected file',async()=>{
-  const url='https://cdn.115.com/media'
-  const recorded=[]
-  const apiCookie='UID=example; CID=sample; SEID=demo'
-  let endpoint=''
-  const {Pan115Content,Pan115Codec}=build(api,{
-    createRandom:()=>({generateRandomSync:n=>({data:new Uint8Array(n)})})
-  },{
+function request(share,patch={},extra={},file=original) {
+  const receipt=share?{...row,fid:'42',...patch}:{42:{...row,pick_code:'pick',...patch}}
+  const rcp={
+    Request:class{constructor(url,method,headers){Object.assign(this,{url:new URL(url),method,headers})}},
     createSession(config){
       assert.equal(config.requestConfiguration.transfer.autoRedirect,false)
       return {close(){},async fetch(req){
-        endpoint=req.url
-        assert.equal(req.headers.Cookie,apiCookie)
-        return {statusCode:200, cookies:[{name:'SEID',value:'omit'},{name:'acw_tc',value:'cdn-ticket'}],
-          toString:()=>JSON.stringify({state:true,data:'sample'})}
+        assert.equal(req.method,'POST')
+        assert.equal(req.url.origin,'https://proapi.115.com')
+        assert.equal(req.url.pathname,share?'/app/share/downurl':'/app/chrome/downurl')
+        assert.equal(req.headers.Cookie,'UID=fixture')
+        return {statusCode:200,toString:()=>JSON.stringify({state:true,data:'opaque',...extra}),
+          cookies:[{name:'UID',value:'no'},{name:'acw_tc',value:'ticket'},{name:'acw_tc2',value:'gone',maxAge:0}]}
       }}
-    },
-    Request:class {constructor(url,method,headers){Object.assign(this,{url,method,headers})}}
-  })
-  const file={id:'11',name:'demo',bytes:42,grant:'pick'}
-  const entry={fid:'11',file_size:42,pick_code:'pick',url:{url}}
-  let reply
-  Pan115Codec.prototype.encode=async fields=>{recorded.push(fields);return 'example'}
-  Pan115Codec.prototype.read=async()=>reply
-  const client=new Pan115Content()
-  reply={'11':entry}
-  const personal=await client.direct(file,apiCookie)
-  assert.equal(personal.url,url)
-  assert.equal(personal.headers.Cookie,'acw_tc=cdn-ticket')
-  assert.equal(new URL(endpoint).pathname,'/app/chrome/downurl')
-  assert.deepEqual(recorded.pop(),{pickcode:'pick'})
-  reply=entry
-  const share=await client.direct(file,apiCookie,'s123','demo')
-  assert.equal(share.headers.Cookie,'acw_tc=cdn-ticket')
-  assert.equal(new URL(endpoint).pathname,'/app/share/downurl')
-  assert.deepEqual(recorded.pop(),{share_code:'s123',receive_code:'demo',file_id:'11'})
-  for(const bad of [{file_size:41},{fid:'18'},{url:{url:'https://cdn.115.com.bad.example/foreign'}}]){
-    reply={...entry,...bad}
-    await assert.rejects(client.direct(file,apiCookie,'s123'))
+    }
   }
-  reply={'11':{...entry,pick_code:'other'}}
-  await assert.rejects(client.direct(file,apiCookie),/不匹配/)
-  client.cancel()
-  await assert.rejects(client.direct(file,apiCookie))
+  const Type=build(rcp,class{
+    async encode(fields){
+      assert.deepEqual(fields,share?{share_code:'share',receive_code:'ab12',file_id:'42'}:{pickcode:'pick'})
+      return 'request'
+    }
+    async read(value){assert.equal(value,'opaque');return receipt}
+  },'Mozilla/5.0')
+  return new Type().direct(file,'UID=fixture',share?'share':'',share?'ab12':'')
+}
+
+for(const shared of [false,true])test('115 '+(shared?'share':'personal')+' links require an exact, unambiguous grant',async()=>{
+  const ok=await request(shared)
+  assert.equal(ok.url,target)
+  assert.equal(ok.headers.Cookie,'acw_tc=ticket')
+  for(const extra of [{errno:403},{success:false},{allowDownload:false}]) {
+    await assert.rejects(request(shared,{},extra),/授权/)
+  }
+  for(const patch of [{file_id:'12'},{file_size:'7e2'},{fs:'701'},{file_size:700.02},
+      {canDownload:0},{success:false},{state:false},{file_name:'other'},{url:{url:target,allowDownload:false}}]){
+    await assert.rejects(request(shared,patch),/不匹配|授权/)
+  }
+  await assert.rejects(request(shared,{file_size:false},{},{...original,bytes:0}),/不匹配/)
+  await assert.rejects(request(shared,{},{},{...original,downloadBlocked:true}),/选择/)
+  await assert.rejects(request(shared,{url:{url:'https://115.com.other.invalid/a'}}),/可信/)
 })

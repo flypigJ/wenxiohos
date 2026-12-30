@@ -34,6 +34,20 @@ export class Queue {
   private static renewing: Map<string, boolean> = new Map()
   private static initialized: boolean = false
   static warning: string = ''
+  private static observer?: (items: Download[]) => void
+  private static damaged: boolean = false
+  static cleanupWarning: string = ''
+
+  // An observer can release temporary originals only after the corresponding
+  // change has become durable. Never interpret a damaged index as a deletion.
+  static observeSaved(listener: (items: Download[]) => void): void {
+    Queue.observer = listener
+    if (Queue.initialized && !Queue.damaged && !Queue.warning) listener(Queue.index.items)
+  }
+
+  private static retries(value: number): number {
+    return Number.isInteger(value) && value >= 0 && value <= 64 ? value : 64
+  }
 
   static async init(context: common.UIAbilityContext): Promise<void> {
     Queue.ctx = context
@@ -49,9 +63,17 @@ export class Queue {
         const restored = JSON.parse(content) as Index
         if (!Array.isArray(restored.items) || !restored.options) throw new Error('损坏的队列')
         let implicitEight = false
-        if ([1, 2, 3, 4, 5, 6].includes(restored.options.concurrency)) {
+        if (Number.isInteger(restored.options.concurrency) &&
+          restored.options.concurrency >= 1 && restored.options.concurrency <= 32) {
           clean.options = restored.options
           clean.options.parallel = restored.options.parallel === true
+          clean.options.retryLimit = Queue.retries(restored.options.retryLimit)
+          const cross = restored.options.crossTransferConcurrent
+          clean.options.crossTransferConcurrent = Number.isInteger(cross) && cross >= 1 && cross <= 8 ? cross : 3
+          clean.options.quarkFast = restored.options.quarkFast !== false
+          clean.options.quarkGuest = restored.options.quarkGuest === true
+          clean.options.ucGuest = restored.options.ucGuest !== false
+          clean.options.temporaryShares = restored.options.temporaryShares !== false
           const previous = clean.options.connectionPolicy || 0
           const lanes = clean.options.driveConnections
           implicitEight = previous < 2 && lanes === undefined
@@ -66,6 +88,14 @@ export class Queue {
           item.busy = false
           resetRate(item)
           item.retries = item.retries || 0
+          item.retryLimit = Queue.retries(item.retryLimit)
+          item.fast = item.fast === true && item.platform === 'quark' && !!item.owner
+          item.temporary = typeof item.temporary === 'string' && !!item.owner ? item.temporary : ''
+          item.usedLanes = item.usedLanes || 0
+          item.httpStatus = item.httpStatus || 0
+          item.httpVersion = item.httpVersion || ''
+          item.timedRanges = item.timedRanges || 0
+          item.tlsRanges = item.tlsRanges || 0
           item.peakLanes = item.peakLanes || 0
           item.activeLanes = 0
           // Unmarked jobs are ambiguous once the connection picker existed.
@@ -81,6 +111,7 @@ export class Queue {
         }
         Queue.index = clean
       } catch (_) {
+        Queue.damaged = true
         fs.renameSync(path, path + '.corrupt-' + Date.now())
         Queue.warning = '传输记录损坏，已保留原文件和下载内容'
       }
@@ -209,16 +240,34 @@ export class Queue {
     return Queue.index.options
   }
 
-  static configure(max: number, wifi: boolean, limit: number, parallel: boolean, lanes: number = 0): void {
+  static configure(max: number, wifi: boolean, limit: number, parallel: boolean, lanes: number = 0,
+    retryLimit: number = Queue.options().retryLimit): void {
     if (!Queue.initialized) return
     const config = Queue.options()
-    config.concurrency = Math.max(1, Math.min(6, Math.floor(max)))
+    config.concurrency = Number.isFinite(max) ? Math.max(1, Math.min(32, Math.floor(max))) : 3
+    config.retryLimit = Queue.retries(retryLimit)
     config.wifi = wifi
     config.parallel = parallel
     config.driveConnections = connectionChoices.includes(lanes) ? lanes : 0
-    config.limit = limit > 0 ? Math.max(16, Math.floor(limit)) : 0
+    config.limit = limit > 0 ? Math.min(10000000, Math.max(16, Math.floor(limit))) : 0
     Queue.save()
     Queue.schedule(0)
+  }
+
+  static configureCrossTransfer(value: number): void {
+    if (!Queue.initialized || !Number.isInteger(value) || value < 1 || value > 8) return
+    Queue.options().crossTransferConcurrent = value
+    Queue.save()
+  }
+
+  static configureSources(quarkFast: boolean, quarkGuest: boolean, ucGuest: boolean, temporaryShares: boolean): void {
+    if (!Queue.initialized) return
+    const config = Queue.options()
+    config.quarkFast = quarkFast
+    config.quarkGuest = quarkGuest
+    config.ucGuest = ucGuest
+    config.temporaryShares = temporaryShares
+    Queue.save()
   }
 
   static connectionSetting(platform: string): number {
@@ -254,6 +303,9 @@ export class Queue {
       }
       fs.renameSync(temp, Queue.dir + '/queue.json')
       Queue.warning = ''
+      if (!Queue.damaged) {
+        try { Queue.observer?.(Queue.index.items) } catch {}
+      }
       return true
     } catch (_) {
       Queue.warning = '无法保存传输记录，请检查剩余空间'
@@ -263,7 +315,8 @@ export class Queue {
 
   static async add(url: string, name: string, headers: Record<string, string> = {}, batch?: Batch,
     expectedSize: number = 0, platform: string = '', owner: string = '',
-    valid: () => boolean = () => true, refresh?: MediaRefresh): Promise<void> {
+    valid: () => boolean = () => true, refresh?: MediaRefresh, fast: boolean = false,
+    temporary: string = ''): Promise<void> {
     if (!Queue.initialized) throw new Error('下载服务尚未就绪')
     const current = (): boolean => valid() && (!owner || AccountStore.downloadId(platform) === owner)
     if (!current()) throw new Error('账号已变更或下载已停止')
@@ -271,6 +324,12 @@ export class Queue {
     const item = new Download()
     item.platform = platform
     item.owner = owner
+    item.fast = !!owner && platform === 'quark' && fast
+    if (temporary && (!owner || !platform || !/^[0-9a-f-]{32,36}$/i.test(temporary))) {
+      throw new Error('临时文件标识无效')
+    }
+    item.temporary = temporary
+    item.retryLimit = Queue.retries(Queue.options().retryLimit)
     item.name = safeName(name, source)
     if (Number.isSafeInteger(expectedSize) && expectedSize > 0) item.expectedSize = expectedSize
     if (batch) {
@@ -287,7 +346,8 @@ export class Queue {
     item.file = util.generateRandomUUID(true) + '_' + item.name
     item.limit = Queue.options().limit
     item.wifi = Queue.options().wifi
-    const setting = Queue.connectionSetting(platform)
+    const profile = item.fast ? 'quark_fast' : platform
+    const setting = Queue.connectionSetting(profile)
     const configured = setting < 0 ? Queue.options().driveConnections : setting
     // Authenticated files must be saved as-is. Never relay their credentials to child URLs.
     if (!platform && Object.keys(headers).length === 0 &&
@@ -316,14 +376,14 @@ export class Queue {
     }
     if (platform) {
       item.rangeMode = configured ? 'manual' : 'auto'
-      const maximum = lanesFor(platform, configured, true)
+      const maximum = lanesFor(profile, configured, true)
       if (configured === 1) item.rangeReason = 'manual-single'
       else if (maximum <= 1) item.rangeReason = 'unsupported'
       else if (item.limit) item.rangeReason = 'rate-cap'
       else if (!item.expectedSize) item.rangeReason = 'unknown-size'
       else if (item.expectedSize < 16 * 1024 * 1024) item.rangeReason = 'small-file'
       else if (!source.startsWith('https://')) item.rangeReason = 'insecure-url'
-      else item.rangeLanes = configured ? maximum : lanesFor(platform, 0, WifiAccess.unmetered())
+      else item.rangeLanes = configured ? maximum : lanesFor(profile, 0, WifiAccess.unmetered())
       if (!item.rangeLanes) item.transport = 'system'
     }
     Queue.index.items.push(item)
@@ -333,7 +393,7 @@ export class Queue {
       throw new Error(Queue.warning)
     }
     const resolver = refresh && platform && item.expectedSize > 0 && source.startsWith('https://') ?
-      new DownloadSource(source, headers, item.expectedSize, refresh, () => Queue.save()) : undefined
+      new DownloadSource(source, headers, item.expectedSize, refresh, () => Queue.save(), item.retryLimit) : undefined
     if (resolver) Queue.sources.set(item.tid, resolver)
     if (item.rangeLanes) {
       Queue.fast.set(item.tid, new DriveRanges(Queue.ctx, config, item, item.rangeLanes, resolver))
@@ -543,7 +603,7 @@ export class Queue {
     if (job.paused()) return
     if (complete) { await Queue.publish(item); return }
     item.busy = true
-    if (job instanceof DriveRanges && job.preserve()) {
+    if (job.preserve()) {
       if (item.rangeReason === 'version-changed') {
         item.phase = Phase.Lost
         item.detail = ''
@@ -668,7 +728,7 @@ export class Queue {
       network: item.wifi ? request.agent.Network.WIFI : request.agent.Network.ANY,
       metered: !item.wifi,
       roaming: false,
-      retry: true,
+      retry: item.retryLimit !== 0,
       redirect: Object.keys(headers).length === 0
     }
   }

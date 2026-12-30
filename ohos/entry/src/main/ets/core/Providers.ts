@@ -24,5 +24,4 @@ export const providers: Provider[] = [
   { id: 'ctfile', label: '城通网盘', home: 'https://www.ctfile.com/', hosts: ['ctfile.com', 'ctfile.cn', '400gb.com', '545c.com', 'pipipan.com'] },
   { id: 'feijipan', label: '小飞机网盘', home: 'https://www.feijipan.com/', hosts: ['feijipan.com'] },
   { id: 'pikpak', label: 'PikPak网盘', home: 'https://mypikpak.com/drive/all', hosts: ['mypikpak.com', 'mypikpak.net'] },
-  { id: 'github', label: 'GitHub', home: 'https://github.com/', hosts: ['github.com', 'raw.githubusercontent.com', 'codeload.github.com'] },
 ]

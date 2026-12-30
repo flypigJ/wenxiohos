@@ -200,3 +200,12 @@ test('123 explicit download denials remain binding across pages, a copied select
     if (level==='row') assert.equal(calls.length,1)
   }
 })
+
+test('123 rejects failed or mismatched original-ticket replies before contacting the content server',async()=>{
+  for(const patch of [{success:false},{error:'denied'},{code:403},{FileId:50},{fileId:'other'},
+    {FileName:'another.txt'},{Size:12},{Etag:'changed'},{Type:1}]) {
+    const {drive,requests}=fixture([file],[row],{code:0,data:{DownloadUrl:first,...patch}})
+    await assert.rejects(drive.direct((await drive.list('0'))[0]))
+    assert.equal(requests.length,0)
+  }
+})

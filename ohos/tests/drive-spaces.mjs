@@ -160,7 +160,8 @@ function routed(platform,replies) {
         const reply=replies.shift()
         assert.ok(reply,'unexpected API call')
         const value=typeof reply==='function'?reply():reply
-        return {statusCode:value.http??200,toString:()=>JSON.stringify(value)}
+        if(value.parts)for(const bytes of value.parts)req.destination(new Uint8Array(bytes).buffer)
+        return {statusCode:value.http??200,headers:value.headers??{},toString:()=>JSON.stringify(value)}
       }}
     }
   }
@@ -169,13 +170,137 @@ function routed(platform,replies) {
     return {update(data){value.update(new Uint8Array(data))},digest(){return value.digest('hex')}}
   }}
   const AccountStore={confirm:async login=>login===state.current,valid:login=>login===state.current}
-  const {Tianyi,DriveTransport}=loadDrive(['drives/TianyiSpace.ets','drives/Transport.ets','drives/Tianyi.ts'],
-    ['Tianyi','DriveTransport'],{hash,rcp,AccountStore})
+  const {Tianyi,DriveTransport}=loadDrive(['drives/TianyiSpace.ets','drives/TianyiProbe.ets','drives/Transport.ets','drives/Tianyi.ts'],
+    ['Tianyi','DriveTransport'],{hash,rcp,AccountStore,deviceInfo:{sdkApiVersion:26}})
   state.http=new DriveTransport(account)
   if(platform==='tianyi') state.drive=new Tianyi(account,state.http)
   return state
 }
 const auth=[{sessionKey:'fixture-session'},{accessToken:'short-lived'}]
+const skyFile={id:'623463190579123491',name:'clip.mp4',bytes:1048576,folder:false,download:''}
+const tooLarge={http:400,res_code:'FileTooLarge'}
+const signed='https://download.example.test/video?sign=a%2bb&name=%e4%b8%ad&key=1&key=2'
+const granted={fileId:skyFile.id,fileDownloadUrl:signed}
+test('Tianyi uses the portal quota route, web headers and exact authorized original metadata',async()=>{
+  const s=routed('tianyi',[{cloudCapacityInfo:{usedSize:1,totalSize:3}},granted])
+  assert.deepEqual(await s.drive.capacity(),{used:1,total:3})
+  assert.equal(s.calls[0].url.pathname,'/api/portal/getUserSizeInfo.action')
+  assert.equal(s.calls[0].url.searchParams.get('needClassification'),'true')
+  assert.equal(await s.drive.direct(skyFile),signed)
+  const h=s.drive.downloadHeaders(signed)
+  assert.match(h['User-Agent'],/Windows.*Chrome\/124\./)
+  assert.deepEqual(h,{'User-Agent':h['User-Agent'],Referer:'https://cloud.189.cn/'})
+  for(const bad of [{success:false},{canDownload:false},{fileId:0},{fileName:'other'}, {size:11},
+      {fileSize:false},{isFolder:true},{familyId:'123'}, {shareId:'123'}]) {
+    const x=routed('tianyi',[{...granted,...bad}])
+    await assert.rejects(x.drive.direct(skyFile),/天翼/)
+    assert.equal(x.calls.length,1)
+  }
+})
+
+test('Tianyi uses the authorized H5 read only for explicit size limits; CDN requests carry no account',async()=>{
+  const s=routed('tianyi',[tooLarge,...auth,granted])
+  assert.equal(await s.drive.direct(skyFile),signed)
+  assert.deepEqual(s.calls.map(c=>c.url.pathname),['/api/open/file/getFileDownloadUrl.action',
+    '/api/portal/v2/getUserBriefInfo.action','/api/open/oauth2/getAccessTokenBySsKey.action','/open/file/getFileDownloadUrl.action'])
+  assert.ok(s.calls.every(c=>c.method==='GET'&&!c.body))
+  const mobile=s.calls[3]
+  assert.equal(mobile.url.origin,'https://api.cloud.189.cn')
+  assert.equal(mobile.url.search,'?fileId='+skyFile.id)
+  assert.equal(mobile.headers.AccessToken,'short-lived')
+  assert.ok(mobile.headers.Signature)
+  assert.equal(mobile.headers['Sign-Type'],'1')
+  assert.equal(mobile.headers.Accept,'application/json;charset=UTF-8')
+  assert.equal(mobile.headers.Origin,'https://h5.cloud.189.cn')
+  assert.equal(mobile.headers.Referer,'https://h5.cloud.189.cn/share.html')
+  assert.match(mobile.headers['X-Request-ID'],/^[a-f0-9]{32}$/)
+  assert.match(mobile.headers['User-Agent'],/Android.*Mobile/)
+  assert.equal(mobile.headers.Cookie,undefined)
+  const h=s.drive.downloadHeaders(signed)
+  assert.deepEqual(h,{'User-Agent':mobile.headers['User-Agent'],Referer:'https://h5.cloud.189.cn/'})
+})
+
+test('Tianyi never falls back for permission, credential or identity failures, untrusted parameters or family files',async()=>{
+  for(const bad of [{http:403},{http:429},{errorCode:'PermissionDenied'},{res_code:'UserNotLogin'},
+      {...tooLarge,can_download:0},{...tooLarge,code:'Forbidden'}, {...tooLarge,http:403},
+      {...tooLarge,fileId:'102'},{...tooLarge,fileDownloadUrl:signed}]){
+    const x=routed('tianyi',[bad])
+    await assert.rejects(x.drive.direct(skyFile))
+    assert.equal(x.calls.length,1)
+  }
+  const family=routed('tianyi',[...auth,{familyInfoResp:[{familyId:'5'}]},
+    {fileListAO:{count:1,fileList:[{id:'42',name:'clip.mp4',size:42}]}},tooLarge])
+  const root=(await family.drive.list('@spaces'))[1]
+  const [item]=await family.drive.list(root.id)
+  await assert.rejects(family.drive.direct(item))
+  assert.equal(family.calls.length,5)
+  const forged=routed('tianyi',[])
+  const base='/open/file/getFileDownloadUrl.action?fileId=1'
+  for(const req of [{method:'POST'}, {body:'no'}, {location:true},
+      ...['&fileId=2','&shareId=3','&type=1','&dt=1&shareId=2&x=1','&familyId=2'].map(s=>({path:base+s}))]){
+    await assert.rejects(forged.http.send({method:'GET',path:base,headers:{},...req}),/无效/)
+  }
+  assert.equal(forged.calls.length,0)
+})
+
+test('Only an explicitly expired H5 token can be renewed once; owner changes stop before publication',async()=>{
+  const expired={http:400,errorCode:'AccessTokenHasExpired'}
+  for(const final of [expired,granted]){
+    const x=routed('tianyi',[tooLarge,...auth,expired,auth[0],{accessToken:'new'},final])
+    if(final===granted)assert.equal(await x.drive.direct(skyFile),signed)
+    else await assert.rejects(x.drive.direct(skyFile),/已过期|已失效/)
+    assert.equal(x.calls.length,7)
+    assert.equal(x.calls[6].headers.AccessToken,'new')
+    assert.notEqual(x.calls[6].headers['X-Request-ID'],x.calls[3].headers['X-Request-ID'])
+    assert.equal(x.calls[6].url.href,x.calls[3].url.href)
+  }
+  for(const step of [1,2,3]){
+    const flow=[tooLarge,...auth,granted]
+    const answer=flow[step]
+    flow[step]=()=>{s.current=undefined;return answer}
+    const s=routed('tianyi',flow)
+    await assert.rejects(s.drive.direct(skyFile),/已变更/)
+    assert.equal(s.calls.length,step+1)
+  }
+})
+
+test('Tianyi accepts only a verified original video after both official size refusals',async()=>{
+  const normal={normal:{url:signed},transcode:{url:'https://download.example.test/low.m3u8'}}
+  const prefix=new Uint8Array(512)
+  prefix.set([0,0,0,24,102,116,121,112])
+  const bytes={http:206,parts:[prefix.slice(0,3),prefix.slice(3)],headers:{'Content-Type':'video/mp4',
+    'content-range':'bytes 0-511/'+skyFile.bytes,'Content-Length':'512'}}
+  const s=routed('tianyi',[tooLarge,...auth,tooLarge,normal,bytes])
+  assert.equal(await s.drive.direct(skyFile),signed)
+  assert.equal(s.calls[4].url.pathname,'/api/portal/getNewVlcVideoPlayUrl.action')
+  assert.equal(s.calls[4].url.searchParams.get('type'),'2')
+  assert.equal(s.calls[4].url.searchParams.get('fileId'),skyFile.id)
+  assert.equal(s.calls[5].url.href,signed)
+  assert.equal(s.calls[5].headers.Range,'bytes=0-511')
+  assert.ok(Object.keys(s.calls[5].headers).every(name=>!/cookie|token|signature|auth/i.test(name)))
+  for(const bad of [{http:302},{http:403},{headers:{'Content-Range':'bytes 0-511/1111'}},
+      {headers:{...bytes.headers,'Content-Type':'application/json'}},{parts:[new Uint8Array(513)]},
+      {parts:[new Uint8Array(15)]},...['#EXTM3U','<html>',' {"error":'].map(text=>{
+        const changed=prefix.slice();changed.set(new TextEncoder().encode(text))
+        return {parts:[changed.slice(0,4),changed.slice(4)]}
+      })]){
+    const x=routed('tianyi',[tooLarge,...auth,tooLarge,normal,{...bytes,...bad}])
+    await assert.rejects(x.drive.direct(skyFile),/大小限制|原件/)
+    assert.equal(x.calls.length,6)
+  }
+  for(const bad of [{transcode:normal.transcode},{success:false,normal:normal.normal},{normal:{url:'http://example.org/v'}},
+      {normal:{url:'https://127.0.0.1/v'}},{normal:{url:signed+'&access_token=private'}},
+      {normal:{url:signed,fileId:'other'}},{normal:{url:signed,canDownload:false}}]){
+    const x=routed('tianyi',[tooLarge,...auth,tooLarge,bad])
+    await assert.rejects(x.drive.direct(skyFile))
+    assert.equal(x.calls.length,5)
+  }
+  for(const patch of [{name:'file.bin'},{bytes:0},{exactBytes:false}]){
+    const x=routed('tianyi',[tooLarge,...auth,tooLarge])
+    await assert.rejects(x.drive.direct({...skyFile,...patch}),/大小限制/)
+    assert.equal(x.calls.length,4)
+  }
+})
 test('Tianyi chooses only an explicitly listed family and sends its token exclusively to the family API',async()=>{
   const group={familyId:'90071992547409971',remarkName:'家庭一'}
   const {drive,calls}=routed('tianyi',[...auth,{familyInfoResp:[group]},

@@ -1,5 +1,6 @@
 import { util } from '@kit.ArkTS'
 import { DriveFile, contentMd5 } from '../Files'
+import { publicAllowed } from '../ContentLinks'
 import { aliyunFastError } from '../../core/Links'
 import { shareReceipt, wrongExpiry, wrongShareItems } from '../ShareCapabilities'
 import { signDevice } from './AliDevice'
@@ -24,6 +25,25 @@ interface DeviceSlot {
 interface CopyGrant {
   token: string
   targets: string[]
+}
+
+// A file-detail URL can be a preview. Only the original-file endpoint can
+// supply a generic URL, and a malformed candidate must not mask a valid CDN.
+function originalAddress(data: Json, file: Location, bytes: number, detail: boolean): string {
+  if (!publicAllowed(data) || copyFailed(data) || (data['errno'] !== undefined && field(data, ['errno']) !== '0')) {
+    throw new Error('阿里云盘未允许下载该文件')
+  }
+  const size = field(data, ['size'])
+  if ((data['file_id'] !== undefined && field(data, ['file_id']) !== file.file) ||
+    (data['drive_id'] !== undefined && field(data, ['drive_id']) !== file.drive) || data['type'] === 'folder' ||
+    (data['size'] !== undefined && (!/^\d+$/.test(size) || !Number.isSafeInteger(Number(size)) ||
+      (bytes > 0 && Number(size) !== bytes)))) throw new Error('原文件已变更，请刷新目录')
+  for (const key of detail ? ['download_url'] : ['download_url', 'cdn_url', 'url']) {
+    const url = field(data, [key])
+    if (!url || /[#\x7f]/.test(url)) continue
+    try { return checkLink(url) } catch {}
+  }
+  return ''
 }
 
 function copyFailed(data: Json): boolean {
@@ -323,6 +343,7 @@ export class Aliyun extends Adapter {
     const location = this.location(parent)
     const album = this.album?.id === location.drive + ':root' ? this.album : undefined
     const listing = new Listing()
+    let restricted = false
     let marker = ''
     do {
       const wait = 300 - (Date.now() - this.lastPage)
@@ -334,6 +355,7 @@ export class Aliyun extends Adapter {
         'all': false, 'fields': '*', 'url_expire_sec': 14400, 'order_by': 'name', 'order_direction': 'ASC'
       })
       if (album && this.album !== album) throw new Error('请重新选择空间')
+      if (!publicAllowed(data)) restricted = true
       for (const item of dataRows(data['items'])) {
         const id = field(item, ['file_id'])
         const type = field(item, ['type'])
@@ -343,6 +365,7 @@ export class Aliyun extends Adapter {
           !['file', 'folder'].includes(type)) throw new Error('阿里云盘目录项目不完整')
         listing.add(location.drive + ':' + id, field(item, ['name']), type === 'folder', field(item, ['size']),
           field(item, ['updated_at', 'created_at']), thumbnail(this.login.platform, item))
+        if (!publicAllowed(item)) listing.files[listing.files.length - 1].downloadBlocked = true
         if (type === 'file' && field(item, ['content_hash_name']).toLowerCase() === 'md5') {
           const digest = contentMd5(item['content_hash'] as string)
           if (digest) listing.files[listing.files.length - 1].md5 = digest
@@ -353,6 +376,7 @@ export class Aliyun extends Adapter {
     } while (marker)
     for (const file of listing.files) {
       file.spaceId = location.drive + ':root'
+      if (restricted) file.downloadBlocked = true
       if (album?.readOnly) file.readOnly = true
     }
     return listing.files
@@ -521,7 +545,7 @@ export class Aliyun extends Adapter {
     if (ids.size !== requests.length) throw new Error('阿里云盘未返回完整结果，请刷新核对')
   }
 
-  async writeName(parent: string, name: string, target?: DriveFile): Promise<void> {
+  async writeName(parent: string, name: string, target?: DriveFile, created?: (id: string) => void): Promise<void> {
     const dir = this.location(parent, false, true)
     const params: Json = { 'drive_id': dir.drive, 'check_name_mode': 'refuse', 'name': name }
     if (target) {
@@ -534,6 +558,7 @@ export class Aliyun extends Adapter {
     params['type'] = 'folder'
     const data = await this.api('/adrive/v2/file/createWithFolders', params)
     if (!field(data, ['file_id']) || data['type'] === 'file' || data['exist'] === true) throw new Error('新建目录未确认')
+    created?.(dir.drive + ':' + field(data, ['file_id']))
   }
 
   async change(items: DriveFile[], destination?: string): Promise<void> {
@@ -551,17 +576,22 @@ export class Aliyun extends Adapter {
   }
 
   async direct(item: DriveFile): Promise<string> {
-    if (item.folder) throw new Error('请选择文件')
+    if (item.folder || item.downloadBlocked) throw new Error('请选择可下载的文件')
     const file = this.fileLocation(item, false)
     const data = await this.api('/v2/file/get_download_url', { 'drive_id': file.drive,
       'file_id': file.file, 'expire_sec': 14400 }, DIRECT)
-    const id = field(data, ['file_id'])
-    const space = field(data, ['drive_id'])
-    const size = Number(data['size'])
-    if ((id && id !== file.file) || (space && space !== file.drive) || data['type'] === 'folder' ||
-      (item.bytes > 0 && size > 0 && size !== item.bytes)) throw new Error('原文件已变更，请刷新目录')
-    return checkLink(field(data, ['url', 'download_url']))
+    const url = originalAddress(data, file, item.bytes, false)
+    if (url) return url
+    const detail = await this.api('/v2/file/get', { 'drive_id': file.drive,
+      'file_id': file.file, 'fields': '*', 'url_expire_sec': 14400 }, DIRECT)
+    const original = originalAddress(detail, file, item.bytes || Number(data['size']) || 0, true)
+    if (!original) throw new Error('阿里未返回原文件下载地址，请确认文件下载权限')
+    return original
   }
 
-  downloadHeaders(_url: string): Fields { return { 'Referer': 'https://www.aliyundrive.com/' } }
+  downloadHeaders(_url: string): Fields {
+    return { 'Referer': 'https://www.aliyundrive.com/',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+        '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' }
+  }
 }

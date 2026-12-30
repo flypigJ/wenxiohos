@@ -34,6 +34,22 @@ export function providerContent(url: string, roots: string[]): boolean {
   return roots.some((root: string) => host === root || host.endsWith('.' + root))
 }
 
+// Some personal drives sign objects on independent CDN domains. Only accept
+// an opaque HTTPS ticket. Neither the login token nor a cookie is a CDN grant.
+export function independentContent(url: string, token: string): string {
+  const host = /^https:\/\/([a-z0-9.-]+)(?::443)?\//i.exec(url)?.[1]?.toLowerCase() ?? ''
+  if (!/\.[a-z]{2,}$/.test(host) || /\.(?:localhost|local|internal)$/.test(host) ||
+    !providerContent(url, [host])) return ''
+  let value = url
+  for (let depth = 0; depth < 3; depth++) {
+    if (/[\x00-\x1f\x7f\\]|[?&;](?:app_?token|authorization|cookie|access_token|refresh_token|session|password)=/i.test(value) ||
+      token && value.includes(token)) return ''
+    if (!/%[0-9a-f]{2}/i.test(value)) return value === url && /%/.test(url) ? '' : url
+    try { value = decodeURIComponent(value) } catch { return '' }
+  }
+  return ''
+}
+
 export function thumbnailUrl(platform: string, candidates: string[]): string | undefined {
   const roots = providerHosts[platform]
   if (!Array.isArray(roots)) return undefined

@@ -24,6 +24,7 @@ export class CopyCache {
   private static startup: Map<string, Promise<void>> = new Map()
   private static live: Set<string> = new Set()
   private static reserved: number = 0
+  private static written: number = 0
   private root: string
   private rootIno?: bigint
   private dir: string = ''
@@ -97,8 +98,14 @@ export class CopyCache {
     const top = await fs.lstat(this.root)
     if (!directory(top)) throw new Error('copy-space')
     this.rootIno = top.ino
+    // A concurrent relay can finish writing and release its reservation
+    // while statfs is returning an older snapshot. Deduct those writes too.
+    const before = CopyCache.written
     const free = await statfs.getFreeSize(this.root)
-    if (!Number.isSafeInteger(free) || free - CopyCache.reserved - RESERVE < bytes) throw new Error('copy-space')
+    const concurrent = CopyCache.written - before
+    if (!Number.isSafeInteger(free) || free - concurrent - CopyCache.reserved - RESERVE < bytes) {
+      throw new Error('copy-space')
+    }
     this.reserved = bytes + RESERVE
     CopyCache.reserved += this.reserved
     const suffix = util.generateRandomUUID(true).replace(/-/g, '').toLowerCase()
@@ -126,12 +133,14 @@ export class CopyCache {
   }
 
   consumed(n: number): void {
+    CopyCache.written += n
     CopyCache.reserved -= n
     this.reserved -= n
   }
 
   release(): void {
-    this.consumed(this.reserved)
+    CopyCache.reserved -= this.reserved
+    this.reserved = 0
   }
 
   async readOnly(length: number): Promise<fs.File> {

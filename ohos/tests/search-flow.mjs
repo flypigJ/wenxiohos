@@ -6,7 +6,7 @@ import { stripTypeScriptTypes } from 'node:module'
 
 const read=file=>readFileSync(new URL('../entry/src/main/ets/search/'+file,import.meta.url),'utf8')
 const view=read('SearchPanel.ets').split('export struct SearchPanel')[1].split('  @Builder')[0]
-const code=[read('../core/Providers.ts'),read('../core/Links.ts'),read('Lookup.ts'),read('SearchProbe.ts'),read('SearchFlow.ts'),
+const code=[read('../core/Providers.ts'),read('../core/Links.ts'),read('Lookup.ts'),read('BuiltIn.ts'),read('SearchProbe.ts'),read('SearchFlow.ts'),
   read('SearchClient.ets'),'class SearchPanel'+view+'}'].join('\n')
   .replace(/^import .+$/gm,'').replace(/^export /gm,'').replace(/@(State|Prop) /g,'')
 const load=new Function('rcp','util','preferences','Scroller','Edge','pasteboard',stripTypeScriptTypes(code,{mode:'transform'})+
@@ -39,25 +39,28 @@ function mock(reply,db=new Map(),clipboard=()=>{throw Error('Read denied')}) {
 }
 
 test('first use keeps the keyword, filters rules by channel, enables one explicitly and sends no automatic search',async()=>{
-  const {panel,calls,db}=mock(url=>url.hostname==='raw.githubusercontent.com'?
-    {rules:[source('alpha'),source('other','magnet'),source('beta')]}:{items:[hit('result')]})
+  const {panel,calls,db}=mock(()=>({items:[hit('result')]}))
   panel.submit('资料')
   assert.equal(panel.catalog,true)
   assert.equal(calls.length,0)
-  await panel.fetchGroup()
-  assert.equal(calls.length,1)
-  assert.equal(calls[0].search,'')
+  assert.equal(panel.available().length,16)
+  assert.ok(panel.available().every(rule=>rule.kind==='disk' && !rule.baseUrl.includes('github')))
+  panel.channel=1
+  panel.builtIns()
+  assert.equal(panel.available().length,2)
+  panel.channel=0
+  panel.preview(JSON.stringify({rules:[source('alpha'),source('other','magnet'),source('beta')]}))
   assert.deepEqual(panel.available().map(s=>s.key),['alpha','beta'])
   assert.deepEqual(panel.selected(),[])
   await panel.save(panel.available()[0],false)
   assert.equal(panel.catalog,false)
   assert.equal(panel.term,'资料')
   assert.deepEqual(panel.selected().map(s=>s.key),['alpha'])
-  assert.equal(calls.length,1)
+  assert.equal(calls.length,0)
   panel.submit(panel.term)
   panel.submit(panel.term)
   await flush()
-  assert.equal(calls.length,2)
+  assert.equal(calls.length,1)
   assert.equal(calls.at(-1).host,'alpha.example.org')
   assert.equal(calls.at(-1).searchParams.get('q'),'资料')
   assert.equal(db.has('recent'),false)

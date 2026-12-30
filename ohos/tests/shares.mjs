@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
 const source = ['core/Providers.ts','core/Links.ts','cloud/Files.ts','cloud/Capabilities.ts','cloud/ShareCapabilities.ts','cloud/ContentLinks.ts','cloud/BaiduContent.ets','cloud/CookieDrive.ets','cloud/LanzouContent.ets',
-  'cloud/shares/WeiyunShare.ets','cloud/shares/BaiduShare.ets','cloud/shares/ShareContent.ets','cloud/ExtraShares.ets','cloud/ShareSession.ets'].map(file =>
+  'cloud/shares/WeiyunShare.ets','cloud/shares/WopanShare.ets','cloud/shares/BaiduShare.ets','cloud/shares/ShareContent.ets','cloud/Pan123Listing.ets','cloud/ExtraShares.ets','cloud/ShareSession.ets'].map(file =>
   readFileSync(new URL('../entry/src/main/ets/' + file, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
 const build = new Function('rcp', 'util', 'planeTime', 'packShare', 'unpackShare', 'woHeader', 'accountCookie', 'recordField', 'AccountStore', 'hash', stripTypeScriptTypes(source, { mode: 'transform' }) +
@@ -44,7 +44,7 @@ function browse(address, fixtures, code = '', read = async()=>'') {
   const api = build(rcp, { generateRandomUUID: () => 'fixture', TextEncoder:class {encodeInto(s){return new TextEncoder().encode(s)}}, TextDecoder: { create: () => ({ decodeToString: value => new TextDecoder().decode(value) }) } },
     async () => 'fixture', async s => s, async s => s, async () => ({ key: 'ShareFileDetail' }), read,
     async (ts,plane) => { assert.match(ts, /^\d+$/); assert.equal(plane,false); return 'premium-time' },
-    {watching:id=>{assert.equal(id,'baidu');return ()=>true}},
+    {watching:id=>{assert.ok(['baidu','tianyi'].includes(id));return ()=>true}},
     {createHash:name=>{const h=createHash(name);return {update:b=>h.update(Buffer.from(b)),digest:()=>h.digest('hex')}}})
   const [link] = api.parseLinks(address)
   assert.ok(api.canList(link.platform))
@@ -271,6 +271,29 @@ test('115 shares carry code and parent across pages, stop at counts and reject m
     c.url.searchParams.get('receive_code')==='Q2w3' && !c.headers.Cookie))
   await assert.rejects(browse(address,[{state:true,data:{count:1,list:[]}}]).session.list(''))
   await assert.rejects(browse(address,[{state:false}]).session.list(''))
+  for(const errno of [403,'401',[],true]){
+    await assert.rejects(browse(address,[{state:true,errno,data:{list:[{fid:'9',n:'test',s:1}]}}]).session.list(''))
+  }
+})
+
+test('115 shares keep a download restriction separate from save permission and do not ask for credentials',async()=>{
+  const address='https://115cdn.com/s/Abc123?password=Q2w3'
+  const row={file_id:'42',file_name:'sample',file_size:'32'}
+  for(const answer of [
+    {state:true,can_download:0,data:{list:[row]}},
+    {state:true,data:{allowDownload:false,list:[row]}},
+    {state:true,data:{list:[{...row,disableDownload:1}]}},
+    {state:true,data:{list:[{...row,s:13}]}},
+    {state:true,data:{list:[{...row,file_size:'3.2e1'}]}}
+  ]){
+    const x=browse(address,[answer],'',async()=>assert.fail('login requested'))
+    const [item]=await x.share.list('')
+    assert.equal(item.downloadBlocked,true)
+    assert.ok(!item.restoreBlocked)
+    await assert.rejects(x.share.prepareDownload('',[item],false),/不允许下载/)
+    assert.equal(x.calls.length,1)
+    assert.equal(x.calls[0].headers.Cookie,undefined)
+  }
 })
 
 test('Baidu only accepts the requested file, keeps anonymous listings anonymous and uses explicit grants, never transfers',async()=>{
@@ -757,4 +780,18 @@ test('leaving or changing accounts during Baidu ownership lookup stops before pe
     await assert.rejects(q.share.direct(q.selected),/已改变|已变更|已停止/)
     assert.equal(q.calls.length,3)
   }
+})
+
+test('ILanzou keeps browser headers on a public original and a root denial revokes a nested grant',async()=>{
+  const address='https://www.ilanzou.com/s/ABCd'
+  const original={fileId:7,fileType:1,fileName:'x',fileSize:7,downloadUrl:'https://cdn.ilanzou.com/content'}
+  const root={code:200,list:[{fileType:2,folderName:'dir',folderId:11,allowDownload:false}]}
+  const {share:session}=browse(address,[{code:200,list:[original]},root,{code:200,list:[original]}])
+  const [item]=await session.list('')
+  const ticket=session.publicDownload(item)
+  assert.equal(ticket.headers.Origin,'https://www.ilanzou.com')
+  assert.equal(ticket.headers.Cookie,undefined)
+  const [denied]=await session.list('11')
+  assert.equal(denied.download,'')
+  assert.equal(denied.downloadBlocked,true)
 })

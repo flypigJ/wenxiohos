@@ -6,7 +6,7 @@ import { deviceInfo } from '@kit.BasicServicesKit'
 import { AccountStore, CopyBinding } from '../AccountStore'
 import { uploadAccess, uploadParent } from './UploadSession'
 import { CopySource } from '../copy/CopySource'
-import { copyByteLimit, uploadSupported, validName, validParent } from './UploadFile'
+import { copyByteLimit, MAX_COPY_SELECTION, uploadSupported, validName, validParent } from './UploadFile'
 import { UploadSelection } from './UploadSelection'
 import { uploadError } from './PersonalUpload'
 import { UploadRow, UploadTask, uploadKey, copyCurrent } from './UploadTask'
@@ -15,7 +15,7 @@ export { UploadRow }
 
 type Changed = (rows: UploadRow[]) => void
 type Saved = (platform: string, parent: string, ownerId: string) => void
-const MAX_SELECTION = 500
+const MAX_PICKER_SELECTION = 500
 
 export class UploadQueue {
   private static jobs: UploadTask[] = []
@@ -24,7 +24,9 @@ export class UploadQueue {
   private static unconfirmed: Set<string> = new Set()
   private static serial: number = 0
   private static picking: boolean = false
-  private static working: boolean = false
+  private static concurrency: number = 3
+  private static active: Set<UploadTask> = new Set()
+  private static pumping: boolean = false
   private static foreground: boolean = true
   private static app?: common.ApplicationContext
   private static timer: number = -1
@@ -46,6 +48,11 @@ export class UploadQueue {
 
   static supports(platform: string): boolean {
     return uploadSupported(platform)
+  }
+
+  static setConcurrency(value: number): void {
+    UploadQueue.concurrency = Number.isInteger(value) && value >= 1 && value <= 8 ? value : 3
+    UploadQueue.pump()
   }
 
   static supportsFolder(platform: string): boolean {
@@ -113,6 +120,7 @@ export class UploadQueue {
       if (changed) {
         UploadQueue.collect()
         UploadQueue.publish()
+        UploadQueue.pump()
       }
     }, 400)
   }
@@ -125,12 +133,13 @@ export class UploadQueue {
   static async copy(context: common.UIAbilityContext, platform: string, parent: string,
     sources: CopySource[], workspace: string = '', target?: CopyBinding): Promise<number> {
     if (!sources.length) return 0
-    if (sources.length > MAX_SELECTION) throw new Error(uploadError('copy-limit', false))
+    if (sources.length > MAX_COPY_SELECTION) throw new Error(uploadError('copy-limit', false))
     // Check the known target limits before spending bandwidth or local space.
     const limit = copyByteLimit(platform, deviceInfo.sdkApiVersion)
     for (const source of sources) {
       if (!validName(source.name)) throw new Error(uploadError('name', false))
-      if (source.folder ? !source.scan || source.bytes !== 0 : !Number.isSafeInteger(source.bytes) || source.bytes <= 0) {
+      if (source.folder ? !source.scan || source.bytes !== 0 : source.pendingLength === true ? source.bytes !== 0 :
+        !Number.isSafeInteger(source.bytes) || source.bytes <= 0) {
         throw new Error(uploadError('copy-reply', false))
       }
       if (source.bytes > limit) throw new Error(uploadError('large', false))
@@ -182,7 +191,7 @@ export class UploadQueue {
         for (const source of sources) add(source)
       } else {
         const options = new picker.DocumentSelectOptions()
-        options.maxSelectNumber = folder ? 1 : MAX_SELECTION
+        options.maxSelectNumber = folder ? 1 : MAX_PICKER_SELECTION
         if (folder) options.selectMode = picker.DocumentSelectMode.FOLDER
         const picked = await new picker.DocumentViewPicker(context).select(options)
         if (!picked.length) return 0
@@ -217,6 +226,7 @@ export class UploadQueue {
     if (!task || (!task.running && !task.queued)) return
     task.stop('pause')
     UploadQueue.publish()
+    UploadQueue.pump()
   }
 
   static start(id: string): void {
@@ -234,24 +244,49 @@ export class UploadQueue {
     task.stop('remove')
     UploadQueue.collect()
     UploadQueue.publish()
+    UploadQueue.pump()
   }
 
-  // Serialize writes so a second selection can never race an unconfirmed
-  // create. A paused job releases its place to the next item.
-  private static async pump(): Promise<void> {
-    if (UploadQueue.working || !UploadQueue.foreground) return
-    UploadQueue.working = true
+  private static next(): UploadTask | undefined {
+    const earlier = Array.from(UploadQueue.active)
+    for (const task of UploadQueue.jobs) {
+      if (!task.queued || task.removed || task.running || !task.pending()) continue
+      if (!earlier.some((prior: UploadTask) => task.conflictsWith(prior))) return task
+      // Don't starve a pending tree by letting later writes enter its
+      // account. Other accounts can still use the available slots.
+      if (task.folder) earlier.push(task)
+    }
+    return undefined
+  }
+
+  private static async execute(task: UploadTask): Promise<void> {
     try {
-      while (UploadQueue.foreground) {
-        const task = UploadQueue.jobs.find((item: UploadTask) => item.queued && !item.removed)
+      await task.run(() => UploadQueue.publish(), (parent: string) => UploadQueue.confirmed(task, parent))
+    } finally {
+      // A cancelled relay still owns its slot until its handle, cache and
+      // network binding have all been released.
+      UploadQueue.active.delete(task)
+      if (UploadQueue.foreground) task.start(true)
+      UploadQueue.collect()
+      UploadQueue.publish()
+      UploadQueue.pump()
+    }
+  }
+
+  // Ordinary uploads and cross-drive copies share one adjustable budget.
+  // Reducing it drains existing work without cancelling submitted writes.
+  private static pump(): void {
+    if (UploadQueue.pumping || !UploadQueue.foreground) return
+    UploadQueue.pumping = true
+    try {
+      while (UploadQueue.foreground && UploadQueue.active.size < UploadQueue.concurrency) {
+        const task = UploadQueue.next()
         if (!task) break
-        await task.run(() => UploadQueue.publish(), (parent: string) => UploadQueue.confirmed(task, parent))
-        if (UploadQueue.foreground) task.start(true)
-        UploadQueue.collect()
-        UploadQueue.publish()
+        UploadQueue.active.add(task)
+        UploadQueue.execute(task)
       }
     } finally {
-      UploadQueue.working = false
+      UploadQueue.pumping = false
     }
   }
 }

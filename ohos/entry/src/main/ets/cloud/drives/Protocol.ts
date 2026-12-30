@@ -55,6 +55,7 @@ export interface Call {
 
 export interface Transport {
   send(call: Call): Promise<Json>
+  probeTianyi?(url: string, bytes: number): Promise<void>
   close(): void
 }
 
@@ -195,7 +196,7 @@ export abstract class Adapter {
   }
   abstract capacity(): Promise<Capacity | undefined>
   abstract list(parent: string): Promise<DriveFile[]>
-  abstract writeName(parent: string, name: string, target?: DriveFile): Promise<void>
+  abstract writeName(parent: string, name: string, target?: DriveFile, created?: (id: string) => void): Promise<void>
   abstract change(items: DriveFile[], destination?: string): Promise<void>
   abstract direct(item: DriveFile): Promise<string>
   downloadHeaders(_url: string): Fields { return {} }

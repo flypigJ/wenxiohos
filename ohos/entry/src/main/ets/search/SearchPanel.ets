@@ -1,5 +1,6 @@
 import { driveIcon } from '../core/DriveIcons'
 import { classify, hostOf } from '../core/Links'
+import { offlineCatalog } from './BuiltIn'
 import { touchFeedback } from '../core/Feedback'
 import { SearchFlow, SearchJob, SearchRow, searchTerm, sourcesFor } from './SearchFlow'
 import { pressLight } from '../core/TouchLight'
@@ -9,7 +10,7 @@ import { common } from '@kit.AbilityKit'
 import { pasteboard } from '@kit.BasicServicesKit'
 import { SearchClient } from './SearchClient'
 import { SEARCH_BATCH, SearchHealth } from './SearchProbe'
-import { filterHits, githubSource, readSources, searchSharePass, SearchHit, Source } from './Lookup'
+import { filterHits, readSources, searchSharePass, SearchHit, Source } from './Lookup'
 
 @Component
 struct SearchChip {
@@ -171,7 +172,6 @@ export struct SearchPanel {
   }
 
   private selected(): Source[] {
-    if (this.channel === 2) return [githubSource()]
     return this.rules.filter((s: Source) => !this.disabled.includes(s.key) && s.kind === (this.channel === 0 ? 'disk' : 'magnet'))
   }
 
@@ -180,12 +180,12 @@ export struct SearchPanel {
       !this.rules.some((saved: Source) => JSON.stringify(saved) === JSON.stringify(row)))
   }
 
-  private catalogFor(paste: boolean = false, fetch: boolean = false): void {
+  private catalogFor(paste: boolean = false): void {
     this.stop()
     this.catalog = true
     this.pasting = paste
     this.note = ''
-    if (fetch && !this.available().length) this.fetchGroup()
+    if (!paste && !this.pending.length) this.pending = offlineCatalog()
   }
 
   private filtered(): SearchRow[] {
@@ -243,7 +243,7 @@ export struct SearchPanel {
   }
 
   private async save(rule: Source, remove: boolean, andSearch: boolean = false): Promise<void> {
-    if (this.saving || this.disposed || !this.catalog || this.channel === 2) return
+    if (this.saving || this.disposed || !this.catalog) return
     const fingerprint = JSON.stringify(rule)
     const rows = remove ? sourcesFor(this.rules, this.channel) : this.available()
     if (!rows.some((s: Source) => JSON.stringify(s) === fingerprint)) return
@@ -293,7 +293,7 @@ export struct SearchPanel {
   }
 
   private async pasteRules(): Promise<void> {
-    if (this.disposed || this.saving || this.channel === 2) return
+    if (this.disposed || this.saving) return
     this.catalogFor()
     const id = this.serial
     this.pending = []
@@ -309,21 +309,12 @@ export struct SearchPanel {
     }
   }
 
-  private async fetchGroup(): Promise<void> {
+  private builtIns(): void {
     this.stop()
-    const id = this.serial
-    this.pending = []
-    this.client = new SearchClient()
-    this.note = '正在读取 GitHub 上的规则列表'
-    this.loading = true
-    try {
-      const value = await this.client.group()
-      if (id === this.serial) this.preview(value)
-    } catch (_) {
-      if (id === this.serial) this.note = '读取失败，可稍后重试或手动粘贴规则'
-    } finally {
-      if (id === this.serial) this.loading = false
-    }
+    this.catalog = true
+    this.pasting = false
+    this.pending = offlineCatalog()
+    this.note = this.available().length ? '' : '此分类的内置来源均已添加'
   }
 
   private submit(value: string): void {
@@ -441,16 +432,10 @@ export struct SearchPanel {
   @Builder
   ruleActions() {
     Row({ space: 8 }) {
-      if (!this.catalog && (sourcesFor(this.rules, this.channel).length || this.available().length)) {
-        SearchChip({ label: '选择来源', selected: true, tap: () => this.catalogFor() })
-      } else {
-        SearchChip({ label: this.loading ? '停止读取' : this.catalog ? '读取 GitHub 规则' : '从 GitHub 选择',
-          selected: true, tap: () => {
-            if (this.loading) { this.stop(); this.note = '已停止读取' }
-            else if (this.catalog) this.fetchGroup()
-            else this.catalogFor(false, true)
-          } })
-      }
+      SearchChip({ label: this.catalog ? '内置来源' : '选择来源', selected: true, tap: () => {
+        if (this.catalog) this.builtIns()
+        else this.catalogFor()
+      } })
       PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
         .height(38).fontSize(14).backgroundColor('#0A59F7')
         .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
@@ -508,8 +493,6 @@ export struct SearchPanel {
               .height(108).maxLength(120000).fontSize(14).fontColor($r('app.color.ink'))
               .backgroundColor($r('app.color.start_window_background')).onChange((value: string) => this.custom = value)
             SearchChip({ label: '检查规则', tap: () => { this.stop(); this.preview(this.custom) } })
-          } else {
-            Text('规则库  gudianxingkongmeng/wenxi-OH').fontSize(12).fontColor($r('app.color.muted'))
           }
           if (this.note) {
             Text(this.note).fontSize(13).fontColor($r('app.color.link'))
@@ -535,7 +518,7 @@ export struct SearchPanel {
   resultRow(hit: SearchRow) {
     Row({ space: 8 }) {
       Row({ space: 10 }) {
-        if (hit.native || hostOf(hit.link) === 'github.com') {
+        if (hit.native) {
           Image(driveIcon(classify(hostOf(hit.link)))).width(34).height(34).borderRadius(9)
             .objectFit(ImageFit.Contain).draggable(false).accessibilityLevel('no')
         } else {
@@ -650,7 +633,7 @@ export struct SearchPanel {
 
   @Builder
   searchBody() {
-    Sections({ labels: ['网盘', '磁力', 'GitHub'], selected: this.channel, choose: (i: number) => {
+    Sections({ labels: ['网盘', '磁力'], selected: this.channel, choose: (i: number) => {
       if (this.channel !== i) {
         this.reset()
         this.clearFilters()
@@ -660,7 +643,7 @@ export struct SearchPanel {
       }
     } })
     Row({ space: 8 }) {
-      Search({ value: this.term, placeholder: this.channel === 2 ? '搜索 GitHub 公开仓库' : '输入关键词' })
+      Search({ value: this.term, placeholder: '输入关键词' })
         .layoutWeight(1).height(44).fontColor($r('app.color.ink')).backgroundColor($r('app.color.surface')).maxLength(120)
         .onChange((s: string) => this.editTerm(s))
         .onSubmit((value: string) => this.submit(value))
@@ -748,7 +731,7 @@ export struct SearchPanel {
               this.toTop()
             } })
           }
-          if (this.channel !== 2 && this.selected().length) {
+          if (this.selected().length) {
             SearchChip({ label: '来源 ' + this.selected().length, tap: () => this.catalogFor() })
           }
         }

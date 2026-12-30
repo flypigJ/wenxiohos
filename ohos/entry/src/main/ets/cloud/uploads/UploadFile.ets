@@ -28,6 +28,7 @@ export interface FileHashes {
 export const BAIDU_BLOCK = 4 * 1024 * 1024
 const READ_SIZE = 512 * 1024
 export const MAX_PART = 16 * 1024 * 1024
+export const MAX_COPY_SELECTION = 3000
 // Core File Kit declares LocationType outside the fileIo namespace. Its
 // LOCAL bit is also set when a synced file is present on both ends.
 const LOCATION_LOCAL = 1 << 0

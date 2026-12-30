@@ -38,7 +38,8 @@ export class DriveLogin {
   private rejected?: (candidate: Login) => boolean
   private denials: number = 0
   private retryAvailable: boolean = false
-  private onRetry?: (available: boolean) => void
+  private retryReason: string = ''
+  private onRetry?: (available: boolean, reason?: string) => void
   private checkNow?: () => void
 
   static expired(err: Error): boolean {
@@ -113,7 +114,7 @@ export class DriveLogin {
 
   start(platform: string, success: (account: Personal, files: DriveFile[]) => void,
     readLogin?: () => Promise<Login | undefined>, isolated: boolean = false,
-    onRetry?: (available: boolean) => void): void {
+    onRetry?: (available: boolean, reason?: string) => void): void {
     if (this.stopped || this.timer !== -1 || (!checkFor(platform) && !readLogin)) return
     this.readLogin = readLogin
     this.isolated = isolated
@@ -124,10 +125,11 @@ export class DriveLogin {
     this.checkNow()
   }
 
-  private showRetry(available: boolean): void {
-    if (this.retryAvailable === available) return
+  private showRetry(available: boolean, reason?: string): void {
+    if (this.retryAvailable === available && (!reason || reason === this.retryReason)) return
     this.retryAvailable = available
-    try { this.onRetry?.(available) } catch {}
+    this.retryReason = reason ?? ''
+    try { this.onRetry?.(available, reason) } catch {}
   }
 
   private clearDenials(): void {
@@ -181,8 +183,8 @@ export class DriveLogin {
       let subject = ''
       if (this.isolated) {
         try { subject = await account.identify() } catch (error) {
-          // A profile outage cannot invalidate a valid directory. Without a
-          // confirmed ID this sign-in will get a fresh, isolated local owner.
+          // A new login can get an isolated local owner without proof.
+          // A targeted re-login must wait for the same verified identity.
           if (DriveLogin.expired(error as Error)) throw new Error('登录已过期')
           if (identityConflict(error as Error)) throw new Error((error as Error).message)
           profileUnavailable = true
@@ -210,7 +212,12 @@ export class DriveLogin {
       if (this.watching && !this.watching()) { this.stop(); return }
       const rejected = attempted && !profileUnavailable &&
         (DriveLogin.expired(error as Error) || identityConflict(error as Error))
-      if (attempted && rejected) {
+      const message = (error as Error)?.message ?? ''
+      if (attempted && message === '登录账号不符，请使用所选账号重新登录') {
+        this.rejected = sameCandidate(attempted)
+        this.denials = REJECTION_LIMIT
+        this.showRetry(true, message)
+      } else if (attempted && rejected) {
         this.rejected = sameCandidate(attempted)
         this.denials++
         this.showRetry(this.denials >= REJECTION_LIMIT)
@@ -219,7 +226,8 @@ export class DriveLogin {
         // rejection or suspending automatic checks.
         this.rejected = undefined
         this.denials = 0
-        this.showRetry(/超时|连接网盘失败|网络异常|timed?\s*out/i.test((error as Error)?.message ?? ''))
+        if (message === '暂时无法核验所选账号，请稍后重试') this.showRetry(true, message)
+        else this.showRetry(/超时|连接网盘失败|网络异常|timed?\s*out/i.test(message))
       }
       this.nextCheck = Date.now() + 8000
     } finally {

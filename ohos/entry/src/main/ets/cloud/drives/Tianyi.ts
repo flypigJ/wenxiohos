@@ -1,9 +1,60 @@
-import { contentMd5, DriveFile } from '../Files'
+import { publicAllowed } from '../ContentLinks'
+import { contentMd5, DriveFile, exactLength } from '../Files'
 import { shareReceipt, wrongShareItems } from '../ShareCapabilities'
 import { FamilyRoot, FamilySpaces } from './FamilySpaces'
 import { Adapter, RestoreRequest, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
 
 const ROOT = '-11'
+const skyDenied = '天翼未授权下载或文件已变化，请刷新目录'
+const skyLimit = '天翼当前文件超出下载大小限制，请稍后重试或在官网查看'
+export const tianyiWebAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+export const tianyiMobileAgent = 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36'
+
+// Keep signed query bytes intact. Only the documented default-port CDN has
+// an HTTPS equivalent for legacy HTTP responses.
+export function tianyiAddress(value: string): string {
+  const url = checkLink(value.replace(/&amp;/g, '&')
+    .replace(/^http:\/\/download\.cloud\.189\.cn\//i, 'https://download.cloud.189.cn/'))
+  const host = /^https:\/\/([a-z0-9.-]{1,253})(?::443)?\//i.exec(url)?.[1]?.toLowerCase() ?? ''
+  if (!/\.[a-z]{2,24}$/.test(host) || /\.(?:local|localhost|internal|home|lan|arpa|invalid)$/.test(host) ||
+    !host.split('.').every((part: string) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part)) ||
+    url.length > 8192 || /[#\x7f]/.test(url)) throw new Error(skyDenied)
+  let decoded = ''
+  try { decoded = decodeURIComponent(url) } catch { throw new Error(skyDenied) }
+  if (/[\x00-\x1f\x7f\\]|[?&](?:authorization|cookie|appToken|access_?token|refresh_?token|password|LOGIN_USER|JSESSIONID|sessionKey|accessCode)=/i.test(decoded)) {
+    throw new Error(skyDenied)
+  }
+  return url
+}
+
+function skyError(data: Json, accepted: string[]): boolean {
+  let found = false
+  for (const key of ['errorCode', 'res_code', 'code']) {
+    const code = field(data, [key])
+    if (data[key] !== undefined && !code) return false
+    if (['', '0', 'success'].includes(code.toLowerCase())) continue
+    if (!accepted.includes(code)) return false
+    found = true
+  }
+  return found && publicAllowed(data) && !data['fileDownloadUrl'] && !data['normal']
+}
+
+export function tianyiTokenExpired(data: Json): boolean {
+  return skyError(data, ['InvalidAccessToken', 'AccessTokenHasExpired', 'AccessTokenHasExired'])
+}
+
+function skyIdentity(data: Json, file: DriveFile, id: string, share: string = '', family: string = ''): void {
+  if (!publicAllowed(data) || (data['fileId'] !== undefined && field(data, ['fileId']) !== id) ||
+    (data['fileName'] !== undefined && data['fileName'] !== file.name) ||
+    (data['shareId'] !== undefined && field(data, ['shareId']) !== (share || '0')) ||
+    (data['familyId'] !== undefined && field(data, ['familyId']) !== (family || '0')) ||
+    (data['isFolder'] !== undefined && !['false', '0'].includes(String(data['isFolder']))) ||
+    ['size', 'fileSize'].some((key: string) => data[key] !== undefined && exactLength(data[key]) !== file.bytes)) {
+    throw new Error(skyDenied)
+  }
+}
 
 function mutable(file: DriveFile): boolean {
   return !!file.id && file.id !== ROOT &&
@@ -21,10 +72,12 @@ function checkTianyiResponse(data: Json, failure: string): void {
     }
     throw new Error(failure)
   }
+  if (data['success'] !== undefined && !['true', '1'].includes(String(data['success']))) throw new Error(failure)
 }
 
 export class Tianyi extends Adapter {
   private spaces: FamilySpaces = new FamilySpaces('tianyi')
+  private mobileUrl: string = ''
 
   private async family(path: string, params: Fields): Promise<Json> {
     const args = query(params)
@@ -41,7 +94,8 @@ export class Tianyi extends Adapter {
     if (post) headers['Content-Type'] = jsonBody ? 'application/json; charset=utf-8' :
       'application/x-www-form-urlencoded; charset=utf-8'
     const data = await this.http.send({ method: post ? 'POST' : 'GET',
-      path: '/api/open/' + path + '.action?noCache=' + Date.now() + (post ? '' : '&' + query(params)),
+      path: (path.startsWith('portal/') ? '/api/' : '/api/open/') + path + '.action?noCache=' + Date.now() +
+        (post ? '' : '&' + query(params)),
       tianyiCookie, body: jsonBody ? JSON.stringify(jsonBody) : post ? query(params) : undefined, headers })
     checkTianyiResponse(data, '天翼云盘请求失败，请核对账号权限和文件状态')
     return data
@@ -108,14 +162,16 @@ export class Tianyi extends Adapter {
         for (const row of dataRows(data[key] ?? [])) {
           if (scope && row['familyId'] && field(row, ['familyId']) !== scope.family) throw new Error('天翼家庭空间已变化')
           const size = field(row, ['size', 'fileSize'])
-          if (key === 'fileList' && !/^\d+$/.test(size)) throw new Error('天翼未返回完整文件信息')
+          if (key === 'fileList' && exactLength(size) === undefined) throw new Error('天翼未返回完整文件信息')
           listing.add(field(row, ['id', 'fileId']), field(row, ['name', 'fileName']), key === 'folderList',
             size, field(row, ['lastOpTime', 'createDate']), thumbnail(this.login.platform, row))
           // The API's md5 is for the original. Never use an ETag, thumbnail
           // digest, shared folder or family-cloud record as a copy source.
           const file = listing.files[listing.files.length - 1]
+          if (!file.folder && (!publicAllowed(result) || !publicAllowed(data) || !publicAllowed(row) ||
+            row['downloadBlocked'] === true)) file.downloadBlocked = true
           const md5 = row['md5']
-          if (!scope && !file.folder && file.bytes > 0 && typeof md5 === 'string' &&
+          if (!scope && !file.folder && !file.downloadBlocked && file.bytes > 0 && typeof md5 === 'string' &&
             !row['readOnly'] && !row['downloadBlocked'] && (!row['familyId'] || String(row['familyId']) === '0') &&
             (row['parentFolderId'] === undefined || field(row, ['parentFolderId']) === params['folderId']) &&
             (row['fileId'] === undefined || field(row, ['fileId']) === file.id) &&
@@ -179,6 +235,8 @@ export class Tianyi extends Adapter {
 
   private async batch(items: DriveFile[], destination?: string, share?: RestoreRequest): Promise<void> {
     this.spaces.writable(items, destination)
+    if (!items.length) throw new Error('请选择天翼云盘文件或目录')
+    if (new Set(items.map((item: DriveFile) => item.id)).size !== items.length) throw new Error('所选天翼文件重复')
     if (!items.every(mutable)) throw new Error('天翼系统目录无法修改')
     const type = share ? 'SHARE_SAVE' : destination ? 'MOVE' : 'DELETE'
     const files = items.map((item: DriveFile): Json => ({
@@ -219,12 +277,78 @@ export class Tianyi extends Adapter {
   }
 
   async direct(item: DriveFile): Promise<string> {
+    this.mobileUrl = ''
+    if (item.folder || item.downloadBlocked) throw new Error(skyDenied)
     const scope = this.spaces.locate(item.id, false, item)
-    const result = scope ? await this.family('file/getFileDownloadUrl', {
+    if (!scope) return this.original(item)
+    const result = await this.family('file/getFileDownloadUrl', {
       'fileId': scope.id, 'familyId': scope.family, 'type': '1'
-    }) : await this.api('file/getFileDownloadUrl', { 'fileId': item.id })
-    if (result['fileId'] && field(result, ['fileId']) !== (scope?.id ?? item.id)) throw new Error('天翼云盘文件信息已变化')
-    return checkLink(field(result, ['fileDownloadUrl']).replace(/&amp;/g, '&')
-      .replace(/^http:\/\/download\.cloud\.189\.cn\//i, 'https://download.cloud.189.cn/'))
+    })
+    this.spaces.locate(item.id, false, item)
+    skyIdentity(result, item, scope.id, '', scope.family)
+    return tianyiAddress(field(result, ['fileDownloadUrl']))
+  }
+
+  async shareDownload(item: DriveFile, share: string, pass: string, folder: boolean): Promise<string> {
+    this.mobileUrl = ''
+    if (this.login.platform !== 'tianyi' || !this.login.cookie || !this.login.access ||
+      !/^[1-9]\d{0,31}$/.test(share) || item.grant !== share || !/^[a-zA-Z0-9_-]{0,32}$/.test(pass) ||
+      item.folder || item.downloadBlocked || item.readOnly || item.space) throw new Error(skyDenied)
+    return this.original(item, share, pass, folder)
+  }
+
+  private async original(item: DriveFile, share: string = '', pass: string = '', folder: boolean = false): Promise<string> {
+    if (!/^[1-9]\d{0,31}$/.test(item.id)) throw new Error(skyDenied)
+    const args: Fields = { 'fileId': item.id }
+    if (share) {
+      args['dt'] = '1'
+      args['shareId'] = share
+    }
+    const cookie = pass ? 'share_' + share + '=' + pass : undefined
+    const params = query(args)
+    const web = await this.http.send({ method: 'GET', tianyiCookie: cookie,
+      path: '/api/open/file/getFileDownloadUrl.action?noCache=' + Date.now() + '&' + params,
+      headers: { 'Sign-Type': '1', 'Referer': 'https://cloud.189.cn/web/' } })
+    skyIdentity(web, item, item.id, share)
+    if (!skyError(web, ['FileTooLarge'])) {
+      checkTianyiResponse(web, skyDenied)
+      return tianyiAddress(field(web, ['fileDownloadUrl']))
+    }
+    // The official H5 client uses the same account's read-only token as
+    // family cloud. Neither the login cookie nor the share password goes there.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const data = await this.http.send({ method: 'GET', headers: {},
+        path: '/open/file/getFileDownloadUrl.action?' + params })
+      skyIdentity(data, item, item.id, share)
+      if (attempt === 0 && tianyiTokenExpired(data)) continue
+      if (skyError(data, ['FileTooLarge'])) break
+      checkTianyiResponse(data, skyDenied)
+      this.mobileUrl = tianyiAddress(field(data, ['fileDownloadUrl']))
+      return this.mobileUrl
+    }
+    // Only a full, length-verified original can be downloaded. Ignore every
+    // transcode, including a playable rendition returned beside "normal".
+    if (!this.http.probeTianyi || !/\.(?:mp4|mkv|avi|mov|flv|ts|m4v|webm|wmv)$/i.test(item.name) ||
+      item.exactBytes === false || !Number.isSafeInteger(item.bytes) || item.bytes <= 0) throw new Error(skyLimit)
+    const request: Fields = { 'fileId': item.id, 'type': share ? '4' : '2' }
+    if (share) request['shareId'] = share
+    if (share && folder) request['dt'] = '1'
+    const video = await this.api('portal/getNewVlcVideoPlayUrl', request, false, undefined, cookie)
+    skyIdentity(video, item, item.id, share)
+    if (!video['normal']) throw new Error(skyLimit)
+    const normal = record(video['normal'])
+    checkTianyiResponse(normal, skyLimit)
+    skyIdentity(normal, item, item.id, share)
+    const raw = field(normal, ['url'])
+    if (!raw || /\.(?:m3u8|mpd)(?:[?#]|$)/i.test(raw)) throw new Error(skyLimit)
+    const url = tianyiAddress(raw)
+    await this.http.probeTianyi(url, item.bytes)
+    return url
+  }
+
+  downloadHeaders(url: string): Fields {
+    const mobile = !!url && url === this.mobileUrl
+    return { 'User-Agent': mobile ? tianyiMobileAgent : tianyiWebAgent,
+      'Referer': mobile ? 'https://h5.cloud.189.cn/' : 'https://cloud.189.cn/' }
   }
 }

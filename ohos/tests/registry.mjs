@@ -12,7 +12,7 @@ function load(files,names,env={}) {
     '\nreturn {'+names.join(',')+'}')( ...Object.values(env))
 }
 
-test('every upstream drive, except public GitHub repositories, has its own native login and management route',()=>{
+test('all 17 online drives have native login and management routes',()=>{
   const expected={
     xunlei:'DriveV1',pikpak:'DriveV1',guangya:'Guangya',pan123:'Pan123',feijipan:'RecordDisk',ilanzou:'RecordDisk',
     tianyi:'Tianyi',c139:'Mobile',wopan:'Wopan',weiyun:'Weiyun',aliyun:'Aliyun'
@@ -25,7 +25,6 @@ test('every upstream drive, except public GitHub repositories, has its own nativ
     'cloud/drives/Transport.ets','cloud/drives/Factory.ets'
   ],['providers','nativeManagement','checkFor','loginUrl','needsPage','createAdapter','sites','pages'],classes)
   for(const p of providers) {
-    if(p.id==='github') { assert.equal(nativeManagement(p.id),false); continue }
     assert.equal(nativeManagement(p.id),true,p.id)
     const home=new URL(loginUrl(p.id,p.home))
     assert.equal(home.protocol,'https:')
@@ -108,7 +107,7 @@ test('account groups keep the registry order, search across groups, and never eq
   assert.equal(list.groups(providers,'  夸克 ')[0].title,'已登录')
   assert.equal(list.groups(providers,'baidu')[0].title,'待验证')
   assert.deepEqual(list.groups(providers,'Nonexistent'),[])
-  assert.equal(rows.flatMap(g=>g.rows).length,providers.length-1)
+  assert.equal(rows.flatMap(g=>g.rows).length,providers.length)
 })
 
 test('an explicit successful refresh renews the active lifetime, while a skipped probe never renews it',async()=>{
@@ -166,7 +165,7 @@ test('drive layout survives a new provider, preserves status groups and never hi
   const {providers,DriveStatus,Presence,readLayout,arrangedDrives,moveDrive}=load(
     ['core/Providers.ts','cloud/AccountGroups.ts','cloud/DriveLayout.ts'],
     ['providers','DriveStatus','Presence','readLayout','arrangedDrives','moveDrive'])
-  const ids=providers.filter(p=>p.id!=='github').map(p=>p.id)
+  const ids=providers.map(p=>p.id)
   for (const text of ['', '{','null','[]','{"order":{},"hidden":["baidu"]}']) {
     assert.deepEqual(readLayout(providers,text),{order:ids,hidden:[]})
   }

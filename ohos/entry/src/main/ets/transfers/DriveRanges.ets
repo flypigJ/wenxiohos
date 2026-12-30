@@ -1,4 +1,4 @@
-import { RangePool, RangeReply } from './RangePool'
+import { RangePool, RangeReply, RangeRetries } from './RangePool'
 import { VerifiedRanges, PROBE_SIZE, BLOCK_SIZE, CHECKPOINT_LIMIT, encodeRanges, decodeRanges } from './RangeCheckpoint'
 import { PlaybackWindow } from './PlaybackWindow'
 import { util } from '@kit.ArkTS'
@@ -21,6 +21,15 @@ function headerValue(response: request.agent.HttpResponse, key: string): string 
   return result
 }
 
+// Only use a date as a strong validator when the origin's Date proves
+// it predates this response by at least a minute. Never promote a weak tag.
+function rangeVersion(tag: string, modified: string, date: string): string {
+  const httpDate = /^[A-Za-z]{3}, \d\d [A-Za-z]{3} \d{4} \d\d:\d\d:\d\d GMT$/
+  return /^"[^"\x00-\x20\x7f]+"$/.test(tag) ? tag :
+    (!tag && httpDate.test(modified) && httpDate.test(date) &&
+      Date.parse(date) - Date.parse(modified) >= 60000 ? modified : '')
+}
+
 // Range requests inherit the original Wi-Fi and redirect restrictions. Each response
 // must identify the same object. A rejected probe returns control to the original task.
 export class DriveRanges {
@@ -34,6 +43,7 @@ export class DriveRanges {
   private cursor: number = 0
   private complete: VerifiedRanges = new VerifiedRanges()
   private done: number = 0
+  private receiving: number = 0
   private progress: Map<string, number> = new Map<string, number>()
   private abort: Map<string, () => void> = new Map<string, () => void>()
   private stopped: boolean = false
@@ -41,6 +51,7 @@ export class DriveRanges {
   private changed: boolean = false
   private work?: Promise<boolean>
   private pool?: RangePool
+  private retry?: RangeRetries
   private playing?: PlaybackWindow
   private playbackRevision: number = 0
   private reserved: Set<number> = new Set()
@@ -65,16 +76,20 @@ export class DriveRanges {
     this.block = this.streamingBlock()
   }
 
+  private profile(): string {
+    return this.item.platform === 'quark' && this.item.fast ? 'quark_fast' : this.item.platform
+  }
+
   // A checkpoint keeps its original geometry. Its admission limit can
   // recover independently, subject to the same global 64 MiB buffer budget.
   private ceiling(): number {
     if (this.item.rangeMode !== 'auto') return this.lanes
-    return Math.min(lanesFor(this.item.platform, 0, true), 64 * 1024 * 1024 / this.streamingBlock())
+    return Math.min(lanesFor(this.profile(), 0, true), 64 * 1024 * 1024 / this.streamingBlock())
   }
 
   routeLimit(path: string): number {
     if (this.item.rangeMode !== 'auto') return this.lanes
-    const cap = lanesFor(this.item.platform, 0, WifiAccess.unmetered())
+    const cap = lanesFor(this.profile(), 0, WifiAccess.unmetered())
     if (cap <= 1 || cap === this.lanes) return this.lanes
     if (!this.done && this.item.received === 0 && this.item.expectedSize >= 16 * 1024 * 1024) {
       try {
@@ -94,6 +109,17 @@ export class DriveRanges {
   private activity(delta: number): void {
     this.item.activeLanes = Math.max(0, this.item.activeLanes + delta)
     this.item.peakLanes = Math.max(this.item.activeLanes, this.item.peakLanes)
+  }
+
+  private probeResult(status: number, version?: string): void {
+    this.item.httpStatus = Number.isInteger(status) && status >= 100 && status <= 599 ? status : 0
+    const protocol = typeof version === 'string' ? version.replace(/^HTTP\//i, '') : ''
+    this.item.httpVersion = ['1.0', '1.1', '2', '2.0', '3', '3.0'].includes(protocol) ? protocol : ''
+  }
+
+  private payload(delta: number): void {
+    this.receiving = Math.max(0, this.receiving + delta)
+    this.item.usedLanes = Math.max(this.item.usedLanes, this.receiving)
   }
 
   private failure(reason: string): void {
@@ -146,12 +172,7 @@ export class DriveRanges {
       this.item.rangeReason = status === 200 ? 'range-ignored' : 'invalid'
       return false
     }
-    // Only use a date as a strong validator when the origin's Date proves
-    // it predates this response by at least a minute. Never promote a weak tag.
-    const httpDate = /^[A-Za-z]{3}, \d\d [A-Za-z]{3} \d{4} \d\d:\d\d:\d\d GMT$/
-    const version = /^"[^"\x00-\x20\x7f]+"$/.test(tag) ? tag :
-      (!tag && httpDate.test(modified) && httpDate.test(date) &&
-        Date.parse(date) - Date.parse(modified) >= 60000 ? modified : '')
+    const version = rangeVersion(tag, modified, date)
     if (this.validator && this.validator !== version) this.failure('version-changed')
     else if (!version) this.item.rangeReason = 'no-validator'
     else if (coding && coding.toLowerCase() !== 'identity') this.item.rangeReason = 'content-encoding'
@@ -175,41 +196,27 @@ export class DriveRanges {
 
   private async pooled(fd: number, index: number, piece: ByteSlice, pool: RangePool): Promise<void> {
     const key = String(index)
-    for (let attempt = 0; attempt <= 2; attempt++) {
-      try {
-        if (this.stopped || this.failed) return
-        await pool.get(piece, this.validator, (length: number) => {
-          if (this.stopped || this.failed || !this.validator) return
-          this.progress.set(key, length)
-          this.update()
-        }, async (reply: RangeReply) => {
-          if (this.stopped || this.failed) return
-          if (!this.check(reply.status, reply.encoding, reply.range, reply.tag, reply.modified, reply.date, piece)) {
-            throw new Error('invalid')
-          }
-          if (await fs.write(fd, reply.bytes, { offset: piece.first }) !== reply.bytes.byteLength) {
-            throw new Error('storage')
-          }
-          this.progress.delete(key)
-          this.complete.add(index)
-          this.done += reply.bytes.byteLength
-        }, this.item.total)
-        return
-      } catch (error) {
-        const message = (error as Error).message
-        if (this.stopped || this.failed) return
-        if (pool.disconnected) {
-          this.networkLost = true
-          throw new Error('offline')
-        }
-        if (message !== 'transient' || attempt === 2) throw new Error(message)
-        this.progress.delete(key)
-        this.item.retries++
-        await new Promise<void>((resolve) => setTimeout(resolve, (attempt + 1) * 350 + Math.floor(Math.random() * 150)))
-      } finally {
-        this.progress.delete(key)
+    try {
+      if (this.stopped || this.failed) return
+      await pool.get(piece, this.validator, (length: number) => {
+        if (this.stopped || this.failed || !this.validator) return
+        this.progress.set(key, length)
         this.update()
-      }
+      }, async (reply: RangeReply) => {
+        if (this.stopped || this.failed) return
+        if (!this.check(reply.status, reply.encoding, reply.range, reply.tag, reply.modified, reply.date, piece)) {
+          throw new Error('invalid')
+        }
+        if (await fs.write(fd, reply.bytes, { offset: piece.first }) !== reply.bytes.byteLength) {
+          throw new Error('storage')
+        }
+        this.progress.delete(key)
+        this.complete.add(index)
+        this.done += reply.bytes.byteLength
+      }, this.item.total)
+    } finally {
+      this.progress.delete(key)
+      this.update()
     }
   }
 
@@ -220,10 +227,12 @@ export class DriveRanges {
     return new Promise<void>((resolve, reject) => {
       let accepted = false
       let settled = false
+      let receiving = false
       let timer = -1
-      const finish = (ok: boolean, reason: string = 'transient'): void => {
+      const finish = (ok: boolean, reason: string = 'request-failed'): void => {
         if (settled) return
         settled = true
+        if (receiving) this.payload(-1)
         this.activity(-1)
         clearTimeout(timer)
         this.abort.delete(task.tid)
@@ -232,11 +241,12 @@ export class DriveRanges {
       }
       const watch = (): void => {
         clearTimeout(timer)
-        timer = setTimeout(() => finish(false), 45000)
+        timer = setTimeout(() => finish(false, 'transient'), 45000)
       }
       this.abort.set(task.tid, () => finish(false))
       task.on('response', (response: request.agent.HttpResponse) => {
         if (settled) return
+        if (piece.first === 0) this.probeResult(response.statusCode, response.version)
         try { accepted = this.accepts(response, piece) } catch { accepted = false }
         if (!accepted) {
           const code = response.statusCode
@@ -251,6 +261,10 @@ export class DriveRanges {
       task.on('progress', (value: request.agent.Progress) => {
         if (settled || !accepted) return
         if (value.processed > piece.last - piece.first + 1) { finish(false); return }
+        if (!receiving && piece.first > 0 && value.processed > 0) {
+          receiving = true
+          this.payload(1)
+        }
         if (value.processed > (this.progress.get(task.tid) ?? 0)) {
           watch()
         }
@@ -258,7 +272,28 @@ export class DriveRanges {
         this.update()
       })
       task.on('completed', () => finish(accepted))
-      task.on('failed', () => finish(false))
+      task.on('failed', async () => {
+        if (settled) return
+        // The failed event alone does not distinguish a TCP timeout from
+        // an invalid certificate, local I/O or an HTTP denial.
+        try {
+          const info = await request.agent.show(task.tid)
+          if (settled) return
+          if (info.progress.state === request.agent.State.FAILED) {
+            if (info.faults === request.agent.Faults.TIMEOUT || info.faults === request.agent.Faults.TCP) {
+              finish(false, 'transient')
+              return
+            }
+            if (info.faults === request.agent.Faults.DISCONNECTED) {
+              this.networkLost = true
+              finish(false, 'offline')
+              return
+            }
+            if (info.faults === request.agent.Faults.FSIO) { finish(false, 'storage'); return }
+          }
+        } catch {}
+        finish(false)
+      })
       task.on('pause', () => finish(false))
       task.on('remove', () => finish(false))
       watch()
@@ -268,7 +303,23 @@ export class DriveRanges {
   }
 
   private async fetch(fd: number, index: number, piece: ByteSlice): Promise<void> {
-    if (this.pool) return this.pooled(fd, index, piece, this.pool)
+    const pool = this.pool
+    if (!this.retry) throw new Error('cancelled')
+    try {
+      await this.retry.request<void>(index, () => pool ? this.pooled(fd, index, piece, pool) :
+        this.systemRange(fd, index, piece))
+    } catch (error) {
+      if (pool?.disconnected) {
+        this.networkLost = true
+        throw new Error('offline')
+      }
+      throw error as Error
+    }
+  }
+
+  private async systemRange(fd: number, index: number, piece: ByteSlice): Promise<void> {
+    if (this.stopped || this.failed) return
+    if (RangePool.cooling(this.source?.url() ?? this.config.url)) throw new Error('limited')
     const path = this.ctx.cacheDir + '/wenxi-range-' + this.item.tid + '-' + index
     const original = this.source?.headers() ?? (this.config.headers ?? {}) as Record<string, string>
     const headers = rangeHeaders(original, this.validator)
@@ -345,11 +396,13 @@ export class DriveRanges {
       this.playing = undefined
       const message = (error as Error).message
       this.failure(message)
-      if (this.saved > 0 || this.done > this.probe || !!this.pool || message === 'denied' || message === 'limited') {
+      if (this.saved > 0 || this.done > this.probe || !!this.pool ||
+        ['denied', 'limited', 'transient', 'offline', 'storage'].includes(message)) {
         this.retained = true
         this.item.detail = message === 'denied' ? '下载地址已失效，请重新解析' : message === 'invalid' ? '文件已变化，请重新解析' : message === 'limited' ?
           '网盘限制了并发请求，请稍后重试' : '传输中断，可继续下载'
       }
+      this.retry?.cancel()
       this.pool?.cancel()
       this.abort.forEach((cancel: () => void) => cancel())
     }
@@ -405,16 +458,28 @@ export class DriveRanges {
 
   private async run(path: string): Promise<boolean> {
     this.checkpoint = path + '.ranges'
+    this.retry = new RangeRetries(this.item, () => this.done)
     let pool: RangePool | undefined
     try {
       const cap = this.routeLimit(path)
       if (cap >= 16 || (cap > 1 && isMedia(this.item.name))) {
-        const metered = this.item.rangeMode === 'auto' ? lanesFor(this.item.platform, 0, false) : 0
+        const metered = this.item.rangeMode === 'auto' ? lanesFor(this.profile(), 0, false) : 0
         const headers = this.source?.headers() ?? (this.config.headers ?? {}) as Record<string, string>
         pool = new RangePool(this.source?.url() ?? this.config.url, headers,
           this.item.wifi, cap, metered, (delta: number) => this.activity(delta), this.ceiling())
+        pool.observation = {
+          version: rangeVersion,
+          probe: (status: number, version?: string) => this.probeResult(status, version),
+          payload: (delta: number) => this.payload(delta),
+          timing: (handshake: boolean) => {
+            this.item.timedRanges++
+            if (handshake) this.item.tlsRanges++
+          }
+        }
         this.pool = pool
-        if (!await pool.open()) {
+        if (await pool.open()) {
+          pool.onCancel = () => this.retry?.cancel()
+        } else {
           this.item.rangeReason = 'pool-unavailable'
           await pool.close()
           this.pool = undefined
@@ -461,15 +526,16 @@ export class DriveRanges {
       }
     } catch (err) {
       const reason = (err as Error).message
-      this.networkLost = !!pool?.disconnected
+      this.networkLost = this.networkLost || !!pool?.disconnected
       if (!this.stopped) this.failure(this.networkLost ? 'offline' : reason)
-      this.retained = this.networkLost || this.done > 0 || ['limited', 'denied', 'storage'].includes(reason)
+      this.retained = this.networkLost || this.done > 0 || ['limited', 'denied', 'storage', 'transient'].includes(reason)
       if (reason === 'limited') this.item.detail = '网盘限制了并发请求，请稍后重试'
       else if (reason === 'denied') this.item.detail = '下载地址已失效，请重新解析'
       else if (reason === 'storage') this.item.detail = '写入失败，请检查存储空间'
       return false
     } finally {
       if (pool) await pool.close()
+      this.retry = undefined
       this.pool = undefined
       this.item.activeLanes = 0
       this.update(true)
@@ -580,6 +646,11 @@ export class DriveRanges {
     this.cursor = 0
     this.item.rangeReason = ''
     this.item.activeLanes = 0
+    this.item.peakLanes = 0
+    this.item.usedLanes = 0
+    this.item.timedRanges = 0
+    this.item.tlsRanges = 0
+    this.receiving = 0
     this.item.total = this.item.expectedSize
     this.item.phase = Phase.Running
     this.item.detail = ''
@@ -594,6 +665,7 @@ export class DriveRanges {
   async pause(): Promise<void> {
     this.stopped = true
     this.source?.cancel()
+    this.retry?.cancel()
     this.pool?.cancel()
     this.abort.forEach((cancel: () => void) => cancel())
     if (this.work) await this.work

@@ -4,6 +4,8 @@ import { touchFeedback } from '../../core/Feedback'
 import { driveIcon } from '../../core/DriveIcons'
 import { providers } from '../../core/Providers'
 import { Queue } from '../../transfers/Queue'
+import { Link } from '../../core/Links'
+import { createShareCopy } from './ShareCopy'
 import { AccountStore, CopyBinding } from '../AccountStore'
 import { Destination } from '../Destination'
 import { DriveLogin } from '../DriveLogin'
@@ -28,6 +30,8 @@ interface TargetAccount {
 export struct CopyDestination {
   platform: string = ''
   parent: string = ''
+  share?: Link
+  sharePath: DriveFile[] = []
   selection: DriveFile[] = []
   close: () => void = () => {}
   onQueued: (count: number) => void = () => {}
@@ -48,11 +52,12 @@ export struct CopyDestination {
     const platform = this.platform
     const owner = AccountStore.ownerId(platform)
     const current = AccountStore.watching(platform)
-    this.source = (): boolean => !!owner && current() && AccountStore.ownerId(platform) === owner
+    const share = !!this.share && this.share.platform === platform
+    this.source = (): boolean => (share || !!owner) && current() && AccountStore.ownerId(platform) === owner
     const options: TargetAccount[] = []
     for (const p of providers) {
       if (!UploadQueue.supports(p.id)) continue
-      const accounts = AccountStore.copyRows(p.id, platform)
+      const accounts = AccountStore.copyRows(p.id, platform, share)
       for (const row of accounts) {
         options.push({ platform: p.id, label: p.label, name: row.title, id: row.id, selected: row.selected,
           current: AccountStore.watching(p.id) })
@@ -91,7 +96,7 @@ export struct CopyDestination {
     this.opening = target.platform + ':' + target.id
     try {
       if (!this.source() || !target.current()) throw new Error('account')
-      const binding = AccountStore.bindCopy(target.platform, target.id, this.platform)
+      const binding = AccountStore.bindCopy(target.platform, target.id, this.platform, !!this.share)
       const owner = await DriveLogin.open(target.platform, binding)
       if (this.disposed || !this.source() || !target.current() || !binding.valid()) {
         owner?.close()
@@ -135,7 +140,10 @@ export struct CopyDestination {
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext
       const wifi = Queue.options().wifi
-      const sources = this.selection.map((file: DriveFile): CopySource => file.folder ?
+      const share = this.share
+      if (share && (share.platform !== this.platform || target.platform === this.platform)) throw new Error('请重新选择网盘')
+      const sources = this.selection.map((file: DriveFile): CopySource => share ?
+        createShareCopy(context, share, this.sharePath, file, Queue.options(), this.source, binding) : file.folder ?
         new CopyTree(context, this.platform, this.parent, file, wifi, this.source, binding) :
         new DriveCopy(context, this.platform, this.parent, file, wifi, this.source, binding))
       const count = await UploadQueue.copy(context, target.platform, destination, sources, owner.uploadSpace(directory), binding)
@@ -182,7 +190,7 @@ export struct CopyDestination {
           selectionSize(this.selection) + '，未能秒传时会缓存到本机后上传。'))
           .fontColor($r('app.color.muted')).fontSize(14).width('100%').padding({ left: 12, right: 12, bottom: 12 })
         if (!this.entries.length) {
-          Text(this.platform === 'xunlei' || this.platform === 'c139' ?
+          Text(this.share ? '请先登录其他网盘，再选择目标账号。' : this.platform === 'xunlei' || this.platform === 'c139' ?
             '此网盘暂不支持同盘账号间复制，请先登录其他网盘。' :
             '没有可用的目标账号。请先在“网盘”中登录其他账号。').fontSize(15)
             .fontColor($r('app.color.muted')).margin(24)

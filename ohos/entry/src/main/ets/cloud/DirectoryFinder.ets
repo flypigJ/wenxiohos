@@ -1,3 +1,5 @@
+import { copySelection } from './copy/CopyPolicy'
+import { shareCopySelection } from './copy/ShareCopy'
 import { pressLight } from '../core/TouchLight'
 import { EmptyList } from '../core/Controls'
 import { DirectoryHistory, DirectoryProgress, directoryTypes, matchesDirectory } from './DirectorySearchModel'
@@ -25,6 +27,7 @@ export struct DirectoryFinder {
   rows: DriveFile[] = []
   recent: DirectoryHistory = new DirectoryHistory()
   downloadable: boolean = false
+  canCopy: boolean = false
   close: () => void = () => {}
   choose: (action: string, path: DriveFile[], file: DriveFile) => void = () => {}
   onError: (error: Error) => void = () => {}
@@ -134,8 +137,12 @@ export struct DirectoryFinder {
   private menu(hit: Hit) {
     Menu() {
       MenuItem({ content: '打开所在目录' }).onClick(() => this.open('定位', hit))
-      if (!hit.file.space && !hit.file.downloadBlocked && (this.downloadable || !!hit.file.download || this.platform === 'github')) {
+      if (!hit.file.space && !hit.file.downloadBlocked && (this.downloadable || !!hit.file.download ||
+        this.platform === 'ilanzou' && hit.file.folder)) {
         MenuItem({ content: '下载' }).onClick(() => this.open('下载', hit))
+        if (this.canCopy && (this.owner ? copySelection(hit.file, this.platform) : shareCopySelection(hit.file, this.platform))) {
+          MenuItem({ content: '复制到' }).onClick(() => this.open('复制到', hit))
+        }
       }
       if (!hit.file.space) {
         MenuItem({ content: '多选' }).onClick(() => this.open('多选', hit))

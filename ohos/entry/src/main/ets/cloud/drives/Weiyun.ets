@@ -1,4 +1,5 @@
-import { DriveFile } from '../Files'
+import { DriveFile, exactLength } from '../Files'
+import { publicAllowed } from '../ContentLinks'
 import { cookieValue } from './Session'
 import { Adapter, Capacity, capacityOf, thumbnail, Fields, Json, Listing, checkLink, dataRows, field, query, record } from './Protocol'
 
@@ -46,13 +47,18 @@ export class Weiyun extends Adapter {
       headers: { 'Referer': 'https://www.weiyun.com/disk' }, body: JSON.stringify(envelope) })
     const data = unpack(reply['data'] ?? reply['result'])
     const response = unpack(data['rsp_header'])
-    if ((reply['ret'] !== undefined && reply['ret'] !== 0 && reply['ret'] !== '0') ||
+    if (reply['success'] === false || response['success'] === false ||
+      (reply['ret'] !== undefined && reply['ret'] !== 0 && reply['ret'] !== '0') ||
       (response['retcode'] !== undefined && response['retcode'] !== 0 && response['retcode'] !== '0')) {
       throw new Error('微云拒绝操作，请检查文件权限和登录状态')
     }
     const result = unpack(unpack(data['rsp_body'])['RspMsg_body'])
     const label = 'weiyun.' + name + 'MsgRsp_body'
-    return unpack(result['.' + label] ?? result[label] ?? result)
+    const row = unpack(result['.' + label] ?? result[label] ?? result)
+    if (row['success'] === false || (row['retcode'] !== undefined && field(row, ['retcode']) !== '0')) {
+      throw new Error('微云未确认操作，请刷新后重试')
+    }
+    return row
   }
 
   private folder(id: string): string {
@@ -98,9 +104,13 @@ export class Weiyun extends Adapter {
         const folder = kind === 'dir'
         for (const row of dataRows(data[kind + '_list'] ?? [])) {
           const id = field(row, [folder ? 'dir_key' : 'file_id'])
-          listing.add(id, field(row, [folder ? 'dir_name' : 'filename']), folder, field(row, ['file_size']),
-            field(row, [kind + '_mtime']), thumbnail(this.login.platform, row))
-          this.parents.set((folder ? 'd:' : 'f:') + id, directory)
+          const bytes = exactLength(row['file_size'])
+          listing.add(id, field(row, [folder ? 'dir_name' : 'filename']), folder, String(bytes ?? 0),
+            field(row, [kind + '_mtime']), thumbnail(this.login.platform, row), bytes !== undefined)
+          if (!folder && (!publicAllowed(data) || !publicAllowed(row) ||
+            (row['file_size'] !== undefined && bytes === undefined))) {
+            listing.files[listing.files.length - 1].downloadBlocked = true
+          }
         }
         const all = Number(data['total_' + kind + '_count'] ?? 0)
         const hidden = Number(data['hide_' + kind + '_count'] ?? 0)
@@ -109,6 +119,9 @@ export class Weiyun extends Adapter {
       }
       if (data['finish_flag'] === true || Number(data['finish_flag']) === 1) {
         if (listing.files.length < visible) throw new Error('微云目录尚未完整返回')
+        // Incomplete pages must never change the parent used for the next operation.
+        this.parents.forEach((owner: string, key: string) => { if (owner === directory) this.parents.delete(key) })
+        for (const item of listing.files) this.parents.set((item.folder ? 'd:' : 'f:') + item.id, directory)
         return listing.files
       }
       if (listing.files.length === before) break
@@ -203,21 +216,31 @@ export class Weiyun extends Adapter {
   async direct(item: DriveFile): Promise<string> {
     this.downloadCookie = ''
     this.currentUrl = ''
-    const args: Json = { 'pdir_key': this.owner(item), 'file_id': item.id }
+    if (item.folder || item.downloadBlocked) throw new Error('微云未授权此文件下载')
+    const parent = this.owner(item)
+    const args: Json = { 'pdir_key': parent, 'file_id': item.id }
     const result = await this.call('DiskFileBatchDownload', 2402, { 'file_list': [args], 'download_type': 0 })
     const rows = dataRows(result['file_list'])
-    if (rows.length !== 1 || Number(rows[0]['retcode']) !== 0) throw new Error('微云未确认文件下载权限')
+    if (rows.length !== 1 || field(rows[0], ['retcode']) !== '0' || !publicAllowed(result) ||
+      !publicAllowed(rows[0]) || rows[0]['success'] === false) throw new Error('微云未确认文件下载权限')
     const row = rows[0]
     const name = field(row, ['cookie_name'])
     const value = field(row, ['cookie_value'])
     const url = checkLink(field(row, ['download_url']))
-    const returned = field(row, ['file_id'])
-    if (returned && returned !== item.id) throw new Error('微云下载文件不匹配，请刷新目录')
+    if (this.owner(item) !== parent || (row['file_id'] !== undefined && field(row, ['file_id']) !== item.id) ||
+      (row['pdir_key'] !== undefined && field(row, ['pdir_key']) !== parent) ||
+      (row['filename'] !== undefined && row['filename'] !== item.name) ||
+      (row['file_size'] !== undefined && item.exactBytes !== false && exactLength(row['file_size']) !== item.bytes)) {
+      throw new Error('微云下载文件不匹配，请刷新目录')
+    }
     if (name || value) {
       if (!/^https:\/\/(?:[a-z0-9-]+\.)*(?:weiyun\.com|weiyun\.cn|qq\.com|qq\.net|gtimg\.com)(?::443)?\//i.test(url)) {
         throw new Error('微云下载授权不能发送到该地址')
       }
-      if (!/^[a-zA-Z0-9_.-]+$/.test(name) || !value || /[;\x00-\x1f]/.test(value)) throw new Error('微云下载授权无效')
+      if (!/^[a-zA-Z0-9_.-]{1,128}$/.test(name) || !value || value.length > 8192 || /[;\x00-\x1f\x7f]/.test(value) ||
+        /^(?:p_skey|skey|uin|p_uin|wyctoken|access_token|openid|weiyun_qq_openid|weiyun_wx_openid)$/i.test(name)) {
+        throw new Error('微云下载授权无效')
+      }
       this.downloadCookie = name + '=' + value
     }
     this.currentUrl = url
@@ -226,7 +249,8 @@ export class Weiyun extends Adapter {
 
   downloadHeaders(url: string): Fields {
     if (url !== this.currentUrl) throw new Error('微云下载链接已更新')
-    const headers: Fields = { 'Referer': 'https://www.weiyun.com/' }
+    const headers: Fields = { 'Referer': 'https://www.weiyun.com/', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; ' +
+      'Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' }
     if (this.downloadCookie) headers['Cookie'] = this.downloadCookie
     this.currentUrl = ''
     this.downloadCookie = ''

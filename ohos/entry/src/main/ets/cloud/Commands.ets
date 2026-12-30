@@ -18,7 +18,10 @@ export function mobileCommand(text: string): string {
   const pass = /(?:提取码|访问码|密码)\s*(?:为|是)?\s*[:：=]?\s*[【\[(（]?\s*([a-zA-Z0-9]{4,8})(?![a-zA-Z0-9])/.exec(remaining)
   const inferred = /(?:^|\s)([a-z0-9]{4,8})(?=\s|$)/i.exec(remaining)
   const password = pass ? pass[1] : (inferred && !/http/i.test(inferred[1]) ? inferred[1] : '')
-  return 'https://yun.139.com/shareweb/?linkCode=' + encodeURIComponent(code) + (password ? '\n提取码：' + password : '')
+  // Pasted URLs treat apostrophes as delimiters and trim trailing punctuation.
+  const escaped = encodeURIComponent(code).replace(/[.!'()]/g,
+    (value: string) => '%' + value.charCodeAt(0).toString(16).toUpperCase())
+  return 'https://yun.139.com/shareweb/?linkCode=' + escaped + (password ? '\n提取码：' + password : '')
 }
 
 interface TypeInfo {

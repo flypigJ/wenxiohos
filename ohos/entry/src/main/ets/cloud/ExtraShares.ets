@@ -1,21 +1,26 @@
 // AGPL-3.0-only. Anonymous listing logic adapted from z7786/wenxi a2d9f03
 // lib/data/providers/{pan123,tianyi,guangya,pikpak,ctfile,baidu,lanzou,pan115,c139,wopan,feijipan}.dart.
-// Browsing is anonymous. Only explicit file selection can carry validated
-// account authorization to the provider's own download endpoints.
-import { RestoreDetail, RestoreRequest } from './drives/Protocol'
+// Public Mobile links browse anonymously. Only a Mobile command uses the
+// signed lookup and listing endpoints of the account selected for it.
+import { Login, RestoreDetail, RestoreRequest } from './drives/Protocol'
 import { baiduThumbnail, lanzouHost, pan123Thumbnail, publicAllowed, publicContent, restoreAllowed, thumbnailUrl } from './ContentLinks'
 import { CookieDrive } from './CookieDrive'
+import { Pan123Listing } from './Pan123Listing'
+import { panFileMatches } from './drives/Pan123'
 import { BaiduShare } from './shares/BaiduShare'
 import { WeiyunShare } from './shares/WeiyunShare'
+import { WopanShare } from './shares/WopanShare'
+import { MobileCommand } from './shares/MobileCommand'
 import { ShareContent, ShareTicket } from './shares/ShareContent'
 import { baiduHeaders, baiduOriginal } from './BaiduContent'
-import { accountCookie } from './AccountStore'
+import { accountCookie, AccountStore, CopyBinding } from './AccountStore'
 import { lanzouFile } from './LanzouContent'
 import { recordField, planeTime, packShare, unpackShare, woHeader } from './ShareCodec'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { util } from '@kit.ArkTS'
+import { hash } from '@kit.CoreFileKit'
 import { Link, hostOf, classify, publicShareRoute } from '../core/Links'
-import { DriveFile, DriveSource, fileTime } from './Files'
+import { DriveFile, DriveSource, contentMd5, exactLength, fileKey, fileTime } from './Files'
 
 type Json = Record<string, Object>
 type Fields = Record<string, string>
@@ -23,6 +28,23 @@ const MAX_PAGES: number = 100
 const MAX_FILES: number = 10000
 const NOT_AVAILABLE: string = '分享需要验证、已失效或提取码有误，请在官网查看'
 const BAD_LIST: string = '网盘未返回完整目录，请刷新或在官网查看'
+const skyShareEndpoint = /^https:\/\/cloud\.189\.cn\/api\/open\/share\/(?:getShareInfoByCodeV2|checkAccessCode|listShareDir)\.action\?/
+
+// Only an explicit, unambiguous request for a signed-in viewer allows
+// the guest request to be repeated with personal credentials.
+function skyShareStatus(row: Json): string {
+  let login = false
+  for (const key of ['errorCode', 'res_code', 'code']) {
+    const value = row[key]
+    if (value === undefined || value === '' || value === 0 || value === '0' || value === 'success') continue
+    if (typeof value !== 'number' && typeof value !== 'string') return 'denied'
+    if (!['401', 'UserNotLogin', 'InvalidSessionKey', 'CommonInvalidSessionKey', 'SafeAccessLoginTimeout',
+      'InvalidAccessToken', 'AccessTokenHasExpired', 'AccessTokenHasExired'].includes(String(value))) return 'denied'
+    login = true
+  }
+  if (login) return publicAllowed(row) && !row['fileListAO'] && !row['fileId'] ? 'login' : 'denied'
+  return row['success'] !== undefined && !isSet(row['success']) ? 'denied' : ''
+}
 
 export function canList(id: string): boolean {
   return ['pan123', 'tianyi', 'guangya', 'pikpak', 'ctfile', 'baidu', 'lanzou', 'feijipan', 'c139', 'wopan', 'pan115', 'ilanzou', 'weiyun'].includes(id)
@@ -156,6 +178,13 @@ class Directory {
   private permitted: boolean = true
   private permittedPlaneRows: Set<DriveFile> = new Set()
 
+  checkRecordGrants(): void {
+    for (const file of this.files) {
+      if (!this.permitted || (!file.folder && !file.download)) file.downloadBlocked = true
+      if (file.downloadBlocked) file.download = ''
+    }
+  }
+
   planeRows(): Set<DriveFile> {
     return this.permitted ? this.permittedPlaneRows : new Set<DriveFile>()
   }
@@ -223,7 +252,10 @@ function ctEntry(cells: Object[], listing: Directory, host: string): void {
 }
 
 export class ExtraShares {
+  private static revisionSalt: string = ''
   private link: Link
+  private skyLogin?: Login
+  private readonly skyCurrent?: () => boolean
   private content?: ShareContent
   private stopped: boolean = false
   private client?: rcp.Session
@@ -241,14 +273,26 @@ export class ExtraShares {
   private restoreDetails: Map<string, RestoreDetail> = new Map()
   private members: Set<DriveFile> = new Set()
 
-  constructor(link: Link, account: string = '', content?: ShareContent) {
+  private readonly restoreBinding?: CopyBinding
+  private command?: MobileCommand
+  private panPages?: Pan123Listing
+  private woLink?: WopanShare
+
+  constructor(link: Link, account: string = '', content?: ShareContent, restoreBinding?: CopyBinding, woLink?: WopanShare) {
     this.link = link
     this.content = content
+    if (link.platform === 'tianyi') {
+      this.restoreBinding = restoreBinding
+      this.skyCurrent = restoreBinding ? restoreBinding.valid : AccountStore.watching('tianyi')
+    }
+    if (link.platform === 'c139') this.restoreBinding = restoreBinding
     if (link.platform === 'baidu') {
+      this.restoreBinding = restoreBinding
       this.account = account
       this.baiduState = new BaiduShare()
     }
     this.pass = link.code || parameter(link.url, 'pass_code') || parameter(link.url, 'accessCode')
+    if (link.platform === 'wopan') this.woLink = woLink ?? new WopanShare(link.url, this.pass)
     if (link.platform === 'feijipan' || link.platform === 'ilanzou') {
       this.pass = parameter(link.url, 'code') || this.pass || (/#([A-Za-z0-9]{4})$/.exec(link.url)?.[1] ?? '')
     }
@@ -260,7 +304,11 @@ export class ExtraShares {
 
   cancel(): void {
     this.stopped = true
+    this.command = undefined
+    this.panPages?.close()
     this.account = ''
+    this.skyLogin = undefined
+    this.woLink?.cancel()
     this.baiduState = undefined
     this.baiduOwner?.close()
     this.members.clear()
@@ -274,7 +322,7 @@ export class ExtraShares {
     if (this.stopped) throw new Error('已停止')
     if (this.account) {
       if (!address.startsWith('https://pan.baidu.com/')) throw new Error('网盘地址异常')
-      const current = await accountCookie('https://pan.baidu.com/api/')
+      const current = await accountCookie('https://pan.baidu.com/api/', undefined, this.restoreBinding)
       if (this.stopped) throw new Error('已停止')
       if (this.account !== current) throw new Error('登录状态已变更，请重新打开分享')
     }
@@ -298,6 +346,17 @@ export class ExtraShares {
       }
       const result = await session.fetch(request)
       if (this.stopped) throw new Error('已停止')
+      if (this.link.platform === 'tianyi' && skyShareEndpoint.test(address) && !exceeded &&
+        (result.statusCode === 400 || result.statusCode === 401)) {
+        const text = util.TextDecoder.create('utf-8').decodeToString(storage.subarray(0, used)).trim()
+        if (result.statusCode === 401 && !text) return '{"errorCode":"UserNotLogin"}'
+        const refusal = parseResponse(text)
+        if (skyShareStatus(refusal) === 'login') return text
+        if (result.statusCode === 401 && Object.keys(refusal).every((key: string) => ['http', 'status'].includes(key))) {
+          return '{"errorCode":"UserNotLogin"}'
+        }
+        throw new Error(NOT_AVAILABLE)
+      }
       if (result.statusCode === 401) {
         if (address.startsWith('https://api.feijipan.com/ws/file/download?')) {
           throw new Error(this.content?.usesAccount() ? '登录已过期，请重新登录' : '请先登录网盘')
@@ -308,6 +367,8 @@ export class ExtraShares {
         }
         if (address === 'https://api.guangyapan.com/userres/v1/get_share_download_url') throw new Error('请先登录网盘')
       }
+      if (result.statusCode === 429 && this.link.platform === 'pan123' && !body &&
+        address.startsWith('https://yun.123pan.cn/b/api/share/get?')) throw Pan123Listing.throttle(result.headers)
       if (result.statusCode === 429) throw new Error('服务限流，请稍后重试')
       if (result.statusCode !== 200 || exceeded) throw new Error(NOT_AVAILABLE)
       if (guest && address === guest.page) {
@@ -320,7 +381,11 @@ export class ExtraShares {
       // A network error can include the request URI (including a share code
       // or an account token). Only expose our explicit user-facing errors.
       const message = (err as Error).message
-      if (this.link.platform === 'feijipan' &&
+      if (this.link.platform === 'pan123') {
+        if (err === Pan123Listing.limited) throw Pan123Listing.limited
+        throw new Error(this.stopped ? '已停止' : NOT_AVAILABLE)
+      }
+      if (['feijipan', 'tianyi'].includes(this.link.platform) &&
         !['请先登录网盘', '登录已过期，请重新登录', '已停止', '服务限流，请稍后重试'].includes(message)) {
         throw new Error(NOT_AVAILABLE)
       }
@@ -362,7 +427,7 @@ export class ExtraShares {
     request.token = this.restoreToken
     if (request.platform === 'pan123') {
       request.details = request.items.map((row: DriveFile): RestoreDetail => {
-        const detail = this.restoreDetails.get(row.id)
+        const detail = this.restoreDetails.get(fileKey(row))
         if (!detail) throw new Error('未取得转存所需的文件信息')
         return detail
       })
@@ -406,8 +471,17 @@ export class ExtraShares {
       return this.pan115(code, folder || '0')
     }
     if (this.link.platform === 'c139') {
+      if (/[?&]linkCode=/.test(this.link.url)) {
+        if (!this.command) this.command = new MobileCommand(this.link, this.restoreBinding)
+        const command = this.command
+        const rows = await command.list(folder, (method: string, params: Json) => this.mobileCall(method, params, command))
+        if (this.stopped) throw new Error('已停止')
+        this.restoreId = command.id
+        this.restoreCode = command.pass
+        return rows
+      }
       const id = share?.id || parameter(this.link.url, 'linkID') || /^\/w\/(?:i\/)?([A-Za-z0-9_-]+)\/?$/.exec(route)?.[1]
-      if (!id) throw new Error('请使用移动云盘完整分享链接，口令需要在网页登录')
+      if (!id) throw new Error('请使用移动云盘完整分享链接或口令')
       return this.mobile(id, folder)
     }
     if (this.link.platform === 'wopan') return this.unicom(folder)
@@ -451,23 +525,43 @@ export class ExtraShares {
 
   private async pan115(code: string, parent: string): Promise<DriveFile[]> {
     const result = new Directory()
+    let allowed = true
     for (let page = 0; page < MAX_PAGES; page++) {
       const endpoint = buildUrl('https://115cdn.com/webapi/share/snap', {
         'share_code': code, 'receive_code': this.link.code, 'cid': parent,
         'offset': String(result.files.length), 'limit': '500', 'asc': '1', 'o': 'file_name'
       })
-      const reply = await this.fetch(endpoint, { 'Referer': 'https://115cdn.com/' })
-      if (!isSet(reply['state'])) throw new Error(NOT_AVAILABLE)
+      const reply = await this.fetch(endpoint, { 'Referer': 'https://115.com/', 'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' })
+      if (!isSet(reply['state']) || (reply['success'] !== undefined && !isSet(reply['success']))) throw new Error(NOT_AVAILABLE)
+      for (const key of ['errno', 'errNo', 'error_code', 'code']) {
+        const value = reply[key]
+        if (value !== undefined && value !== 0 && value !== '0' &&
+          !(key === 'code' && (value === 200 || value === '200'))) throw new Error(NOT_AVAILABLE)
+      }
       const data = unpack(reply['data'])
       this.checkRestore(reply)
       this.checkRestore(data)
       const rows = array(data['list'])
+      if (allowed && (!publicAllowed(reply) || !publicAllowed(data))) {
+        allowed = false
+        for (const seen of result.files) seen.downloadBlocked = true
+      }
       for (const row of rows) {
         const file = field(row, ['fid', 'file_id'])
         const id = file || field(row, ['cid', 'category_id'])
         if (!/^\d+$/.test(id)) throw new Error(BAD_LIST)
         result.add(id, field(row, ['n', 'file_name', 'category_name']), !file, field(row, ['s', 'file_size']),
           field(row, ['te', 't']), 'pan115', row)
+        const entry = result.files[result.files.length - 1]
+        if (!allowed || !publicAllowed(row)) entry.downloadBlocked = true
+        if (file) {
+          if (row['s'] === undefined && row['file_size'] === undefined) entry.exactBytes = false
+          if ((row['file_id'] !== undefined && field(row, ['file_id']) !== file) ||
+            ['s', 'file_size'].some((key: string) => row[key] !== undefined && exactLength(row[key]) !== entry.bytes)) {
+            entry.downloadBlocked = true
+          }
+        }
       }
       const count = Number(data['count'])
       if (Number.isSafeInteger(count) && count >= 0) {
@@ -478,19 +572,56 @@ export class ExtraShares {
     throw new Error(BAD_LIST)
   }
 
-  private async mobileCall(method: string, params: Json): Promise<Json> {
+  forkMobile(): ExtraShares {
+    if (this.stopped || !this.command || !this.command.id) throw new Error('请重新打开移动云盘口令')
+    const child = new ExtraShares(this.link)
+    child.command = this.command.fork()
+    return child
+  }
+
+  mobileId(): string { return this.command?.id ?? '' }
+
+  private async mobileCall(method: string, params: Json, command?: MobileCommand): Promise<Json> {
+    if (this.stopped) throw new Error('已停止')
+    if (method !== 'getOutLinkGeneral' && method !== 'getOutLinkInfo') throw new Error(BAD_LIST)
     const body: Json = {}
     body[method + 'Req'] = params
     const endpoint = 'https://share-kd-njs.yun.139.com/yun-share/richlifeApp/devapp/IOutLink/' +
       (method === 'getOutLinkInfo' ? method + 'V6' : method)
-    const value = await this.read(endpoint, { 'hcy-cool-flag': '1', 'Accept-Encoding': 'identity',
+    const headers: Fields = { 'hcy-cool-flag': '1', 'Accept-Encoding': 'identity',
       'x-deviceinfo': '||3|12.27.0|||||chrome 150.0.0.0|360X444|zh-cn|||', 'x-huawei-channelsrc': '10245500',
       'x-mm-source': '0002', 'Content-Type': 'application/json;charset=UTF-8',
-      'Origin': 'https://yun.139.com', 'Referer': 'https://yun.139.com/' }, await packShare(JSON.stringify(body), true))
-    const j = parseResponse(value.trim().startsWith('{') ? value : await unpackShare(value, true))
+      'Origin': 'https://yun.139.com', 'Referer': 'https://yun.139.com/' }
+    const plain = JSON.stringify(body)
+    const packet = await packShare(plain, true)
+    if (command) {
+      const signed = await command.headers(plain)
+      headers['Authorization'] = signed['Authorization']
+      headers['mcloud-sign'] = signed['mcloud-sign']
+      headers['User-Agent'] = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Mobile Safari/537.36'
+      headers['Accept'] = 'application/json, text/plain, */*'
+    }
+    let j: Json
+    try {
+      const value = (await this.read(endpoint, headers, packet)).trim()
+      j = parseResponse(value.startsWith('{') ? value : (await unpackShare(value, true)).trim())
+    } catch (err) {
+      const reason = (err as Error).message
+      if (['登录已过期，请重新登录', '服务限流，请稍后重试', '已停止'].includes(reason)) throw new Error(reason)
+      throw new Error(NOT_AVAILABLE)
+    }
+    if (command) {
+      await command.check()
+      command.inspect(j)
+    }
     if (field(j, ['resultCode']) !== '0') throw new Error(NOT_AVAILABLE)
     const data = unpack(j['data'])
-    return unpack(data[method + 'Resp'] ?? data['getOutLinkRes'] ?? data)
+    const result = unpack(data[method + 'Resp'] ?? data['getOutLinkRes'] ?? data)
+    if (command) {
+      command.inspect(data)
+      if (result !== data) command.inspect(result)
+    }
+    return result
   }
 
   private async mobile(id: string, folder: string): Promise<DriveFile[]> {
@@ -519,36 +650,60 @@ export class ExtraShares {
     throw new Error(BAD_LIST)
   }
 
+  // Reopening a short link may resolve to a different share. A retry and a
+  // cross-drive copy can compare this identity without retaining any grant.
+  private shareRevision(shareId: string, parent: string, file: DriveFile, fid: string = ''): string {
+    if (!ExtraShares.revisionSalt) ExtraShares.revisionSalt = util.generateRandomUUID(true)
+    const identity: string[] = [ExtraShares.revisionSalt, this.link.platform, shareId, parent,
+      file.folder ? 'folder' : 'file', file.id, fid]
+    const digest = hash.createHash('sha256')
+    digest.update(new util.TextEncoder().encodeInto(JSON.stringify(identity)).buffer as ArrayBuffer)
+    return digest.digest().toLowerCase()
+  }
+
   private async unicom(folder: string): Promise<DriveFile[]> {
-    const url = this.link.url
-    const id = parameter(url, 'shareId') || parameter(url, 'surl') ||
-      /\/s\/([a-zA-Z0-9_-]{1,128})(?:[/?#]|$)/.exec(url)?.[1] || ''
-    if (!id) throw new Error('请使用带分享编号的联通完整链接')
+    if (!this.woLink) throw new Error('请重新打开联通分享')
+    const route = await this.woLink.location()
+    if (this.stopped) throw new Error('已停止')
     if (folder) {
       if (!this.content) throw new Error('请先登录网盘')
-      return this.unicomFiles(await this.content.children(id, folder))
+      return this.unicomFiles(await this.content.children(route.shareId, folder), route.shareId, folder)
     }
-    const client = parameter(url, 'clientId')
-    const input: Fields = { 'shareId': id, 'shareCode': this.pass || parameter(url, 'shareCode') }
-    const body: Json = { 'clientId': /^\d{10}$/.test(client) ? client : '1001000021', 'secret': true,
+    const input: Fields = { 'shareId': route.shareId, 'shareCode': route.shareCode }
+    const body: Json = { 'clientId': route.clientId, 'secret': true,
       'secretType': 'ClientSecret', 'param': await packShare(JSON.stringify(input), false) }
     const payload: Json = { 'header': await woHeader(), 'body': body }
     const origin = 'https://panservice.mail.wo.cn'
     const res = await this.fetch(origin + '/wohome/dispatcher', { 'Origin': origin,
-      'Referer': origin + '/h5/wocloudshare/', 'Content-Type': 'application/json' }, JSON.stringify(payload))
+      'Referer': origin + '/h5/wocloudshare/', 'Content-Type': 'application/json',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+        '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' }, JSON.stringify(payload))
     const rsp = unpack(res['RSP'])
+    if (field(rsp, ['RSP_CODE']) === '130013') throw new Error('联通分享文件已删除或分享已取消，请使用有效链接')
     if (field(res, ['STATUS']) !== '200' || field(rsp, ['RSP_CODE']) !== '0000') throw new Error(NOT_AVAILABLE)
     const value = rsp['DATA']
-    const rows = typeof value === 'string' ? JSON.parse(await unpackShare(value, false)) as Object : value
-    return this.unicomFiles(array(rows))
+    const rows = typeof value === 'string' ? JSON.parse((await unpackShare(value, false))
+      .replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
+        (token: string) => /^\d{16,}$/.test(token) ? '"' + token + '"' : token)) as Object : value
+    return this.unicomFiles(array(rows), route.shareId, folder, publicAllowed(res) && publicAllowed(rsp))
   }
 
-  private unicomFiles(rows: Json[]): DriveFile[] {
+  private unicomFiles(rows: Json[], shareId: string, parent: string, allowed: boolean = true): DriveFile[] {
     const result = new Directory()
     for (const row of rows) {
       const type = field(row, ['type'])
       if (type !== '0' && type !== '1') throw new Error(BAD_LIST)
       result.add(field(row, ['id', 'fileId']), field(row, ['name', 'fileName']), type === '0', field(row, ['size', 'fileSize']), undefined, 'wopan', row)
+      const file = result.files[result.files.length - 1]
+      file.contentRevision = this.shareRevision(shareId, parent, file, file.grant)
+      if (!allowed || !publicAllowed(row) || (!file.folder && !file.grant)) file.downloadBlocked = true
+      if (!file.folder) {
+        if (row['size'] === undefined && row['fileSize'] === undefined) file.exactBytes = false
+        if (['size', 'fileSize'].some((key: string) => row[key] !== undefined && exactLength(row[key]) !== file.bytes)) {
+          file.downloadBlocked = true
+        }
+        this.content?.unicomFile(file, row)
+      }
     }
     return result.files
   }
@@ -626,7 +781,7 @@ export class ExtraShares {
       result.restrict(publicAllowed(data))
       this.checkRestore(data)
       if (page === 0) {
-        if (!premium && this.content) {
+        if (premium || this.content) {
           // A directory explicitly denied at the share root is not a grant.
           for (const top of array(data['list'])) {
             for (const row of Array.isArray(top['fileList']) ? array(top['fileList']) : [top]) {
@@ -648,6 +803,7 @@ export class ExtraShares {
           result.add(key, field(row, [dir ? 'folderName' : 'fileName']), dir,
             String(Math.round(Number(row['fileSize']) * 1024)), field(row, ['updTime', 'addTime']), this.link.platform, row, publicAllowed(top))
           if (!restoreAllowed(top)) result.files[result.files.length - 1].restoreBlocked = true
+          if (premium && (!publicAllowed(top) || !publicAllowed(row))) result.files[result.files.length - 1].downloadBlocked = true
         }
       }
       const count = result.files.length - start
@@ -655,6 +811,7 @@ export class ExtraShares {
       if (!count && (page > 1 || page < pages)) throw new Error(BAD_LIST)
       if (pages > 0 ? page >= pages : count < 60) {
         if (!premium && this.content) this.content.planeDirectory(folder, id, args['uuid'], result.files, result.planeRows())
+        if (premium) result.checkRecordGrants()
         return result.files
       }
     }
@@ -855,28 +1012,50 @@ export class ExtraShares {
 
   private async pan123(key: string, folder: string): Promise<DriveFile[]> {
     const result = new Directory()
+    let allowed = true
     this.restoreId = key
+    if (!this.panPages) this.panPages = new Pan123Listing()
+    const pages = this.panPages
     for (let page = 1; page <= MAX_PAGES; page++) {
       const args: Fields = { 'limit': '100', 'next': '0', 'orderBy': 'file_name', 'orderDirection': 'asc',
         'shareKey': key, 'ParentFileId': folder || '0', 'Page': page.toString() }
       if (this.pass) args['SharePwd'] = this.pass
-      if (page > 1) await new Promise<void>((resolve) => setTimeout(resolve, 250))
-      const response = await this.fetch(buildUrl('https://yun.123pan.cn/b/api/share/get', args),
-        { 'Referer': 'https://www.123pan.com/' })
-      if (Number(response['code']) !== 0) throw new Error(NOT_AVAILABLE)
+      const response = await pages.page(async (): Promise<Json> => {
+        const reply = await this.fetch(buildUrl('https://yun.123pan.cn/b/api/share/get', args),
+          { 'Referer': 'https://www.123pan.com/', 'User-Agent': 'Dart/3.12 (dart:io)' })
+        const code = field(reply, ['code'])
+        if (code === '100011' || code === '429') throw Pan123Listing.limited
+        return reply
+      })
+      if (this.stopped) throw new Error('已停止')
+      if (field(response, ['code']) !== '0' || response['success'] === false || response['error']) throw new Error(NOT_AVAILABLE)
       const data = unpack(response['data'])
       if (isSet(data['Expired'])) throw new Error(NOT_AVAILABLE)
       const raw = data['InfoList'] ?? data['infoList']
       const items = array(Array.isArray(raw) ? raw : unpack(raw)['list'])
-      result.restrict(publicAllowed(data) && publicAllowed(response))
+      if (allowed && (!publicAllowed(data) || !publicAllowed(response))) {
+        allowed = false
+        result.restrict(false)
+        for (const previous of result.files) {
+          previous.downloadBlocked = true
+          previous.md5 = undefined
+          previous.contentRevision = undefined
+        }
+      }
       this.checkRestore(response)
       this.checkRestore(data)
       for (const item of items) {
         result.add(field(item, ['FileId']), field(item, ['FileName']), Number(item['Type']) === 1, field(item, ['Size']),
           field(item, ['UpdateAt']), 'pan123', item)
-        const id = field(item, ['FileId'])
-        if (this.restoreDetails.has(id)) throw new Error(BAD_LIST)
-        this.restoreDetails.set(id, { id, s3: field(item, ['S3KeyFlag', 's3KeyFlag']),
+        const entry = result.files[result.files.length - 1]
+        if (!allowed || !publicAllowed(item)) entry.downloadBlocked = true
+        const digest = contentMd5(field(item, ['Etag']))
+        if (!entry.folder && !entry.downloadBlocked && digest && field(item, ['Type']) === '0' &&
+          panFileMatches(item, folder || '0', entry.id, entry.bytes, digest)) {
+          entry.md5 = digest
+          entry.contentRevision = digest
+        }
+        this.restoreDetails.set(fileKey(entry), { id: entry.id, s3: field(item, ['S3KeyFlag', 's3KeyFlag']),
           etag: field(item, ['Etag', 'ETag', 'etag']), storage: field(item, ['StorageNode', 'storageNode']) })
       }
       const next = field(data, ['Next'])
@@ -885,19 +1064,62 @@ export class ExtraShares {
     throw new Error(BAD_LIST)
   }
 
+  skyAuthenticated(): boolean { return !!this.skyLogin }
+
+  private async validateSky(): Promise<void> {
+    if (!this.skyCurrent?.() || (this.skyLogin && !await AccountStore.confirm(this.skyLogin)) ||
+      this.stopped || !this.skyCurrent?.()) throw new Error('登录状态已变更，请重新打开分享')
+  }
+
+  private async skyRead(url: string, headers: Fields): Promise<Json> {
+    if (this.link.platform !== 'tianyi' || !skyShareEndpoint.test(url) || this.stopped) throw new Error(NOT_AVAILABLE)
+    if (this.skyLogin) await this.validateSky()
+    let data = await this.fetch(url, headers)
+    if (this.skyLogin) await this.validateSky()
+    if (skyShareStatus(data) === 'login') {
+      await this.validateSky()
+      const owner = this.skyLogin ?? (this.restoreBinding ? AccountStore.copyLogin(this.restoreBinding, 'tianyi') :
+        AccountStore.active('tianyi'))
+      if (owner?.platform !== 'tianyi' || !owner.cookie || !owner.access || /[\x00-\x1f\x7f]/.test(owner.access)) {
+        throw new Error('请先登录网盘')
+      }
+      this.skyLogin = owner
+      await this.validateSky()
+      const cookie = owner.access.split(';').map((part: string) => part.trim())
+        .filter((part: string) => !!part && !/^share_/i.test(part)).join('; ')
+      if (!cookie) throw new Error('请先登录网盘')
+      const signed: Fields = { 'Origin': 'https://cloud.189.cn', 'Referer': 'https://cloud.189.cn/web/',
+        'Sign-Type': '1', 'Accept': 'application/json;charset=UTF-8', 'User-Agent': headers['User-Agent'],
+        'Cookie': cookie + (headers['Cookie'] ? '; ' + headers['Cookie'] : '') }
+      data = await this.fetch(url, signed)
+      await this.validateSky()
+      if (skyShareStatus(data) === 'login') throw new Error('登录已过期，请重新登录')
+    }
+    if (skyShareStatus(data)) throw new Error(NOT_AVAILABLE)
+    return data
+  }
+
   private async tianyi(code: string, folder: string): Promise<DriveFile[]> {
+    if (!/^[a-zA-Z0-9]{1,128}$/.test(code) || !/^[a-zA-Z0-9]{0,12}$/.test(this.pass) ||
+      (folder && !/^[1-9]\d{0,31}$/.test(folder))) throw new Error(NOT_AVAILABLE)
     const root = 'https://cloud.189.cn/api/open/share/'
     const headers: Fields = { 'Origin': 'https://cloud.189.cn', 'Referer': 'https://cloud.189.cn/web/',
-      'Sign-Type': '1', 'Accept': 'application/json;charset=UTF-8' }
-    const info = await this.fetch(buildUrl(root + 'getShareInfoByCodeV2.action',
+      'Sign-Type': '1', 'Accept': 'application/json;charset=UTF-8', 'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36' }
+    const info = await this.skyRead(buildUrl(root + 'getShareInfoByCodeV2.action',
       { 'shareCode': code, 'noCache': Date.now().toString() }), headers)
     const home = field(info, ['fileId'])
+    let allowed = publicAllowed(info)
     const locked = Number(info['shareType']) === 3 || (Number(info['shareType']) !== 1 && isSet(info['needAccessCode']))
-    if (!home || info['isFolder'] === undefined || (locked && !this.pass)) throw new Error(NOT_AVAILABLE)
+    if (!home || !['true', 'false', '0', '1'].includes(String(info['isFolder'])) ||
+      (locked && !this.pass) || (folder && !isSet(info['isFolder']) && home !== folder)) throw new Error(NOT_AVAILABLE)
     let shareId = field(info, ['shareId'])
     if (this.pass || !shareId) {
-      const access = await this.fetch(buildUrl(root + 'checkAccessCode.action',
+      const access = await this.skyRead(buildUrl(root + 'checkAccessCode.action',
         { 'shareCode': code, 'accessCode': this.pass, 'noCache': Date.now().toString() }), headers)
+      if (shareId && shareId !== '0' && field(access, ['shareId']) !== shareId) throw new Error(BAD_LIST)
+      this.checkRestore(access)
+      allowed = allowed && publicAllowed(access)
       shareId = field(access, ['shareId'])
     }
     if (!/^\d+$/.test(shareId)) throw new Error(NOT_AVAILABLE)
@@ -911,22 +1133,36 @@ export class ExtraShares {
         'descending': 'true', 'fileId': folder || home, 'isFolder': isDir.toString(), 'shareId': shareId,
         'shareMode': field(info, ['shareMode']) || '1', 'accessCode': this.pass, 'noCache': Date.now().toString() }
       if (isDir) args['shareDirFileId'] = folder || home
-      const data = unpack((await this.fetch(buildUrl(root + 'listShareDir.action', args), headers))['fileListAO'])
+      const pageData = await this.skyRead(buildUrl(root + 'listShareDir.action', args), headers)
+      const data = unpack(pageData['fileListAO'])
+      this.checkRestore(pageData)
       this.checkRestore(data)
+      allowed = allowed && publicAllowed(pageData) && publicAllowed(data)
       const before = result.files.length
       for (const kind of ['folderList', 'fileList']) {
         if (data[kind] === undefined || data[kind] === null) continue
         for (const row of array(data[kind])) {
           result.add(field(row, ['id', 'fileId']), field(row, ['name', 'fileName']),
             kind === 'folderList', field(row, ['size', 'fileSize']), field(row, ['lastOpTime', 'createDate']), 'tianyi', row)
-          if (kind === 'fileList') result.files[result.files.length - 1].grant = shareId
+          const file = result.files[result.files.length - 1]
+          file.contentRevision = this.shareRevision(shareId, folder || home, file)
+          if (!publicAllowed(row)) file.downloadBlocked = true
+          if (!file.folder) {
+            file.grant = shareId
+            const size = field(row, ['size', 'fileSize'])
+            if (!size) file.exactBytes = false
+            else if (!/^\d+$/.test(size) || !Number.isSafeInteger(Number(size))) file.downloadBlocked = true
+          }
         }
       }
       if (!isDir && (result.files.length !== 1 || result.files[0].id !== home)) throw new Error(BAD_LIST)
       const count = Number(data['count'])
-      if (count === result.files.length) return result.files
+      if (count === result.files.length || (Number.isNaN(count) && result.files.length - before < 60)) {
+        if (!allowed) for (const file of result.files) file.downloadBlocked = true
+        this.content?.tianyiDirectory(shareId, isDir, result.files)
+        return result.files
+      }
       if (before === result.files.length) throw new Error(BAD_LIST)
-      if (Number.isNaN(count) && result.files.length - before < 60) return result.files
     }
     throw new Error(BAD_LIST)
   }

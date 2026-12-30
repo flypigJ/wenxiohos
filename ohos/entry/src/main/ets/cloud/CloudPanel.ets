@@ -9,18 +9,22 @@ import { safeFastMessage } from './drives/Aliyun'
 import { AccountStore } from './AccountStore'
 import { DriveLogin } from './DriveLogin'
 import { ShareRestore } from './Restore'
-import { personalDownload, shareDownload, shareRestore, nativeManagement } from './Capabilities'
+import { personalDownload, shareDownload, shareRestore, nativeManagement, temporaryDownload } from './Capabilities'
+import { ShareDownload, ShareTicket } from './ShareDownload'
 import { ActionTile, FileAction, NameDialog, fileCommandIcon, fileMaterial, fileSummary, selectionSize } from './FileControls'
-import { EmptyList, Sections } from '../core/Controls'
+import { EmptyList, IconAction, Sections } from '../core/Controls'
 import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { canCreateShare, serverShareCode, shareLimit, sharePeriods } from './ShareCapabilities'
+import { BATCH_SHARE_LIMIT, BatchShare, BatchShareEntry, BatchShareReport, batchShareText } from './BatchShare'
 import { DirectoryList } from './DirectoryList'
 import { DirectoryTrail } from './DirectoryTrail'
 import { DirectoryFinder } from './DirectoryFinder'
 import { DirectoryHistory } from './DirectorySearchModel'
 import { Destination } from './Destination'
+import { ManualDestination } from './ManualDestination'
 import { CopyDestination } from './copy/CopyDestination'
 import { copySelection } from './copy/CopyPolicy'
+import { shareCopySelection } from './copy/ShareCopy'
 import { FileFavorite, FileFavorites } from './FileFavorites'
 import { SavedFiles } from './SavedFiles'
 import { SpaceChooser } from './SpaceChooser'
@@ -32,7 +36,6 @@ import { Queue } from '../transfers/Queue'
 import { util } from '@kit.ArkTS'
 import { Personal } from './Personal'
 import { UploadQueue } from './uploads/UploadQueue'
-import { RepoExport } from './RepoExport'
 import { webview } from '@kit.ArkWeb'
 import { picker } from '@kit.CoreFileKit'
 import { common } from '@kit.AbilityKit'
@@ -45,7 +48,13 @@ import { ShareSession } from './ShareSession'
 
 import { FolderPlaylist, MediaRefresh } from '../media/MediaFormat'
 import { folderPlaylist } from './FolderPlaylist'
+import { sharePlayback } from './SharePlayback'
+import { MAX_COPY_SELECTION } from './uploads/UploadFile'
+import { TemporaryCopies } from './TemporaryCopies'
+import { driveLength, MeasuredFile } from '../transfers/DriveLength'
 import { downloadRefresh, mediaRefresh, originalFile } from './Original'
+import { UcQuality, ucLabel, ucVideo } from './UcContent'
+import { UcPlayable } from './UcPlayable'
 
 interface FolderFrame { stamp: number, depth: number }
 
@@ -57,6 +66,8 @@ export struct CloudPanel {
   @Prop link: Link
   @Prop personal: boolean = false
   @Prop adding: boolean = false
+  reloginId: string = ''
+  temporaryId: string = ''
   @Prop shareStored: boolean = false
   @Prop storedCode: string = ''
   onStarShare: (link: Link) => void = () => {}
@@ -71,7 +82,7 @@ export struct CloudPanel {
   onPresence: (id: string, state: Presence) => void = () => {}
   onDownload: (url: string, name: string) => void = () => {}
   onMedia: (url: string, name: string, preview: boolean, headers: Record<string, string>, bytes: number,
-    valid: () => boolean, refresh: MediaRefresh, folder?: FolderPlaylist) => void = () => {}
+    valid: () => boolean, refresh?: MediaRefresh, folder?: FolderPlaylist, release?: () => void) => void = () => {}
   onCopy: (value: string) => Promise<boolean> = () => Promise.resolve(false)
   @State private picking: boolean = false
   @State private chosen: string[] = []
@@ -81,6 +92,7 @@ export struct CloudPanel {
   @State private savedFiles: FileFavorite[] = []
   @State private favoritesReady: boolean = false
   private reader?: ShareSession
+  private previewDrive?: Personal
   private stopUploads?: () => void
   private uploadRefresh: number = -1
   @State private loginPage: boolean = false
@@ -93,6 +105,8 @@ export struct CloudPanel {
   private job?: FolderJob
   private scanSession?: ShareSession
   private scanDrive?: Personal
+  private scanShare?: ShareDownload
+  private previewShare?: ShareDownload
   private disposed: boolean = false
   @State @Watch('filter') private items: DriveFile[] = []
   @State private visible: DriveFile[] = []
@@ -115,6 +129,11 @@ export struct CloudPanel {
   @State private days: number = 7
   @State private changeShareCode: boolean = false
   @State private issuedShare: string = ''
+  @State private separateShares: boolean = false
+  @State private shareReport?: BatchShareReport = undefined
+  @State private copyingShares: boolean = false
+  private shareJob?: BatchShare
+  private shareCurrent?: () => boolean
   private orders: FileOrder[] = ['名称', '类型', '时间', '大小']
   @State @Watch('filter') private order: FileOrder = '时间'
   @State @Watch('filter') private reverse: boolean = true
@@ -132,6 +151,7 @@ export struct CloudPanel {
   @State private text: string = ''
   @State private target?: DriveFile = undefined
   private destinationOwner?: Personal
+  private manualDestination?: ManualDestination
   private destinationValid?: () => boolean
   private restoring?: ShareSession
   private restoreAfterLogin: DriveFile[] = []
@@ -146,7 +166,7 @@ export struct CloudPanel {
 
   aboutToAppear(): void {
     this.domain = hostOf(this.link.url)
-    this.terms.bind(this.link.platform === 'github' ? (): boolean => true : AccountStore.watching(this.link.platform))
+    this.terms.bind(AccountStore.watching(this.link.platform))
     this.onBackReady(() => this.previous(false))
     this.accountPage = this.personal
     if (UploadQueue.supports(this.link.platform)) {
@@ -174,6 +194,8 @@ export struct CloudPanel {
     if (this.isolated && !this.leavingLogin) AccountStore.finishLogin()
     this.stopBatch()
     this.reader?.cancel()
+    this.previewShare?.close()
+    this.previewDrive?.close()
     this.stopUploads?.()
     if (this.uploadRefresh >= 0) clearTimeout(this.uploadRefresh)
     this.account?.close()
@@ -185,6 +207,11 @@ export struct CloudPanel {
     if (this.reader) {
       this.reader.cancel()
       this.reader = undefined
+      this.previewShare?.close()
+      this.previewShare = undefined
+      this.previewDrive?.close()
+      this.previewDrive = undefined
+      this.batchMessage = ''
       this.pending = false
       return true
     }
@@ -228,7 +255,7 @@ export struct CloudPanel {
   }
 
   private canSaveShare(): boolean {
-    return !this.drive && !this.personal && !this.accountPage && this.link.platform !== 'github' && !!libraryLink(this.link)
+    return !this.drive && !this.personal && !this.accountPage && !!libraryLink(this.link)
   }
 
   private fastShare(): boolean {
@@ -274,7 +301,7 @@ export struct CloudPanel {
     this.setDirection(direction)
     const child = direction > 0 && !this.drive ? this.session?.fork() : undefined
     if (direction > 0) {
-      const valid = this.link.platform === 'github' ? (): boolean => true : AccountStore.watching(this.link.platform)
+      const valid = AccountStore.watching(this.link.platform)
       this.history.remember(this.stack, this.items, this.searching ? 0 : this.scrollOffset, this.session, valid)
       this.session = undefined
     }
@@ -309,7 +336,7 @@ export struct CloudPanel {
     this.busy = true
     this.items = []
     const current = child ?? new ShareSession(this.link)
-    const valid = this.link.platform === 'github' ? (): boolean => true : AccountStore.watching(this.link.platform)
+    const valid = AccountStore.watching(this.link.platform)
     this.listingCurrent = valid
     this.session = current
     try {
@@ -337,7 +364,7 @@ export struct CloudPanel {
     this.preparing = true
     try {
       this.isolated = !legacy
-      if (this.isolated) await AccountStore.prepareLogin()
+      if (this.isolated) await AccountStore.prepareLogin(this.link.platform, this.reloginId)
       if (this.disposed) return false
       this.controller = new webview.WebviewController()
       this.webRevision++
@@ -433,6 +460,10 @@ export struct CloudPanel {
 
   private sheetError(err: Error): void {
     if (!DriveLogin.expired(err)) return
+    if (this.manualDestination?.binding) {
+      this.toast('目标账号已过期，请切换账号或在账号管理中重新登录')
+      return
+    }
     const valid = this.destinationValid?.() ?? this.listingCurrent?.() ?? false
     this.closeSheet()
     if (this.account) this.failure(err)
@@ -570,18 +601,20 @@ export struct CloudPanel {
   }
 
   private downloadable(): boolean {
-    return this.drive ? personalDownload(this.link.platform) : shareDownload(this.link.platform)
+    return this.drive ? personalDownload(this.link.platform) : shareDownload(this.link.platform) ||
+      (temporaryDownload(this.link.platform) && Queue.options().temporaryShares)
   }
 
   private selectedDownloadable(): boolean {
     const supported = this.downloadable()
     return this.selected().some((row: DriveFile) => !row.space && !row.downloadBlocked &&
-      (supported || !!row.download || (row.folder && this.link.platform === 'github')))
+      (supported || !!row.download || (this.link.platform === 'ilanzou' && row.folder)))
   }
 
   private selectable(): boolean {
     if (this.items.some((f: DriveFile) => f.space)) return false
-    return this.drive || this.downloadable() || this.canShare() || this.link.platform === 'github' || this.items.some((file: DriveFile) => !!file.download)
+    return this.drive || this.downloadable() || this.canShare() || this.link.platform === 'ilanzou' ||
+      this.items.some((file: DriveFile) => !!file.download)
   }
 
   private async enterDrive(adding: boolean = false): Promise<void> {
@@ -610,7 +643,24 @@ export struct CloudPanel {
       this.error = '未能读取本机账号，请重试'
       return
     } finally { this.busy = false }
-    await this.loadDrive([])
+    let path: DriveFile[] = []
+    if (this.temporaryId && account) {
+      const id = this.temporaryId
+      this.temporaryId = ''
+      const active = (): boolean => !this.disposed && !this.web && this.account === account && current()
+      this.busy = true
+      try {
+        await account.connect()
+        if (!active()) return
+        path = await TemporaryCopies.locate(id, this.link.platform, account, active)
+        if (!active()) return
+        this.info = this.accountInfo(account)
+      } catch {
+        if (!active()) return
+        this.toast('未找到原临时目录，已返回网盘首页')
+      } finally { this.busy = false }
+    }
+    await this.loadDrive(path)
   }
 
   private async capacity(account: Personal): Promise<void> {
@@ -695,6 +745,7 @@ export struct CloudPanel {
       this.folderStamp++
       this.onCapacity(this.link.platform, account.used, account.total)
       if (this.isolated) AccountStore.finishLogin()
+      this.reloginId = ''
       if (this.loginPage) {
         account.close()
         this.history.clear()
@@ -723,8 +774,10 @@ export struct CloudPanel {
       if (same && previous.length) this.restorePath(account, previous)
       else if (account.loginPageSize > 0 && files.length >= account.loginPageSize) this.loadDrive([])
       else this.capacity(account)
-    }, needsPage(this.link.platform) ? () => this.pageLogin() : undefined, this.isolated, (available: boolean) => {
-      if (!this.disposed && this.login === watch && this.web) this.loginRetry = available
+    }, needsPage(this.link.platform) ? () => this.pageLogin() : undefined, this.isolated, (available: boolean, reason?: string) => {
+      if (this.disposed || this.login !== watch || !this.web) return
+      this.loginRetry = available
+      if (reason) this.toast(reason)
     })
   }
 
@@ -862,6 +915,8 @@ export struct CloudPanel {
     const drive = this.scanDrive
     this.scanSession = undefined
     this.scanDrive = undefined
+    this.scanShare?.close()
+    this.scanShare = undefined
     try { session?.cancel() } catch {}
     try { drive?.close() } catch {}
     this.scanning = false
@@ -953,7 +1008,7 @@ export struct CloudPanel {
     const account = this.account
     const ancestors = this.stack.slice()
     const platform = this.link.platform
-    const signed = platform === 'github' ? (): boolean => true : AccountStore.watching(platform)
+    const signed = AccountStore.watching(platform)
     const valid = (): boolean => !this.disposed && !this.web && this.job === job && this.account === account &&
       this.session === parent && this.link.platform === platform && signed()
     this.pendingDownload = []
@@ -967,7 +1022,10 @@ export struct CloudPanel {
     try {
       const drive = account?.forkReader()
       this.scanDrive = drive
+      const route = !drive && temporaryDownload(platform) ? new ShareDownload(this.link, Queue.options(), session, valid) : undefined
+      this.scanShare = route
       const current = drive ? await drive.downloadSelection(ancestors, roots, valid) :
+        route ? await route.select(permitted, ancestors, afterLogin) :
         await session.prepareDownload(ancestors.length ? this.parent() : '', permitted, afterLogin, ancestors)
       if (!drive && permitted.length < roots.length) {
         current.push(...roots.filter((file: DriveFile) => file.downloadBlocked))
@@ -976,17 +1034,31 @@ export struct CloudPanel {
       if (!valid()) throw new Error('账号已变更，请重新打开网盘')
       const batchId = util.generateRandomUUID(true)
       const result = await job.start(batchId, title, current,
-        (row: DriveFile) => drive ? drive.list(row.id) : session.list(row.id),
+        (row: DriveFile) => drive ? drive.list(row.id) : route ? route.list(row.id) : session.list(row.id),
         async (row: DriveFile, batch: Batch) => {
           if (!valid()) { job.cancel(); throw new Error('已停止') }
-          const source = await originalFile(platform, row, session, drive)
-          if (!valid()) { job.cancel(); throw new Error('已停止') }
-          const owner = drive || session.usesAccount() ? await AccountStore.downloadOwner(platform) : ''
-          if (!valid()) { job.cancel(); throw new Error('已停止') }
-          const refresh = downloadRefresh(this.link, row, ancestors.concat(batch.parents ?? []),
-            !!drive, session.usesAccount(), owner)
-          await Queue.add(source.url, row.name, source.headers, single ? undefined : batch,
-            source.bytes ?? (row.exactBytes === false ? 0 : row.bytes), platform, owner, valid, refresh)
+          const path = ancestors.concat(batch.parents ?? [])
+          const issued = route ? await route.ticket(row, path) : undefined
+          try {
+            const source = issued ? issued.source : drive && platform === 'quark' ?
+              await drive.download(row, Queue.options().quarkFast, valid) : await originalFile(platform, row, session, drive)
+            if (!valid()) { job.cancel(); throw new Error('已停止') }
+            const owner = issued ? issued.owner : drive || session.usesAccount() ? await AccountStore.downloadOwner(platform) : ''
+            if (!valid()) { job.cancel(); throw new Error('已停止') }
+            let measured: MeasuredFile | undefined = undefined
+            if (!issued && row.exactBytes === false && source.bytes === undefined &&
+              ['ilanzou', 'feijipan', 'ctfile', 'lanzou'].includes(platform)) {
+              const wifi = Queue.options().wifi
+              const length = await driveLength(source.url, source.headers, wifi, valid)
+              if (!valid()) { job.cancel(); throw new Error('已停止') }
+              if (length !== undefined) measured = { bytes: length, wifi }
+            }
+            const refresh = issued ? issued.refresh : downloadRefresh(this.link, row, path,
+              !!drive, session.usesAccount(), owner, '', false, source.fast === true, measured)
+            await Queue.add(source.url, row.name, source.headers, single ? undefined : batch,
+              source.bytes ?? measured?.bytes ?? (row.exactBytes === false ? 0 : row.bytes), platform, owner, valid, refresh,
+              source.fast === true, issued?.lease?.id ?? '')
+          } finally { issued?.lease?.release() }
         }, (n: number) => { if (valid()) this.batchMessage = '已加入 ' + n + ' 个文件' }, valid)
       // Queue.add may already have committed a task before Stop. Finalize
       // that batch, but never publish its late progress to a new selection.
@@ -1015,9 +1087,13 @@ export struct CloudPanel {
     } finally {
       const active = valid()
       if (!active && this.job === job) this.batchMessage = ''
+      const sent = this.scanShare?.hasSubmitted() === true
       this.finishScan(job)
       if (active && signed() && expired && account) this.expired(account)
-      else if (active && signed() && promptLogin) this.requestLogin(permitted, undefined, expired)
+      else if (active && signed() && promptLogin) {
+        if (sent) this.toast('已提交转存，请在登录后核对网盘目录')
+        this.requestLogin(sent ? [] : permitted, undefined, expired)
+      }
     }
   }
 
@@ -1061,14 +1137,17 @@ export struct CloudPanel {
   }
 
   private canCopy(): boolean {
-    return this.drive && !!this.account && this.downloadable() && !this.readOnly() &&
+    if (!this.drive) return !!this.session && !this.fastShare() && nativeManagement(this.link.platform) &&
+      (this.downloadable() || this.link.platform === 'ilanzou' || this.items.some((row: DriveFile) => !!row.download))
+    return !!this.account && this.downloadable() && !this.readOnly() &&
       !!AccountStore.ownerId(this.link.platform) && !this.parent().startsWith('@')
   }
 
   private selectedCopyable(): boolean {
-    if (!this.chosen.length || this.chosen.length > 500 || !this.canCopy()) return false
+    if (!this.chosen.length || this.chosen.length > MAX_COPY_SELECTION || !this.canCopy()) return false
     const entries = this.selected()
-    return entries.length === this.chosen.length && entries.every(copySelection)
+    return entries.length === this.chosen.length && entries.every((file: DriveFile) =>
+        this.drive ? copySelection(file, this.link.platform) : shareCopySelection(file, this.link.platform))
   }
 
   private presentSheet(page: string): void {
@@ -1077,8 +1156,15 @@ export struct CloudPanel {
   }
 
   private closeSheet(): void {
+    if (this.shareJob) {
+      this.shareJob.stop()
+      this.shareJob = undefined
+      this.pending = false
+    }
     this.restoring?.cancel()
     this.restoring = undefined
+    this.manualDestination?.close()
+    this.manualDestination = undefined
     this.destinationValid = undefined
     if (this.destinationOwner !== this.account) this.destinationOwner?.close()
     this.destinationOwner = undefined
@@ -1087,13 +1173,19 @@ export struct CloudPanel {
   }
 
   private finishSheet(): void {
+    const expired = this.shareReport?.expired && this.shareCurrent?.() ? this.account : undefined
     this.closeSheet()
     this.mode = ''
     this.changeShareCode = false
     this.issuedShare = ''
+    this.separateShares = false
+    this.shareReport = undefined
+    this.copyingShares = false
+    this.shareCurrent = undefined
     this.text = ''
     this.target = undefined
     this.targets = []
+    if (expired) this.expired(expired)
   }
 
   private async mutate(operation: () => Promise<void>, success: string): Promise<void> {
@@ -1212,6 +1304,7 @@ export struct CloudPanel {
     if (!this.picking) touchFeedback()
     this.destinationOwner = owner
     this.destinationValid = current
+    if (!this.drive) this.manualDestination = new ManualDestination(this.link.platform, owner, current)
     this.presentSheet('目标')
   }
 
@@ -1237,27 +1330,33 @@ export struct CloudPanel {
   }
 
   private async submitDestination(parent: string, directory?: DriveFile, path: DriveFile[] = []): Promise<void> {
-    const owner = this.destinationOwner
+    const manual = this.manualDestination
+    const owner = manual?.owner ?? this.destinationOwner
     const session = this.session
     const items = this.targets
     const valid = this.destinationValid
     if (!owner || !valid || this.pending || !this.sheetVisible || this.mode !== '目标') return
-    if (!valid()) { this.closeSheet(); this.toast('账号已变更，请重新选择'); return }
+    if (!valid() || (manual && !manual.current(owner))) { this.closeSheet(); this.toast('账号已变更，请重新选择'); return }
     if (this.drive && owner === this.account) {
       await this.mutate(() => owner.move(items, parent, directory?.grant), '已移动')
-    } else if (!this.drive && session) {
+    } else if (!this.drive && session && manual) {
       const task = new ShareRestore()
-      const source = this.fastShare() ? session.fork() : new ShareSession(this.link)
-      const current = (): boolean => !this.disposed && this.session === session && this.destinationOwner === owner &&
-        this.restoring === source && valid()
+      const binding = manual.binding
+      const source = this.fastShare() ? session.fork() : new ShareSession(this.link, binding)
+      const current = (): boolean => !this.disposed && this.session === session && this.manualDestination === manual &&
+        this.restoring === source && valid() && manual.current(owner)
       this.restoring = source
       this.pending = true
       touchFeedback()
       try {
+        await manual.verify(owner)
         await task.run(this.link.platform, source, owner, items, this.stack.slice(), parent, directory, current)
         if (!current()) return
         this.history.clear()
-        if (this.fastShare() && task.confirmedRows && (path.length ? path[path.length - 1].id === parent : parent === '0')) {
+        const chosen = (path.length ? path[path.length - 1].id === parent : parent === '0')
+        if (chosen) await manual.remember(owner, path)
+        if (!current()) return
+        if (!binding && this.fastShare() && task.confirmedRows && chosen) {
           this.openSavedPackage(owner, path, task.confirmedRows)
         }
         this.closeSheet()
@@ -1267,12 +1366,15 @@ export struct CloudPanel {
         if (this.disposed) return
         const error = err as Error
         const expired = DriveLogin.expired(error)
-        if (task.submitted || expired || !valid()) this.closeSheet()
+        if (task.submitted || expired || !valid() || !manual.current(owner)) this.closeSheet()
         if (task.submitted) {
           this.clearSelection()
           this.toast(this.fastShare() ? safeFastMessage(error.message ?? '') : '转存结果未确认，请先刷新目标目录核对')
         } else if (!expired) this.failure(error)
-        if (expired && valid()) this.requestLogin([], undefined, true)
+        if (expired && valid()) {
+          if (binding) this.toast('目标账号已过期，请在账号管理中重新登录')
+          else this.requestLogin([], undefined, true)
+        }
       } finally {
         source.cancel()
         if (this.restoring === source) this.restoring = undefined
@@ -1284,14 +1386,19 @@ export struct CloudPanel {
   private async sendShare(): Promise<void> {
     const account = this.account
     if (!account || !this.sheetVisible || this.mode !== '分享' || !this.drive || !this.canShare() || this.pending || this.disposed) return
+    if (this.shareReport || this.shareJob) return
     const platform = this.link.platform
     const singleLink = platform === 'lanzou' || platform === 'ctfile'
-    if (singleLink && this.targets.length !== 1) return
     if (this.listingCurrent && !this.listingCurrent()) {
       this.closeSheet()
       this.toast('账号已变更，请重新打开网盘')
       return
     }
+    if (this.separateShares) {
+      if (!this.changeShareCode && !this.issuedShare) await this.startIndividual(account)
+      return
+    }
+    if (singleLink && this.targets.length !== 1) return
     const signed = AccountStore.watching(platform)
     const active = (): boolean => !this.disposed && this.account === account && this.sheetVisible && this.mode === '分享'
     this.pending = true
@@ -1326,6 +1433,64 @@ export struct CloudPanel {
     } finally { this.pending = false }
   }
 
+  private async startIndividual(account: Personal): Promise<void> {
+    const platform = this.link.platform
+    const parent = this.parent()
+    const signed = AccountStore.watching(platform)
+    const listing = this.listingCurrent
+    const current = (): boolean => !this.disposed && !this.web && this.account === account &&
+      this.link.platform === platform && this.parent() === parent && signed() && !!listing?.()
+    if (!current()) { this.closeSheet(); return }
+    const job = new BatchShare()
+    this.shareJob = job
+    this.shareCurrent = current
+    this.pending = true
+    touchFeedback()
+    try {
+      await job.run(account, { platform, parent, files: this.targets.slice(), pass: this.text, days: this.days },
+        () => this.shareJob === job && this.sheetVisible && current(),
+        (report: BatchShareReport) => { this.shareReport = report })
+    } finally {
+      if (this.shareJob === job) {
+        this.shareJob = undefined
+        if (!current()) {
+          this.closeSheet()
+          if (!this.disposed) this.toast('账号已变更，请在原账号核对分享')
+        }
+        this.pending = false
+      }
+    }
+  }
+
+  private stopIndividual(): void {
+    const job = this.shareJob
+    if (!job || !this.shareReport?.running) return
+    this.shareJob = undefined
+    this.shareReport = job.stop()
+    if (!this.shareCurrent?.()) this.closeSheet()
+    this.pending = false
+  }
+
+  private async copyIndividual(index: number = -1): Promise<void> {
+    const report = this.shareReport
+    const current = this.shareCurrent
+    if (!report || this.copyingShares || this.disposed || !this.sheetVisible || this.mode !== '分享') return
+    if (!current || !current()) { this.closeSheet(); return }
+    const links = batchShareText(report, index)
+    if (!links) return
+    this.copyingShares = true
+    try {
+      await this.onCopy(links)
+    } catch {
+      if (!this.disposed && this.shareCurrent === current) this.toast('复制失败，请重试')
+    } finally {
+      if (this.shareCurrent === current) {
+        if (!current()) this.closeSheet()
+        this.copyingShares = false
+      }
+    }
+  }
+
   private mediaFolder(file: DriveFile, authenticated: boolean): FolderPlaylist | undefined {
     const platform = this.link.platform
     if (kind(file.name) !== 'media' || !nativeManagement(platform)) return undefined
@@ -1342,7 +1507,7 @@ export struct CloudPanel {
       if (public123 && listing) {
         try { listing.publicDownload(entry) } catch { return undefined }
       }
-      return downloadRefresh(this.link, entry, this.stack, this.drive, authenticated, owner, viewer)
+      return downloadRefresh(this.link, entry, this.stack, this.drive, authenticated, owner, viewer, true)
     }
     return folderPlaylist(this.visible, file, this.downloadable(), authorize)
   }
@@ -1355,22 +1520,39 @@ export struct CloudPanel {
     }
     const session = this.session?.fork() ?? new ShareSession(this.link)
     const drive = this.account
-    const active = this.link.platform === 'github' ? (): boolean => true : AccountStore.watching(this.link.platform)
+    const active = AccountStore.watching(this.link.platform)
     this.reader = session
     this.pending = true
+    this.batchMessage = '正在打开文件…'
+    let issued: ShareTicket | undefined
+    let handedOff = false
     let login = false
     let expired = false
     try {
-      const current = drive ? file :
+      const valid = (): boolean => this.reader === session && !this.disposed && this.account === drive && active()
+      const route = !drive && temporaryDownload(this.link.platform) ?
+        new ShareDownload(this.link, Queue.options(), session, valid) : undefined
+      this.previewShare = route
+      const current = drive ? file : route ? (await route.select([file], this.stack.slice(), afterLogin))[0] :
         (await session.prepareDownload(this.stack.length ? this.parent() : '', [file], afterLogin, this.stack.slice()))[0]
       if (this.reader !== session || !current || this.disposed || !active()) return
-      const source = await originalFile(this.link.platform, current, session, drive)
-      if (this.reader !== session || this.disposed || this.account !== drive || !active()) return
-      const folder = this.mediaFolder(file, session.usesAccount())
+      // Baidu may perform several requests. Back must abort this attempt
+      // without closing the directory account used by the next tap.
+      const baidu = !!drive && this.link.platform === 'baidu'
+      if (drive && baidu) this.previewDrive = drive.forkReader()
+      if (route) issued = await route.ticket(current, this.stack.slice(), true)
+      const source = issued ? issued.source : await originalFile(this.link.platform, current, session,
+        this.previewDrive ?? drive, baidu && kind(current.name) === 'media')
+      if (!valid()) return
+      const playback = issued && kind(file.name) === 'media' ?
+        sharePlayback(this.link, this.stack, this.visible, file, issued, Queue.options()) : undefined
+      const folder = playback?.folder ?? (issued?.lease ? undefined : this.mediaFolder(file, session.usesAccount()))
       const renew = folder?.episode(folder.initial)?.refresh ??
-        mediaRefresh(this.link, current, this.stack, drive, session.usesAccount(), active)
+        issued?.refresh ?? mediaRefresh(this.link, current, this.stack, drive, session.usesAccount(), active)
       this.onMedia(source.url, file.name, kind(file.name) === 'preview', source.headers,
-        source.bytes ?? (current.exactBytes === false ? 0 : current.bytes), active, renew, folder)
+        source.bytes ?? (current.exactBytes === false ? 0 : current.bytes), active, renew, folder,
+        playback?.release ?? issued?.lease?.release)
+      handedOff = true
     } catch (err) {
       if (this.reader === session && !this.disposed) {
         login = !drive && session.loginRequired && !afterLogin
@@ -1379,12 +1561,81 @@ export struct CloudPanel {
       }
     } finally {
       session.cancel()
+      if (!handedOff) issued?.lease?.release()
       if (this.reader === session) {
+        const sent = this.previewShare?.hasSubmitted() === true
         this.reader = undefined
+        this.previewShare?.close()
+        this.previewShare = undefined
+        this.previewDrive?.close()
+        this.previewDrive = undefined
+        this.batchMessage = ''
         this.pending = false
-        if (login && active() && !this.disposed) this.requestLogin([], file, expired)
+        if (login && active() && !this.disposed) {
+          if (sent) this.toast('已提交转存，请在登录后核对网盘目录')
+          this.requestLogin([], sent ? undefined : file, expired)
+        }
       }
     }
+  }
+
+  private confirmUc(video: UcPlayable, quality: UcQuality, current: () => boolean): void {
+    let answered = false
+    const label = ucLabel(quality)
+    this.getUIContext().showAlertDialog({
+      title: '下载可播放版本',
+      message: video.name(quality) + '\n' + displaySize(quality.size) +
+        '\n\n这是 UC 提供的转码视频，画质可能低于原文件。',
+      primaryButton: { value: '取消', action: () => { answered = true } },
+      secondaryButton: { value: '下载' + label + '版本', action: () => {
+        if (answered) return
+        answered = true
+        if (current()) this.downloadUc(video, quality)
+        else this.toast('文件或账号已变化，请重新打开')
+      } }
+    })
+  }
+
+  private async downloadUc(video: UcPlayable, quality?: UcQuality): Promise<void> {
+    const account = this.account
+    if (this.link.platform !== 'uc' || !account || !this.drive || this.readOnly() || this.busy ||
+      this.web || this.mode || this.pending || this.scanning || this.disposed) return
+    if (this.listingCurrent && !this.listingCurrent()) { this.toast('账号已变更，请重新打开网盘'); return }
+    const job = new FolderJob()
+    const stamp = this.folderStamp
+    const watching = AccountStore.watching('uc')
+    const current = (): boolean => !this.disposed && !this.web && this.account === account &&
+      this.link.platform === 'uc' && this.folderStamp === stamp && watching()
+    const valid = (): boolean => this.job === job && current()
+    this.job = job
+    this.scanning = true
+    this.batchMessage = quality ? '正在核对视频…' : '正在获取可下载画质…'
+    let choice: UcQuality | undefined
+    try {
+      const drive = account.forkReader()
+      this.scanDrive = drive
+      if (!quality) {
+        choice = await video.quality(drive)
+        if (!valid()) return
+      } else {
+        const owner = await AccountStore.downloadOwner('uc')
+        if (!owner || !valid()) return
+        const source = await video.confirmed(drive, quality, valid)
+        if (!valid()) return
+        await Queue.add(source.url, video.name(quality), source.headers, undefined,
+          source.bytes, 'uc', owner, valid, video.refresh(owner, quality))
+        if (!valid()) return
+        touchFeedback()
+        this.clearSelection()
+        this.toast('已加入下载')
+      }
+    } catch (err) {
+      if (valid()) this.failure(err as Error)
+    } finally {
+      if (this.job === job) this.batchMessage = ''
+      this.finishScan(job)
+    }
+    if (choice && current()) this.confirmUc(video, choice, current)
   }
 
   private copyNames(items: DriveFile[]): void {
@@ -1412,13 +1663,18 @@ export struct CloudPanel {
       const saved = this.shelf?.find(this.savedFiles, this.stack, item)
       if (saved) this.updateFavorite(saved.id)
     } else if (name === '复制到') {
-      if (!this.canCopy() || !items.every(copySelection)) return
-      if (items.length > 500) { this.toast('一次最多复制 500 个文件'); return }
+      if (!this.canCopy() || !items.every((file: DriveFile) =>
+        this.drive ? copySelection(file, this.link.platform) : shareCopySelection(file, this.link.platform))) return
+      if (this.listingCurrent && !this.listingCurrent()) { this.toast('账号已变更，请重新打开'); return }
+      if (items.length > MAX_COPY_SELECTION) { this.toast('一次最多复制 ' + MAX_COPY_SELECTION + ' 项'); return }
       this.targets = items
       this.presentSheet(name)
     } else if (name === '移动' || name === '转存') this.destination(items)
     else if (name === '下载') this.downloadBatch(items)
-    else if (name === '重命名') this.nameItem(item)
+    else if (name === '下载可播放版本') {
+      if (this.link.platform !== 'uc' || !this.drive || items.length !== 1 || !ucVideo(item)) return
+      try { this.downloadUc(new UcPlayable(item, this.stack)) } catch (err) { this.failure(err as Error) }
+    } else if (name === '重命名') this.nameItem(item)
     else if (name === '删除') this.remove(items)
     else if (name === '复制名称') this.copyNames(items)
     else if (name === '播放' || name === '预览') this.preview(item)
@@ -1426,8 +1682,8 @@ export struct CloudPanel {
     else if (name === '详情' || name === '分享') {
       if (name === '分享') {
         if (!this.drive || !this.canShare() || items.some((f: DriveFile) => f.space)) return
-        const limit = shareLimit(this.link.platform)
-        if (items.length > limit) { this.toast('一次最多分享 ' + limit + ' 项'); return }
+        if (items.length > BATCH_SHARE_LIMIT) { this.toast('一次最多分享 ' + BATCH_SHARE_LIMIT + ' 项'); return }
+        this.separateShares = items.length > shareLimit(this.link.platform)
       }
       this.targets = items
       this.target = item
@@ -1440,13 +1696,69 @@ export struct CloudPanel {
   }
 
   @Builder
+  private individualResults() {
+    Column({ space: 12 }) {
+      Text('逐项分享').fontSize(20).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+      if (this.shareReport) {
+        Text('已获取 ' + this.shareReport.entries.filter((row: BatchShareEntry) => !!row.link).length +
+          ' / ' + this.targets.length + ' 个链接').fontSize(15).fontColor($r('app.color.muted')).width('100%')
+        if (this.shareReport.running) {
+          Progress({ value: this.shareReport.entries.length, total: this.targets.length })
+            .color($r('app.color.link')).width('100%')
+        } else if (this.shareReport.reason) {
+          Text(this.shareReport.reason).fontSize(14).fontColor($r('app.color.muted')).width('100%')
+        }
+        List() {
+          ForEach(this.targets, (file: DriveFile, index: number) => {
+            ListItem() {
+              Row({ space: 10 }) {
+                Column({ space: 2 }) {
+                  Text(file.name).fontSize(16).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .fontColor($r('app.color.ink')).width('100%')
+                  Text(this.shareReport?.entries[index]?.link || this.shareReport?.entries[index]?.issue ||
+                    (this.shareReport?.running ? (index === this.shareReport.entries.length ? '正在处理' : '等待处理') : '未开始'))
+                    .fontSize(13).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+                    .fontColor(this.shareReport?.entries[index]?.issue ? $r('app.color.warning') : $r('app.color.muted'))
+                }.layoutWeight(1)
+                if (this.shareReport?.entries[index]?.link) {
+                  IconAction({ glyph: $r('sys.symbol.doc_text_on_doc_text'), label: '复制 ' + file.name + ' 的链接',
+                    action: () => { this.copyIndividual(index) } }).enabled(!this.copyingShares)
+                }
+              }.height(64).width('100%').padding({ left: 12, right: 6 })
+            }
+          }, (_file: DriveFile, index: number) => index.toString())
+        }.height(65 * Math.min(3, this.targets.length)).width('100%').borderRadius(16)
+        .backgroundColor($r('app.color.surface'))
+        .divider({ strokeWidth: 0.5, color: $r('app.color.files_divider'), startMargin: 12, endMargin: 12 })
+        Row({ space: 12 }) {
+          Button(this.shareReport.running ? '停止' : this.shareReport.expired ? '重新登录' : '关闭').attributeModifier(pressLight)
+            .height(44).layoutWeight(1).fontColor($r('app.color.link')).backgroundColor($r('app.color.surface'))
+            .onClick(() => {
+              if (this.shareReport?.running) this.stopIndividual()
+              else this.closeSheet()
+            })
+          if (this.shareReport.entries.some((row: BatchShareEntry) => !!row.link)) {
+            Button('复制全部链接').attributeModifier(pressLight).height(44).layoutWeight(1)
+              .enabled(!this.copyingShares).onClick(() => { this.copyIndividual() })
+          }
+        }.width('100%')
+      }
+    }.width('100%').padding({ left: 16, right: 16, top: 8, bottom: 28 })
+  }
+
+  @Builder
   private webDiskShare() {
     if (this.link.platform === 'ctfile') {
       this.property('有效期和提取码', '城通账号默认设置')
       Text('链接可能长期有效，且无需提取码即可访问。可在城通官网修改默认设置。')
         .fontSize(14).lineHeight(21).fontColor($r('app.color.muted')).width('100%')
-      Button(this.pending ? '正在创建' : '按默认设置创建并复制').attributeModifier(pressLight)
+      Button(this.separateShares ? '按默认设置逐项创建' : this.pending ? '正在创建' : '按默认设置创建并复制').attributeModifier(pressLight)
         .width('100%').height(44).enabled(!this.pending).onClick(() => { this.sendShare() })
+    } else if (this.separateShares) {
+      this.property('有效期', '长期有效')
+      Text('保留每个链接原有的提取码。').fontSize(14).fontColor($r('app.color.muted')).width('100%')
+      Button('逐项获取现有链接').attributeModifier(pressLight).width('100%').height(44)
+        .enabled(!this.pending).onClick(() => { this.sendShare() })
     } else {
       this.property('有效期', '长期有效')
       Row({ space: 12 }) {
@@ -1493,6 +1805,7 @@ export struct CloudPanel {
         onSelect: (space: DriveFile) => this.chooseSpace(space) })
     } else if (this.mode === '复制到') {
       CopyDestination({ platform: this.link.platform, parent: this.parent(), selection: this.targets,
+        share: this.drive ? undefined : this.link, sharePath: this.drive ? [] : this.stack.slice(),
         close: () => this.closeSheet(), onBackReady: (back: () => boolean) => { this.destinationBack = back },
         onPending: (value: boolean) => { this.pending = value },
         onQueued: (count: number) => {
@@ -1502,11 +1815,14 @@ export struct CloudPanel {
           this.toast('已加入 ' + count + ' 项复制任务')
         } })
     } else if (this.mode === '目标' && this.destinationOwner) {
-      Destination({ platform: this.link.platform, owner: this.destinationOwner, selection: this.targets, source: this.drive ? this.parent() : '',
+      Destination({ platform: this.link.platform, owner: this.destinationOwner, manual: this.manualDestination,
+        selection: this.targets, source: this.drive ? this.parent() : '',
         title: this.link.label, wholePackage: this.fastShare(),
         commit: (id: string, directory?: DriveFile, path?: DriveFile[]) => this.submitDestination(id, directory, path),
         close: () => { if (!this.pending) this.closeSheet() }, onError: (err: Error) => this.sheetError(err),
         onBackReady: (back: () => boolean) => { this.destinationBack = back } })
+    } else if (this.mode === '分享' && this.shareReport) {
+      this.individualResults()
     } else if (this.target) {
       Column({ space: 10 }) {
         Text(this.mode).fontSize(20).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
@@ -1519,6 +1835,16 @@ export struct CloudPanel {
               .fontSize(13).fontColor($r('app.color.muted'))
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         }.width('100%').padding({ top: 8, bottom: 8 })
+        if (this.mode === '分享' && this.targets.length > 1 && !this.issuedShare) {
+          if (this.targets.length <= shareLimit(this.link.platform)) {
+            Sections({ labels: ['合并分享', '逐项分享'], selected: this.separateShares ? 1 : 0,
+              choose: (index: number) => {
+                if (!this.pending) this.separateShares = index === 1
+              } }).width('100%')
+          } else {
+            this.property('分享方式', '逐项分享')
+          }
+        }
         if (this.mode === '分享' && this.issuedShare) {
           Text('复制失败，可长按下方链接手动复制。').fontSize(14).fontColor($r('app.color.muted')).width('100%')
           Text(this.issuedShare).fontSize(15).fontColor($r('app.color.ink')).copyOption(CopyOptions.LocalDevice)
@@ -1548,7 +1874,8 @@ export struct CloudPanel {
                 .inputFilter('[a-zA-Z0-9]').onChange((v: string) => { this.text = v })
             }
           }.width('100%').constraintSize({ minHeight: 44 })
-          Button(this.pending ? '正在创建' : '创建并复制链接').attributeModifier(pressLight).width('100%').height(44)
+          Button(this.separateShares ? '创建 ' + this.targets.length + ' 个链接' : this.pending ? '正在创建' : '创建并复制链接')
+            .attributeModifier(pressLight).width('100%').height(44)
             .enabled(!this.pending && (serverShareCode(this.link.platform) || /^[a-z0-9]{4}$/i.test(this.text)))
             .onClick(() => { this.sendShare() })
         } else {
@@ -1767,6 +2094,10 @@ export struct CloudPanel {
       if (this.selectedCopyable() && this.selectedDownloadable()) {
         this.moreCommand('下载', $r('sys.symbol.arrow_down_circle'))
       }
+      if (this.drive && this.link.platform === 'uc' && this.chosen.length === 1 &&
+        this.selected().length === 1 && ucVideo(this.selected()[0])) {
+        this.moreCommand('下载可播放版本', $r('sys.symbol.film'))
+      }
       this.moreCommand('复制名称', $r('sys.symbol.doc_text_on_doc_text'))
       if (this.drive && !this.readOnly() && this.chosen.length === 1) {
         this.moreCommand('重命名', $r('sys.symbol.rename'))
@@ -1784,7 +2115,8 @@ export struct CloudPanel {
   @Builder
   private multiTools() {
     Row() {
-      if (this.canShare() && (this.drive ? this.chosen.length <= shareLimit(this.link.platform) :
+      if (this.canShare() && (this.drive ? this.chosen.length <= BATCH_SHARE_LIMIT &&
+        !this.selected().some((file: DriveFile) => file.space || file.readOnly) :
         !this.selected().some((file: DriveFile) => file.restoreBlocked))) {
         this.multiButton(this.drive ? '分享' : '转存', this.drive ? $r('sys.symbol.share') : $r('sys.symbol.folder_badge_plus'))
       }
@@ -1893,15 +2225,12 @@ export struct CloudPanel {
     if (!this.fastShare()) {
       Row() { this.pathBar() }.padding({ left: 16, right: 16, top: 8, bottom: 8 }).width('100%')
     }
-    if (this.link.platform === 'github' && !this.link.url.includes('/releases') && !this.link.url.includes('/blob/')) {
-      RepoExport({ source: this.link.url, folder: this.stack.length > 0 ? this.parent() : '' })
-    }
     if (this.scanning || this.batchMessage) {
       Row({ space: 8 }) {
-        if (this.scanning) { LoadingProgress().width(20).height(20) }
+        if (this.scanning || this.reader) { LoadingProgress().width(20).height(20) }
         Text(this.batchMessage).fontColor($r('app.color.muted')).fontSize(13).layoutWeight(1)
-        FileAction({ icon: $r('sys.symbol.xmark'), title: this.scanning ? '停止添加' : '关闭',
-          action: () => { if (this.scanning) this.stopBatch(); else this.batchMessage = '' } })
+        FileAction({ icon: $r('sys.symbol.xmark'), title: this.scanning ? '停止添加' : this.reader ? '取消打开' : '关闭',
+          action: () => { if (this.scanning) this.stopBatch(); else if (this.reader) this.previous(); else this.batchMessage = '' } })
       }.padding({ left: 16, right: 16 }).width('100%')
     }
     Stack({ alignContent: Alignment.Bottom }) {
@@ -1931,7 +2260,7 @@ export struct CloudPanel {
       if (!this.searching || this.web) { this.header() }
       if (this.searching && !this.web) {
         DirectoryFinder({ platform: this.link.platform, rows: this.visible, path: this.stack, recent: this.terms,
-          owner: this.account, session: this.session, downloadable: this.downloadable(),
+          owner: this.account, session: this.session, downloadable: this.downloadable(), canCopy: this.canCopy(),
           close: () => this.stopSearch(),
           choose: (name: string, path: DriveFile[], file: DriveFile) => { this.openHit(name, path, file) },
           onError: (reason: Error) => {
@@ -1941,21 +2270,19 @@ export struct CloudPanel {
             } else this.failure(reason)
           } }).transition(TransitionEffect.OPACITY.animation({ duration: 140 }))
       } else if (this.web) {
-        if (this.link.platform !== 'github') {
-          Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Center,
-            space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) } }) {
-            if ((this.loginPage || this.accountPage) && canIUse('SystemCapability.Multimedia.Scan.ScanBarcode')) {
-              WebCode({ revision: this.webRevision, controller: this.controller, platform: this.link.platform })
-            }
-            if (this.loginRetry && (this.loginPage || this.accountPage)) {
-              Button('重新验证').attributeModifier(pressLight).fontSize(14)
-                .onClick(() => { this.login?.retry() })
-            }
-            if (!this.loginPage && !this.accountPage && this.nativeDrive()) {
-              Button('打开我的网盘').attributeModifier(pressLight).fontSize(14).backgroundColor('#0A59F7').onClick(() => this.openDrive())
-            }
-          }.width('100%')
-        }
+        Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Center,
+          space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) } }) {
+          if ((this.loginPage || this.accountPage) && canIUse('SystemCapability.Multimedia.Scan.ScanBarcode')) {
+            WebCode({ revision: this.webRevision, controller: this.controller, platform: this.link.platform })
+          }
+          if (this.loginRetry && (this.loginPage || this.accountPage)) {
+            Button('重新验证').attributeModifier(pressLight).fontSize(14)
+              .onClick(() => { this.login?.retry() })
+          }
+          if (!this.loginPage && !this.accountPage && this.nativeDrive()) {
+            Button('打开我的网盘').attributeModifier(pressLight).fontSize(14).backgroundColor('#0A59F7').onClick(() => this.openDrive())
+          }
+        }.width('100%')
         if (this.percent < 100) {
           Progress({ value: this.percent, total: 100 }).color('#0A59F7').width('100%')
         }

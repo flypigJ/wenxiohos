@@ -6,8 +6,8 @@ import { stripTypeScriptTypes } from 'node:module'
 const code = ['core/Providers.ts','core/Links.ts','search/Lookup.ts'].map(file =>
   readFileSync(new URL('../entry/src/main/ets/'+file,import.meta.url),'utf8')
     .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
-const { readSources, githubSource, queryFor, filterHits, hits, originOK } = new Function(
-  stripTypeScriptTypes(code,{mode:'transform'})+'\nreturn {readSources,githubSource,queryFor,filterHits,hits,originOK}')()
+const { readSources, queryFor, filterHits, hits, originOK } = new Function(
+  stripTypeScriptTypes(code,{mode:'transform'})+'\nreturn {readSources,queryFor,filterHits,hits,originOK}')()
 
 const base = {
   key: 'demo', name: '示例站点', kind: 'disk', baseUrl: 'https://lookup.example.org',
@@ -86,12 +86,4 @@ test('Magnet mapping preserves tracker data, rejects invalid hashes and supports
   rule.search.list = { selector: 'ul.files' }
   rule.search.map = { title: { selector: 'a' }, detailUrl: { pick: 'attr', attr: 'id', prefix: 'magnet:?xt=urn:btih:' } }
   assert.equal(hits(rule, '<ul class="files" id="' + hash + '"><a>Sample</a></ul>')[0].link, magnet)
-})
-
-test('Built-in GitHub search maps public repository URLs and ignores missing descriptions', () => {
-  const rows = hits(githubSource(), JSON.stringify({ items: [{
-    full_name: 'example/demo', html_url: 'https://github.com/example/demo', description: null
-  }] }))
-  assert.equal(rows[0].title, 'example/demo')
-  assert.equal(rows[0].info, '')
 })

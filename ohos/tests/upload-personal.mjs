@@ -499,13 +499,15 @@ function queueFixture(tree, selected, platform = 'quark') {
     s.remote.set(id, [])
     s.history.push('mkdir ' + name)
   }
+  const prepared = new Map()
   s.respond = req => {
     if (req.url.pathname.endsWith('/upload/pre')) {
-      s.prepare = JSON.parse(req.body)
-      return { body: { status: 200, data: { task_id: 'task' } } }
+      const task_id = 'task-' + prepared.size
+      prepared.set(task_id, JSON.parse(req.body))
+      return { body: { status: 200, data: { task_id } } }
     }
     if (req.url.pathname.endsWith('/update/hash')) {
-      const { pdir_fid: parent, file_name: name, size: bytes } = s.prepare
+      const { pdir_fid: parent, file_name: name, size: bytes } = prepared.get(JSON.parse(req.body).task_id)
       const id = 'obj' + ++serial
       s.remote.get(parent).push({ id, name, folder: false, bytes })
       s.history.push('save ' + name)
@@ -544,6 +546,61 @@ test('Multi-select survives page detach, deduplicates picker results and exposes
   assert.doesNotMatch(JSON.stringify([rows, changes]), /__pus|__puus|file:\/\/|currentUser|task_id/)
   rows[0].name = 'changed'
   assert.notEqual(s.queue.rows()[0].name, 'changed')
+  released(s)
+})
+
+test('Quark and UC reject simultaneous preflight replies reusing a live server task id', async () => {
+  for (const platform of ['quark', 'uc']) {
+    const s = queueFixture({ 'a.txt': 'file', 'b.txt': 'file' }, ['a.txt', 'b.txt'], platform)
+    const normal = s.respond
+    let ready, count = 0
+    const both = new Promise(resolve => { ready = resolve })
+    s.respond = async req => {
+      if (!req.url.pathname.endsWith('/upload/pre')) return normal(req)
+      if (++count === 2) ready()
+      await both
+      return { body: { status: 200, data: { task_id: 'task-0' } } }
+    }
+    assert.equal(await s.pick(), 2)
+    const rows = await settled(s)
+    assert.equal(count, 2)
+    assert.ok(rows.every(row => !row.finished && !row.active && !row.completed))
+    assert.ok(s.calls.every(req => req.url.pathname.endsWith('/upload/pre')))
+    assert.deepEqual(s.history, [])
+    // A stale task id must neither remain in memory nor prevent a fresh user pick.
+    s.respond = normal
+    s.picker = [uri('a.txt')]
+    assert.equal(await s.pick(), 1)
+    assert.ok((await settled(s))[0].finished)
+    assert.deepEqual(s.history, ['save a.txt'])
+    released(s)
+  }
+})
+
+test('a duplicate Quark id during a submitted hash quarantines both names after cancellation', async () => {
+  const s = queueFixture({ 'a.txt': 'file', 'b.txt': 'file' }, ['a.txt', 'b.txt'])
+  let started, count = 0
+  const hashing = new Promise(resolve => { started = resolve })
+  s.respond = async req => {
+    if (req.url.pathname.endsWith('/upload/pre')) {
+      if (++count === 2) await hashing
+      return { body: { status: 200, data: { task_id: 'reused' } } }
+    }
+    if (req.url.pathname.endsWith('/update/hash')) {
+      started()
+      return new Promise((_, reject) => { s.cancelRequest = () => reject(new Error('cancelled')) })
+    }
+    throw new Error('unexpected request')
+  }
+  assert.equal(await s.pick(), 2)
+  const rows = await settled(s)
+  assert.equal(s.calls.filter(req => req.url.pathname.endsWith('/update/hash')).length, 1)
+  assert.ok(rows.every(row => row.uncertain && !row.retryable && !row.finished))
+  for (const row of rows) {
+    s.queue.remove(row.id)
+    s.picker = [uri(row.name)]
+    await assert.rejects(s.pick(), /未确认/)
+  }
   released(s)
 })
 

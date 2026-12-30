@@ -29,9 +29,11 @@ export interface CopySource {
   readonly folder?: boolean
   scan?(check: () => void): Promise<CopyPlan>
   readonly bytes: number
+  readonly pendingLength?: boolean
   valid(): boolean
   checkNetwork?(): void
-  prepare(check: () => void, progress: (done: number) => void, reuse?: ReuseFile): Promise<fs.File | undefined>
+  prepare(check: () => void, progress: (done: number) => void, reuse?: ReuseFile,
+    acceptLength?: (bytes: number) => void): Promise<fs.File | undefined>
   cancel(): void
   dispose(): Promise<void>
 }

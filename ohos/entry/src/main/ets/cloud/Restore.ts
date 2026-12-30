@@ -36,7 +36,7 @@ function selectedNames(items: DriveFile[]): Set<string> {
 
 // A submitted task can still be pending or partially successful. Poll only
 // read operations and require a unique matching row for every source.
-function completeRestore(platform: string, items: DriveFile[], ids: string[], rows: DriveFile[]): boolean {
+export function completeRestore(platform: string, items: DriveFile[], ids: string[], rows: DriveFile[]): boolean {
   const byName = new Map<string, DriveFile[]>()
   for (const row of rows) {
     const key = normalizedName(row)

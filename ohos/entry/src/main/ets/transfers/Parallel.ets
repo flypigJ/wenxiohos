@@ -1,11 +1,13 @@
 import { fileIo as fs } from '@kit.CoreFileKit'
 import { http } from '@kit.NetworkKit'
+import { BusinessError } from '@kit.BasicServicesKit'
+import { RangePool, RangeRetries } from './RangePool'
 import { Download, Phase, rangeTotal, sample, sliceAt, validResponse } from './TransferModel'
 
 const CHUNK = 1024 * 1024 * 2
 
 function field(res: http.HttpResponse, key: string): string {
-  const headers = res.header as Record<string, string>
+  const headers = (res.header ?? {}) as Record<string, string>
   for (const name of Object.keys(headers)) {
     if (name.toLowerCase() === key) return String(headers[name]).trim()
   }
@@ -23,6 +25,8 @@ export class Parallel {
   private finished: Set<number> = new Set<number>()
   private stopped: boolean = false
   private failed: boolean = false
+  private retained: boolean = false
+  private retry?: RangeRetries
   private clients: Set<http.HttpRequest> = new Set<http.HttpRequest>()
   private work: Promise<boolean> | undefined = undefined
 
@@ -32,6 +36,13 @@ export class Parallel {
   }
 
   private async fetch(first: number, last: number): Promise<http.HttpResponse> {
+    if (!this.retry) throw new Error('cancelled')
+    return this.retry.request<http.HttpResponse>(Math.floor(first / CHUNK), () => this.request(first, last))
+  }
+
+  private async request(first: number, last: number): Promise<http.HttpResponse> {
+    if (this.stopped || this.failed) throw new Error('cancelled')
+    if (RangePool.cooling(this.url)) throw new Error('limited')
     const client = http.createHttp()
     this.clients.add(client)
     try {
@@ -46,9 +57,22 @@ export class Parallel {
         connectTimeout: 10000,
         readTimeout: 20000
       })
+      const code = res.responseCode
+      if (last === 0) this.item.httpStatus = Number.isInteger(code) && code >= 100 && code < 600 ? code : 0
+      if (code === 429 || code === 503) {
+        const delayed = RangePool.defer(this.url, field(res, 'retry-after'))
+        if (code === 429 || delayed) throw new Error('limited')
+      }
+      if (code === 408 || code >= 500) throw new Error('transient')
       const encoding = field(res, 'content-encoding').toLowerCase()
       if (res.responseCode !== 206 || encoding !== '' && encoding !== 'identity') throw new Error('无法分片')
       return res
+    } catch (error) {
+      // Only retry a transport timeout or an empty server reply. Certificate,
+      // redirect and local failures require a different remedy.
+      const code = (error as BusinessError).code
+      if (code === 2300028 || code === 2300052) throw new Error('transient')
+      throw error as Error
     } finally {
       if (this.clients.delete(client)) client.destroy()
     }
@@ -72,9 +96,18 @@ export class Parallel {
         this.bytes += buf.byteLength
         sample(this.item, this.bytes, Date.now())
       }
-    } catch (_) {
-      if (!this.stopped) this.failed = true
+    } catch (error) { this.fail((error as Error).message) }
+  }
+
+  private fail(reason: string): void {
+    if (this.stopped || this.failed) return
+    this.failed = true
+    if (reason === 'limited' || reason === 'transient' || RangePool.cooling(this.url)) {
+      this.retained = true
+      this.item.rangeReason = reason === 'limited' || RangePool.cooling(this.url) ? 'limited' : 'transient'
+      this.item.detail = this.item.rangeReason === 'limited' ? '请稍后重试' : '传输中断，可继续下载'
     }
+    this.cancel()
   }
 
   private async download(path: string): Promise<boolean> {
@@ -99,7 +132,8 @@ export class Parallel {
       } finally {
         await fs.close(file.fd)
       }
-    } catch (_) {
+    } catch (error) {
+      this.fail((error as Error).message)
       return false
     }
   }
@@ -108,6 +142,10 @@ export class Parallel {
     this.claimed = 0
     this.failed = false
     this.stopped = false
+    this.retained = false
+    this.retry = new RangeRetries(this.item, () => this.bytes)
+    this.item.transport = 'public'
+    this.item.rangeReason = ''
     this.item.phase = Phase.Running
     this.item.sampleTime = 0
     this.work = this.download(path)
@@ -118,8 +156,11 @@ export class Parallel {
     return this.stopped
   }
 
-  async pause(): Promise<void> {
-    this.stopped = true
+  preserve(): boolean { return this.retained }
+  disconnected(): boolean { return false }
+
+  private cancel(): void {
+    this.retry?.cancel()
     this.clients.forEach((client: http.HttpRequest) => {
       try {
         client.destroy()
@@ -128,6 +169,11 @@ export class Parallel {
       }
     })
     this.clients.clear()
+  }
+
+  async pause(): Promise<void> {
+    this.stopped = true
+    this.cancel()
     if (this.work) await this.work
   }
 }

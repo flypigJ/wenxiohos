@@ -6,19 +6,22 @@ import { fileIo as fs, hash } from '@kit.CoreFileKit'
 import { CopySource, ReuseFile } from './CopySource'
 import { CopyCache } from './CopyCache'
 import { checkCopyContent, checkCopyTarget, copyable } from './CopyPolicy'
-import { DriveFile, contentMd5 } from '../Files'
+import { DriveFile, DriveSource, contentMd5 } from '../Files'
+import { ShareOrigin, ShareReader } from './ShareOrigin'
 import { DriveLogin } from '../DriveLogin'
 import { AccountStore, CopyBinding } from '../AccountStore'
 import { Personal } from '../Personal'
 import { personalDownload } from '../Capabilities'
 import { OnlineReader } from '../../media/OnlineReader'
+import { driveLength } from '../../transfers/DriveLength'
 import { WifiAccess } from '../../transfers/WifiAccess'
 
 const COPY_CHUNK = 4 * 1024 * 1024
 
 function copyFailure(error: Error, fallback: string): Error {
   const message = error.message ?? ''
-  if (['copy-space', 'copy-changed', 'copy-reply', 'copy-network', 'copy-wifi', 'account', 'stopped'].includes(message)) {
+  if (['copy-space', 'copy-changed', 'copy-reply', 'copy-network', 'copy-wifi', 'copy-login',
+    'copy-denied', 'account', 'stopped'].includes(message)) {
     return new Error(message)
   }
   if (DriveLogin.expired(error) || /登录|账号|身份验证/.test(message)) return new Error('account')
@@ -30,7 +33,9 @@ function copyFailure(error: Error, fallback: string): Error {
 
 export class DriveCopy implements CopySource {
   readonly name: string
-  readonly bytes: number
+  private length: number
+  private readonly listedBytes: number
+  private readonly exact?: boolean
   private readonly root: string
   private readonly platform: string
   private readonly parent: string
@@ -46,6 +51,8 @@ export class DriveCopy implements CopySource {
   private readonly current: () => boolean
   private readonly requested: () => boolean
   private readonly target?: CopyBinding
+  private readonly share?: ShareOrigin
+  private sharedReader?: ShareReader
   private cache?: CopyCache
   private drive?: Personal
   private reader?: OnlineReader
@@ -57,22 +64,27 @@ export class DriveCopy implements CopySource {
   private cleanupWork?: Promise<void>
 
   constructor(context: common.UIAbilityContext, platform: string, parent: string, file: DriveFile,
-    wifi: boolean, valid: () => boolean, target?: CopyBinding) {
+    wifi: boolean, valid: () => boolean, target?: CopyBinding, share?: ShareOrigin) {
     this.target = target
+    this.share = share
     this.root = context.cacheDir
     this.platform = platform
     this.parent = parent
     this.id = file.id
     this.name = file.name
-    this.bytes = file.bytes
+    this.listedBytes = file.bytes
+    this.exact = file.exactBytes
+    this.length = copyable(file) ? file.bytes : 0
     this.modified = file.modified
     this.space = file.spaceId
     this.baiduId = platform === 'baidu' ? file.grant : undefined
     this.contentRevision = platform === 'wopan' ? file.contentRevision : undefined
-    this.originalMd5 = ['uc', 'aliyun', 'xunlei', 'pan123', 'guangya', 'tianyi'].includes(platform) ?
-      contentMd5(file.md5 ?? '') : ''
+    const checksum = share && platform === 'uc' ? file.contentRevision ?? file.md5 : file.md5
+    this.originalMd5 = share || ['uc', 'aliyun', 'xunlei', 'pan123', 'guangya', 'tianyi'].includes(platform) ?
+      contentMd5(checksum ?? '') : ''
     this.wifi = wifi
-    this.selected = personalDownload(platform) && copyable(file) && !!parent && parent.length <= 8192 &&
+    this.selected = share ? share.selected === file && share.link.platform === platform && copyable(file, platform) :
+      personalDownload(platform) && copyable(file, platform) && !!parent && parent.length <= 8192 &&
       !parent.startsWith('@') && !/[\x00-\x1f\x7f]/.test(parent)
     this.owner = AccountStore.ownerId(platform)
     this.current = AccountStore.watching(platform)
@@ -83,9 +95,12 @@ export class DriveCopy implements CopySource {
     await CopyCache.cleanup(context.cacheDir)
   }
 
+  get bytes(): number { return this.length }
+  get pendingLength(): boolean { return this.selected && this.length === 0 }
+
   valid(): boolean {
     try {
-      return !!this.owner && this.current() && this.requested() && (!this.target || this.target.valid()) &&
+      return (this.share ? this.share.valid() : !!this.owner) && this.current() && this.requested() && (!this.target || this.target.valid()) &&
         this.owner === AccountStore.ownerId(this.platform)
     } catch { return false }
   }
@@ -99,6 +114,8 @@ export class DriveCopy implements CopySource {
 
   private closeSource(): void {
     try { this.reader?.close() } catch {}
+    try { this.sharedReader?.close() } catch {}
+    this.sharedReader = undefined
     try { this.drive?.close() } catch {}
     this.reader = undefined
     this.drive = undefined
@@ -148,7 +165,8 @@ export class DriveCopy implements CopySource {
     }
     const matches = rows.filter((row: DriveFile) => !row.folder && row.id === this.id)
     const file = matches[0]
-    if (matches.length !== 1 || !copyable(file) || file.name !== this.name || file.bytes !== this.bytes ||
+    if (matches.length !== 1 || !copyable(file, this.platform) || file.name !== this.name ||
+      file.bytes !== this.listedBytes || file.exactBytes !== this.exact ||
       file.modified !== this.modified || file.spaceId !== this.space ||
       (!!this.originalMd5 && contentMd5(file.md5 ?? '') !== this.originalMd5) ||
       (this.platform === 'wopan' && (!this.contentRevision || this.contentRevision !== file.contentRevision)) ||
@@ -157,7 +175,7 @@ export class DriveCopy implements CopySource {
   }
 
   private async read(cache: CopyCache, check: () => void, progress: (done: number) => void,
-    reuse?: ReuseFile): Promise<fs.File | undefined> {
+    reuse?: ReuseFile, acceptLength?: (bytes: number) => void, inspectOnly: boolean = false): Promise<fs.File | undefined> {
     let writer: fs.File | undefined
     let fallback = 'copy-network'
     const timer = setInterval(() => {
@@ -165,58 +183,87 @@ export class DriveCopy implements CopySource {
     }, 500)
     try {
       this.guard(check)
-      if (!this.selected) throw new Error('copy-reply')
+      if (!this.selected || this.pendingLength && !inspectOnly && !acceptLength) throw new Error('copy-reply')
       if (this.wifi) {
         fallback = 'copy-wifi'
         this.bound = await WifiAccess.acquire()
         if (!this.bound) throw new Error('copy-wifi')
         this.guard(check)
       }
-      const probe = !!reuse && (!!this.originalMd5 || this.platform === 'baidu')
-      if (!probe) {
+      // Public metadata alone cannot authorize a remote write.
+      const probe = !this.pendingLength && !this.share && !!reuse && (!!this.originalMd5 || this.platform === 'baidu')
+      if (!probe && !this.pendingLength) {
         fallback = 'copy-space'
         writer = await cache.create(this.bytes)
         this.guard(check)
       }
       fallback = 'copy-network'
-      const opening = DriveLogin.open(this.platform).then((drive: Personal | undefined) => {
-        if (this.cache !== cache || this.reason) {
-          drive?.close()
-          throw new Error('stopped')
-        }
-        return drive
-      })
-      const drive = await this.network(opening)
-      if (!drive) throw new Error('account')
-      this.drive = drive
-      this.guard(check)
-      await this.network(drive.connect())
-      let current = await this.verify(drive, check)
+      let current: DriveFile | undefined
+      let ticket: DriveSource
       let expected = this.originalMd5
-      if (probe && reuse) {
-        // Metadata is only used from this fresh, account-bound selection.
-        // A hit requires neither a device cache reservation nor a direct URL.
-        if (this.platform === 'baidu') expected = contentMd5(await this.network(drive.transferMd5(current)))
+      if (this.share) {
+        this.sharedReader = this.share.open(() => this.guard(check))
+        ticket = await this.network(this.sharedReader.ticket())
+      } else {
+        const opening = DriveLogin.open(this.platform).then((drive: Personal | undefined) => {
+          if (this.cache !== cache || this.reason) {
+            drive?.close()
+            throw new Error('stopped')
+          }
+          return drive
+        })
+        const drive = await this.network(opening)
+        if (!drive) throw new Error('account')
+        this.drive = drive
         this.guard(check)
-        if (expected) {
-          const copied = await reuse(expected)
+        await this.network(drive.connect())
+        current = await this.verify(drive, check)
+        if (probe && reuse) {
+          // Metadata is only used from this fresh, account-bound selection.
+          // A hit requires neither a device cache reservation nor a direct URL.
+          if (this.platform === 'baidu') expected = contentMd5(await this.network(drive.transferMd5(current)))
           this.guard(check)
-          if (copied) return undefined
-          current = await this.verify(drive, check)
+          if (expected) {
+            const copied = await reuse(expected)
+            this.guard(check)
+            if (copied) return undefined
+            current = await this.verify(drive, check)
+          }
         }
+        if (!writer && !this.pendingLength) {
+          fallback = 'copy-space'
+          writer = await cache.create(this.bytes)
+          this.guard(check)
+          fallback = 'copy-network'
+        }
+        ticket = await this.network(drive.direct(current))
       }
-      if (!writer) {
-        fallback = 'copy-space'
-        writer = await cache.create(this.bytes)
-        this.guard(check)
-        fallback = 'copy-network'
-      }
-      const ticket = await this.network(drive.direct(current))
       this.guard(check)
-      if (ticket.bytes !== undefined && ticket.bytes !== this.bytes) throw new Error('copy-changed')
       const url = ticket.url
       const headers = ticket.headers
       checkCopyTarget(this.platform, url, headers)
+      if (this.pendingLength) {
+        // A cancelled job can finish before RCP acknowledges its abort. Let
+        // the probe retain its own Wi-Fi reference until the socket closes.
+        const size = await this.network(driveLength(url, headers, this.wifi, (): boolean => {
+          if (this.cache !== cache) return false
+          try { this.guard(check); return true } catch { return false }
+        }))
+        this.guard(check)
+        if (size === undefined || !Number.isSafeInteger(size) || size <= 0) throw new Error('copy-reply')
+        if (ticket.bytes !== undefined && ticket.bytes !== size) throw new Error('copy-changed')
+        // Publish the confirmed length and the queue's limit check together.
+        // A rejected size must leave the task unresolved on every retry.
+        acceptLength?.(size)
+        this.length = size
+        if (inspectOnly) return undefined
+        fallback = 'copy-space'
+        writer = await cache.create(size)
+        this.guard(check)
+        fallback = 'copy-network'
+      }
+      if (!writer) throw new Error('copy-space')
+      if (ticket.bytes !== undefined && ticket.bytes !== this.bytes) throw new Error('copy-changed')
       const reader = new OnlineReader(url, headers, true)
       this.reader = reader
       // A stable length and ETag can still describe another object. Use
@@ -255,10 +302,14 @@ export class DriveCopy implements CopySource {
       // A signed link may keep serving an old object after a delete or rename.
       // Recheck the selected parent and row before exposing any local bytes.
       fallback = 'copy-network'
-      const after = await this.verify(drive, check)
-      if (this.platform === 'wopan' && (!current.grant || after.grant !== current.grant)) {
-        throw new Error('copy-changed')
-      }
+      if (this.sharedReader) await this.network(this.sharedReader.verify())
+      else if (this.drive && current) {
+        const after = await this.verify(this.drive, check)
+        if (this.platform === 'wopan' && (!current.grant || after.grant !== current.grant)) {
+          throw new Error('copy-changed')
+        }
+      } else throw new Error('stopped')
+      this.guard(check)
       fallback = 'copy-space'
       return await cache.readOnly(this.bytes)
     } catch (error) {
@@ -272,13 +323,24 @@ export class DriveCopy implements CopySource {
     }
   }
 
+  async measure(check: () => void): Promise<void> {
+    if (!this.pendingLength) return
+    try { await this.run(check, () => {}, undefined, undefined, true) }
+    finally { await this.dispose() }
+  }
+
   async prepare(check: () => void, progress: (done: number) => void,
-    reuse?: ReuseFile): Promise<fs.File | undefined> {
+    reuse?: ReuseFile, acceptLength?: (bytes: number) => void): Promise<fs.File | undefined> {
+    return this.run(check, progress, reuse, acceptLength)
+  }
+
+  private async run(check: () => void, progress: (done: number) => void,
+    reuse?: ReuseFile, acceptLength?: (bytes: number) => void, inspectOnly: boolean = false): Promise<fs.File | undefined> {
     if (this.cache || this.cleanupWork) throw new Error('stopped')
     const cache = new CopyCache(this.root)
     this.cache = cache
     this.reason = undefined
-    this.work = this.read(cache, check, progress, reuse)
+    this.work = this.read(cache, check, progress, reuse, acceptLength, inspectOnly)
     try {
       const file = await this.work
       try {

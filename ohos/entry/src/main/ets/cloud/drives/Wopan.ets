@@ -207,6 +207,7 @@ export class Wopan extends Adapter {
           const fid = downloads.get(raw)
           if (!fid) {
             this.downloadIds.delete(file.id)
+            file.downloadBlocked = true
             continue
           }
           // An opaque revision distinguishes reused directory IDs without
@@ -286,6 +287,7 @@ export class Wopan extends Adapter {
     this.spaces().writable(items, destination)
     const dirs = items.filter((f: DriveFile) => f.folder).map((f: DriveFile) => f.id)
     const files = items.filter((f: DriveFile) => !f.folder).map((f: DriveFile) => f.id)
+    if (destination && dirs.includes(destination)) throw new Error('不能移动到文件夹自身')
     if (destination) await this.dispatch('MoveFile', { 'dirList': dirs, 'fileList': files, 'targetDirId': destination,
       'sourceType': '0', 'targetType': '0', 'secret': false })
     else await this.dispatch('DeleteFile', { 'dirList': dirs, 'fileList': files, 'spaceType': '0', 'vipLevel': '0' })
@@ -294,7 +296,7 @@ export class Wopan extends Adapter {
 
   private target(item: DriveFile): WoTarget {
     const known = this.downloadIds.get(item.id)
-    if (this.closed || !known || this.listing.has(known.parent) || item.folder || item.grant !== known.revision ||
+    if (this.closed || !known || this.listing.has(known.parent) || item.folder || item.downloadBlocked || item.grant !== known.revision ||
       item.name !== known.name || item.bytes !== known.bytes || item.modified !== known.modified) {
       throw new Error('联通云盘未能确认对应文件，请刷新目录')
     }
@@ -389,19 +391,25 @@ export class Wopan extends Adapter {
   }
 
   async shareFiles(shareId: string, folder: string): Promise<Json[]> {
-    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(shareId) || !/^[a-zA-Z0-9_-]{1,256}$/.test(folder)) {
+    if (!/^[a-zA-Z0-9_-]{1,200}$/.test(shareId) || !/^[a-zA-Z0-9_-]{1,256}$/.test(folder)) {
       throw new Error('联通分享目录标识无效')
     }
     const data = await this.dispatch('QueryShareFiles', { 'directoryId': folder, 'id': shareId })
+    if (!woAllowed(data)) throw new Error('联通云盘未授权此分享目录下载')
     return dataRows(data['files'])
   }
 
-  async downloadByFid(fid: string): Promise<string> {
-    // Share authorization does not grant personal-space fallback.
-    return this.requestDownload(fid, false)
+  allowsShare(row: Json): boolean {
+    return !this.closed && woAllowed(row)
   }
 
-  private async requestDownload(fid: string, alternate: boolean, source?: WoTarget): Promise<string> {
+  async downloadByFid(fid: string, file?: DriveFile): Promise<string> {
+    // Share authorization does not grant personal-space fallback.
+    if (file && (file.folder || file.downloadBlocked || file.grant !== fid)) throw new Error('联通分享文件已变化')
+    return this.requestDownload(fid, false, undefined, file)
+  }
+
+  private async requestDownload(fid: string, alternate: boolean, source?: WoTarget, share?: DriveFile): Promise<string> {
     if (!fid || fid.length > 512 || /[\x00-\x1f\x7f]/.test(fid)) throw new Error('联通文件标识无效')
     if (alternate && (!source || source.id.startsWith('@') || source.fid !== fid)) throw new Error('联通下载请求无效')
     const data = alternate ? await this.dispatch('GetDownloadUrl', { 'spaceType': '0', 'fidList': [fid] }) :
@@ -409,11 +417,15 @@ export class Wopan extends Adapter {
     const rows = dataRows(data['list']).filter((row: Json) => field(row, ['fid']) === fid)
     if (rows.length !== 1) throw new Error('联通云盘未返回对应文件的下载地址')
     const matched = rows[0]
+    if (!woAllowed(data) || !woAllowed(matched)) throw new Error('联通云盘未授权此文件下载或文件已变化')
+    if (share && ((matched['fileId'] !== undefined && field(matched, ['fileId']) !== share.id) ||
+      (matched['fileName'] !== undefined && field(matched, ['fileName']) !== share.name) ||
+      (share.exactBytes !== false && ['fileSize', 'size'].some((key: string) => matched[key] !== undefined &&
+        field(matched, [key]) !== String(share.bytes))))) throw new Error('联通分享文件已变化，请重新选择')
     if (source) {
       const scope = this.spaces().locate(source.parent, true)
       const parent = scope ? scope.id || '0' : source.parent
-      if (!woAllowed(data) || !woAllowed(matched) ||
-        (matched['fileId'] !== undefined && field(matched, ['fileId']) !== source.remoteId) ||
+      if ((matched['fileId'] !== undefined && field(matched, ['fileId']) !== source.remoteId) ||
         (matched['fileName'] !== undefined && field(matched, ['fileName']) !== source.name) ||
         (matched['parentDirectoryId'] !== undefined && field(matched, ['parentDirectoryId']) !== parent) ||
         (matched['spaceType'] !== undefined && field(matched, ['spaceType']) !== (scope ? '1' : '0')) ||

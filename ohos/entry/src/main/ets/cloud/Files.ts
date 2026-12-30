@@ -22,6 +22,7 @@ export interface DriveSource {
   url: string
   headers: Record<string, string>
   bytes?: number
+  fast?: boolean
 }
 
 // Keep missing lengths distinct from empty files. Do not coerce booleans,
@@ -178,27 +179,6 @@ export function filterFiles(files: DriveFile[], query: string, order: FileOrder,
     if (order === '类型' && !diff) return compareName(a, b, romanize)
     return reverse ? -diff : diff
   })
-}
-
-export interface RepoRoute {
-  base: string
-  root: string
-  ref: string
-  release: boolean
-}
-export function githubRoute(url: string): RepoRoute {
-  const match = /^https?:\/\/(?:www\.)?github\.com\/([a-z0-9-]+)\/([a-z0-9_.-]+)([^?#]*)/i.exec(url)
-  if (!match || /^\.{1,2}$/.test(match[2])) throw new Error('请输入 GitHub 仓库或发行版地址')
-  const base = 'https://api.github.com/repos/' + match[1] + '/' + match[2].replace(/\.git$/, '')
-  const parts = match[3].split('/').filter((part: string) => part.length > 0)
-  const release = parts[0] === 'releases'
-  if (release) {
-    const tag = parts[1] === 'tag' && parts[2] ? 'tags/' + parts.slice(2).join('/') : 'latest'
-    return { base, root: tag, ref: '', release }
-  }
-  if (parts.length > 0 && parts[0] !== 'tree' && parts[0] !== 'blob') throw new Error('请使用文件目录、文件或发行版地址')
-  return { base, root: parts.slice(2).map((p: string) => decodeURIComponent(p)).join('/'),
-    ref: decodeURIComponent(parts[1] ?? ''), release }
 }
 
 export function changeDirection(before: number, after: number): number {

@@ -17,6 +17,7 @@ export class DownloadSource {
   private detach?: () => void
   private status: number = 0
   private attempts: number = 0
+  private readonly renewals: number
   private generation: number = 0
   private closed: boolean = false
   private issued: MediaSourceTicket
@@ -24,7 +25,10 @@ export class DownloadSource {
   private readonly save: () => boolean
 
   constructor(url: string, headers: Record<string, string>, size: number, refresh: MediaRefresh,
-    save: () => boolean) {
+    save: () => boolean, retries: number = 2) {
+    // Re-authorizing a rejected ticket is different from retrying transport
+    // errors. Do not hammer a provider with dozens of credentialed requests.
+    this.renewals = Math.min(2, retries)
     this.issued = { url, headers, bytes: size }
     this.save = save
     this.refresh = refresh
@@ -34,7 +38,7 @@ export class DownloadSource {
   headers(): Record<string, string> { return this.issued.headers }
   replaced(): boolean { return this.rejected.size > 0 }
   denied(): boolean { return expiredStatus(this.status) }
-  canRenew(): boolean { return !this.closed && this.attempts < 2 }
+  canRenew(): boolean { return !this.closed && this.attempts < this.renewals }
   resetBudget(): void { this.attempts = 0 }
 
   watch(task: request.agent.Task): void {

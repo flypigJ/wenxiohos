@@ -18,7 +18,6 @@ export function driveIcon(id: string): Resource {
     case 'ctfile': return $r('app.media.provider_ctfile')
     case 'feijipan': return $r('app.media.provider_feijipan')
     case 'pikpak': return $r('app.media.provider_pikpak')
-    case 'github': return $r('app.media.provider_github')
     default: return $r('app.media.cloud_folder')
   }
 }

@@ -20,8 +20,16 @@ export class Download {
   activeLanes: number = 0
   publishing: boolean = false
   peakLanes: number = 0
+  usedLanes: number = 0
+  httpStatus: number = 0
+  httpVersion: string = ''
+  timedRanges: number = 0
+  tlsRanges: number = 0
   retries: number = 0
+  retryLimit: number = 64
   transport: string = ''
+  fast: boolean = false
+  temporary: string = ''
   batchId: string = ''
   batchTitle: string = ''
   expectedSize: number = 0
@@ -50,10 +58,11 @@ export const connectionChoices: number[] = [0, 1, 4, 8, 16, 32, 64, 128, 256, 51
 
 export function lanesFor(platform: string, configured: number, wifi: boolean): number {
   let maximum = 1
+  if (platform === 'quark_fast') return configured && connectionChoices.includes(configured) ? configured : 64
   if (platform === 'quark' || platform === 'uc') maximum = 512
   else if (['pan123', 'guangya', 'c139', 'tianyi', 'ilanzou', 'weiyun', 'wopan'].includes(platform)) maximum = 64
   else if (platform === 'pan115') maximum = 16
-  else if (['aliyun', 'baidu', 'ctfile', 'github', 'xunlei', 'pikpak', 'feijipan'].includes(platform)) maximum = 8
+  else if (['aliyun', 'baidu', 'ctfile', 'xunlei', 'pikpak', 'feijipan'].includes(platform)) maximum = 8
   if (configured && connectionChoices.includes(configured)) return Math.min(maximum, configured)
   return wifi ? maximum : Math.min(maximum, maximum === 512 ? 64 : 16)
 }
@@ -62,7 +71,7 @@ export function lanesFor(platform: string, configured: number, wifi: boolean): n
 // upper bound, and changing it does not change an already queued job.
 export function limitsFor(platform: string): number[] {
   if (!platform) return connectionChoices.slice()
-  const cap = lanesFor(platform, 0, true)
+  const cap = platform === 'quark_fast' ? 512 : lanesFor(platform, 0, true)
   if (cap <= 1) return []
   return [-1].concat(connectionChoices.filter((value: number) => value <= cap))
 }
@@ -80,9 +89,15 @@ export function driveLimits(saved: Record<string, number> | undefined, except: s
 export class Options {
   driveConnections: number = 0
   byDrive: Record<string, number> = {}
+  quarkFast: boolean = true
+  quarkGuest: boolean = false
+  ucGuest: boolean = true
+  temporaryShares: boolean = true
   connectionPolicy: number = 5
   parallel: boolean = false
   concurrency: number = 3
+  crossTransferConcurrent: number = 3
+  retryLimit: number = 64
   wifi: boolean = false
   limit: number = 0
 }

@@ -104,8 +104,9 @@ export class QuarkUpload {
       'same_path_reuse': false
     }, sums)
     const task = replyValue(pre, 'task_id')
-    if (!task || task.length > 2048) throw new Error('reply')
+    this.session.bindQuarkTask(task)
     const before = receipt(pre, this.session, file)
+    await this.session.checkAccount()
     this.session.submitted = true
     const hashed = await this.post('file/update/hash', { 'task_id': task, 'md5': sums.md5, 'sha1': sums.sha1 }, sums)
     const identified = receipt(hashed, this.session, file, before)

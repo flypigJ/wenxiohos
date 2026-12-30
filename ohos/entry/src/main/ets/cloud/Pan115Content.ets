@@ -5,8 +5,8 @@
 import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { util } from '@kit.ArkTS'
-import { providerContent } from './ContentLinks'
-import { DriveFile } from './Files'
+import { providerContent, publicAllowed } from './ContentLinks'
+import { DriveFile, exactLength } from './Files'
 
 type PanFields = Record<string, string>
 type PanResult = Record<string, Object>
@@ -27,7 +27,7 @@ const table = new Uint8Array([
 ])
 const requestMask = new Uint8Array([0x78, 0x06, 0xad, 0x4c, 0x33, 0x86, 0x5d, 0x18, 0x4c, 0x01, 0x3f, 0x46])
 const desktop115 = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
-  '(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36'
+  '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 
 function deriveMask(seed: Uint8Array, length: number): Uint8Array {
   const mask = new Uint8Array(length)
@@ -98,6 +98,19 @@ class Pan115Codec {
 interface Pan115Spec {
   url: string
   headers: PanFields
+  bytes: number
+}
+
+function panAllowed(row: PanResult): boolean {
+  if (!row || typeof row !== 'object' || Array.isArray(row) || !publicAllowed(row)) return false
+  for (const key of ['state', 'success']) {
+    if (row[key] !== undefined && !['1', 'true'].includes(String(row[key]))) return false
+  }
+  for (const key of ['errno', 'errNo', 'error_code', 'code']) {
+    if (row[key] !== undefined && row[key] !== 0 && row[key] !== '0' &&
+      !(key === 'code' && String(row[key]) === '200')) return false
+  }
+  return true
 }
 
 export class Pan115Content {
@@ -110,7 +123,7 @@ export class Pan115Content {
   }
 
   async direct(file: DriveFile, cookie: string, share: string = '', code: string = ''): Promise<Pan115Spec> {
-    if (this.closed || file.folder || !/^\d{1,32}$/.test(file.id)) throw new Error('请选择文件')
+    if (this.closed || file.folder || file.downloadBlocked || !/^[1-9]\d{0,31}$/.test(file.id)) throw new Error('请选择文件')
     if (!cookie || /[\r\n]/.test(cookie)) throw new Error('请重新登录网盘')
     const pick = file.grant ?? ''
     if (share ? !/^[a-zA-Z0-9]{1,128}$/.test(share) || !/^[a-zA-Z0-9]{0,12}$/.test(code) :
@@ -138,17 +151,25 @@ export class Pan115Content {
       if ([99, 401, 990001].includes(Number(reply['errno'] ?? reply['errNo'] ?? reply['code']))) {
         throw new Error('登录已过期，请重新登录')
       }
-      if ((reply['state'] !== true && reply['state'] !== 1) || typeof reply['data'] !== 'string') {
+      if (!panAllowed(reply) || (reply['state'] !== true && reply['state'] !== 1 && reply['state'] !== '1') ||
+        typeof reply['data'] !== 'string') {
         throw new Error('未获得下载授权，请在官网核对文件权限')
       }
       const rows = await codec.read(reply['data'] as string)
       if (this.closed) throw new Error('已停止')
       const entry = share ? rows : rows[file.id] as PanResult
-      if (!entry || (share && String(entry['fid'] ?? entry['file_id']) !== file.id) ||
-        (!share && entry['pick_code'] && entry['pick_code'] !== pick) ||
-        Number(entry['file_size'] ?? entry['fs']) !== file.bytes) {
+      const bytes = exactLength(entry?.['file_size'] ?? entry?.['fs'])
+      if (!panAllowed(entry) || (share && entry['fid'] === undefined && entry['file_id'] === undefined) ||
+        (entry['fid'] !== undefined && String(entry['fid']) !== file.id) ||
+        (entry['file_id'] !== undefined && String(entry['file_id']) !== file.id) ||
+        (entry['file_name'] !== undefined && entry['file_name'] !== file.name) ||
+        (!share && entry['pick_code'] && entry['pick_code'] !== pick) || bytes === undefined ||
+        (entry['file_size'] !== undefined && exactLength(entry['file_size']) !== bytes) ||
+        (entry['fs'] !== undefined && exactLength(entry['fs']) !== bytes) ||
+        (file.exactBytes !== false && file.bytes !== bytes)) {
         throw new Error('下载信息与所选文件不匹配，请刷新后重试')
       }
+      if (!panAllowed(entry['url'] as PanResult)) throw new Error('未获得下载授权，请在官网核对文件权限')
       const url = (entry['url'] as PanFields)?.['url']
       if (!providerContent(url, ['115.com', '115cdn.com', '115cdn.net', '115cdn.cn'])) {
         throw new Error('网盘未返回可信的文件地址')
@@ -163,7 +184,7 @@ export class Pan115Content {
           !value.includes(';') && ticket.maxAge !== 0) tickets.push(ticket.name + '=' + value)
       }
       if (tickets.length) headers['Cookie'] = tickets.join('; ')
-      return { url, headers }
+      return { url, headers, bytes }
     } finally {
       this.session = undefined
       session.close()

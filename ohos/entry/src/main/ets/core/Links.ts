@@ -119,10 +119,13 @@ function pastedCodes(input: string): PastedCode[] {
   return codes
 }
 
-function allowsLabel(platform: string, value: string): boolean {
-  if (['github', 'direct', 'magnet', 'ed2k'].includes(platform)) return false
+function allowsLabel(platform: string, value: string, url: string = ''): boolean {
+  if (['direct', 'magnet', 'ed2k'].includes(platform)) return false
   if (platform === 'lanzou' || platform === 'ctfile') return true
   if (platform === 'pikpak') return value.length >= 4 && value.length <= 10
+  if (platform === 'c139' && url.startsWith('https://yun.139.com/shareweb/?linkCode=')) {
+    return value.length >= 4 && value.length <= 8
+  }
   return value.length === 4
 }
 
@@ -168,7 +171,7 @@ function attachCodes(text: string, entries: PastedLink[], codes: PastedCode[]): 
       else if (blank.test(left) !== blank.test(right)) owner = blank.test(left) ? after : before
       else owner = leading ? after : before
     }
-    if (owner?.link && !owner.embedded && allowsLabel(owner.link.platform, code.value)) owner.link.code = code.value
+    if (owner?.link && !owner.embedded && allowsLabel(owner.link.platform, code.value, owner.link.url)) owner.link.code = code.value
   }
 }
 
@@ -202,8 +205,7 @@ export function parseLinks(raw: string): Link[] {
     if (/^magnet:/i.test(url)) platform = 'magnet'
     else if (/^ed2k:/i.test(url)) platform = 'ed2k'
     else if (!host || (bare && platform === 'direct')) continue
-    else if (host === 'raw.githubusercontent.com' || host === 'codeload.github.com' ||
-      (host === 'github.com' && url.includes('/releases/download/'))) platform = 'direct'
+    else if (/(^|\.)(github\.com|githubusercontent\.com)$/i.test(host)) continue
     while (nextCode < codes.length && codes[nextCode].start < start) nextCode++
     const attached = codes[nextCode]
     if (attached && attached.start < entry.end && allowsLabel(platform, attached.value)) {
@@ -274,7 +276,7 @@ export function correctShareCode(link: Link, raw: string): Link | undefined {
   const clean = libraryLink(link)
   const code = raw.trim()
   if (clean && aliyunShareRoute(clean.url)?.fast) return undefined
-  if (!clean || clean.platform === 'github' || !validShareCode(clean.platform, code)) return undefined
+  if (!clean || !validShareCode(clean.platform, code)) return undefined
   clean.code = code
   clean.alias = link.alias
   return clean

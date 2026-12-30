@@ -11,6 +11,7 @@ import { RecordDisk } from '../drives/RecordDisk'
 import { DriveFile } from '../Files'
 import { Login } from '../drives/Protocol'
 import { DriveTransport } from '../drives/Transport'
+import { Tianyi } from '../drives/Tianyi'
 import { Wopan } from '../drives/Wopan'
 
 type TicketRow = Record<string, Object>
@@ -90,6 +91,10 @@ export class ShareContent {
   private link: Link
   private login?: Login
   private unicom?: Wopan
+  private sky?: Tianyi
+  private skyId: string = ''
+  private skyFolder: boolean = false
+  private originals: WeakMap<DriveFile, DriveFile> = new WeakMap()
   private stopped: boolean = false
   private release?: () => void
   private planeGrants: WeakMap<DriveFile, PlaneGrant> = new WeakMap()
@@ -118,6 +123,9 @@ export class ShareContent {
     this.stopped = true
     this.release?.()
     this.unicom?.close()
+    this.sky?.close()
+    this.sky = undefined
+    this.originals = new WeakMap()
     this.planeAccount?.close()
     this.planeAccount = undefined
     this.planeRevisions.clear()
@@ -147,10 +155,12 @@ export class ShareContent {
     let ticket: ShareTicket
     if (this.unicom) {
       if (!file.grant) throw new Error('联通云盘未返回文件下载标识，请重新打开分享')
-      const url = await this.unicom.downloadByFid(file.grant)
+      const grant = this.checkedFile(file)
+      const url = await this.unicom.downloadByFid(file.grant, grant)
+      if (this.checkedFile(file) !== grant) throw new Error(staleFile)
       ticket = verifyTicket(url, { 'Referer': 'https://pan.wo.cn/', 'User-Agent': ticketAgent })
     } else if (this.link.platform === 'tianyi') {
-      ticket = await this.tianyi(file, pass, fetch)
+      ticket = await this.tianyi(file, pass)
     } else if (this.link.platform === 'guangya') {
       ticket = await this.guangya(file, pass, fetch)
     } else if (this.link.platform === 'ctfile') {
@@ -287,28 +297,44 @@ export class ShareContent {
     return this.planeTarget(target, headers)
   }
 
-  private async tianyi(file: DriveFile, pass: string, fetch: TicketFetch): Promise<ShareTicket> {
+  private remember(file: DriveFile): void {
+    if (file.folder || file.downloadBlocked || !file.grant) return
+    this.originals.set(file, { id: file.id, name: file.name, bytes: file.bytes, modified: file.modified,
+      folder: false, download: '', grant: file.grant, exactBytes: file.exactBytes })
+  }
+
+  private checkedFile(file: DriveFile): DriveFile {
+    if (file.downloadBlocked) throw new Error(noTicket)
+    const grant = this.originals.get(file)
+    if (this.stopped || !grant || file.folder || grant.id !== file.id || grant.name !== file.name ||
+      grant.bytes !== file.bytes || grant.modified !== file.modified || grant.grant !== file.grant ||
+      grant.exactBytes !== file.exactBytes) throw new Error(staleFile)
+    return grant
+  }
+
+  unicomFile(file: DriveFile, row: TicketRow): void {
+    if (!this.unicom?.allowsShare(row)) file.downloadBlocked = true
+    this.remember(file)
+  }
+
+  // Only the refreshed share listing can select a download. The video
+  // endpoint distinguishes a shared folder from a single-file share.
+  tianyiDirectory(share: string, folder: boolean, files: DriveFile[]): void {
+    if (this.stopped || this.link.platform !== 'tianyi' || !/^[1-9]\d{0,31}$/.test(share) ||
+      (this.skyId && (this.skyId !== share || this.skyFolder !== folder))) throw new Error(staleFile)
+    this.skyId = share
+    this.skyFolder = folder
+    for (const file of files) if (file.grant === share) this.remember(file)
+  }
+
+  private async tianyi(file: DriveFile, pass: string): Promise<ShareTicket> {
     if (!this.login?.cookie || !this.login.access || /[\r\n]/.test(this.login.access)) throw new Error('请先登录网盘')
-    const share = file.grant ?? ''
-    if (!/^\d{1,32}$/.test(file.id) || !/^\d{1,32}$/.test(share)) throw new Error(staleFile)
-    const origin = 'https://cloud.189.cn'
-    const url = ticketQuery(origin + '/api/open/file/getFileDownloadUrl.action',
-      { 'fileId': file.id, 'dt': '1', 'shareId': share, 'noCache': String(Date.now()) })
-    const cookie = this.login.access + (pass ? '; share_' + share + '=' + pass : '')
-    const data = await fetch(url, { 'Cookie': cookie, 'Referer': origin + '/web/', 'Origin': origin,
-      'Sign-Type': '1', 'Accept': 'application/json', 'User-Agent': ticketAgent }, '')
-    for (const key of ['errorCode', 'res_code', 'code']) {
-      const code = ticketField(data, [key])
-      if (['401', 'InvalidSessionKey', 'CommonInvalidSessionKey', 'SafeAccessLoginTimeout', 'InvalidAccessToken',
-        'AccessTokenHasExpired', 'AccessTokenHasExired', 'UserNotLogin'].includes(code)) throw new Error('登录已过期，请重新登录')
-      if (code === 'FileTooLarge') throw new Error('该文件超出天翼下载大小限制')
-      if (!['', '0', 'success'].includes(code.toLowerCase())) throw new Error(noTicket)
-    }
-    if (data['success'] === false) throw new Error(noTicket)
-    if (data['fileId'] !== undefined && String(data['fileId']) !== file.id) throw new Error(staleFile)
-    const target = ticketField(data, ['fileDownloadUrl']).replace(/&amp;/g, '&')
-      .replace(/^http:\/\/download\.cloud\.189\.cn\//i, 'https://download.cloud.189.cn/')
-    return verifyTicket(target, { 'Referer': origin + '/', 'User-Agent': ticketAgent })
+    const grant = this.checkedFile(file)
+    if (!this.sky) this.sky = new Tianyi(this.login, new DriveTransport(this.login))
+    const drive = this.sky
+    const url = await drive.shareDownload(grant, this.skyId, pass, this.skyFolder)
+    if (this.sky !== drive || this.checkedFile(file) !== grant) throw new Error(staleFile)
+    return verifyTicket(url, drive.downloadHeaders(url))
   }
 
   private async guangya(file: DriveFile, pass: string, fetch: TicketFetch): Promise<ShareTicket> {

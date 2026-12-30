@@ -6,7 +6,8 @@ import { randomUUID, randomBytes } from 'node:crypto'
 const common = ['Files.ts', 'ContentLinks.ts', 'ShareCapabilities.ts', 'drives/Protocol.ts', 'drives/FamilySpaces.ts']
 
 export function loadDrive(files, names, env={}) {
-  const source = [...common,...files].map(file =>
+  const listing = files.includes('drives/Pan123.ets') && !files.includes('Pan123Listing.ets') ? ['Pan123Listing.ets'] : []
+  const source = [...common,...listing,...files].map(file =>
     readFileSync(new URL('../../entry/src/main/ets/cloud/' + file, import.meta.url), 'utf8')
       .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
   const context = {

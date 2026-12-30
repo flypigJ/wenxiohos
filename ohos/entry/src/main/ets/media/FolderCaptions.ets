@@ -109,12 +109,14 @@ class CaptionJob {
       } else this.stopSource = cancel
     })
     this.stopSource = undefined
-    if (!this.active()) throw new Error('cancelled')
-    if (ticket.bytes > MAX_CAPTION_BYTES) throw new Error('limit')
-    this.reader = new OnlineReader(ticket.url, ticket.headers, true)
-    const block = await this.reader.read(MAX_CAPTION_BYTES, ticket.bytes)
-    if (!this.active()) throw new Error('cancelled')
-    return cues(block.data, block.type)
+    try {
+      if (!this.active()) throw new Error('cancelled')
+      if (ticket.bytes > MAX_CAPTION_BYTES) throw new Error('limit')
+      this.reader = new OnlineReader(ticket.url, ticket.headers, true)
+      const block = await this.reader.read(MAX_CAPTION_BYTES, ticket.bytes)
+      if (!this.active()) throw new Error('cancelled')
+      return cues(block.data, block.type)
+    } finally { ticket.release?.() }
   }
 }
 

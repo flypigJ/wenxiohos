@@ -9,7 +9,8 @@ import { readFileSync } from 'node:fs'
 const code = path => readFileSync(new URL('../entry/src/main/ets/' + path, import.meta.url), 'utf8')
 const validName = code('cloud/uploads/UploadFile.ets').match(/export function validName[\s\S]*?\n}/)[0]
 const source = [validName,...['cloud/Files.ts','cloud/Capabilities.ts','cloud/ContentLinks.ts','media/OnlineReader.ets',
-  'cloud/copy/CopySource.ets','cloud/copy/CopyPolicy.ets','cloud/copy/CopyCache.ets','cloud/copy/DriveCopy.ets'].map(code)]
+  'transfers/DriveLength.ets','cloud/copy/CopySource.ets','cloud/copy/CopyPolicy.ets',
+  'cloud/copy/CopyCache.ets','cloud/copy/DriveCopy.ets'].map(code)]
   .join('\n').replace(/^import .+$/gm, '').replace(/^export /gm, '')
 const build = new Function('hash','fs','statfs','util','rcp','DriveLogin','AccountStore','WifiAccess','setInterval',
   'clearInterval','Date',stripTypeScriptTypes(source,{mode:'transform'})+'\nreturn DriveCopy')
@@ -175,6 +176,38 @@ function fixture(data = Buffer.from('fixture-data')) {
   const tick=ms=>{clock+=ms;for(const fn of timers.values())fn()}
   return {state,source,fs,handles,entries,requests,events,timers,cleanup,tick,DriveCopy,context,put}
 }
+
+test('personal copies retain the rounded listing separately from the exact, measured file length', async () => {
+  for (const platform of ['ilanzou','feijipan','lanzou','ctfile']) {
+    const f = fixture()
+    const {state} = f
+    state.headers = {'User-Agent':'test'}
+    state.url = 'https://cdn.'+platform+'.com/private?sig=sample'
+    Object.assign(state.row, {exactBytes:false,bytes:1024})
+    const source = f.source(true,state.row,platform)
+    const accepted = []
+    const file = await source.prepare(()=>{},()=>{},undefined,size=>accepted.push(size))
+    assert.deepEqual(accepted,[state.data.length])
+    assert.equal(state.directs,1)
+    assert.equal(state.lists,2)
+    assert.equal(source.bytes,state.data.length)
+    assert.equal(state.row.bytes,1024)
+    assert.deepEqual(f.requests.map(r=>r.headers.Range),['bytes=0-0','bytes=0-'+(state.data.length-1)])
+    await f.cleanup(source,file)
+  }
+  const f = fixture()
+  Object.assign(f.state.row,{exactBytes:false,bytes:1024})
+  f.state.headers = {}
+  const source = f.source(true,f.state.row,'lanzou')
+  await source.measure(()=>{})
+  assert.equal(source.bytes,f.state.data.length)
+  assert.equal(f.state.pins,f.state.releases)
+  assert.equal(f.state.directory,0)
+  f.state.row.exactBytes = true
+  await assert.rejects(source.prepare(()=>{},()=>{}),/copy-changed/)
+  assert.equal(f.requests.length,1)
+  await f.cleanup(source)
+})
 
 const prepare=(copy,check=()=>{},progress=()=>{})=>copy.prepare(check,progress)
 const reject=async(task,code)=>assert.rejects(task,err=>err.message===code)

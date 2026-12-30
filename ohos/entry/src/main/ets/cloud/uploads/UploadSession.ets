@@ -196,6 +196,9 @@ export async function uploadParent(platform: string, parent: string, access: str
 }
 
 export class UploadSession implements UploadState {
+  private static quarkTasks: Map<string, UploadSession> = new Map()
+  private quarkTask: string = ''
+  private ambiguous: boolean = false
   readonly platform: string
   readonly parent: string
   readonly api: string
@@ -283,6 +286,7 @@ export class UploadSession implements UploadState {
 
   check(): void {
     if (this.changed || !this.current()) throw new Error('account')
+    if (this.ambiguous) throw new Error('receipt')
     if (this.stopped) throw new Error('cancel')
     if (this.network && !this.network()) throw new Error('copy-wifi')
   }
@@ -295,9 +299,32 @@ export class UploadSession implements UploadState {
     if (!value || value !== this.cookie) throw new Error('account')
   }
 
+  // Quark and UC submit a file's hashes with a task id alone. Never let
+  // two live names share that authority, even if the file bytes match.
+  bindQuarkTask(id: string): void {
+    this.check()
+    if (this.quarkTask || (this.platform !== 'quark' && this.platform !== 'uc') ||
+      !id || id.length > 2048 || /[\x00-\x1f\x7f]/.test(id)) throw new Error('reply')
+    const owner = this.binding?.ownerId ?? AccountStore.ownerId(this.platform)
+    const key = this.platform + '\n' + owner + '\n' + id
+    const previous = UploadSession.quarkTasks.get(key)
+    if (previous) {
+      // The first hash may already be on the wire. Neither name is safe
+      // to replay if the server assigned that request to the other file.
+      this.sent = previous.submitted
+      previous.ambiguous = true
+      try { previous.client?.cancel() } catch {}
+      throw new Error('receipt')
+    }
+    this.quarkTask = key
+    UploadSession.quarkTasks.set(key, this)
+  }
+
   close(changed: boolean = false): void {
     if (this.stopped) return
     this.stopped = true
+    if (this.quarkTask) UploadSession.quarkTasks.delete(this.quarkTask)
+    this.quarkTask = ''
     this.changed = changed
     this.cookie = ''
     this.binding = undefined
@@ -443,10 +470,11 @@ export class UploadSession implements UploadState {
         (row['ParentFileId'] !== undefined && replyValue(row, 'ParentFileId') !== this.parent)) throw new Error('receipt')
       return id
     }
-    if (this.platform === 'baidu' && this.drive instanceof Personal) {
-      await this.drive.writeName(this.parent, name, undefined, this.workspace)
+    let created = ''
+    if (['quark', 'uc', 'baidu'].includes(this.platform) && this.drive instanceof Personal) {
+      await this.drive.writeName(this.parent, name, undefined, this.workspace, (id: string) => { created = id })
     } else await this.drive.writeName(this.parent, name)
-    return ''
+    return created
   }
 
   async directory(name: string, previous: string): Promise<DriveFile> {

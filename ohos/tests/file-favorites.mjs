@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
 const code=['core/Providers.ts','cloud/AccountCookies.ets','cloud/AccountStore.ets','cloud/FileFavorites.ets',
-  'cloud/Personal.ets','cloud/DriveLogin.ets'].map(file=>
+  'cloud/ContentLinks.ts','cloud/Personal.ets','cloud/DriveLogin.ets'].map(file=>
   readFileSync(new URL('../entry/src/main/ets/'+file,import.meta.url),'utf8')
     .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
 const load=new Function('relationalStore','preferences','webview','util','cookieSignal','loginSites','rcp',

@@ -17,6 +17,12 @@ interface StoredAccount {
   login: Login
 }
 
+interface ReloginTarget {
+  platform: string
+  id: string
+  valid: () => boolean
+}
+
 export interface AccountRow {
   id: string
   title: string
@@ -70,7 +76,7 @@ function copyAccount(book: Book, row: StoredAccount, requireIdentity: boolean): 
 }
 
 function supported(id: string): boolean {
-  return providers.some((p: Provider) => p.id === id && p.id !== 'github')
+  return providers.some((p: Provider) => p.id === id)
 }
 
 function decode(id: string, data: string): Book {
@@ -96,6 +102,7 @@ export class AccountStore {
   private static request: number = 0
   private static prepared: boolean = false
   private static page: number = 0
+  private static relogin?: ReloginTarget
   private static candidate?: Login
   private static candidateBook?: Book
   private static issued: WeakMap<Login, () => boolean> = new WeakMap()
@@ -116,7 +123,6 @@ export class AccountStore {
     const old = preferences.getPreferencesSync(context, { name: 'wenxi_library' })
     const books: Map<string, Book> = new Map()
     for (const p of providers) {
-      if (p.id === 'github') continue
       const item = new Book()
       item.webKnown = old.getSync('signedIn.' + p.id, false) === true
       books.set(p.id, item)
@@ -181,14 +187,17 @@ export class AccountStore {
       row.id === localId && !!row.login.access) ?? false
   }
 
-  static copyRows(platform: string, sourcePlatform: string): AccountRow[] {
+  static copyRows(platform: string, sourcePlatform: string, share: boolean = false): AccountRow[] {
     const rows: AccountRow[] = []
     const from = AccountStore.books.get(sourcePlatform)
     const to = AccountStore.books.get(platform)
     const same = platform === sourcePlatform
-    if (!AccountStore.db || !from || !to || from.active === LEGACY) return rows
-    const source = from.entries.find((row: StoredAccount) => row.id === from.active)
-    if (!source || !copyAccount(from, source, same)) return rows
+    if (!AccountStore.db || !from || !to || (share && same)) return rows
+    if (!share) {
+      if (from.active === LEGACY) return rows
+      const source = from.entries.find((row: StoredAccount) => row.id === from.active)
+      if (!source || !copyAccount(from, source, same)) return rows
+    }
     for (const row of to.entries) {
       const selected = row.id === to.active
       if ((same && selected) || !copyAccount(to, row, same || !selected)) continue
@@ -197,8 +206,8 @@ export class AccountStore {
     return rows
   }
 
-  static bindCopy(platform: string, ownerId: string, sourcePlatform: string): CopyBinding {
-    if (!AccountStore.copyRows(platform, sourcePlatform).some((row: AccountRow) => row.id === ownerId)) {
+  static bindCopy(platform: string, ownerId: string, sourcePlatform: string, share: boolean = false): CopyBinding {
+    if (!AccountStore.copyRows(platform, sourcePlatform, share).some((row: AccountRow) => row.id === ownerId)) {
       throw new Error('账号已变更，请重新选择')
     }
     const sourceId = AccountStore.ownerId(sourcePlatform)
@@ -214,7 +223,7 @@ export class AccountStore {
       AccountStore.ownerId(sourcePlatform) === sourceId && !!entry(ownerId)
     binding = { platform, ownerId, valid }
     AccountStore.copies.set(binding, (source: boolean): StoredAccount | undefined => {
-      if (!valid() || (source && platform !== sourcePlatform)) return undefined
+      if (!valid() || (source && (share || platform !== sourcePlatform))) return undefined
       return entry(source ? sourceId : ownerId)
     })
     return binding
@@ -319,9 +328,33 @@ export class AccountStore {
     await result
   }
 
-  static async prepareLogin(): Promise<void> {
+  private static reloginSubject(platform: string, id: string): string {
+    if (!id || id === LEGACY || !AccountStore.db) return ''
+    const book = AccountStore.books.get(platform)
+    if (!book || book.webDownload === id) return ''
+    const match = book.entries.filter((entry: StoredAccount) => entry.id === id)
+    if (match.length !== 1) return ''
+    const subject = verifiedId(match[0].login.subject)
+    return subject && !book.entries.some((entry: StoredAccount) =>
+      entry.id !== id && entry.login.subject === subject) ? subject : ''
+  }
+
+  static canRelogin(platform: string, id: string): boolean {
+    return !!AccountStore.reloginSubject(platform, id)
+  }
+
+  static async prepareLogin(platform: string = '', id: string = ''): Promise<void> {
     AccountStore.finishLogin()
     if (!AccountStore.db) throw new Error('请解锁设备后重试')
+    // Do not select the target, expire the old account, or revoke in-flight
+    // transfers while the isolated login page is open.
+    if (id) {
+      const subject = AccountStore.reloginSubject(platform, id)
+      if (!subject) throw new Error('无法确认原账号，请单独添加账号')
+      const current = AccountStore.watching(platform)
+      AccountStore.relogin = { platform, id,
+        valid: (): boolean => current() && AccountStore.reloginSubject(platform, id) === subject }
+    }
     // Incognito is a separate, ephemeral jar. Do not alter the normal jar.
     webview.WebCookieManager.clearAllCookiesSync(true)
     webview.WebStorage.deleteAllData(true)
@@ -332,6 +365,7 @@ export class AccountStore {
     AccountStore.page++
     AccountStore.request++
     AccountStore.prepared = false
+    AccountStore.relogin = undefined
     AccountStore.candidate = undefined
     AccountStore.candidateBook = undefined
   }
@@ -339,11 +373,14 @@ export class AccountStore {
   static watchingLogin(platform: string): () => boolean {
     const current = AccountStore.watching(platform)
     const page = AccountStore.page
-    return (): boolean => AccountStore.prepared && AccountStore.page === page && current()
+    const target = AccountStore.relogin
+    return (): boolean => AccountStore.prepared && AccountStore.page === page && current() &&
+      (!target || (target.platform === platform && target.valid()))
   }
 
   static begin(login: Login): number {
-    if (!AccountStore.prepared || !login.access || !supported(login.platform) ||
+    const valid = AccountStore.watchingLogin(login.platform)
+    if (!valid() || !login.access || !supported(login.platform) ||
       AccountStore.copyIssued.has(login)) throw new Error('登录已取消')
     // A late result from a login page must not supersede a later choice.
     AccountStore.candidateBook = AccountStore.book(login.platform)
@@ -361,7 +398,9 @@ export class AccountStore {
 
   static async accept(request: number, login: Login, name: string, verifiedSubject: string): Promise<void> {
     const platform = login.platform
-    const alive = (): boolean => AccountStore.request === request && AccountStore.candidate === login && AccountStore.valid(login)
+    const target = AccountStore.relogin
+    const alive = (): boolean => AccountStore.request === request && AccountStore.candidate === login &&
+      AccountStore.valid(login) && (!target || target.platform === platform && target.valid())
     await AccountStore.edit(platform, (next: Book) => {
       const auth = cloneLogin(login)
       if (auth.cookie) auth.access = accountFields(platform, auth.access)
@@ -369,6 +408,14 @@ export class AccountStore {
       // The profile endpoint, queried under the same authenticated directory
       // session, is authoritative. A browser hint can veto but cannot link.
       const subject = verifiedId(verifiedSubject)
+      if (target) {
+        if (!subject) throw new Error('暂时无法核验所选账号，请稍后重试')
+        if (AccountStore.reloginSubject(platform, target.id) !== subject ||
+          (auth.subject && subject !== auth.subject) ||
+          next.entries.some((e: StoredAccount) => e.id !== target.id && e.login.access === auth.access)) {
+          throw new Error('登录账号不符，请使用所选账号重新登录')
+        }
+      }
       if (subject && auth.subject && subject !== auth.subject) throw new Error('网盘账号已变更')
       // Wopan's quota route needs the login's phoneNum after a restart.
       // It cannot identify a previous local account on its own.
@@ -379,6 +426,9 @@ export class AccountStore {
       const owners = next.entries.filter((e: StoredAccount) => !!subject && subject === e.login.subject)
       if (owners.length > 1) throw new Error('本机账号身份冲突')
       const known = owners[0]
+      if (target && (!known || known.id !== target.id || known.login.cookie !== auth.cookie)) {
+        throw new Error('登录账号不符，请使用所选账号重新登录')
+      }
       if (known) {
         known.login = auth
         next.active = known.id

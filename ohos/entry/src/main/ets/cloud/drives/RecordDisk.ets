@@ -1,6 +1,7 @@
 // The two official browser clients use matching resource and paging formats,
 // but distinct hosts, timestamp codecs and URL prefixes.
 import { util } from '@kit.ArkTS'
+import { independentContent, publicAllowed } from '../ContentLinks'
 import { DriveFile } from '../Files'
 import { shareReceipt } from '../ShareCapabilities'
 import { recordField } from '../ShareCodec'
@@ -32,7 +33,7 @@ export class RecordDisk extends Adapter {
     if (code === -2 || code === '-2' || (!plane && (code === -1 || code === '-1'))) {
       throw new Error('登录已过期，请重新登录')
     }
-    if (download && !code && data['url']) return data
+    if (download && (code === undefined || code === 0 || code === '0')) return data
     if (Number(code) !== 200) throw new Error('网盘未接受操作，请核对登录状态和权限')
     return data
   }
@@ -140,7 +141,15 @@ export class RecordDisk extends Adapter {
     await this.call(destination ? '/file/folder/move' : '/file/delete', {}, body)
   }
 
+  downloadHeaders(_url: string): Fields {
+    const web = this.login.platform === 'feijipan' ? 'https://www.feijipan.com' : 'https://www.ilanzou.com'
+    return { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+      '(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36',
+      'Origin': web, 'Referer': web + '/', 'Accept-Language': 'zh-CN' }
+  }
+
   async direct(item: DriveFile): Promise<string> {
+    if (item.folder || item.downloadBlocked || !item.id.startsWith('f:')) throw new Error('请选择可下载的文件')
     const plane = this.login.platform === 'feijipan'
     if (!this.user) await this.capacity()
     const time = Date.now()
@@ -148,8 +157,13 @@ export class RecordDisk extends Adapter {
     const data = await this.call('/file/redirect', { 'enable': '1',
       'downloadId': await recordField(id + '|' + this.user, plane), 'auth': await recordField(id + '|' + time, plane)
     }, undefined, time)
-    const address = field(data, ['url']) || field(record(data['data']), ['url'])
-    if (address.includes('appToken=') || address.includes(this.login.access)) throw new Error('网盘未提供独立下载地址')
+    const nested = data['data'] && typeof data['data'] === 'object' ? record(data['data']) : undefined
+    if (!publicAllowed(data) || (nested && !publicAllowed(nested))) throw new Error('网盘不允许下载此文件')
+    const target = field(data, ['url']) || (nested ? field(nested, ['url']) : '')
+    const api = plane ? 'https://api.feijipan.com' : 'https://apis.ilanzou.com'
+    const address = target.startsWith('//') ? 'https:' + target : target.startsWith('/') ?
+      api + target : /^(?:[a-z0-9_-]+\/)+[^\s]+$/i.test(target) ? api + '/' + target : target
+    if (!independentContent(address, this.login.access)) throw new Error('网盘未提供独立下载地址')
     return checkLink(address)
   }
 }

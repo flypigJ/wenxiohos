@@ -67,11 +67,18 @@ export class OnlineReader {
       // Provider errors can contain signed addresses or account information.
       throw new Error(current() ? 'refresh' : 'cancelled')
     }
-    if (!current()) throw new Error('cancelled')
-    if (!next || !next.headers || typeof next.url !== 'string') throw new Error('refresh')
-    if (!Number.isSafeInteger(next.bytes) || next.bytes < 0 ||
-      (expected > 0 && next.bytes !== expected)) throw new Error('changed')
-    return { url: next.url, bytes: next.bytes, headers: OnlineReader.snapshot(next.url, next.headers, true) }
+    try {
+      if (!current()) throw new Error('cancelled')
+      if (!next || !next.headers || typeof next.url !== 'string') throw new Error('refresh')
+      if (!Number.isSafeInteger(next.bytes) || next.bytes < 0 ||
+        (expected > 0 && next.bytes !== expected)) throw new Error('changed')
+      const ticket: MediaSourceTicket = { url: next.url, bytes: next.bytes, headers: OnlineReader.snapshot(next.url, next.headers, true) }
+      if (next.release) ticket.release = next.release
+      return ticket
+    } catch (error) {
+      next?.release?.()
+      throw new Error((error as Error).message)
+    }
   }
 
   constructor(url: string, headers: Record<string, string>, cloud: boolean) {

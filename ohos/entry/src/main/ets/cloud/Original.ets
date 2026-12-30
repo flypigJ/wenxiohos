@@ -1,6 +1,7 @@
 // Resolve only an authorized original. Playback, preview and download share
 // the same file permission boundary. Refresh never invokes restore or upload.
-import { Link, classify, hostOf } from '../core/Links'
+import { Link, classify, hostOf, kind } from '../core/Links'
+import { driveLength, MeasuredFile } from '../transfers/DriveLength'
 import { MediaRefresh, MediaSourceTicket } from '../media/MediaFormat'
 import { checkFor } from './AccountCookies'
 import { accountCookie, AccountStore } from './AccountStore'
@@ -12,9 +13,9 @@ import { Personal } from './Personal'
 import { ShareSession } from './ShareSession'
 
 export async function originalFile(platform: string, file: DriveFile, session: ShareSession,
-  drive?: Personal): Promise<DriveSource> {
+  drive?: Personal, playback: boolean = false): Promise<DriveSource> {
   if (file.folder || file.downloadBlocked) throw new Error('网盘不允许下载此项目')
-  if (drive) return drive.direct(file)
+  if (drive) return drive.direct(file, playback)
   if (shareDownload(platform)) return session.direct(file)
   if (!file.download || !file.download.startsWith('https://') || !hostOf(file.download)) {
     throw new Error('网盘没有返回可用的文件地址')
@@ -106,20 +107,20 @@ export function mediaRefresh(link: Link, file: DriveFile, stack: DriveFile[], dr
         fresh = await shareOriginal(session, path, selected, authenticated, check)
         check()
       }
-      const source = await originalFile(link.platform, fresh, session, drive)
+      const source = await originalFile(link.platform, fresh, session, drive, baidu && kind(fresh.name) === 'media')
       check()
       return { url: source.url, headers: source.headers, bytes: source.bytes ?? (fresh.exactBytes === false ? 0 : fresh.bytes) }
     } finally { session.cancel() }
   }
 }
 
-function stableEntry(row: DriveFile, folder: boolean, baidu: boolean, personal: boolean): boolean {
+function stableEntry(row: DriveFile, folder: boolean, baidu: boolean, personal: boolean, measured: boolean = false): boolean {
   if (row.folder !== folder || row.downloadBlocked || typeof row.name !== 'string' || !row.name.trim() ||
     typeof row.id !== 'string' || !row.id.trim() || row.id === '0' || row.id.startsWith('@') ||
     row.id === '.' || row.id === '..' || /[\\\x00-\x1f\x7f]/.test(row.id) ||
     row.md5 && !contentMd5(row.md5) || row.modified !== undefined &&
     (!Number.isSafeInteger(row.modified) || row.modified <= 0)) return false
-  if (!folder && (row.space || row.exactBytes === false || !Number.isSafeInteger(row.bytes) || row.bytes <= 0)) return false
+  if (!folder && (row.space || (!measured && row.exactBytes === false) || !Number.isSafeInteger(row.bytes) || row.bytes < 0 || (!measured && row.bytes === 0))) return false
   // Baidu's directory and personal IDs are reusable paths. Only the original
   // fs_id authorizes a re-open; its public file IDs are already fs_ids.
   if (baidu) return /^[1-9]\d{0,31}$/.test(personal || folder ? row.grant ?? '' : row.id)
@@ -129,15 +130,20 @@ function stableEntry(row: DriveFile, folder: boolean, baidu: boolean, personal: 
 // This resolver is valid only in memory. Do not retain a closed Personal,
 // a live share grant, the original request headers or any page references.
 export function downloadRefresh(link: Link, file: DriveFile, stack: DriveFile[], personal: boolean,
-  authenticated: boolean, owner: string, publicViewer: string = ''): MediaRefresh | undefined {
+  authenticated: boolean, owner: string, publicViewer: string = '', playback: boolean = false,
+  fast: boolean = false, measured?: MeasuredFile): MediaRefresh | undefined {
   const platform = link.platform
+  if (measured && (file.exactBytes !== false || !Number.isSafeInteger(measured.bytes) || measured.bytes <= 0 ||
+    !['ilanzou', 'feijipan', 'ctfile', 'lanzou'].includes(platform))) return undefined
+  const verified = measured?.bytes
+  const wifi = measured?.wifi === true
   const baidu = platform === 'baidu'
   // Only a 123 public playlist can have an unrelated signed-in viewer.
   // Preserve guest verification and revoke the resolver on any profile change.
   if (publicViewer && (platform !== 'pan123' || personal || authenticated || owner ||
     !publicContent(platform, file.download))) return undefined
   const profile = publicViewer || owner
-  if (!nativeManagement(platform) || !stableEntry(file, false, baidu, personal) || stack.length > 64 ||
+  if (!nativeManagement(platform) || !stableEntry(file, false, baidu, personal, !!measured) || stack.length > 64 ||
     (personal ? !owner : authenticated !== !!owner || classify(hostOf(link.url)) !== platform) ||
     (personal && platform === 'wopan' && !file.contentRevision)) return undefined
   const seen = new Set<string>()
@@ -191,7 +197,9 @@ export function downloadRefresh(link: Link, file: DriveFile, stack: DriveFile[],
           check()
         }
         const fresh = matchOriginal(rows, selected, true)
-        ticket = await drive.direct(fresh)
+        ticket = fast && platform === 'quark' ?
+          await drive.download(fresh, true, (): boolean => !closed && current() && active(), false) :
+          await drive.direct(fresh, baidu && playback && kind(fresh.name) === 'media')
         check()
       } else {
         const session = new ShareSession(route)
@@ -202,11 +210,19 @@ export function downloadRefresh(link: Link, file: DriveFile, stack: DriveFile[],
         check()
         if (session.usesAccount() !== authenticated) throw new Error('登录状态已变更')
       }
-      if (ticket.bytes !== undefined && ticket.bytes !== selected.bytes) throw new Error('文件已变化，请重新打开')
+      // Compare the rounded listing to its previous listing, then require the
+      // newly signed object to match the size actually measured at enqueue.
+      const expected = verified ?? selected.bytes
+      if (ticket.bytes !== undefined && ticket.bytes !== expected) throw new Error('文件已变化，请重新打开')
+      if (verified !== undefined) {
+        const length = await driveLength(ticket.url, ticket.headers, wifi, (): boolean => !closed && current() && active())
+        check()
+        if (length !== verified) throw new Error('文件已变化，请重新打开')
+      }
       if (!ticket.url.startsWith('https://') || !hostOf(ticket.url)) throw new Error('文件地址无效')
       if ((platform === 'quark' || platform === 'uc') &&
         !providerContent(ticket.url, [platform + '.cn'])) throw new Error('文件地址无效')
-      return { url: ticket.url, headers: ticket.headers, bytes: selected.bytes }
+      return { url: ticket.url, headers: ticket.headers, bytes: expected }
     } catch {
       // Provider failures may include signed addresses or extraction codes.
       throw new Error('无法确认原文件或登录状态，请重新打开')

@@ -17,10 +17,10 @@ const original = source('cloud/Original.ets')
 const start = original.indexOf('async function originalFile(')
 assert.ok(start >= 0)
 const factory = new Function('AccountStore', 'createAdapter', 'ShareSession', 'DriveLogin', 'Queue', 'util',
-  'touchFeedback', 'downloadRefresh', 'shareDownload', 'rcp', 'accountCookie', 'thumbnailUrl', 'hostOf',
+  'touchFeedback', 'downloadRefresh', 'kind', 'rcp', 'accountCookie', 'driveLength', 'hostOf',
   stripTypeScriptTypes([
-    source('cloud/Files.ts'), source('cloud/WebDisk.ets'), source('cloud/FileFavorites.ets'),
-    source('cloud/Personal.ets'), source('transfers/Folder.ts'), original.slice(start, original.indexOf('\n}', start) + 2),
+    source('cloud/Files.ts'), source('cloud/ContentLinks.ts'), source('cloud/WebDisk.ets'), source('cloud/FileFavorites.ets'),
+    source('cloud/Personal.ets'), source('cloud/Capabilities.ts'), source('cloud/ShareDownload.ets'), source('transfers/Folder.ts'), original.slice(start, original.indexOf('\n}', start) + 2),
     'class Panel {\n' + panel + '\n}'
   ].join('\n'), { mode: 'transform' }) + '\nreturn {Panel, Personal, FileFavorites}')
 
@@ -38,7 +38,7 @@ function fixture(platform = 'xunlei', share = false, transport = {}) {
     return () => v === state.version
   }
   const login = { platform, access: 'mock' }
-  const store = { watching, valid: candidate => candidate === login && state.version === 1,
+  const store = { watching, ownerId: () => '', knownWeb: () => false, valid: candidate => candidate === login && state.version === 1,
     downloadOwner: async () => 'owner' }
   function adapter(auth) {
     assert.equal(auth, login)
@@ -65,10 +65,11 @@ function fixture(platform = 'xunlei', share = false, transport = {}) {
     async list() { return [file] }
   }
   const queue = {
+    options: () => ({ quarkGuest: true, temporaryShares: true, quarkFast: false }),
     async add(url, name, headers, batch, bytes, platform, owner, current) {
       if (state.create) await state.create()
       if (!current()) throw new Error('已停止')
-      state.tasks.push({ name, batch, owner, bytes })
+      state.tasks.push({ name, batch, owner, bytes, headers })
       if (state.tick) await state.tick()
     },
     finishBatch(id, result) { state.summaries.push({ id, ...result }) }
@@ -76,8 +77,8 @@ function fixture(platform = 'xunlei', share = false, transport = {}) {
   const { Panel, Personal, FileFavorites } = factory(store, adapter, ShareSession,
     { expired: error => /登录已过期/.test(error.message) }, queue,
     { generateRandomUUID: () => '00000000-0000-0000-0000-' + String(++state.serial).padStart(12, '0') },
-    () => state.effects.push('haptic'), () => undefined, () => true, transport.rcp, transport.accountCookie,
-    () => '', url => new URL(url).hostname)
+    () => state.effects.push('haptic'), () => undefined, () => 'file', transport.rcp, transport.accountCookie,
+    transport.driveLength, url => new URL(url).hostname)
   const account = share ? undefined : transport.rcp ? new Personal(platform, undefined, 'pinned') : new Personal(platform, login)
   const model = Object.assign(new Panel(), {
     account, drive: !!account, session: share ? new ShareSession() : undefined,
@@ -307,7 +308,7 @@ test('CTFile changes of default workspace cannot reuse IDs from a different read
         const data = req.path.endsWith('exchange-token') ? { token: 'session', userid: '7' } :
           req.path.endsWith('workspace/manage/list') ? { workspaces: [{ id: space, owner_id: '8', read_only: 1 }] } :
           req.path.endsWith('browse/list') ? { results: [{ fid: 'f5', name: 'doc', size: 9 }], totalNum: 1 } :
-          { download_url: 'https://invalid.test/item' }
+          { downurl: 'https://invalid.test/item' }
         return { statusCode: 200, toString: () => JSON.stringify({ code: 200, data }) }
       },
       close() {}
@@ -320,6 +321,9 @@ test('CTFile changes of default workspace cannot reuse IDs from a different read
   assert.equal(model.account.uploadSpace(), '')
   await model.downloadBatch([before])
   assert.equal(state.tasks.length, 1)
+  assert.equal(state.tasks[0].headers['Referer'], 'https://www.ctfile.com/')
+  assert.match(state.tasks[0].headers['User-Agent'], /Win64/)
+  assert.deepEqual(Object.keys(state.tasks[0].headers).sort(), ['Referer','User-Agent'])
   space = '2'
   await model.downloadBatch([before])
   assert.equal(state.tasks.length, 1)
@@ -349,4 +353,16 @@ test('CTFile changes of default workspace cannot reuse IDs from a different read
   assert.deepEqual(model.savedKeys(), [])
   for (const saved of savedFiles) await model.locateFavorite(saved.id)
   assert.equal(model.mode, '收藏')
+})
+
+test('a KiB directory estimate never enters the transfer queue as a byte count',async()=>{
+  for (const bytes of [undefined, 33554320]) {
+    const {model,state}=fixture('ilanzou',false,{driveLength:async(url,headers,wifi,active)=>{
+      assert.equal(active(),true)
+      return bytes
+    }})
+    await model.downloadBatch([{...file,id:'f:2',bytes:33554432,exactBytes:false}])
+    assert.equal(state.tasks.length,1)
+    assert.equal(state.tasks[0].bytes,bytes??0)
+  }
 })

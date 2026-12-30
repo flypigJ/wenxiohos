@@ -17,7 +17,8 @@ for (const platform of ['xunlei','pikpak']) {
     const file={id:'abc-1',kind:'drive#file',name:'demo.jpg',size:'15'}
     const {drive,calls}=driveFixture(DriveV1,platform,[
       {files:[{id:'dir',name:'folder',kind:'drive#folder'}],next_page_token:'a&b'},
-      {files:[file]}, {file:{id:'fold',kind:'drive#folder'}}, {}, {}, {},
+      {files:[file]}, {file:{id:'fold',kind:'drive#folder'}}, {}, {},
+      ...(platform === 'xunlei' ? [{ files: [{id:'dir',name:'folder',kind:'drive#folder'},file] }] : []), {},
       {id:file.id,size:15,links:{'application/octet-stream':{url:'https://cdn.example.org/demo.jpg'}}}
     ])
     const [dir,item]=await drive.list('0')
@@ -35,7 +36,7 @@ for (const platform of ['xunlei','pikpak']) {
     assert.equal(calls[4].url.pathname,'/drive/v1/files:batchMove')
     assert.deepEqual(calls[4].payload.ids,['dir','abc-1'])
     assert.equal(calls[4].payload.to.parent_id,'target')
-    assert.equal(calls[5].url.pathname,'/drive/v1/files:batchTrash')
+    assert.equal(calls[platform === 'xunlei' ? 6 : 5].url.pathname,'/drive/v1/files:batchTrash')
     assert.ok(calls.every(c=>c.headers.Authorization==='Bearer sample'))
   })
   test(platform+' rejects an ambiguous session response or a changed file',async()=>{
@@ -65,6 +66,45 @@ test('Guangya recognizes folders and verifies asynchronous operations',async()=>
   assert.equal(calls[3].payload.parentId,'3')
   await assert.rejects(drive.change([item]),/未成功/)
   assert.equal(await drive.direct(item),'https://download.example.org/file')
+})
+
+test('Guangya accepts only a successful empty first page and never drops a declared next page',async()=>{
+  const fixture = replies => driveFixture(Guangya,'guangya',replies).drive.list('0')
+  assert.deepEqual(await fixture([{code:0,data:{}}]),[])
+  for (const replies of [[{}],[{code:0}],[{code:0,data:{total:2}}],
+    [{code:0,data:{list:[{fileId:'one',fileName:'one.txt'}],total:2}},{code:0,data:{}}]]) {
+    await assert.rejects(fixture(replies))
+  }
+})
+
+test('Guangya confirms the issued operation task, permits delayed results and fails closed on missing or wrong details',async()=>{
+  const item = {id:'a',folder:false,name:'demo.txt'}
+  const accepted = {code:0,data:{taskId:'work'}}
+  const pending = {code:0,data:{status:1,taskId:'work'}}
+  const done = {status:2,taskId:'work',detail:{code:0}}
+  const slow = driveFixture(Guangya,'guangya',[accepted,...Array(79).fill(pending),{code:0,data:done}])
+  await slow.drive.change([item],'target')
+  assert.equal(slow.calls.length,81)
+  assert.ok(slow.calls.slice(1).every(call => call.path.endsWith('/get_task_status') && call.payload.taskId === 'work'))
+  for (const patch of [{taskId:'other'},{detail:{}},{detail:{code:9}},{status:null}]) {
+    const s = driveFixture(Guangya,'guangya',[accepted,{code:0,data:{...done,...patch}}])
+    await assert.rejects(s.drive.writeName('0','new-name',item))
+    assert.equal(s.calls.length,2)
+  }
+})
+
+test('123 preserves an explicitly empty personal cursor, distinguishes a missing Next and rejects repeated tokens',async()=>{
+  const page = (id,extra={}) => ({code:0,data:{InfoList:[{FileId:id,FileName:'f'+id,Type:0}],...extra}})
+  const s = driveFixture(Pan123,'pan123',[page(10,{Next:''}),page(11,{Next:'-1'})])
+  assert.deepEqual((await s.drive.list('0')).map(row=>row.id),['10','11'])
+  assert.equal(s.calls[1].params.get('next'),'')
+  assert.equal(s.calls[1].params.get('Page'),'1')
+  assert.equal((await driveFixture(Pan123,'pan123',[page(10)]).drive.list('0')).length,1)
+  for(const next of ['', 'first']) {
+    const duplicate = driveFixture(Pan123,'pan123',[page(10,{Next:next}),page(11,{Next:next})])
+    await assert.rejects(duplicate.drive.list('0'),/分页/)
+    assert.equal(duplicate.calls.length,2)
+  }
 })
 
 test('123 retains exact file metadata and rejects unsafe numbers or non-HTTPS URLs',async()=>{
@@ -159,6 +199,8 @@ test('Tianyi protects system folders, checks all completed items, and rejects pa
   const [reserved,file]=await drive.list('0')
   assert.equal(calls[0].params.get('folderId'),'-11')
   await assert.rejects(drive.change([reserved]),/系统目录/)
+  await assert.rejects(drive.change([file,file]),/重复/)
+  await assert.rejects(drive.change([]),/选择/)
   await drive.change([file],'9')
   assert.equal(calls[1].payload.get('targetFolderId'),'9')
   assert.equal(calls[3].payload.get('taskId'),'move1')
@@ -207,6 +249,7 @@ test('Wopan keeps the server file ID and the content ID separate and never takes
     good({}),{STATUS:200,RSP:{RSP_CODE:'failed'}}
   ])
   const [file,dir]=await drive.list('0')
+  await assert.rejects(drive.change([dir],dir.id),/自身/)
   assert.equal(calls[0].payload.header.channel,'wohome')
   assert.equal(JSON.parse(calls[0].payload.body.param).pageNum,0)
   assert.equal(await drive.direct(file),'https://cdn.pan.wo.cn/photo')
@@ -239,7 +282,9 @@ test('Weiyun checks parent, file, one-use download grant and the recipient befor
   assert.equal(JSON.parse(calls[1].payload.req_body).ReqMsg_body['.weiyun.DiskDirListMsgReq_body'].dir_key,'ROOT')
   assert.equal(await drive.direct(file),ok)
   assert.throws(()=>drive.downloadHeaders(ok+'x'),/已更新/)
-  assert.deepEqual(drive.downloadHeaders(ok),{Referer:'https://www.weiyun.com/',Cookie:'ticket=once'})
+  const headers=drive.downloadHeaders(ok)
+  assert.match(headers['User-Agent'],/^Mozilla\/5\.0 .*Chrome\/131\./)
+  assert.deepEqual(headers,{Referer:'https://www.weiyun.com/',Cookie:'ticket=once','User-Agent':headers['User-Agent']})
   assert.throws(()=>drive.downloadHeaders(ok),/已更新/)
   await assert.rejects(drive.direct(file),/不匹配/)
   await assert.rejects(drive.direct(file),/授权不能/)
@@ -249,6 +294,34 @@ test('Weiyun checks parent, file, one-use download grant and the recipient befor
   assert.equal(moved.src_pdir_key,'ROOT')
   assert.equal(moved.file_list[0].file_id,'42')
   await assert.rejects(drive.list('0'),/尚未完整/)
+})
+
+test('Weiyun rejects conflicting permissions and file echoes before handing out a ticket',async()=>{
+  const {Weiyun}=loadDrive(['drives/Session.ets','drives/Weiyun.ets'],['Weiyun'])
+  const reply=body=>({data:{rsp_header:{},rsp_body:{RspMsg_body:body}}})
+  const ok='https://download.weiyun.com/file'
+  const item={file_id:'42',filename:'doc',file_size:45}
+  const entry={...item,download_url:ok,retcode:'0',pdir_key:'root'}
+  for(const patch of [{retcode:false},{retcode:null},{retcode:''},{retcode:2},{pdir_key:'other'},
+      {file_size:'46'},{file_size:'4.5e1'},{file_id:''},{filename:'old'},{can_download:0},{success:false},
+      {cookie_name:'p_skey',cookie_value:'not-a-ticket'}]) {
+    const {drive}=driveFixture(Weiyun,'weiyun',[
+      reply({uin:'101',main_dir_key:'root'}),
+      reply({file_list:[item],finish_flag:true}),
+      reply({file_list:[{...entry,...patch}]})
+    ],{cookie:true})
+    const [file]=await drive.list('0')
+    await assert.rejects(drive.direct(file),/微云/)
+    assert.throws(()=>drive.downloadHeaders(ok),/已更新/)
+  }
+  const {drive,calls}=driveFixture(Weiyun,'weiyun',[
+    reply({uin:'101',main_dir_key:'root'}),
+    reply({file_list:[{...item,downloadable:false}],finish_flag:true})
+  ],{cookie:true})
+  const [blocked]=await drive.list('0')
+  assert.equal(blocked.downloadBlocked,true)
+  await assert.rejects(drive.direct(blocked),/微云/)
+  assert.equal(calls.length,2)
 })
 
 test('Aliyun signs one short-lived session for the confirmed user, and keeps roots and child IDs distinct',async()=>{
@@ -393,4 +466,62 @@ test('a mismatched Xunlei parent or contradictory hash aliases cannot attest the
   }
   const {drive}=driveFixture(DriveV1,'xunlei',[{files:[{...item,hashes:{md5:'b'.repeat(32)}}]}])
   assert.equal((await drive.list('requested'))[0].md5,undefined)
+})
+
+for (const [platform, api, web] of [
+  ['ilanzou', 'https://apis.ilanzou.com', 'https://www.ilanzou.com'],
+  ['feijipan', 'https://api.feijipan.com', 'https://www.feijipan.com']
+]) {
+  test(platform+' accepts relative and nested tickets while keeping account headers off the CDN',async()=>{
+    const {RecordDisk}=loadDrive(['drives/RecordDisk.ets'],['RecordDisk'],{recordField:async()=>'encoded'})
+    const account={code:200,map:{userId:'42'}}
+    const {drive}=driveFixture(RecordDisk,platform,[account,...(platform==='feijipan'?[account]:[]),
+      {data:{url:'/path/file.bin?sk=123'}},{code:200,url:'//cdn.example.org/file'},
+      {code:403,url:'https://cdn.example.org/x'},{url:'https://cdn.example.org/file?aPp%54oken=abc'},
+      {url:'https://cdn.example.org/file?q=abc%253Axyz'}, {url:'http://cdn.example.org/file'},
+      {url:'https://localhost/f'}, {url:'https://127.0.0.1/f'}, {url:'https://cdn.example.org/path#frag'}
+    ],{access:'abc:xyz'})
+    const item={id:'f:12',name:'f',folder:false,bytes:552}
+    assert.equal(await drive.direct(item),api+'/path/file.bin?sk=123')
+    const cdn=await drive.direct(item)
+    assert.equal(cdn,'https://cdn.example.org/file')
+    const headers=drive.downloadHeaders(cdn)
+    assert.equal(headers.Origin,web)
+    assert.equal(headers.Referer,web+'/')
+    assert.match(headers['User-Agent'],/Win64/)
+    assert.deepEqual(Object.keys(headers).sort(),['Accept-Language','Origin','Referer','User-Agent'])
+    for(let i=0;i<7;i++) await assert.rejects(drive.direct(item))
+    await assert.rejects(drive.direct({...item,id:'d:12',folder:true}))
+  })
+  test(platform+' reads Location on success and redirects but never treats HTTP errors as a ticket', async()=>{
+    const responses=[[200,{lOcAtIon:['/a']}],[307,{location:'//cdn.example.org/b'}],
+      [401,{location:'https://cdn.example.org/c'}],[403,{location:'/d'}],[302,{Location:['/e','/f']}]]
+    const {DriveTransport}=loadDrive(['drives/Transport.ets'],['DriveTransport'],{
+      AccountStore:{confirm:async()=>true,valid:()=>true},
+      rcp:{Request:class{},createSession:()=>({fetch:async()=>{const [statusCode,headers]=responses.shift()
+        return {statusCode,headers,toString:()=>''}},close(){}})}
+    })
+    const http=new DriveTransport({platform,access:'sample',cookie:false})
+    const send=()=>http.send({method:'GET',path:(platform==='ilanzou'?'/unproved':'/ws')+'/file/redirect?x=1',headers:{},location:true})
+    assert.equal((await send()).url,'/a')
+    assert.equal((await send()).url,'//cdn.example.org/b')
+    await assert.rejects(send(),/登录/)
+    await assert.rejects(send(),/拒绝/)
+    await assert.rejects(send(),/地址/)
+  })
+}
+
+test('a temporary directory cannot claim files reported under another parent by name alone',async()=>{
+  for (const platform of ['xunlei','pikpak']) {
+    const file = {id:'foreign',name:'demo',kind:'drive#file',size:12,parent_id:'other'}
+    await assert.rejects(driveFixture(DriveV1,platform,[{files:[file]}]).drive.list('new-folder'),/目录/)
+    assert.equal((await driveFixture(DriveV1,platform,[{files:[{...file,parent_id:'new-folder'}]}])
+      .drive.list('new-folder'))[0].id,'foreign')
+  }
+  const duck = row => driveFixture(Guangya,'guangya',[{list:[{
+    fileId:'file',fileName:'demo',resType:1,fileSize:12,...row}],total:1}]).drive.list('new-folder')
+  for (const key of ['parentId','parentFileId','parent_id','parent_file_id']) {
+    await assert.rejects(duck({parentId:'new-folder',[key]:'other'}),/目录/)
+  }
+  assert.equal((await duck({parentId:'new-folder'}))[0].id,'file')
 })

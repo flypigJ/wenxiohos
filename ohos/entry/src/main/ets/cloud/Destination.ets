@@ -6,9 +6,12 @@ import { namePinyin } from './NameTransliterator'
 import { FileAction, NameDialog, fileMaterial, selectionSize } from './FileControls'
 import { FileGlyph } from './FileIcons'
 import { Personal } from './Personal'
+import { AccountRow } from './AccountStore'
+import { ManualDestination } from './ManualDestination'
 
 interface Line {
   item: DriveFile
+  stamp: number
   depth: number
   expanded: boolean
   disabled: boolean
@@ -17,6 +20,7 @@ interface Line {
 @Component
 export struct Destination {
   owner?: Personal
+  manual?: ManualDestination
   platform: string = ''
   selection: DriveFile[] = []
   source: string = ''
@@ -35,6 +39,10 @@ export struct Destination {
   @State private error: string = ''
   @State private spaces: boolean = false
   @State private issue: string = ''
+  @State private accounts: AccountRow[] = []
+  @State private choice: number = 0
+  @State private notice: string = ''
+  private failedSwitch: boolean = false
   private levels: DriveFile[][] = []
   private current: DriveFile[] = []
   private disposed: boolean = false
@@ -57,7 +65,8 @@ export struct Destination {
       this.open(this.path.slice(0, -1))
       return true
     })
-    this.open([])
+    if (this.manual) this.accounts = this.manual.choices()
+    this.open([], !!this.manual)
   }
 
   aboutToDisappear(): void {
@@ -75,12 +84,37 @@ export struct Destination {
     return this.path.length ? this.path[this.path.length - 1].id : '0'
   }
 
+  private async switchOwner(index: number): Promise<void> {
+    const account = this.accounts[index]
+    if (!this.manual || !account || this.disposed || this.saving || this.busy || (index === this.choice && !this.error)) return
+    this.busy = true
+    this.choice = index
+    this.readStamp++
+    this.path = []
+    this.current = []
+    this.rows = []
+    this.levels = []
+    this.error = ''
+    this.notice = ''
+    try {
+      await this.manual.select(account.id)
+      this.failedSwitch = false
+    } catch {
+      this.failedSwitch = true
+      if (!this.disposed) this.error = '无法切换转存账号，请重新选择'
+      return
+    } finally {
+      if (!this.disposed) this.busy = false
+    }
+    await this.open([], true)
+  }
+
   private flatten(level: number, result: Line[]): void {
     const selected = this.path[level]
     for (const item of this.levels[level] ?? []) {
       const expanded = !!selected && sameFile(item, selected)
       const disabled = item.readOnly === true || (!!this.source && this.selection.some((f: DriveFile) => sameFile(f, item)))
-      result.push({ item, depth: level + 1, expanded, disabled })
+      result.push({ item, stamp: this.readStamp, depth: level + 1, expanded, disabled })
       if (expanded) this.flatten(level + 1, result)
     }
   }
@@ -91,24 +125,40 @@ export struct Destination {
     this.rows = result
   }
 
-  private async open(path: DriveFile[]): Promise<void> {
+  private async open(path: DriveFile[], recall: boolean = false): Promise<void> {
     const returning = path.length < this.path.length
-    if ((this.busy && !returning) || this.saving || this.disposed || !this.owner || !this.commit) return
+    const owner = this.manual?.owner ?? this.owner
+    if ((this.busy && !returning) || this.saving || this.disposed || !owner || !this.commit || this.failedSwitch) return
     // Collapse cached levels immediately, but never commit against an unverified parent.
     const stamp = ++this.readStamp
     const active = (): boolean => !this.disposed && this.readStamp === stamp
     this.busy = true
     this.error = ''
     this.issue = ''
+    this.notice = ''
     this.path = path
     this.current = []
     if (returning) this.showTree()
     try {
-      if (!this.levels.length && !this.source) await this.owner.connect()
+      if (!this.levels.length && !this.source) await owner.connect()
       if (!active()) return
-      const entries = await this.owner.list(this.parent())
+      let entries = await owner.list(this.parent())
       if (!active()) return
-      if (!this.levels.length && this.verifyTarget) await this.verifyTarget(this.owner)
+      if (!this.levels.length && this.verifyTarget) await this.verifyTarget(owner)
+      if (this.manual) {
+        if (!this.levels.length) await this.manual.verify(owner)
+        if (!active()) return
+        if (recall) {
+          const saved = await this.manual.recall(owner, entries, active)
+          if (!active()) return
+          this.levels = saved.levels.map((folders: DriveFile[]) => filterFiles(folders, '', '名称', false, namePinyin))
+          this.path = saved.path
+          path = saved.path
+          entries = saved.rows
+          if (saved.unavailable) this.notice = '上次转存目录不可用，已返回全部文件'
+        }
+        if (!this.manual.current(owner)) throw new Error('转存账号已变更')
+      }
       if (!active()) return
       this.current = entries
       this.spaces = path.some((f: DriveFile) => f.readOnly) || entries.some((f: DriveFile) => f.space)
@@ -129,13 +179,15 @@ export struct Destination {
   }
 
   private async createFolder(name: string): Promise<void> {
-    if (this.busy || this.saving || this.error || this.disposed || !this.owner || !this.commit) return
+    const owner = this.manual?.owner ?? this.owner
+    if (this.busy || this.saving || this.error || this.disposed || !owner || !this.commit || this.spaces) return
     this.saving = true
     try {
       touchFeedback()
-      if (this.verifyTarget) await this.verifyTarget(this.owner)
+      if (this.verifyTarget) await this.verifyTarget(owner)
+      if (this.manual) await this.manual.verify(owner)
       if (this.disposed) return
-      await this.owner.writeName(this.parent(), name, undefined, this.path[this.path.length - 1]?.grant)
+      await owner.writeName(this.parent(), name, undefined, this.path[this.path.length - 1]?.grant)
     } catch (err) {
       if (!this.disposed) {
         this.onError(err as Error)
@@ -159,7 +211,7 @@ export struct Destination {
   }
 
   private choose(line: Line): void {
-    if (line.disabled || this.busy || this.saving || line.depth > 64) return
+    if (line.stamp !== this.readStamp || line.disabled || this.busy || this.saving || line.depth > 64) return
     const base = this.path.slice(0, line.depth - 1)
     this.open(line.expanded ? base : base.concat([line.item]))
   }
@@ -201,6 +253,18 @@ export struct Destination {
             active: !this.busy && !this.saving && !this.error, action: () => { this.accept() } })
         }
       }.width('100%').height(68)
+      if (this.accounts.length > 1) {
+        Row({ space: 12 }) {
+          Text('转存账号').fontSize(15).fontColor($r('app.color.muted'))
+          Select(this.accounts.map((account: AccountRow): SelectOption => { return { value: account.title } }))
+            .value(this.accounts[this.choice].title).selected(this.choice).layoutWeight(1).font({ size: 15 })
+            .accessibilityText('切换转存账号').enabled(!this.busy && !this.saving)
+            .onSelect((index: number) => { this.switchOwner(index) })
+        }.padding({ left: 12, right: 12 }).height(52).width('100%')
+      }
+      if (this.notice) {
+        Text(this.notice).fontSize(14).fontColor($r('app.color.muted')).width('100%').padding(12)
+      }
       Row({ space: 12 }) {
         Image(driveIcon(this.platform)).width(24).height(24).objectFit(ImageFit.Contain).borderRadius(6)
           .accessibilityLevel('no')
@@ -216,13 +280,16 @@ export struct Destination {
         .attributeModifier(pressLight).onClick(() => { this.open([]) })
       if (this.error) {
         Text(this.error).fontSize(14).fontColor($r('app.color.muted')).margin(16)
-        Button('重新加载').attributeModifier(pressLight).onClick(() => { this.open(this.path) })
+        Button('重新加载').attributeModifier(pressLight).onClick(() => {
+          if (this.failedSwitch) this.switchOwner(this.choice)
+          else this.open(this.path)
+        })
         Blank()
       } else {
         List({ scroller: this.scroller }) {
           ForEach(this.rows, (line: Line) => {
             ListItem() { this.folder(line) }
-          }, (line: Line) => line.depth + ':' + line.item.id + ':' + line.item.name + ':' + line.expanded)
+          }, (line: Line) => line.stamp + ':' + line.depth + ':' + line.item.id + ':' + line.item.name + ':' + line.expanded)
         }.width('100%').layoutWeight(1).enabled(!this.saving && !this.busy)
           .divider({ strokeWidth: 0.5, color: $r('app.color.files_divider'), startMargin: 60, endMargin: 12 })
       }

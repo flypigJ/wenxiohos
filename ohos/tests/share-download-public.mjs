@@ -5,7 +5,7 @@ import { stripTypeScriptTypes } from 'node:module'
 import { readFileSync } from 'node:fs'
 
 const source = ['core/Providers.ts','core/Links.ts','cloud/Files.ts','cloud/ContentLinks.ts',
-  'cloud/Pan123Content.ets','cloud/ExtraShares.ets','cloud/ShareSession.ets','cloud/Capabilities.ts','cloud/Original.ets'].map(path =>
+  'cloud/Pan123Listing.ets','cloud/Pan123Content.ets','cloud/ExtraShares.ets','cloud/ShareSession.ets','cloud/Capabilities.ts','cloud/Original.ets'].map(path =>
   readFileSync(new URL('../entry/src/main/ets/'+path,import.meta.url),'utf8')
     .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
 const build = new Function('rcp','util','deviceInfo',stripTypeScriptTypes(source,{mode:'transform'})+
@@ -121,13 +121,6 @@ test('Aliyun files require download_url, never the generic preview url, with the
   assert.deepEqual(Object.keys(ticket.headers).sort(),['Referer','User-Agent'])
   assert.deepEqual(calls.map(c=>c.url.pathname),['/v2/share_link/get_share_token','/adrive/v2/file/list_by_share'])
   assert.equal(calls[1].body.url_expire_sec,14400)
-})
-
-test('GitHub asset fallback remains anonymous and exposes no cloud credentials',async()=>{
-  const url='https://github.com/example/repo/releases/download/v1/asset'
-  const {session}=provider('https://github.com/example/repo/releases',{assets:[{name:'asset',browser_download_url:url}]})
-  const [file]=await session.list('')
-  assert.deepEqual(session.fork().publicDownload(file),{url,headers:{}})
 })
 
 test('a later page can deny previously listed originals without removing the browse rows',async()=>{

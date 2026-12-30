@@ -3,6 +3,7 @@ import { pressLight } from '../core/TouchLight'
 import { touchFeedback } from '../core/Feedback'
 import { Presence } from './AccountGroups'
 import { AccountRow, AccountStore } from './AccountStore'
+import { fileCommandIcon } from './FileControls'
 
 @Component
 export struct AccountPicker {
@@ -11,6 +12,7 @@ export struct AccountPicker {
   @Prop round: number
   isOpen: (round: number) => boolean = () => false
   onAdd: (round: number) => void = () => {}
+  onRelogin: (round: number, id: string) => void = () => {}
   onSelect: (round: number) => void = () => {}
   onChanged: (platform: string, status: Presence) => void = () => {}
   onClose: (round: number) => void = () => {}
@@ -51,8 +53,27 @@ export struct AccountPicker {
     finally { if (this.current(round)) this.loading = false }
   }
 
+  private relogin(row: AccountRow): void {
+    const round = this.round
+    if (!this.current(round) || this.working) return
+    if (AccountStore.canRelogin(this.platform, row.id)) {
+      touchFeedback()
+      this.onRelogin(round, row.id)
+      return
+    }
+    this.getUIContext().showAlertDialog({
+      title: '单独添加账号？',
+      message: '无法核验原账号身份。添加账号会保留原账号和它的文件收藏。',
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: { value: '添加账号', action: () => {
+        if (this.current(round) && !this.working) this.onAdd(round)
+      } }
+    })
+  }
+
   private async select(row: AccountRow): Promise<void> {
     if (!this.current(this.round) || this.working) return
+    if (row.expired) { this.relogin(row); return }
     const platform = this.platform
     const round = this.round
     const changed = this.onChanged
@@ -114,6 +135,27 @@ export struct AccountPicker {
   }
 
   @Builder
+  private accountMenu(row: AccountRow) {
+    Menu() {
+      if (row.id !== 'web') {
+        MenuItem({ content: '账号备注', symbolEndIcon: fileCommandIcon('账号备注', $r('sys.symbol.square_and_pencil')) })
+          .onClick(() => {
+            if (!this.current(this.round) || this.working) return
+            this.draft = row.title
+            this.editing = row.id
+            this.error = ''
+          })
+      }
+      MenuItem({ content: '重新登录', symbolEndIcon: fileCommandIcon('重新登录', $r('sys.symbol.arrow_clockwise')) })
+        .onClick(() => this.relogin(row))
+      MenuItem({ content: '退出账号', symbolEndIcon: fileCommandIcon('退出账号', $r('sys.symbol.power')) })
+        .contentFontColor($r('app.color.warning')).onClick(() => {
+          if (this.current(this.round) && !this.working) this.confirm(row)
+        })
+    }.width(224)
+  }
+
+  @Builder
   private account(row: AccountRow) {
     Row({ space: 6 }) {
       if (this.editing === row.id) {
@@ -137,16 +179,10 @@ export struct AccountPicker {
           }.width('100%')
         }.attributeModifier(pressLight).layoutWeight(1).height(60).padding({ left: 6, right: 2 })
           .borderRadius(16).backgroundColor(Color.Transparent).onClick(() => this.select(row))
-        if (row.id !== 'web') {
-          IconAction({ glyph: $r('sys.symbol.square_and_pencil'), label: '账号备注', action: () => {
-            this.draft = row.title
-            this.editing = row.id
-            this.error = ''
-          } })
-        }
-        Button('退出').attributeModifier(pressLight).fontSize(14).fontColor($r('app.color.warning'))
-          .backgroundColor(Color.Transparent).height(40).padding({ left: 12, right: 12 })
-          .accessibilityText('退出' + row.title).onClick(() => this.confirm(row))
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.ellipsis_circle')).fontSize(24).fontColor([$r('app.color.ink')])
+        }.attributeModifier(pressLight).width(40).height(40).backgroundColor(Color.Transparent)
+          .accessibilityText(row.title + '的更多操作').bindMenu(this.accountMenu(row))
       }
     }.width('100%').constraintSize({ minHeight: 64 }).enabled(!this.working)
   }

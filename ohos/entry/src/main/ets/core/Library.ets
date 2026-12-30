@@ -280,7 +280,7 @@ export class Library {
     const session = entry.session
     const source = session?.sourceLink
     if (entry.isShareLink === false || (session?.mode && session.mode !== 'share') ||
-      (source?.kind && !['cloudShare', 'github'].includes(source.kind))) return undefined
+      (source?.kind && source.kind !== 'cloudShare')) return undefined
     const raw = source?.normalizedUrl || source?.url || entry.url || entry.sourceLink || entry.normalizedUrl
     const link = typeof raw === 'string' ? savedUrl(raw, true) : undefined
     if (!link) return undefined

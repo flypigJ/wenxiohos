@@ -427,6 +427,7 @@ test('Quark, UC and Baidu reject conflicting business receipts and unexpected AP
 
 test('cross-drive queue streams selected files one at a time with their original names, closing before cleanup',async()=>{
   const s=stateFor('aliyun')
+  s.q.setConcurrency(1)
   const history=[]
   s.q.watch(rows=>history.push(...rows))
   let finishCleanup
@@ -577,6 +578,7 @@ test('a backgrounded relay cancels the active read and starts with a different h
 test('removal or account revocation cancels outstanding preparation and waits for disposal before the next file',async()=>{
   for(const revoke of [false,true]){
     const s=stateFor('pan123')
+    s.q.setConcurrency(1)
     const source=s.source('a.txt')
     const next=s.source('b.txt')
     let release

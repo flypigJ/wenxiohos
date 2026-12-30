@@ -123,6 +123,15 @@ export class UploadTask {
     return uploadKey(this.scope + '\n' + space + '\n' + dir + '\n' + name.normalize('NFC').toLowerCase())
   }
 
+  conflictsWith(other: UploadTask): boolean {
+    if (this.scope !== other.scope) return false
+    // A folder's concrete child targets aren't known until the remote tree
+    // is bound. A direct file may refer to any one of those children.
+    if (this.folder || other.folder || this.target === other.target) return true
+    // The Lanzou web form has a fixed client-side WU_FILE_0 identifier.
+    return this.platform === 'lanzou'
+  }
+
   snapshot(): UploadRow {
     return { id: this.id, platform: this.platform, parent: this.parent, name: this.name, folder: this.folder,
       copying: this.copying, ownerId: this.ownerId,
@@ -255,7 +264,7 @@ export class UploadTask {
   }
 
   private async download(source: CopySource, session: UploadSession, publish: () => void): Promise<fs.File | undefined> {
-    this.phase = '正在下载'
+    this.phase = source.pendingLength ? '核对文件大小' : '正在下载'
     this.reuseId = ''
     this.done = this.verified
     publish()
@@ -265,7 +274,7 @@ export class UploadTask {
     let attempted = false
     const reuse = async (md5: string): Promise<boolean> => {
       this.check()
-      if (attempted || this.session !== session || this.done > this.verified) throw new Error('copy-reply')
+      if (attempted || this.session !== session || this.done > this.verified || source.bytes <= 0) throw new Error('copy-reply')
       attempted = true
       this.phase = '正在秒传'
       publish()
@@ -291,14 +300,25 @@ export class UploadTask {
         last = now
         this.done = this.verified + received
         publish()
-      }, supportsRapid(this.platform) ? reuse : undefined)
+      }, supportsRapid(this.platform) ? reuse : undefined, (size: number): void => {
+        this.check()
+        if (this.folder || this.total || this.session !== session || !source.pendingLength ||
+          !Number.isSafeInteger(size) || size <= 0) throw new Error('copy-reply')
+        if (size > copyByteLimit(this.platform, deviceInfo.sdkApiVersion)) {
+          targetError = 'large'
+          throw new Error(targetError)
+        }
+        this.total = size
+        this.phase = '正在下载'
+      })
     } catch (err) {
       this.check()
       if (targetError) throw new Error(targetError)
       // Do not surface a source URL or let a read error masquerade as an
       // uncertain write at the destination.
       const reason = (err as Error)?.message ?? ''
-      if (['copy-space', 'copy-changed', 'copy-reply', 'copy-network', 'copy-wifi', 'account', 'stopped']
+      if (['copy-space', 'copy-changed', 'copy-reply', 'copy-network', 'copy-wifi', 'copy-login', 'copy-denied',
+        'account', 'stopped']
         .includes(reason)) throw new Error(reason)
       throw new Error('copy-network')
     }
@@ -323,6 +343,7 @@ export class UploadTask {
       await session.checkAccount()
       handle = await this.download(source, session, publish)
       session.check()
+      if (source.pendingLength || source.bytes <= 0) throw new Error('copy-reply')
       let identity = this.reuseId
       if (handle && !identity) {
         const stat = await fs.stat(handle.fd)

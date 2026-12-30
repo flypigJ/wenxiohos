@@ -12,7 +12,8 @@ const methods = ['makeGroups', 'refreshAccounts', 'noteLogin', 'setCapacity', 'u
   assert.ok(start >= 0, name)
   return page.slice(start, page.indexOf('\n  }', start) + 4)
 })
-const source = [read('cloud/AccountGroups.ts'), read('cloud/DriveLayout.ts'),
+const jobs = 'const TemporaryCopies = { schedule() {} };'
+const source = [jobs, read('cloud/AccountGroups.ts'), read('cloud/DriveLayout.ts'),
   'class Index {', ...methods, '}'].join('\n').replace(/^import .+$/gm, '').replace(/^export /gm, '')
 const load = new Function('providers', 'DriveLogin', 'nativeManagement', 'displaySize',
   stripTypeScriptTypes(source, {mode:'transform'}) + '\nreturn {Index,DriveStatus,Presence}')
@@ -28,28 +29,31 @@ function pickerFixture() {
     return text.slice(head, text.indexOf('\n  }', head) + 4)
   }).join('\n')
   const pageCode = extract(page, ['accounts', 'chooseAccount', 'accountChooser', 'onBackPress', 'noteLogin'])
-  const sheetCode = extract(picker, ['select', 'forget', 'refresh', 'current', 'close'])
+  const sheetCode = extract(picker, ['select', 'relogin', 'forget', 'refresh', 'current', 'close'])
   const disappear = page.slice(page.indexOf('dragBar: true, onDisappear:', page.indexOf('.bindSheet($$this.accountSheet')))
   const dismiss = disappear.slice(disappear.indexOf('=> {') + 3, disappear.indexOf('} })') + 1)
   const finish = picker.match(/aboutToDisappear\(\): void \{[^\n]+/)[0]
-  const code = 'class Page {\n' + pageCode + '\ndismiss() ' + dismiss + '\n}\nclass Sheet {\n' +
+  const code = jobs + 'class Page {\n' + pageCode + '\ndismiss() ' + dismiss + '\n}\nclass Sheet {\n' +
     finish + '\n' + sheetCode + '\n}'
   let callbacks, release
   const waiting = new Promise(resolve => { release = resolve })
-  const state = { nav: [], haptics: 0, statuses: { quark: 'active', baidu: 'active' } }
+  const state = { nav: [], selected: [], haptics: 0, statuses: { quark: 'active', baidu: 'active' } }
   const { Page, Sheet } = new Function('AccountStore', 'AccountPicker', 'Presence', 'touchFeedback', 'nativeManagement',
     stripTypeScriptTypes(code, {mode:'transform'}) + ';return {Page, Sheet}')(
-    {select: () => waiting, forget: () => waiting, list: async () => []}, args => { callbacks = args },
+    {select: (_,id) => { state.selected.push(id); return waiting }, forget: () => waiting, list: async () => [],
+      canRelogin: (_,id) => id==='A'}, args => { callbacks = args },
     { Check: 'check', Off: 'off', Active: 'active' }, () => state.haptics++, () => true)
   const view = Object.assign(new Page(), {
     accountRound: 0, page: '', tab: 1, routes: { size: () => 0 }, makeGroups() {},
     loginState: { update: (id, status) => { state.statuses[id] = status } },
-    quotas: new Map([['quark', 10], ['baidu', 50]]), drive: (p, manage, add) => state.nav.push([p.id, manage, add])
+    quotas: new Map([['quark', 10], ['baidu', 50]]), drive: (p, manage, add, id) =>
+      state.nav.push(id ? [p.id, manage, add, id] : [p.id, manage, add])
   })
   const open = id => {
     view.accounts({id, label: id})
     view.accountChooser()
-    return Object.assign(new Sheet(), callbacks, { working: false, closed: false })
+    return Object.assign(new Sheet(), callbacks, { working: false, closed: false,
+      getUIContext: () => ({ showAlertDialog: options => { state.dialog = options } }) })
   }
   return { view, open, state, release }
 }
@@ -102,6 +106,40 @@ test('normal selection and adding still navigate only once after the account she
     view.dismiss()
     view.dismiss()
     assert.deepEqual(state.nav, [['quark', true, add]])
+  }
+})
+
+test('re-login and expired account taps carry only the chosen local ID and never preselect it', async () => {
+  for (const expired of [true,false]) {
+    const {view,open,state,release}=pickerFixture()
+    const sheet=open('quark')
+    const row={id:'A',title:'Work',selected:false,expired}
+    release()
+    if (expired) await sheet.select(row)
+    else sheet.relogin(row)
+    assert.deepEqual(state.selected,[])
+    assert.deepEqual(state.nav,[])
+    assert.equal(state.statuses.quark,'active')
+    assert.equal(view.quotas.get('quark'),10)
+    view.dismiss()
+    view.dismiss()
+    assert.deepEqual(state.nav,[['quark',true,true,'A']])
+  }
+})
+
+test('an unverifiable profile offers a separate login only after confirmation and ignores stale dialog actions',()=>{
+  for(const stale of [false,true]) {
+    const {view,open,state}=pickerFixture()
+    const sheet=open('quark')
+    sheet.relogin({id:'web',selected:true})
+    assert.ok(state.dialog)
+    assert.equal(view.accountSheet,true)
+    assert.deepEqual(state.nav,[])
+    if(stale) { sheet.close(); open('baidu') }
+    state.dialog.secondaryButton.action()
+    view.dismiss()
+    assert.deepEqual(state.nav,stale?[]:[['quark',true,true]])
+    assert.deepEqual(state.selected,[])
   }
 })
 

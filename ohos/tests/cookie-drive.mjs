@@ -213,6 +213,29 @@ test('115 paginates using returned count, writes form fields to the pinned host'
   await s.drive.writeName('0','new',rows[1])
   assert.equal(s.calls[2].body.get('files_new_name[89]'),'new')
   assert.ok(s.calls.every(c=>c.url.host==='webapi.115.com'))
+  assert.ok(s.calls.every(c=>/^Mozilla\/5\.0 .*Chrome\/131\./.test(c.headers['User-Agent'])))
+})
+
+test('115 scopes download permission to each file, preserves missing versus zero bytes, and validates save targets',async()=>{
+  const file={fid:'9',n:'file',pc:'pick'}
+  const s=fixture('pan115',[{state:true,data:[file,{...file,fid:'10',s:'0'},
+    {...file,fid:'11',s:34,canDownload:false},{...file,fid:'12',s:'34e0'},
+    {...file,fid:'13',s:34,file_size:35},{...file,fid:'14',s:34,pc:''}]}])
+  const [missing,empty,...blocked]=await s.drive.list('0')
+  assert.equal(missing.exactBytes,false)
+  assert.equal(empty.bytes,0)
+  assert.notEqual(empty.exactBytes,false)
+  for(const row of blocked) {
+    assert.equal(row.downloadBlocked,true)
+    await assert.rejects(s.drive.direct(row),/选择/)
+  }
+  for(const target of ['', '@family', '-1','01']) await assert.rejects(s.drive.receive([empty],'share','',target),/115/)
+  assert.equal(s.calls.length,1)
+  for(const result of [{state:true,errno:5},{state:true,data:{success:false}},{state:true,data:{errno:1}}]){
+    const x=fixture('pan115',[result])
+    await assert.rejects(x.drive.receive([empty],'share','','0'),/拒绝|未确认/)
+    assert.equal(x.calls.length,1)
+  }
 })
 
 test('115 returns a scoped download source without replacing the ticket with login cookies',async()=>{
@@ -255,13 +278,15 @@ test('115 saves selected files together and confirms password and expiry before 
 })
 test('Batch actions keep the full list and the destination for 115 and Baidu',async()=>{
   const rows=[{id:'3',name:'photos',folder:true},{id:'9',name:'a.png'}]
-  const pan=fixture('pan115',[{state:true},{state:true},{state:true}])
+  const pan=fixture('pan115',[{state:true,cid:'12',data:[],count:0},{state:true},{state:true},{state:true}])
   await pan.drive.move(rows,'12')
   await pan.drive.remove(rows)
   await pan.drive.receive(rows,'abc','A123','13')
-  assert.deepEqual(Object.fromEntries(pan.calls[0].body),{'fid[0]':'3','fid[1]':'9',pid:'12'})
-  assert.equal(pan.calls[1].body.get('fid[1]'),'9')
-  assert.equal(pan.calls[2].body.get('cid'),'13')
+  assert.equal(pan.calls[0].method,'GET')
+  assert.equal(pan.calls[0].url.searchParams.get('cid'),'12')
+  assert.deepEqual(Object.fromEntries(pan.calls[1].body),{'fid[0]':'3','fid[1]':'9',pid:'12'})
+  assert.equal(pan.calls[2].body.get('fid[1]'),'9')
+  assert.equal(pan.calls[3].body.get('cid'),'13')
   const info=rows.map(f=>({path:'/source/'+f.name,server_filename:f.name,fs_id:f.id,isdir:f.folder?1:0,size:0}))
   const target={path:'/target',fs_id:'12345678901234567890',isdir:1,server_filename:'target'}
   const baidu=fixture('baidu',[{errno:0,info},{errno:0,info:[target]},{errno:0},{errno:0,info},{errno:0}],'BDUSS=fixture')
@@ -270,6 +295,22 @@ test('Batch actions keep the full list and the destination for 115 and Baidu',as
   await baidu.drive.remove(paths)
   assert.deepEqual(JSON.parse(baidu.calls[2].body.get('filelist')),paths.map(f=>({path:f.id,newname:f.name,dest:'/target'})))
   assert.deepEqual(JSON.parse(baidu.calls[4].body.get('filelist')),paths.map(f=>f.id))
+})
+
+test('115 confirms folder creation and does not move to a missing or changed destination',async()=>{
+  for(const receipt of [{},{cid:0},{cid:'5'},{cid:6,pid:7},{data:{cid:'6',cname:'different'}}]){
+    const x=fixture('pan115',[{state:true,...receipt}])
+    await assert.rejects(x.drive.writeName('5','docs'),/未确认/)
+    assert.equal(x.calls.length,1)
+  }
+  const created=fixture('pan115',[{state:true,data:{cid:'6',cname:'docs'}}])
+  await created.drive.writeName('5','docs')
+  assert.equal(created.calls.length,1)
+  for(const bad of [{cid:'7',data:[]},{cid:'6',count:1,data:[]},{state:false}]){
+    const x=fixture('pan115',[{state:true,...bad}])
+    await assert.rejects(x.drive.move([{id:'5',folder:true}],'6'))
+    assert.deepEqual(x.calls.map(c=>c.method),['GET'])
+  }
 })
 
 const diskFixture=Object.freeze({fs_id:'90071992547409937',path:'/photo.jpg',server_filename:'photo.jpg',isdir:0,size:41})
@@ -321,7 +362,7 @@ test('Baidu upgrades absent list size only from the matching, exact personal fil
     {http:200,headers:{'content-length':'42'}}],diskLogin)
   await assert.rejects(changed.drive.direct((await changed.drive.list('0'))[0]),/大小已变化/)
   assert.deepEqual(changed.drive.downloadHeaders(fileCdn),{})
-  for(const patch of [{path:undefined},{path:'/other'},{fs_id:'3'},{isdir:undefined},{isdir:false},{isdir:1},
+  for(const patch of [{path:undefined},{path:'/other'},{fs_id:'3'},{isdir:undefined},{isdir:'false'},{isdir:true},{isdir:1},
     {server_filename:'another.bin'},{errno:-9},{state:false},{size:undefined},{size:null},{size:false},
     {size:' '},{size:'4.1e1'},{size:'41.0'},{size:'0x29'},{size:'-1'},{size:4.1},{size:'9007199254740992'}]){
     const x=fixture('baidu',[base,{errno:0,info:[{...info,...patch}]},{http:200}],diskLogin)

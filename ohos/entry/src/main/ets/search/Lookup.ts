@@ -64,17 +64,6 @@ export interface Query {
   timeout: number
 }
 
-export function githubSource(): Source {
-  return {
-    key: 'github', name: 'GitHub', kind: 'repo', baseUrl: 'https://api.github.com',
-    search: {
-      request: { path: '/search/repositories?q=${keyword}&page=${page}&per_page=25' },
-      response: { type: 'json' }, list: { path: 'items' },
-      map: { title: { path: 'full_name' }, detailUrl: { path: 'html_url' }, otherInfo: { path: 'description' } }
-    }
-  }
-}
-
 // Public HTTPS domain names only. Reject credentials, custom local schemes,
 // numeric addresses, invalid labels and local names.
 export function originOK(base: string): boolean {

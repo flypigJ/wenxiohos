@@ -34,6 +34,8 @@ import { MediaPanel, MediaItem } from '../media/MediaPanel'
 import { windowAppearance } from '../core/WindowAppearance'
 import { TransferPanel } from '../transfers/TransferPanel'
 import { Queue } from '../transfers/Queue'
+import { TemporaryCopies } from '../cloud/TemporaryCopies'
+import { UploadQueue } from '../cloud/uploads/UploadQueue'
 import { DriveCopy } from '../cloud/copy/DriveCopy'
 import { Download, Phase, displaySize } from '../transfers/TransferModel'
 
@@ -66,12 +68,14 @@ struct Index {
   private parseRevision: number = 0
   @State private selected: Link = emptyLink
   @State private personal: boolean = false
+  private temporaryId: string = ''
   @State private web: boolean = false
   @State private mediaUrl: string = ''
   private mediaHeaders: Record<string, string> = {}
   private mediaSize: number = 0
   private mediaCloud: boolean = false
   private mediaValid: () => boolean = () => true
+  private releaseMedia?: () => void
   private renewMedia?: MediaRefresh
   private downloading?: DownloadPlayback
   private mediaFolder?: FolderPlaylist
@@ -101,6 +105,7 @@ struct Index {
   @State private accountProvider: Provider = providers[0]
   @State private quotas: Map<string, Capacity> = new Map()
   @State private adding: boolean = false
+  @State private reloginId: string = ''
   private afterSheet?: () => void
   private loginState: DriveStatus = new DriveStatus()
   @State private pullingAccounts: boolean = false
@@ -118,7 +123,13 @@ struct Index {
     this.resolving = false
   }
 
-  aboutToDisappear(): void { this.openRevision++; this.stopCommand(); this.favoriteDialog?.close() }
+  aboutToDisappear(): void {
+    this.openRevision++
+    this.stopCommand()
+    this.favoriteDialog?.close()
+    this.releaseMedia?.()
+    this.releaseMedia = undefined
+  }
 
   private async resolveThunder(text: string): Promise<void> {
     if (this.raw !== text || this.resolving || this.tab !== 0) return
@@ -190,6 +201,8 @@ struct Index {
     try {
       DriveCopy.cleanup(this.context()).catch(() => this.toast('复制缓存未能清理'))
       await Queue.init(this.context())
+      TemporaryCopies.init(this.context())
+      UploadQueue.setConcurrency(Queue.options().crossTransferConcurrent)
       this.ready = true
     } catch { this.toast('传输服务启动失败，其他页面仍可使用') }
   }
@@ -307,6 +320,8 @@ struct Index {
   private syncRoute(): void {
     const names = this.routes.getAllPathName()
     if (!names.includes('media')) {
+      this.releaseMedia?.()
+      this.releaseMedia = undefined
       this.mediaUrl = ''
       this.mediaTitle = ''
       this.mediaHeaders = {}
@@ -420,8 +435,9 @@ struct Index {
 
   private play(url: string, title: string, preview: boolean, headers?: Record<string, string>, bytes: number = 0,
     valid: () => boolean = () => true, refresh?: MediaRefresh, download?: DownloadPlayback,
-    folder?: FolderPlaylist): void {
-    if (this.mediaUrl || !valid()) return
+    folder?: FolderPlaylist, release?: () => void): void {
+    if (this.mediaUrl || !valid()) { release?.(); return }
+    this.releaseMedia = release
     this.mediaValid = valid
     this.renewMedia = refresh
     this.downloading = download
@@ -551,15 +567,16 @@ struct Index {
       try { this.library?.persist('history', this.history) } catch { this.toast('未能保存打开记录') }
     }
     this.selected = target
+    this.temporaryId = ''
     this.personal = false
     this.adding = false
-    this.web = !canList(link.platform) && !['aliyun', 'quark', 'uc', 'github', 'xunlei'].includes(link.platform)
+    this.reloginId = ''
+    this.web = !canList(link.platform) && !['aliyun', 'quark', 'uc', 'xunlei'].includes(link.platform)
     this.go('cloud')
   }
 
   private chooseDrive(p: Provider): void {
     if (this.page || this.mediaUrl) return
-    if (p.id === 'github') { this.drive(p); return }
     if (!nativeManagement(p.id)) return
     if (this.managing) { this.accounts(p); return }
     const status = this.loginState.state(p.id)
@@ -582,12 +599,12 @@ struct Index {
     this.accountSheet = true
   }
 
-  private chooseAccount(round: number, add: boolean): void {
+  private chooseAccount(round: number, add: boolean, reloginId: string = ''): void {
     if (!this.accountSheet || this.accountRound !== round) return
     const provider = this.accountProvider
     this.managing = false
     this.afterSheet = () => {
-      if (this.accountRound === round && !this.accountSheet) this.drive(provider, true, add)
+      if (this.accountRound === round && !this.accountSheet) this.drive(provider, true, add, reloginId)
     }
     this.accountSheet = false
   }
@@ -597,13 +614,17 @@ struct Index {
     AccountPicker({ platform: this.accountProvider.id, label: this.accountProvider.label, round: this.accountRound,
       isOpen: (round: number) => this.accountSheet && this.accountRound === round,
       onAdd: (round: number) => this.chooseAccount(round, true),
+      onRelogin: (round: number, id: string) => this.chooseAccount(round, true, id),
       onSelect: (round: number) => this.chooseAccount(round, false),
       onChanged: (id: string, state: Presence) => this.noteLogin(id, state),
       onClose: (round: number) => { if (this.accountRound === round) this.accountSheet = false } })
   }
 
-  private drive(provider: Provider, manage: boolean = false, adding: boolean = false): void {
+  private drive(provider: Provider, manage: boolean = false, adding: boolean = false, reloginId: string = '',
+    temporaryId: string = ''): void {
+    this.temporaryId = temporaryId
     this.adding = adding
+    this.reloginId = reloginId
     const link: Link = { url: provider.home, name: provider.label, label: provider.label, platform: provider.id, code: '' }
     this.selected = link
     this.personal = manage
@@ -690,7 +711,7 @@ struct Index {
   @Builder
   private linkCard(item: Link) {
     Row({ space: 10 }) {
-      if (nativeManagement(item.platform) || item.platform === 'github') {
+      if (nativeManagement(item.platform)) {
         Image(driveIcon(item.platform)).width(36).height(36).borderRadius(9).objectFit(ImageFit.Contain)
           .draggable(false).accessibilityLevel('no')
       } else {
@@ -851,6 +872,7 @@ struct Index {
   }
 
   private async refreshAccounts(force: boolean = false): Promise<void> {
+    TemporaryCopies.schedule()
     if ((!force && this.loginState.refreshing) || this.page || this.tab !== 1) return
     this.makeGroups()
     const quotas = new Map<string, Capacity>()
@@ -866,6 +888,7 @@ struct Index {
   }
 
   private noteLogin(id: string, status: Presence): void {
+    TemporaryCopies.schedule()
     if (!nativeManagement(id)) return
     if (status !== Presence.Active) this.quotas.delete(id)
     this.loginState.update(id, status)
@@ -961,7 +984,7 @@ struct Index {
           }, (p: Provider) => p.id)
         }.divider({ strokeWidth: 0.5, color: $r('app.color.files_divider'), startMargin: 66, endMargin: 16 })
       }, (group: DriveGroup) => group.title + ':' + group.rows.map((p: Provider) => p.id).join(','))
-      if (!this.driveGroups.length && this.filter.trim() && !'github'.includes(this.filter.trim().toLowerCase())) {
+      if (!this.driveGroups.length && this.filter.trim()) {
         ListItem() { EmptyList({ glyph: $r('sys.symbol.magnifyingglass'), label: '没有匹配的网盘' }) }
       }
       if (!this.managing && !this.driveGroups.length && !this.filter.trim()) {
@@ -969,11 +992,6 @@ struct Index {
           Row() {
             Button('选择要显示的网盘').attributeModifier(pressLight).onClick(() => { this.layoutSheet = true })
           }.width('100%').justifyContent(FlexAlign.Center).padding(20)
-        }
-      }
-      if (!this.managing && 'github'.includes(this.filter.trim().toLowerCase())) {
-        ListItemGroup({ header: this.groupHeading('代码仓库') }) {
-          this.driveRow(providers.find((p: Provider) => p.id === 'github')!, true, true)
         }
       }
     }.width('100%').height('100%').contentEndOffset(this.floating() ? 92 + this.edgeBottom : 12)
@@ -1087,6 +1105,10 @@ struct Index {
           tint: this.tint(), frosted: this.frosted(),
           bottomInset: this.floating() ? 92 + this.edgeBottom : 8,
           onPlay: (url: string, name: string) => this.play(url, name, false),
+          onTemporary: (platform: string, id: string) => {
+            const p = providers.find((entry: Provider) => entry.id === platform)
+            if (p && !this.page && !this.mediaUrl && this.tab === 2) this.drive(p, true, false, '', id)
+          },
           onPlayDuringDownload: (item: Download) => this.playDuringDownload(item),
           onPreview: (path: string, title: string) => this.play(path, title, true) })
       } else {
@@ -1132,7 +1154,8 @@ struct Index {
     NavDestination() {
       Column() {
         if (name === 'cloud') {
-          CloudPanel({ link: this.selected, web: this.web, personal: this.personal, adding: this.adding, onClose: () => this.routeBack('cloud'),
+          CloudPanel({ link: this.selected, web: this.web, personal: this.personal, adding: this.adding,
+            reloginId: this.reloginId, temporaryId: this.temporaryId, onClose: () => this.routeBack('cloud'),
             shareStored: !!this.saved(this.selected), storedCode: this.saved(this.selected)?.code ?? '',
             onStarShare: (link: Link) => { this.star(link) },
             onCapacity: (id: string, used: number, total: number) => this.setCapacity(id, used, total),
@@ -1141,8 +1164,8 @@ struct Index {
             onCopy: (value: string) => this.copy(value),
             onDownload: (url: string, title: string) => { this.add(url, title) },
             onMedia: (url: string, title: string, preview: boolean, headers: Record<string, string>, bytes: number,
-              valid: () => boolean, refresh: MediaRefresh, folder?: FolderPlaylist) =>
-              this.play(url, title, preview, headers, bytes, valid, refresh, undefined, folder) })
+              valid: () => boolean, refresh?: MediaRefresh, folder?: FolderPlaylist, release?: () => void) =>
+              this.play(url, title, preview, headers, bytes, valid, refresh, undefined, folder, release) })
         } else if (name === 'background') {
           BackdropEditor({ initial: this.backdrop, initialDark: this.night(), screenWidth: this.screenWidth,
             screenHeight: this.screenHeight, close: () => this.routeBack('background'),

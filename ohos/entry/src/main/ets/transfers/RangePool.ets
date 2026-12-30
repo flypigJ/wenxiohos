@@ -1,6 +1,6 @@
 import { deviceInfo } from '@kit.BasicServicesKit'
 import { rcp } from '@kit.RemoteCommunicationKit'
-import { ByteSlice, rangeHeaders } from './TransferModel'
+import { ByteSlice, Download, rangeHeaders, validResponse } from './TransferModel'
 import { WifiAccess } from './WifiAccess'
 import { expiredStatus } from './DownloadSource'
 
@@ -12,6 +12,79 @@ export interface RangeReply {
   modified: string
   date: string
   encoding: string
+}
+
+export interface RangeObservation {
+  version: (tag: string, modified: string, date: string) => string
+  probe: (status: number, version?: string) => void
+  payload: (delta: number) => void
+  timing: (handshake: boolean) => void
+}
+
+// A wave of failed ranges shares one recovery lane. Healthy lanes can keep
+// working, but hundreds of failed requests cannot retry simultaneously.
+export class RangeRetries {
+  private serial: Promise<void> = Promise.resolve()
+  private stopped: boolean = false
+  private wake?: () => void
+  private readonly item: Download
+  private readonly verified: () => number
+
+  constructor(item: Download, verified: () => number) {
+    this.item = item
+    this.verified = verified
+  }
+
+  cancel(): void {
+    this.stopped = true
+    this.wake?.()
+  }
+
+  private wait(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, ms)
+      this.wake = () => { clearTimeout(timer); resolve() }
+    })
+  }
+
+  async request<T>(index: number, send: () => Promise<T>): Promise<T> {
+    if (this.stopped) throw new Error('cancelled')
+    try {
+      return await send()
+    } catch (err) {
+      if ((err as Error).message !== 'transient' || !this.item.retryLimit || this.stopped) throw err as Error
+    }
+    const failedAt = Date.now()
+    const work = this.serial.then(() => this.recover<T>(index, failedAt, send))
+    this.serial = work.then(() => {}, () => this.cancel())
+    return work
+  }
+
+  private async recover<T>(index: number, failedAt: number, send: () => Promise<T>): Promise<T> {
+    let verified = this.verified()
+    let stalled = 0
+    // The desktop retry intervals are 2s, 5s, then 10s. Count time spent
+    // waiting behind another range towards the first interval.
+    for (let attempt = 0; attempt < Math.min(64, this.item.retryLimit); attempt++) {
+      if (this.stopped) throw new Error('cancelled')
+      const elapsed = Math.max(0, Date.now() - failedAt)
+      const delay = attempt === 0 ? Math.max(0, 2000 - elapsed) : attempt === 1 ? 5000 : 10000
+      await this.wait(delay + (Math.abs(index) % 17) * 17)
+      this.wake = undefined
+      if (this.stopped) throw new Error('cancelled')
+      this.item.retries++
+      try {
+        return await send()
+      } catch (err) {
+        if ((err as Error).message !== 'transient') throw err as Error
+        const current = this.verified()
+        stalled = current > verified ? 0 : stalled + 1
+        verified = current
+        if (stalled >= 2) break
+      }
+    }
+    throw new Error('transient')
+  }
 }
 
 // Bound memory and live connections globally, including concurrent folder jobs.
@@ -101,10 +174,11 @@ function readField(headers: rcp.ResponseHeaders, key: string): string {
 
 // Only retain the origin's host and port, never a signed path or query.
 function rangeHost(source: string): string {
-  const authority = /^https:\/\/([a-z0-9.-]{1,254}|\[[0-9a-f:]{2,39}\])(?::(\d{1,5}))?(?:[/?#]|$)/i.exec(source)
+  const authority = /^https?:\/\/([a-z0-9.-]{1,254}|\[[0-9a-f:]{2,39}\])(?::(\d{1,5}))?(?:[/?#]|$)/i.exec(source)
   if (!authority) return ''
   const host = authority[1].toLowerCase().replace(/\.$/, '')
-  const port = authority[2] ? Number(authority[2]) : 443
+  const secure = /^https:/i.test(source)
+  const port = authority[2] ? Number(authority[2]) : secure ? 443 : 80
   if (!port || port > 65535 || host.length > 253) return ''
   if (host.startsWith('[')) {
     const sides = host.slice(1, -1).split('::')
@@ -112,6 +186,7 @@ function rangeHost(source: string): string {
     if (host !== '[::]' && (sides.length > 2 || (sides.length === 2 ? groups.length >= 8 : groups.length !== 8) ||
       !groups.every((group: string) => /^[0-9a-f]{1,4}$/.test(group)))) return ''
   } else if (!host.split('.').every((label: string) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return ''
+  if (!secure) return 'http://' + host + ':' + port
   return port === 443 ? host : host + ':' + port
 }
 
@@ -177,7 +252,9 @@ export class RangePool {
   }
   private rateLimited: boolean = false
   disconnected: boolean = false
+  onCancel?: () => void
   needed?: () => number[]
+  observation?: RangeObservation
 
   constructor(source: string, headers: Record<string, string>, wifi: boolean, cap: number,
     meteredCap: number = 0, activity: (delta: number) => void = () => {}, maximum: number = 0) {
@@ -198,6 +275,9 @@ export class RangePool {
       if (this.wifi) {
         this.pinned = await WifiAccess.acquire()
         if (!this.pinned) return false
+        // Pinning positively rechecks both Wi-Fi and cost. If the route
+        // recovered since scheduling, don't retain its stale metered cap.
+        if (this.meteredCap > 0) this.cap = this.maximum
         this.networkTimer = setInterval(() => {
           if (!WifiAccess.valid()) {
             this.disconnected = true
@@ -257,6 +337,18 @@ export class RangePool {
     if (code !== 206) throw new Error('invalid')
   }
 
+  // Distinguish requests actually receiving the requested representation
+  // from queued fetches and error pages. This never authorizes a write.
+  private matches(headers: rcp.ResponseHeaders, piece: ByteSlice, total: number, validator: string): boolean {
+    try {
+      const coding = readField(headers, 'content-encoding')
+      const identity = this.observation?.version(readField(headers, 'etag'), readField(headers, 'last-modified'),
+        readField(headers, 'date'))
+      return !!validator && identity === validator && (!coding || coding.toLowerCase() === 'identity') &&
+        validResponse(readField(headers, 'content-range'), piece.last - piece.first + 1, piece, total)
+    } catch { return false }
+  }
+
   async get(piece: ByteSlice, validator: string, progress: (count: number) => void,
     consume: (reply: RangeReply) => Promise<void>, expectedSize: number = 0): Promise<void> {
     const size = piece.last - piece.first + 1
@@ -273,21 +365,24 @@ export class RangePool {
       const request = new rcp.Request(this.source, 'GET', headers)
       let status = 0
       let delayed = false
-      let refusal: rcp.ResponseHeaders | undefined = undefined
+      let incoming: rcp.ResponseHeaders | undefined = undefined
+      const observe = this.observation
+      let receiving = false
       if (deviceInfo.sdkApiVersion >= 20) {
         // Stop admitting other jobs on receipt of the headers, even while
         // a slow error body is still being read. Count a delta only once.
         const events: rcp.HttpEventsHandler = {
           onStatusCodeReceive: (value: number) => {
             status = value
-            if (refusal && !delayed) delayed = this.recordBusy(status, refusal)
+            if (incoming && !delayed) delayed = this.recordBusy(status, incoming)
           },
           onHeaderReceive: (fields: rcp.ResponseHeaders) => {
-            if (!status) refusal = fields
-            else if (!delayed) delayed = this.recordBusy(status, fields)
+            incoming = fields
+            if (status && !delayed) delayed = this.recordBusy(status, fields)
           }
         }
-        request.configuration = { transfer: this.transfer, tracing: { httpEventsHandler: events } }
+        request.configuration = { transfer: this.transfer,
+          tracing: { httpEventsHandler: events, collectTimeInfo: !!observe && piece.first > 0 } }
       }
       const buffer = new ArrayBuffer(size)
       const bytes = new Uint8Array(buffer)
@@ -300,6 +395,11 @@ export class RangePool {
           try { session.cancel(request) } catch {}
           return
         }
+        if (observe && !receiving && part.byteLength > 0 && piece.first > 0 && status === 206 &&
+          incoming && this.matches(incoming, piece, expectedSize, validator)) {
+          receiving = true
+          observe.payload(1)
+        }
         bytes.set(new Uint8Array(part), length)
         length += part.byteLength
         progress(length)
@@ -310,14 +410,19 @@ export class RangePool {
         response = await session.fetch(request)
       } catch {
         if (this.stopped) throw new Error('cancelled')
+        if (piece.first === 0) observe?.probe(status)
         // An error page may be larger than the probe. Preserve a known
         // refusal even when we cancelled the response to bound its size.
         if (status) this.checkStatus(status)
         if (overflow) throw new Error('invalid')
         throw new Error('transient')
-      } finally { this.activity(-1) }
+      } finally {
+        if (receiving) observe?.payload(-1)
+        this.activity(-1)
+      }
       if (this.stopped) throw new Error('cancelled')
       const code = response.statusCode
+      if (piece.first === 0) observe?.probe(code, response.httpVersion)
       if (!delayed) this.recordBusy(code, response.headers)
       this.checkStatus(code)
       const range = readField(response.headers, 'content-range')
@@ -328,11 +433,23 @@ export class RangePool {
       const h = response.headers
       await consume({ bytes: buffer, status: code, range, tag: readField(h, 'etag'),
         encoding: readField(h, 'content-encoding'), modified: readField(h, 'last-modified'), date: readField(h, 'date') })
+      if (observe && piece.first > 0 && !this.stopped) {
+        // RCP times are cumulative from request start. Count a positive TLS
+        // stage, not the number of physical sockets. Timings are optional.
+        try {
+          const times = response.timeInfo
+          if (times && Number.isFinite(times.connectTimeMs) && times.connectTimeMs >= 0 &&
+            Number.isFinite(times.tlsHandshakeTimeMs) && times.tlsHandshakeTimeMs >= times.connectTimeMs) {
+            observe.timing(times.tlsHandshakeTimeMs > times.connectTimeMs)
+          }
+        } catch {}
+      }
     } finally { Slots.release(this, size) }
   }
 
   cancel(): void {
     this.stopped = true
+    this.onCancel?.()
     Slots.cancel(this)
     try { this.session?.cancel() } catch {}
   }

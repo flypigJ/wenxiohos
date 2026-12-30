@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
-const source = ['core/Links.ts', 'cloud/Files.ts', 'cloud/ContentLinks.ts', 'cloud/ShareCapabilities.ts', 'cloud/Personal.ets'].map(file =>
+const source = ['core/Links.ts', 'cloud/Files.ts', 'cloud/ContentLinks.ts', 'cloud/ShareCapabilities.ts', 'cloud/UcContent.ets', 'cloud/Personal.ets'].map(file =>
   readFileSync(new URL('../entry/src/main/ets/' + file, import.meta.url), 'utf8')
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
 const build = new Function('AccountStore', 'accountCookie', 'rcp', 'setTimeout', 'util',
@@ -31,6 +31,11 @@ function fixture(platform, data) {
           calls.push(req)
           const record = data.shift()
           assert.ok(record)
+          if (record.ucProbe) {
+            assert.equal(req.headers.Range,'bytes=0-0')
+            req.destination(Uint8Array.of(0).buffer)
+            return {statusCode:206,headers:{'Content-Range':'bytes 0-0/'+record.ucProbe}}
+          }
           return { statusCode: record.http ?? 200, toString: () => JSON.stringify(record.envelope ??
             { status: record.statusCode ?? 200, data: record }) }
         },
@@ -361,7 +366,7 @@ test('UC checks full original checksums while Quark IDs do not count as file che
   const item={...file,md5:digest}
   const entry={fid:'42',size:10,url:'https://cdn.uc.cn/download'}
   for(const md5 of [0,null,undefined,'N/A',digest.toUpperCase(),'MD5: "'+digest+'"',Buffer.from(digest,'hex').toString('base64')]){
-    const {account}=fixture('uc',[[{...entry,md5}]])
+    const {account}=fixture('uc',[[{...entry,md5}],{ucProbe:entry.size}])
     assert.equal((await account.direct(item)).url,entry.url)
   }
   for(const md5 of ['0'.repeat(32),'XXX',[digest],digest+'A']){

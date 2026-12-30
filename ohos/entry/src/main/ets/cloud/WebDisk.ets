@@ -3,7 +3,7 @@
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { accountCookie, AccountStore, CopyBinding } from './AccountStore'
 import { DriveFile, exactLength, fileTime } from './Files'
-import { lanzouHost, providerContent, thumbnailUrl } from './ContentLinks'
+import { independentContent, lanzouHost, providerContent, thumbnailUrl } from './ContentLinks'
 import { LanzouContent, LanzouTicket } from './LanzouContent'
 import { hostOf } from '../core/Links'
 
@@ -619,8 +619,15 @@ export class WebDisk {
     if (!this.ct) return this.lanzouDownload(item)
     if (!item.spaceId || item.spaceId !== this.readSpace()) throw new Error('存储空间已变更，请刷新目录')
     const response = await this.call('file/browse/fetch-url', { 'file_id': fileId(item, true) })
-    const url = field(response, 'download_url')
-    if (!url.startsWith('https://') || !hostOf(url)) throw new Error('未获得有效下载地址')
+    const current = await accountCookie(this.endpoint, this.pinned, this.binding)
+    this.ensureActive()
+    if (!current || current !== this.cookie || item.spaceId !== this.readSpace()) {
+      throw new Error('登录状态已变更，请重新打开网盘')
+    }
+    const url = independentContent(field(response, 'download_url') || field(response, 'downurl'), this.token)
+    if (!url || !hostOf(url)) throw new Error('未获得有效下载地址')
+    this.issued = { url, headers: { 'Referer': 'https://www.ctfile.com/',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/132.0.0.0 Safari/537.36' } }
     return url
   }
 }

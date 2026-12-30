@@ -12,7 +12,7 @@ const source = ['TransferModel.ts', 'Parallel.ets', 'WifiAccess.ets', 'DownloadS
     .replace(/^import .+$/gm, '').replace(/^export /gm, '')).join('\n')
 const factory = new Function('hash', 'AccountStore', 'request', 'http', 'fs', 'util', 'setTimeout', 'clearTimeout', 'picker', 'rcp', 'connection', 'deviceInfo', 'setInterval', 'clearInterval',
   stripTypeScriptTypes(source, { mode: 'transform' }) +
-  '\nreturn { checkedUrl, safeName, sliceAt, validResponse, rangeTotal, Queue, Phase, Download, sample, Parallel, DriveRanges, WifiAccess, RangePool, PlaybackWindow, VerifiedRanges }')
+  '\nreturn { checkedUrl, safeName, sliceAt, validResponse, rangeTotal, Queue, Phase, Download, sample, Parallel, DriveRanges, WifiAccess, RangePool, RangeRetries, PlaybackWindow, VerifiedRanges }')
 const fs = {
   ...sys,
   accessSync: sys.existsSync,
@@ -40,7 +40,7 @@ const fs = {
 }
 function load(agent, http, picker, rcp, connection, timers = {}) {
   const wait = (fn, ms) => {
-    if (ms === 60 || (rcp && ms >= 200 && ms < 1000)) setImmediate(fn)
+    if (ms === 60 || (rcp && ms >= 200 && ms < 1000) || (ms > 1000 && ms < 11000)) setImmediate(fn)
     return 1
   }
   const accounts = timers.accounts ?? {onRevoked(){},ownerId(){return ''},ownerAvailable(){return false}}
@@ -51,7 +51,8 @@ function load(agent, http, picker, rcp, connection, timers = {}) {
     const digest=createHash(name)
     return {update:data=>digest.update(Buffer.from(data)),digest:()=>digest.digest('hex')}
   }}
-  return factory(hash, accounts, { agent }, http, fs, util, wait, () => {}, picker,
+  return factory(hash, accounts, { agent }, http, timers.files ?? fs, util,
+    timers.timeout ?? wait, timers.clear ?? (() => {}), picker,
     rcp, connection, {sdkApiVersion:26}, (fn) => { timers.check = fn; return 42 }, () => { timers.check = null })
 }
 const pure = load()
@@ -130,6 +131,79 @@ test('System queue persists no URL or headers and enforces concurrency, rate cap
   await recovered.init({ filesDir })
   assert.match(recovered.warning, /损坏/)
   assert.equal(recovered.all().length, 0)
+})
+
+test('range retry limits, backoff and recovery are based on verified progress', async () => {
+  const delays = []
+  const { RangeRetries, Download } = load(null, null, null, null, null, {
+    timeout(fn, ms) { delays.push(ms); setImmediate(fn); return delays.length }
+  })
+  for (const [limit, advancing, attempts] of [[0, false, 0], [1, false, 1], [64, false, 2], [4, true, 4]]) {
+    delays.length = 0
+    const row = Object.assign(new Download(), {retryLimit: limit})
+    let verified = 0, sent = 0
+    const retry = new RangeRetries(row, () => verified)
+    await assert.rejects(retry.request(0, async () => {
+      sent++
+      row.received += 10 // Partial bodies do not count as verified progress.
+      if (advancing) verified++
+      throw new Error('transient')
+    }), /transient/)
+    assert.equal(sent, attempts + 1)
+    assert.equal(row.retries, attempts)
+    assert.equal(delays.length, attempts)
+    if (attempts) assert.ok(delays[0] >= 1800 && delays[0] <= 2000)
+    assert.deepEqual(delays.slice(1), [5000, 10000, 10000].slice(0, Math.max(0, attempts-1)))
+  }
+  const row = new Download()
+  const retry = new RangeRetries(row, () => 0)
+  let sent = 0
+  const wave = await Promise.allSettled(Array.from({length: 128}, (_, index) => retry.request(index, async () => {
+    sent++
+    throw new Error('transient')
+  })))
+  assert.ok(wave.every(entry => entry.status === 'rejected'))
+  assert.equal(sent, 130)
+  assert.equal(row.retries, 2)
+})
+
+test('public ranges respect server cooldowns, stop immediately on pause and can retry only transient replies', async () => {
+  let status = 503, calls = 0, clears = 0
+  let delayed = true, sleeping
+  const http = { RequestMethod: {GET: 0}, HttpDataType: {ARRAY_BUFFER: 0}, createHttp() {
+    return { destroy() {}, async request() {
+      calls++
+      return { responseCode: status, header: delayed ? {'Retry-After':'60'} : {} }
+    } }
+  } }
+  const {Parallel, Download, RangePool} = load(null, http, null, null, null, {
+    timeout(fn, ms) { sleeping = fn; return 77 },
+    clear(id) { assert.equal(id, 77); clears++; sleeping = undefined }
+  })
+  const row = new Download(), url = 'http://public.example/file'
+  const job = new Parallel(url, row)
+  assert.equal(await job.start('unused'), false)
+  assert.ok(job.preserve())
+  assert.equal(row.rangeReason, 'limited')
+  assert.ok(RangePool.cooling('http://public.example:80/other'))
+  assert.ok(!RangePool.cooling('https://public.example/other'))
+  assert.equal(await job.start('unused'), false)
+  assert.equal(calls, 1)
+  delayed = false
+  const other = new Parallel('https://public.example/file', row)
+  const work = other.start('unused')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(typeof sleeping, 'function')
+  await other.pause()
+  assert.equal(await work, false)
+  assert.equal(clears, 1)
+  assert.equal(row.retries, 0)
+  assert.equal(calls, 2)
+  status = 429
+  assert.equal(await other.start('unused'), false)
+  assert.ok(other.preserve())
+  assert.equal(calls, 3)
+  assert.equal(row.retries, 0)
 })
 
 test('Out-of-order parallel writes reconstruct all bytes and reject an ETag change', async t => {
@@ -376,6 +450,209 @@ test('Wi-Fi binding belongs to the pool, excludes metered links and VPNs, and re
   assert.equal(await WifiAccess.acquire(),true)
   await WifiAccess.release()
   assert.deepEqual(net.state.pins,[9,0])
+})
+
+test('strict Wi-Fi can use an omitted optional capability only on a confirmed unmetered default route',async()=>{
+  for(const mode of ['unmetered','metered','changed','unknown','error','vpn','pinned','cell','explicit']) {
+    const net=wifiNetwork()
+    net.state.vpn=mode==='vpn'
+    if(mode==='pinned') net.state.id=83
+    net.getNetCapabilitiesSync=({netId})=>({
+      bearerTypes:[netId===11?3:mode==='cell'?0:1],
+      networkCap:mode==='explicit'?[]:undefined
+    })
+    net.isDefaultNetMeteredSync=()=>{
+      if(mode==='changed')net.state.wifi++
+      if(mode==='error')throw Error('unavailable')
+      if(mode==='unknown')return undefined
+      return mode==='metered'
+    }
+    const {WifiAccess}=load(null,null,null,{},net)
+    assert.equal(WifiAccess.unmetered(),mode==='unmetered',mode)
+    assert.equal(await WifiAccess.acquire(),mode==='unmetered',mode)
+    if(mode==='unmetered'){
+      assert.equal(WifiAccess.valid(),true)
+      net.isDefaultNetMeteredSync=()=>true
+      assert.equal(WifiAccess.valid(),false)
+      await WifiAccess.release()
+    }
+    assert.deepEqual(net.state.pins,mode==='unmetered'?[9,0]:[],mode)
+  }
+})
+
+test('strict Wi-Fi recovers the automatic budget only after successful binding and respects the memory ceiling',async()=>{
+  for(const [automatic,initial,ceiling,want] of [[true,64,256,256],[true,64,512,512],[false,32,32,32]]){
+    const net=wifiNetwork(), timers={}
+    const service={createSession:()=>({cancel(){},close(){}})}
+    const {RangePool}=load(null,null,null,service,net,timers)
+    const pool=new RangePool('https://cdn.test/file',{},true,initial,automatic?64:0,()=>{},ceiling)
+    assert.equal(pool.limit(),initial)
+    assert.ok(await pool.open())
+    timers.check()
+    assert.equal(pool.limit(),want)
+    net.state.metered=true
+    timers.check()
+    assert.equal(pool.disconnected,true)
+    await pool.close()
+  }
+})
+
+test('Quark fast and direct tickets keep separate automatic ceilings during route changes and resume',()=>{
+  for(const [platform,fast,initial,expected] of [
+    ['quark',true,512,64],['quark',false,64,512],['uc',true,64,512]
+  ]){
+    const net=wifiNetwork()
+    const {DriveRanges,Download}=load(null,null,null,{},net,{files:{accessSync:()=>false}})
+    const row=Object.assign(new Download(),{platform,fast,expectedSize:315*1024*1024,
+      rangeMode:'auto',rangeLanes:initial})
+    const job=new DriveRanges({},{url:'https://cdn.test/file'},row,initial)
+    assert.equal(job.routeLimit('/mem/only'),expected)
+    assert.equal(job.ceiling(),expected)
+    row.received=8192
+    net.state.metered=true
+    assert.equal(job.routeLimit('/mem/only'),64)
+    net.state.metered=false
+    assert.equal(job.routeLimit('/mem/only'),expected)
+    assert.equal(row.rangeLanes,expected)
+  }
+})
+
+function observedRanges(mode='ok'){
+  const total=8192+4*131072, blockers=[], starts=[]
+  let size=0
+  const files={
+    OpenMode:{},accessSync:()=>false,async open(fd){return {fd}},async stat(){return {size}},
+    async close(){},async fsync(){},async rename(){},writeSync(fd,data){return data.byteLength},
+    async write(fd,data,{offset}){size=Math.max(size,offset+data.byteLength);return data.byteLength}
+  }
+  const api={Request:class {constructor(url,method,headers){this.headers=headers}},
+    createSession({connectionConfiguration,requestConfiguration}) {
+      assert.equal(connectionConfiguration.maxConnectionsPerHost,16)
+      assert.equal(requestConfiguration.transfer.httpVersionSelectCallback(),'1.1')
+      return {cancel(){},close(){},async fetch(req){
+        const [first,last]=req.headers.Range.slice(6).split('-').map(Number)
+        const i=starts.push(first)-1
+        assert.equal(req.configuration.transfer.httpVersionSelectCallback(),'1.1')
+        const events=req.configuration.tracing.httpEventsHandler
+        const headers={'Content-Range':'bytes '+first+'-'+last+'/'+total}
+        if(mode==='untrusted-date'){
+          headers['Last-Modified']='Wed, 10 Jun 2026 12:34:56 GMT'
+          if(!first)headers.Date='Wed, 10 Jun 2026 12:35:56 GMT'
+        } else if(mode!=='missing')headers.ETag='"same"'
+        if(mode==='refused'){
+          events.onStatusCodeReceive(429)
+          req.destination(new ArrayBuffer(last-first+2))
+          throw Error('probe cancelled')
+        }
+        if(mode==='ok'&&i>2)await new Promise(resolve=>{blockers[i]=resolve})
+        if(i%2)events.onHeaderReceive(headers)
+        events.onStatusCodeReceive(206)
+        if(!(i%2))events.onHeaderReceive(headers)
+        req.destination(new ArrayBuffer(last-first+1))
+        if(mode==='ok'&&i>0&&i<=2)await new Promise(resolve=>{blockers[i]=resolve})
+        return {statusCode:206,headers,httpVersion:mode==='missing'?'2':'1.1',get timeInfo(){
+          if(!req.configuration.tracing.collectTimeInfo || i===3)return undefined
+          if(i===4)throw Error('unsupported getter')
+          return {connectTimeMs:i===1?10:0,tlsHandshakeTimeMs:i===1?16:0}
+        }}
+      }}
+    }}
+  const {DriveRanges,Download}=load(null,null,null,api,wifiNetwork(),{files})
+  const row=Object.assign(new Download(),{tid:'test',expectedSize:total,platform:'quark',rangeMode:'manual',
+    rangeLanes:16,wifi:true,peakLanes:300,usedLanes:150,timedRanges:10,tlsRanges:8})
+  const job=new DriveRanges({cacheDir:'/mem'},{url:'https://cdn.test/file?key=secret'},row,16)
+  return {total,row,starts,blockers,run:()=>job.start('/mem/only')}
+}
+
+test('range diagnostics distinguish accepted payloads from admitted requests and measure only timed data ranges',async()=>{
+  const {row,total,starts,blockers,run}=observedRanges()
+  const result=run()
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(starts.length,5)
+  assert.equal(row.activeLanes,4)
+  assert.equal(row.peakLanes,4)
+  assert.equal(row.usedLanes,2)
+  blockers[1]();blockers[2]()
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(row.activeLanes,2)
+  blockers[3]();blockers[4]()
+  assert.equal(await result,true)
+  assert.equal(row.received,total)
+  assert.equal(row.activeLanes,0)
+  assert.equal(row.usedLanes,2)
+  assert.equal(row.httpVersion,'1.1')
+  assert.equal(row.httpStatus,206)
+  assert.equal(row.timedRanges,2)
+  assert.equal(row.tlsRanges,1)
+  assert.doesNotMatch(JSON.stringify(row),/secret|https:|cdn\.test/)
+})
+
+test('range diagnostics preserve missing-validator and oversized refusal reasons without counting failed probes',async()=>{
+  for(const [mode,reason,status,version] of [['missing','no-validator',206,'2'],['refused','limited',429,'']]){
+    const {row,starts,run}=observedRanges(mode)
+    assert.equal(await run(),false)
+    assert.equal(row.rangeReason,reason)
+    assert.equal(row.httpStatus,status)
+    assert.equal(row.httpVersion,version)
+    assert.equal(row.usedLanes,0)
+    assert.equal(row.timedRanges,0)
+    assert.equal(row.tlsRanges,0)
+    assert.deepEqual(starts,[0])
+  }
+})
+
+test('range diagnostics exclude payloads when the original strong date is no longer confirmed',async()=>{
+  const {row,run}=observedRanges('untrusted-date')
+  assert.equal(await run(),false)
+  assert.equal(row.rangeReason,'version-changed')
+  assert.equal(row.usedLanes,0)
+  assert.equal(row.timedRanges,0)
+  assert.equal(row.received,8192)
+})
+
+test('system ranges retry only confirmed timeouts and TCP faults, with no automatic retry on disconnect',async()=>{
+  const Faults = {DISCONNECTED:0, TIMEOUT:16, FSIO:64, TCP:96, SSL:112, PROTOCOL:32}
+  const State = {FAILED:4}
+  for (const [faults, reason, retries] of [[16, 'transient', 1], [96, 'transient', 1], [0, 'offline', 0],
+    [64, 'storage', 0], [112, 'request-failed', 0], [32, 'request-failed', 0]]) {
+    const agent = {Faults, State, async show() {return {progress: {state: State.FAILED}, faults}}}
+    const {DriveRanges, Download, RangeRetries} = load(agent)
+    const row = Object.assign(new Download(), {total:16, retryLimit:1})
+    const job = new DriveRanges({}, {url:'https://cdn.test/file'}, row, 8)
+    const attempts = new RangeRetries(row, () => job.done)
+    let sent = 0
+    const task = {tid:'probe', on(event,fn){this[event]=fn}, async start(){sent++; this.failed()}}
+    await assert.rejects(attempts.request(0, () => job.transfer(task, {first:0,last:7})),
+      error => error.message === reason)
+    assert.equal(sent, retries + 1)
+    assert.equal(row.retries, retries)
+    assert.equal(job.disconnected(), faults === Faults.DISCONNECTED)
+    assert.equal(row.activeLanes, 0)
+  }
+})
+
+test('system range diagnostics keep only numeric probe status and a recognized HTTP version',async()=>{
+  const {DriveRanges,Download}=load(null)
+  const row=Object.assign(new Download(),{total:16})
+  const job=new DriveRanges({},{url:'https://cdn.test/file'},row,8)
+  function task(tid,start,end,version){
+    return {tid,on(event,handler){this[event]=handler},async start(){
+      const headers=new Map([['Content-Range',['bytes '+start+'-'+end+'/16']],['ETag',['"v"']]])
+      this.response({statusCode:206,version,headers})
+      this.progress({processed:1})
+      this.completed()
+    }}
+  }
+  await job.transfer(task('probe',0,7,'HTTP/1.1'),{first:0,last:7})
+  assert.equal(row.httpStatus,206)
+  assert.equal(row.httpVersion,'1.1')
+  assert.equal(row.usedLanes,0)
+  await job.transfer(task('body',8,15,'HTTP/2'),{first:8,last:15})
+  assert.equal(row.httpVersion,'1.1')
+  assert.equal(row.usedLanes,1)
+  assert.equal(job.receiving,0)
+  await job.transfer(task('probe',0,7,'https://untrusted.test/?token'),{first:0,last:7})
+  assert.equal(row.httpVersion,'')
 })
 
 function rangeService(input,mode='') {
@@ -670,10 +947,10 @@ test('a transient system range failure preserves completed blocks across restart
   assert.equal(task.started,0)
 })
 
-test('cloud drives and repositories download the original manifest without fetching media segments', async t => {
+test('cloud drives download the original manifest without fetching media segments', async t => {
   const root=sys.mkdtempSync(join(tmpdir(),'wenxi-manifest-'))
   t.after(()=>sys.rmSync(root,{recursive:true,force:true}))
-  for (const platform of ['github','baidu','aliyun']) {
+  for (const platform of ['quark','baidu','aliyun']) {
     const filesDir=join(root,platform)
     sys.mkdirSync(filesDir)
     const {task,agent}=singleTask()

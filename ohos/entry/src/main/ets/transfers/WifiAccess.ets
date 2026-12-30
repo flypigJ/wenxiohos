@@ -18,8 +18,12 @@ export class WifiAccess {
   private static usable(net: connection.NetHandle): boolean {
     if (!net.netId) return false
     const caps = connection.getNetCapabilitiesSync(net)
-    return caps.bearerTypes.length === 1 && caps.bearerTypes[0] === connection.NetBearType.BEARER_WIFI &&
-      !!caps.networkCap?.includes(connection.NetCap.NET_CAPABILITY_NOT_METERED)
+    if (caps.bearerTypes.length !== 1 || caps.bearerTypes[0] !== connection.NetBearType.BEARER_WIFI) return false
+    if (caps.networkCap !== undefined) return caps.networkCap.includes(connection.NetCap.NET_CAPABILITY_NOT_METERED)
+    // networkCap is optional. The separate cost API describes only the
+    // default route, so make sure that it still names the same Wi-Fi.
+    return connection.getDefaultNetSync().netId === net.netId && connection.isDefaultNetMeteredSync() === false &&
+      connection.getDefaultNetSync().netId === net.netId
   }
 
   private static hasTunnel(): boolean {

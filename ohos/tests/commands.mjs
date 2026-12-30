@@ -18,6 +18,8 @@ test('Mobile cloud parses symbolic and nine-character commands entirely offline'
   const [cn] = parseLinks(mobileCommand('「一二三四五六七八九」 7Cde'))
   assert.equal(new URL(cn.url).searchParams.get('linkCode'), '一二三四五六七八九')
   assert.equal(cn.code, '7Cde')
+  const [punctuation] = parseLinks(mobileCommand("/*A+B'#%.):/"))
+  assert.equal(new URL(punctuation.url).searchParams.get('linkCode'), "A+B'#%.)")
   assert.throws(() => mobileCommand('/*a:/ /*b:/'))
   assert.throws(() => mobileCommand('one two'))
   assert.throws(() => mobileCommand('x'.repeat(2001)))

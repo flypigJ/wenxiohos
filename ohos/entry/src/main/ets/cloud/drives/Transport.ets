@@ -1,5 +1,9 @@
 import { AccountStore } from '../AccountStore'
+import { Pan123Listing } from '../Pan123Listing'
 import { TianyiSpace } from './TianyiSpace'
+import { TianyiProbe } from './TianyiProbe'
+import { tianyiMobileAgent, tianyiTokenExpired, tianyiWebAgent } from './Tianyi'
+import { util } from '@kit.ArkTS'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { Call, Json, Login, Transport, record } from './Protocol'
 import { aliyunFastError } from '../../core/Links'
@@ -53,9 +57,26 @@ function createDenial(platform: string, row: Json, unauthorized: boolean): strin
   return login ? 'upload-login' : 'upload-verification'
 }
 
+// Only the dedicated Aliyun download endpoint may be unavailable while
+// /v2/file/get still carries an explicit original. A missing file, expired
+// session, permission failure or redirect must never start another request.
+function aliOriginalUnavailable(raw: string): boolean {
+  if (raw.length > 16384) return false
+  const text = raw.trim()
+  if (!text || /^<(?:!doctype\s+html\b|html(?:\s|>))/i.test(text)) return true
+  try {
+    const reply = record(JSON.parse(text) as Object)
+    const code = reply['code']
+    return (code === undefined || typeof code === 'string' &&
+      ['', 'NotFound', 'NotFound.Api', 'NotImplemented', 'InvalidResponse'].includes(code)) &&
+      Object.keys(reply).every((key: string) => ['code', 'message', 'display_message', 'requestId', 'request_id'].includes(key))
+  } catch { return false }
+}
+
 export class DriveTransport implements Transport {
   private login: Login
   private family?: TianyiSpace
+  private skyProbes: Set<TianyiProbe> = new Set()
   private closed: boolean = false
   private client?: rcp.Session
 
@@ -74,14 +95,26 @@ export class DriveTransport implements Transport {
       Object.keys(call.headers).some((name: string) => name.toLowerCase() === 'cookie'))) {
       throw new Error('本人资料请求无效')
     }
-    if (call.tianyiCookie !== undefined && (this.login.platform !== 'tianyi' || !this.login.cookie ||
-      call.method !== 'POST' || route !== '/api/open/batch/createBatchTask.action' ||
-      !/^share_[1-9]\d{0,31}=[A-Za-z0-9_-]{1,32}$/.test(call.tianyiCookie) ||
-      !call.body || !call.body.split('&').includes('type=SHARE_SAVE') ||
-      !call.body.split('&').includes('shareId=' + call.tianyiCookie.slice(6).split('=')[0]))) {
-      throw new Error('天翼分享授权无效')
+    if (call.tianyiCookie !== undefined) {
+      const share = /^share_([1-9]\d{0,31})=[A-Za-z0-9_-]{1,32}$/.exec(call.tianyiCookie)?.[1]
+      const save = call.method === 'POST' && route === '/api/open/batch/createBatchTask.action' && !!call.body &&
+        call.body.split('&').includes('type=SHARE_SAVE') && call.body.split('&').includes('shareId=' + share)
+      const original = /^\/api\/open\/file\/getFileDownloadUrl\.action\?noCache=\d+&fileId=[1-9]\d{0,31}&dt=1&shareId=([1-9]\d{0,31})$/.exec(call.path)
+      const video = /^\/api\/portal\/getNewVlcVideoPlayUrl\.action\?noCache=\d+&fileId=[1-9]\d{0,31}&type=4&shareId=([1-9]\d{0,31})(?:&dt=1)?$/.exec(call.path)
+      const download = call.method === 'GET' && call.body === undefined && (original?.[1] === share || video?.[1] === share)
+      if (this.login.platform !== 'tianyi' || !this.login.cookie || !share || call.location || (!save && !download)) {
+        throw new Error('天翼分享授权无效')
+      }
     }
     const sky = route.startsWith('/open/family/')
+    const h5 = route === '/open/file/getFileDownloadUrl.action'
+    if (h5 && (this.login.platform !== 'tianyi' || !this.login.cookie || call.method !== 'GET' ||
+      call.body !== undefined || call.location || call.uploadCreate || call.tianyiCookie ||
+      !/^\/open\/file\/getFileDownloadUrl\.action\?fileId=[1-9]\d{0,31}(?:&dt=1&shareId=[1-9]\d{0,31})?$/.test(call.path))) {
+      throw new Error('天翼下载请求无效')
+    }
+    const skyRead = this.login.platform === 'tianyi' && call.method === 'GET' &&
+      (h5 || route === '/api/open/file/getFileDownloadUrl.action' || route === '/api/portal/getNewVlcVideoPlayUrl.action')
     const mobile = route.startsWith('/orchestration/familyCloud-rebuild/')
     const outlink = route.startsWith('/orchestration/personalCloud-rebuild/')
     if (outlink && (this.login.platform !== 'c139' || !this.login.cookie || call.method !== 'POST' ||
@@ -97,9 +130,9 @@ export class DriveTransport implements Transport {
       throw new Error('家庭空间请求无效')
     }
     let headers = call.headers
-    if (sky) {
+    if (sky || h5) {
       // Only the token exchange runs at the web origin. No caller headers or
-      // login cookies are sent to the separate open-family API.
+      // login cookies are sent to the separate open API.
       if (!this.family) this.family = new TianyiSpace()
       headers = await this.family.headers(call.path, this)
       if (!await AccountStore.confirm(this.login) || this.closed) throw new Error('登录状态已变更，请重新打开')
@@ -112,6 +145,15 @@ export class DriveTransport implements Transport {
     headers['User-Agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
       '(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36'
     headers['Accept'] = 'application/json, text/plain, */*'
+    if (sky || skyRead) {
+      headers['User-Agent'] = h5 ? tianyiMobileAgent : tianyiWebAgent
+      headers['Accept'] = 'application/json;charset=UTF-8'
+      if (h5) {
+        headers['Origin'] = 'https://h5.cloud.189.cn'
+        headers['Referer'] = 'https://h5.cloud.189.cn/share.html'
+        headers['X-Request-ID'] = util.generateRandomUUID().replace(/-/g, '').toLowerCase()
+      }
+    }
     if (call.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json;charset=UTF-8'
     if (Object.keys(headers).some((key: string) => /[\r\n]/.test(headers[key]))) throw new Error('登录信息无效')
     const client = rcp.createSession({ requestConfiguration: {
@@ -119,7 +161,7 @@ export class DriveTransport implements Transport {
     } })
     this.client = client
     try {
-      let origin = sky ? 'https://api.cloud.189.cn' : mobile || outlink ? 'https://yun.139.com' : site[0]
+      let origin = sky || h5 ? 'https://api.cloud.189.cn' : mobile || outlink ? 'https://yun.139.com' : site[0]
       if (profile) origin = this.login.platform === 'pikpak' ? 'https://user.mypikpak.com' : 'https://account.guangyapan.com'
       if (this.login.platform === 'aliyun' && call.path === '/v2/user/get') origin = 'https://user.aliyundrive.com'
       if (this.login.platform === 'c139' &&
@@ -129,10 +171,17 @@ export class DriveTransport implements Transport {
       const response = await client.fetch(new rcp.Request(origin + call.path, call.method, headers, call.body))
       if (this.closed) throw new Error('已关闭网盘')
       if (!AccountStore.valid(this.login)) throw new Error('登录状态已变更，请重新打开')
-      if (call.location && [301, 302, 303, 307, 308].includes(response.statusCode)) {
-        const address = response.headers['location'] ?? response.headers['Location']
-        if (typeof address === 'string' && address.startsWith('https://')) return { 'url': address }
-        throw new Error('网盘返回了无效下载地址')
+      if (call.location && ['feijipan', 'ilanzou'].includes(this.login.platform)) {
+        const redirected = [301, 302, 303, 307, 308].includes(response.statusCode)
+        if (redirected || response.statusCode >= 200 && response.statusCode < 300) {
+          const names = Object.keys(response.headers).filter((key: string) => key.toLowerCase() === 'location')
+          if (names.length === 1) {
+            const field = response.headers[names[0]]
+            const address = Array.isArray(field) && field.length === 1 ? field[0] : field
+            if (typeof address === 'string' && address.trim()) return { 'url': address.trim() }
+          }
+          if (redirected || names.length > 0) throw new Error('网盘返回了无效下载地址')
+        }
       }
       const creating = call.uploadCreate === true && call.method === 'POST'
       // The fast-transfer APIs also return HTTP 401 for a revoked share.
@@ -162,14 +211,44 @@ export class DriveTransport implements Transport {
         throw new Error('登录已过期，请重新登录')
       }
       if (response.statusCode === 403) throw new Error('网盘拒绝访问，请确认文件权限或完成验证')
+      if (response.statusCode === 429 && this.login.platform === 'pan123' && route === '/b/api/file/list/new' &&
+        call.method === 'GET' && call.body === undefined) throw Pan123Listing.throttle(response.headers)
       if (response.statusCode === 429) throw new Error('请求过于频繁，请稍后再试')
-      if (response.statusCode < 200 || response.statusCode >= 300) throw new Error('网盘拒绝操作，请核对文件状态')
+      // Mobile can return a structured "quota detail unavailable" with
+      // HTTP 503. Preserve only this read-specific status for the adapter.
+      if (response.statusCode === 503 && this.login.platform === 'c139' && call.method === 'POST' &&
+        call.path === '/user/disk/quota/detail' && call.headers['Cookie'] === this.login.access) {
+        const body = response.toString() ?? ''
+        if (body.length <= 16384) {
+          try {
+            const refusal = record(JSON.parse(body) as Object)
+            if (refusal['code'] === '04000013' && Object.keys(refusal).every((key: string) =>
+              ['code', 'message', 'desc', 'requestId'].includes(key))) return { 'code': '04000013' }
+          } catch {}
+        }
+      }
+      if (this.login.platform === 'aliyun' && call.method === 'POST' && call.path === '/v2/file/get_download_url' &&
+        [404, 405, 501].includes(response.statusCode) && aliOriginalUnavailable(response.toString() ?? '')) return {}
+      // The Tianyi web and H5 clients receive FileTooLarge as HTTP 400.
+      // An error body can only describe a rejection, never grant a URL.
+      const skyErrorBody = skyRead && response.statusCode === 400
+      if (!skyErrorBody && (response.statusCode < 200 || response.statusCode >= 300)) {
+        throw new Error('网盘拒绝操作，请核对文件状态')
+      }
       const raw = response.toString() ?? ''
+      if (skyErrorBody && raw.length > 16384) throw new Error('天翼下载请求失败')
       if (!raw.trim() && (response.statusCode === 204 || this.login.platform === 'pikpak')) return {}
       if (raw.length > 8 * 1024 * 1024) throw new Error('网盘响应过大')
       // Do not round integer file identifiers returned as JSON numbers.
       const data = record(JSON.parse(raw.replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
         (s: string) => /^\d{16,}$/.test(s) ? '"' + s + '"' : s)) as Object)
+      if (skyErrorBody && (data['fileDownloadUrl'] || data['normal'] ||
+        !['errorCode', 'res_code', 'code'].some((key: string) => ['FileTooLarge', '401', 'UserNotLogin',
+          'InvalidSessionKey', 'CommonInvalidSessionKey', 'SafeAccessLoginTimeout', 'InvalidAccessToken',
+          'AccessTokenHasExpired', 'AccessTokenHasExired'].includes(String(data[key]))))) {
+        throw new Error('天翼下载请求失败')
+      }
+      if (h5 && tianyiTokenExpired(data)) this.family = undefined
       if (creating) {
         const denial = createDenial(this.login.platform, data, false)
         if (denial) throw new Error(denial)
@@ -181,9 +260,22 @@ export class DriveTransport implements Transport {
     }
   }
 
+  async probeTianyi(url: string, bytes: number): Promise<void> {
+    if (this.login.platform !== 'tianyi' || !this.login.cookie || !await AccountStore.confirm(this.login) ||
+      this.closed) throw new Error('登录状态已变更，请重新打开')
+    const probe = new TianyiProbe()
+    this.skyProbes.add(probe)
+    try {
+      await probe.check(url, bytes)
+      if (this.closed || !AccountStore.valid(this.login)) throw new Error('登录状态已变更，请重新打开')
+    } finally { this.skyProbes.delete(probe) }
+  }
+
   close(): void {
     this.closed = true
     this.family = undefined
+    this.skyProbes.forEach((probe: TianyiProbe) => probe.cancel())
+    this.skyProbes.clear()
     try { this.client?.cancel() } catch {}
   }
 }

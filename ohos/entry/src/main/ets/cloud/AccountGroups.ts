@@ -15,7 +15,7 @@ export type DirectoryStatus = Record<string, Presence>
 
 export function groupDrives(all: Provider[], status: DirectoryStatus, search: string): DriveGroup[] {
   const word = search.trim().toLowerCase()
-  const matches = all.filter((p: Provider) => p.id !== 'github' && (p.id + p.label).toLowerCase().includes(word))
+  const matches = all.filter((p: Provider) => (p.id + p.label).toLowerCase().includes(word))
   const found: DriveGroup[] = []
   for (const title of [Presence.Active, Presence.Check, Presence.Off]) {
     const rows = matches.filter((p: Provider) => (status[p.id] ?? Presence.Off) === title)
@@ -72,7 +72,7 @@ export class DriveStatus {
     const scan = ++this.scan
     this.running = true
     try {
-      const checks = all.filter((p: Provider) => p.id !== 'github').map(async (p: Provider): Promise<boolean> => {
+      const checks = all.map(async (p: Provider): Promise<boolean> => {
         const id = p.id
         const version = this.versions.get(id)
         const previous = this.state(id)

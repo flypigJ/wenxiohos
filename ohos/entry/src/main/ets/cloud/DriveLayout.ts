@@ -6,9 +6,9 @@ export interface DriveLayout {
 }
 
 // Only registry IDs are persisted. A newly supported drive stays visible even
-// when the saved list predates it, and GitHub stays in the repository group.
+// when the saved list predates it.
 export function readLayout(all: Provider[], raw: string): DriveLayout {
-  const ids = all.map((p: Provider) => p.id).filter((id: string) => id !== 'github')
+  const ids = all.map((p: Provider) => p.id)
   const layout: DriveLayout = { order: [], hidden: [] }
   try {
     const data = JSON.parse(raw) as DriveLayout

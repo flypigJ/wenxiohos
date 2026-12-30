@@ -23,12 +23,13 @@ test('personal folders expose only explicit, consistent whole-file content hashe
     {contentHashAlgorithm:'sha1',contentHash:digest},
     {contentHashAlgorithm:'md5',content_hash_name:'sha1',contentHash:digest},
     {md5:digest,contentHashAlgorithm:'md5',contentHash:other},
-    {fileSize:0,md5:digest},
-    {md5:digest,parentId:'other'}
+    {fileSize:0,md5:digest}
   ]
   const list=aliases.map((row,i)=>({fileId:'a'+i,fileName:'a'+i,fileSize:3,resType:1,...row}))
   const duck=driveFixture(Guangya,'guangya',[{code:0,data:{list}}])
   const results=await duck.drive.list('12')
+  const misplaced={...list[0],md5:digest,parentId:'other'}
+  await assert.rejects(driveFixture(Guangya,'guangya',[{code:0,data:{list:[misplaced]}}]).drive.list('12'),/目录/)
   assert.deepEqual(results.map(f=>f.md5),aliases.map((_,i)=>i<3?digest:undefined))
   const rows=[{Etag:digest.toUpperCase()},{Type:1,Etag:digest},{Etag:digest+'-2'},{Etag:'"'+digest+'"'},
     {md5:digest},{Etag:digest,Size:0},{Etag:digest,Type:2}]
