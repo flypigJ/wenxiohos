@@ -1,7 +1,7 @@
 // AGPL-3.0-only. The player supplies only a playlist position. All
 // permissions and original-file resolution stay with the directory.
 import { Link } from '../core/Links'
-import { FolderPlaylist } from '../media/MediaFormat'
+import { DocumentReceipt, FolderPlaylist, SaveOriginal } from '../media/MediaFormat'
 import { Queue } from '../transfers/Queue'
 import { AccountStore } from './AccountStore'
 import { DriveLogin } from './DriveLogin'
@@ -20,7 +20,7 @@ export interface PreviewOrigin {
   owner: string
   lease?: TemporaryLease
   valid: () => boolean
-  download: (file: DriveFile) => Promise<boolean>
+  download: (file: DriveFile, document?: DocumentReceipt) => Promise<boolean>
   added: () => void
 }
 
@@ -39,7 +39,8 @@ function selected(origin: PreviewOrigin, index: number): DriveFile | undefined {
 
 // Hand off a preview's private copy without replaying the restore POST.
 // The queue pins the same cleanup receipt before the borrowed hold ends.
-async function fromCopy(origin: PreviewOrigin, lease: TemporaryLease, chosen: DriveFile): Promise<boolean> {
+async function fromCopy(origin: PreviewOrigin, lease: TemporaryLease, chosen: DriveFile,
+  document?: DocumentReceipt): Promise<boolean> {
   const owner = origin.owner
   const platform = origin.link.platform
   const valid = (): boolean => origin.valid() && !!owner && !AccountStore.expired(platform) &&
@@ -65,7 +66,8 @@ async function fromCopy(origin: PreviewOrigin, lease: TemporaryLease, chosen: Dr
     if (file.bytes > 0 && source.bytes !== undefined && source.bytes !== file.bytes) return false
     const refresh = downloadRefresh(origin.link, file, path, true, false, owner, '', false, source.fast === true)
     await Queue.add(source.url, chosen.name, source.headers, undefined, source.bytes ?? file.bytes, platform, owner,
-      valid, refresh, source.fast === true, lease.id, source.fastReason ?? '', lease.confirmed ? { file, path } : undefined)
+      valid, refresh, source.fast === true, lease.id, source.fastReason ?? '', lease.confirmed ? { file, path } : undefined,
+      undefined, document)
     // The queue commit is authoritative even if its screen has closed.
     try { origin.added() } catch {}
     return true
@@ -75,20 +77,24 @@ async function fromCopy(origin: PreviewOrigin, lease: TemporaryLease, chosen: Dr
   }
 }
 
-export function previewDownload(origin: PreviewOrigin): (index: number) => Promise<boolean> {
+export function previewDownload(origin: PreviewOrigin): SaveOriginal {
   const submitted = new Set<number>()
   let reserving = false
-  return async (index: number): Promise<boolean> => {
-    if (reserving || !origin.valid()) return false
+  return async (index: number, document?: DocumentReceipt): Promise<boolean> => {
+    if (reserving || document?.pending || !origin.valid()) return false
     if (submitted.has(index)) return true
     const file = selected(origin, index)
     if (!file || file.folder || file.space || file.downloadBlocked) return false
     reserving = true
     try {
       const lease = origin.player ? origin.player.copyFor(file.id) : file === origin.first ? origin.lease : undefined
-      const added = lease ? await fromCopy(origin, lease, file) : await origin.download(file)
+      if (lease && document) document.pending = true
+      const added = lease ? await fromCopy(origin, lease, file, document) : await origin.download(file, document)
       if (added) submitted.add(index)
       return added
-    } finally { reserving = false }
+    } finally {
+      if (document) document.pending = false
+      reserving = false
+    }
   }
 }

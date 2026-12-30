@@ -3,7 +3,7 @@ import { OriginalHint, OriginalRecovery } from '../cloud/OriginalRecovery'
 import { Batch, BatchResult } from './Folder'
 import { configureRanges, DownloadSource, SourceRequest } from './DownloadSource'
 import { DownloadDestination } from './DownloadDestination'
-import { DownloadPlayback, MediaRefresh } from '../media/MediaFormat'
+import { DocumentProgress, DocumentReceipt, DownloadPlayback, MediaRefresh } from '../media/MediaFormat'
 import { Hls } from './Hls'
 import { DriveRanges } from './DriveRanges'
 import { Pan115Ticket } from './Pan115Ticket'
@@ -40,6 +40,13 @@ interface FolderSelection {
   current: () => boolean
 }
 
+interface LocalDocument {
+  tid: string
+  file: string
+  stamp: string
+  identity: string
+}
+
 interface OriginalBatch {
   items: Download[]
   current: () => boolean
@@ -64,6 +71,7 @@ export class Queue {
   private static systemTickets: Map<string, Pan115Ticket | undefined> = new Map()
   private static renewing: Map<string, boolean> = new Map()
   private static originals?: OriginalRecovery
+  private static documents: WeakMap<Download, LocalDocument> = new WeakMap<Download, LocalDocument>()
   private static drafts: Map<string, OriginalBatch> = new Map()
   private static draftKeys: Set<string> = new Set()
   private static preparing: Map<Download, SourceRequest> = new Map()
@@ -847,10 +855,88 @@ export class Queue {
     }
   }
 
+  // The in-memory reservation follows only this queue object. A renewed
+  // URL can change the private filename, but only after a committed swap.
+  private static rebindDocument(item: Download, tid: string, file: string): void {
+    const record = Queue.documents.get(item)
+    if (!record || record.identity || record.tid !== tid || record.file !== file) return
+    record.tid = item.tid
+    record.file = item.file
+  }
+
+  private static localVersion(stat: fs.Stat): string {
+    if (!stat.isFile() || !stat.ino || stat.mtimeNs === undefined || stat.ctimeNs === undefined || !stat.size) return ''
+    return [String(stat.ino), String(stat.mtimeNs), String(stat.ctimeNs), String(stat.size)].join(':')
+  }
+
+  private static rememberDocument(item: Download, stat?: fs.Stat): void {
+    if (item.phase === Phase.Done) return
+    try {
+      let record = Queue.documents.get(item)
+      // Only a verified personal original can be found again by a fresh
+      // directory listing. Shares remain scoped to the exact selected row.
+      const stamp = item.original && !item.temporary && item.owner && !isMedia(item.name) &&
+        Queue.originals?.valid(item) ? item.original.split('#')[0] : ''
+      if (!record && !stamp) return
+      if (!record) {
+        record = { file: item.file, tid: item.tid, stamp, identity: '' }
+        Queue.documents.set(item, record)
+      }
+      if (record.identity || record.tid !== item.tid || record.file !== item.file) return
+      record.stamp = stamp
+      record.identity = Queue.localVersion(stat ?? fs.statSync(Queue.path(item)))
+    } catch {}
+  }
+
+  private static attachDocument(item: Download, receipt?: DocumentReceipt): void {
+    if (!receipt || !item.platform) return
+    const platform = item.platform
+    const owner = item.owner
+    const expected = item.expectedSize
+    const selected = AccountStore.watching(platform)
+    const record: LocalDocument = Queue.documents.get(item) ??
+      { file: item.file, tid: item.tid, stamp: '', identity: '' }
+    Queue.documents.set(item, record)
+    receipt.read = (): DocumentProgress | undefined => {
+      if (!selected() || item.platform !== platform || item.owner !== owner || item.expectedSize !== expected ||
+        item.tid !== record.tid || item.file !== record.file || Queue.documents.get(item) !== record ||
+        !Queue.unique(item) || owner && AccountStore.downloadId(platform) !== owner) return undefined
+      const total = item.expectedSize || item.total
+      if (item.phase === Phase.Done) {
+        if (!record.identity || !Queue.verify(item)) return undefined
+        const path = Queue.path(item)
+        try {
+          if (Queue.localVersion(fs.statSync(path)) !== record.identity) return undefined
+        } catch { return undefined }
+        return { state: 'ready', path, received: item.received, total: item.total }
+      }
+      if (item.phase === Phase.Invalid || item.phase === Phase.Lost) return undefined
+      return { state: item.phase === Phase.Failed ? 'failed' : item.phase === Phase.Paused ? 'paused' : 'running',
+        received: item.received, total }
+    }
+  }
+
+  static document(platform: string, owner: string, hint: OriginalHint): DocumentReceipt | undefined {
+    if (!Queue.initialized || !owner || !Queue.originals || !Queue.selectedOwner(platform, owner)) return undefined
+    const stamp = Queue.originals.documentStamp(platform, owner, hint)
+    if (!stamp) return undefined
+    for (let index = Queue.index.items.length - 1; index >= 0; index--) {
+      const task = Queue.index.items[index]
+      if (task.platform !== platform || task.owner !== owner || task.temporary || task.expectedSize !== hint.file.bytes) continue
+      if (task.phase === Phase.Done) {
+        if (Queue.documents.get(task)?.stamp !== stamp) continue
+      } else if (!task.original?.startsWith(stamp + '#') || !Queue.originals.valid(task)) continue
+      const result: DocumentReceipt = {}
+      Queue.attachDocument(task, result)
+      if (result.read?.()) return result
+    }
+    return undefined
+  }
+
   // Single originals commit immediately. A folder commits its staged items
   // together in finishBatch. Neither retains the listing or its access data.
   static async planOriginal(platform: string, owner: string, hint: OriginalHint, batch: Batch | undefined,
-    valid: () => boolean, destination?: string): Promise<boolean> {
+    valid: () => boolean, destination?: string, document?: DocumentReceipt): Promise<boolean> {
     if (!Queue.initialized) throw new Error('下载服务尚未就绪')
     const recovery = Queue.originals
     const row = hint.file
@@ -915,6 +1001,7 @@ export class Queue {
       Queue.firstSelf.set(item, { current: () => enabled === Queue.selfPreference && signed(),
         lanes: Queue.configuredLanes('quark_fast') })
     }
+    Queue.attachDocument(item, document)
     Queue.schedule(0)
     return true
   }
@@ -922,7 +1009,8 @@ export class Queue {
   static async add(url: string, name: string, headers: Record<string, string> = {}, batch?: Batch,
     expectedSize: number = 0, platform: string = '', owner: string = '',
     valid: () => boolean = () => true, refresh?: MediaRefresh, fast: boolean = false,
-    temporary: string = '', fastReason: string = '', original?: OriginalHint, destination?: string): Promise<void> {
+    temporary: string = '', fastReason: string = '', original?: OriginalHint, destination?: string,
+    document?: DocumentReceipt): Promise<void> {
     if (!Queue.initialized) throw new Error('下载服务尚未就绪')
     const selection = destination === undefined ? undefined : Queue.selections.get(destination)
     if (destination !== undefined && !selection) throw new Error('目录选择已失效，请重新选择')
@@ -1017,6 +1105,7 @@ export class Queue {
     } else if (!platform && !owner && Queue.options().parallel && !item.wifi && item.limit === 0 && Object.keys(headers).length === 0) {
       Queue.fast.set(item.tid, new Parallel(source, item))
     }
+    if (!batch) Queue.attachDocument(item, document)
     // Submit available slots before returning to the UI. A deferred timer can
     // be frozen immediately if the user switches to another app after tapping.
     await Queue.tick()
@@ -1165,6 +1254,7 @@ export class Queue {
           else if (!Queue.bound(item) || !OriginalFileCheck.same(item, path, identity)) {
             throw new Error('changed')
           } else if (Queue.originals?.matchesContent(item, md5)) {
+            Queue.rememberDocument(item)
             item.integrity = undefined
             item.original = undefined
             item.verifiedFile = identity
@@ -1213,6 +1303,7 @@ export class Queue {
         Queue.enqueueCheck(item)
         return
       }
+      Queue.rememberDocument(item, stat)
       item.original = undefined
       item.phase = Phase.Done
     } catch (_) {
@@ -1502,6 +1593,7 @@ export class Queue {
         item.retries--
         throw new Error('storage')
       }
+      Queue.rebindDocument(item, tid, file)
       reservation = ''
       source.accept(ticket, changed ? item : undefined, true)
       Queue.sources.delete(tid)
@@ -1586,6 +1678,7 @@ export class Queue {
       const ranges = item.rangeLanes ? new DriveRanges(Queue.ctx, config, item, item.rangeLanes, resolver,
         () => Queue.markSingle(item)) : undefined
       if (!Queue.save()) throw new Error('storage')
+      Queue.rebindDocument(item, tid, file)
       reservation = ''
       Queue.sources.set(item.tid, resolver)
       if (ranges) Queue.fast.set(item.tid, ranges)
@@ -2014,7 +2107,9 @@ export class Queue {
         Queue.index.items.some((row: Download) => row.tid === next) ||
         original !== Queue.originals?.redownload(item, next) || !same()) throw new Error('无法核对原下载任务')
       if (fs.accessSync(path)) fs.unlinkSync(path)
+      const previousTid = item.tid
       rebind(item)
+      Queue.rebindDocument(item, previousTid, item.file)
       item.retries = 0
       item.detail = ''
       item.transport = ''

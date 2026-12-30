@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
-import {extension, mimeOf, textDocumentName} from '../entry/src/main/ets/media/MediaFormat.ts'
+import {extension, mimeOf, textDocumentName, INLINE_DOCUMENT_LIMIT} from '../entry/src/main/ets/media/MediaFormat.ts'
 import { stripTypeScriptTypes } from 'node:module'
 
 const source = name => readFileSync(new URL('../entry/src/main/ets/'+name,import.meta.url),'utf8')
@@ -22,7 +22,7 @@ const panel = ['finishScan','stopBatch','downloadBatch','preview'].map(key => {
   return page.slice(start,page.indexOf('\n  }',start)+4)
 }).join('\n')
 const factory = new Function('AccountStore','DriveLogin','accountCookie','rcp','fs','hash','util','request',
-  'setTimeout','clearTimeout','touchFeedback','canList','WifiAccess','DriveRanges','extension','mimeOf','textDocumentName',
+  'setTimeout','clearTimeout','touchFeedback','canList','WifiAccess','DriveRanges','extension','mimeOf','textDocumentName','INLINE_DOCUMENT_LIMIT','DownloadDestination',
   stripTypeScriptTypes(modules+'\nconst withCloudProgress = folder => folder\nclass Panel {\n'+panel+'\n}',{mode:'transform'})+
   '\nreturn {Queue,Options,Phase,TemporaryCopies,ShareSession,ShareDownload,shareRoute,Personal,Panel}')
 const cookie = '__pus=onlyme; __puus=synthetic'
@@ -131,7 +131,8 @@ async function environment(item=selected, platform='quark'){
   }
   const api=factory(store,login,async()=>{s.accountReads=(s.accountReads??0)+1;return cookie},rcp,fs,hash,util,{agent},
     fn=>{if (fn.length===1) queueMicrotask(fn);else s.timers.add(fn);return fn},fn=>s.timers.delete(fn),()=>s.events.push('vibrate'),
-    ()=>false,{unmetered:()=>true},class{},extension,mimeOf,textDocumentName)
+    ()=>false,{unmetered:()=>true},class{},extension,mimeOf,textDocumentName,INLINE_DOCUMENT_LIMIT,
+    {choose:async()=>s.directory, same:(a,b)=>a.uri===b.uri, release:async()=>{}})
   const {Queue,Phase,TemporaryCopies,ShareSession,Panel}=api
   Queue.schedule=()=>{}
   Queue.start=async row=>{row.phase=Phase.Paused}
@@ -139,7 +140,7 @@ async function environment(item=selected, platform='quark'){
   TemporaryCopies.init(ctx)
   const link={platform,url:platform==='uc'?'https://drive.uc.cn/s/example':'https://pan.quark.cn/s/example',
     name:'',label:platform==='uc'?'UC 网盘':'夸克网盘',code:'test-code'}
-  const panel=Object.assign(new Panel(),{link,stack:[],session:new ShareSession(link),toast:v=>s.toasts.push(v),
+  const panel=Object.assign(new Panel(),{link,stack:[],openedDocuments:new WeakMap(),folderStamp:0,session:new ShareSession(link),toast:v=>s.toasts.push(v),
     requestLogin(files,preview){s.login=true;s.replay=[files,preview]},failure:e=>{s.error=e.message},onMedia(...params){s.opened=params},mediaFolder:()=>undefined})
   return Object.assign(s,api,{store,link,panel,run:()=>panel.downloadBatch([selected]),
     async sweep(){await TemporaryCopies.sweep(TemporaryCopies.ledger)},
@@ -561,4 +562,62 @@ test('guest renewals stay anonymous across preview and queue even when a local a
     await assert.rejects(renew(()=>true))
     assert.equal(s.events.filter(k=>k==='file/download').length,2)
   }
+})
+
+test('a long press download and a prompt preview of the same shared document bind one queue item',async()=>{
+  for(const choose of [false,true]){
+    const row={...selected,name:'notes.pdf'}
+    const s=await environment(row)
+    const model=s.panel
+    if(choose)s.directory={id:randomUUID(),label:'chosen',ino:'2395',uri:'file://docs/chosen'}
+    const adding=model.downloadBatch([row],false,[],choose)
+    await model.preview(row)
+    const displayed=s.opened
+    assert.equal(await adding,true,model.batchMessage)
+    assert.ok(displayed)
+    assert.equal(displayed[0],'')
+    assert.equal(displayed[9],undefined)
+    const receipt=displayed[10]
+    assert.ok(receipt.read())
+    await model.preview(row)
+    assert.equal(s.opened[10],receipt)
+    assert.equal(s.opened[9],undefined)
+    assert.equal(s.events.filter(v=>v==='share/sharepage/save').length,1)
+    assert.equal(s.Queue.all().length,1)
+    assert.deepEqual(s.toasts,['已加入下载列表'])
+  }
+})
+
+test('reopening a temporary-copy preview while its download commits does not replay a restore',async()=>{
+  const row={...selected,name:'notes.pdf',exactBytes:false}
+  const s=await environment(row)
+  await s.panel.preview(row)
+  assert.ok(s.opened,s.error)
+  const original=s.opened, receipt=original[10]
+  const adding=original[9](-1,receipt)
+  original[8]()
+  assert.equal(receipt.pending,true)
+  await s.panel.preview(row)
+  assert.equal(s.opened[10],receipt)
+  assert.equal(s.opened[9],undefined)
+  assert.equal(await s.panel.downloadBatch([row]),false)
+  assert.equal(await adding,true)
+  assert.equal(receipt.pending,false)
+  assert.ok(receipt.read())
+  assert.equal(s.events.filter(v=>v==='share/sharepage/save').length,1)
+  assert.equal(s.Queue.all().length,1)
+})
+
+test('cancelling a different destination leaves the prior verified document bound to the row',async()=>{
+  const row={...selected,name:'notes.pdf'}
+  const s=await environment(row)
+  assert.equal(await s.panel.downloadBatch([row]),true)
+  const prior=s.panel.openedDocuments.get(row).receipt
+  assert.equal(await s.panel.downloadBatch([row],false,[],true),false)
+  assert.equal(s.panel.openedDocuments.get(row).receipt,prior)
+  await s.panel.preview(row)
+  assert.equal(s.opened[10],prior)
+  assert.equal(s.events.filter(v=>v==='share/sharepage/save').length,1)
+  assert.equal(s.Queue.all().length,1)
+  assert.deepEqual(s.toasts,['已加入下载列表'])
 })

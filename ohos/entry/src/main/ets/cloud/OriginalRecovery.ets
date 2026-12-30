@@ -40,6 +40,11 @@ export class OriginalRecovery {
       downloadBinding(item, tid, file, receipt, stamp, route)
   }
 
+  documentStamp(platform: string, owner: string, hint: OriginalHint): string {
+    if (hint.file.folder || hint.file.downloadBlocked || hint.file.exactBytes === false) return ''
+    return originalStamp(platform, owner, hint.path, hint.file)
+  }
+
   capture(item: Download, hint: OriginalHint, lanes: number = 0): string {
     if (hint.file.bytes !== item.expectedSize || !item.owner || !item.file || !item.tid) return ''
     try {

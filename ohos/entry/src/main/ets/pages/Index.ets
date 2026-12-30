@@ -34,7 +34,7 @@ import { Link, parseLinks, kind, libraryLink, displayUrl, correctShareCode, reta
 import { Provider, providers } from '../core/Providers'
 import { Library, colors } from '../core/Library'
 import { CloudPanel } from '../cloud/CloudPanel'
-import { DownloadPlayback, FolderPlaylist, MediaRefresh } from '../media/MediaFormat'
+import { DocumentReceipt, DownloadPlayback, FolderPlaylist, MediaRefresh, SaveOriginal } from '../media/MediaFormat'
 import { MediaPanel, MediaItem } from '../media/MediaPanel'
 import { windowAppearance } from '../core/WindowAppearance'
 import { TransferPanel } from '../transfers/TransferPanel'
@@ -96,7 +96,8 @@ struct Index {
   private renewMedia?: MediaRefresh
   private downloading?: DownloadPlayback
   private mediaFolder?: FolderPlaylist
-  private downloadOriginal?: (index: number) => Promise<boolean>
+  private downloadOriginal?: SaveOriginal
+  private mediaDocument?: DocumentReceipt
   @State private mediaTitle: string = ''
   @State private preview: boolean = false
   @State private playlist: MediaItem[] = []
@@ -474,6 +475,7 @@ struct Index {
       this.downloading = undefined
       this.mediaFolder = undefined
       this.downloadOriginal = undefined
+      this.mediaDocument = undefined
       this.playlist = []
     }
     const page = names.includes('cloud') ? 'cloud' : names.includes('search') ? 'search' :
@@ -621,13 +623,15 @@ struct Index {
 
   private play(url: string, title: string, preview: boolean, headers?: Record<string, string>, bytes: number = 0,
     valid: () => boolean = () => true, refresh?: MediaRefresh, download?: DownloadPlayback,
-    folder?: FolderPlaylist, release?: () => void, original?: (index: number) => Promise<boolean>): void {
-    if (this.mediaUrl || !valid()) { release?.(); return }
+    folder?: FolderPlaylist, release?: () => void, original?: SaveOriginal,
+    document?: DocumentReceipt): void {
+    if (this.mediaUrl || this.mediaDocument || !valid()) { release?.(); return }
     this.releaseMedia = release
     this.mediaValid = valid
     this.renewMedia = refresh
     this.downloading = download
     this.downloadOriginal = original
+    this.mediaDocument = document
     this.mediaHeaders = headers ?? {}
     this.mediaSize = bytes
     this.mediaCloud = headers !== undefined
@@ -1606,8 +1610,8 @@ struct Index {
             onDownload: (url: string, title: string) => { this.add(url, title) },
             onMedia: (url: string, title: string, preview: boolean, headers: Record<string, string>, bytes: number,
               valid: () => boolean, refresh?: MediaRefresh, folder?: FolderPlaylist, release?: () => void,
-              original?: (index: number) => Promise<boolean>) =>
-              this.play(url, title, preview, headers, bytes, valid, refresh, undefined, folder, release, original) })
+              original?: SaveOriginal, document?: DocumentReceipt) =>
+              this.play(url, title, preview, headers, bytes, valid, refresh, undefined, folder, release, original, document) })
         } else if (name === 'background') {
           BackdropEditor({ initial: this.backdrop, initialDark: this.night(), screenWidth: this.screenWidth,
             screenHeight: this.screenHeight, close: () => this.routeBack('background'),
@@ -1619,7 +1623,8 @@ struct Index {
           MediaPanel({ url: this.mediaUrl, title: this.mediaTitle, preview: this.preview, playlist: this.playlist,
             appearance: windowAppearance, onCopyText: (content: string) => { this.copy(content, true) },
             headers: this.mediaHeaders, bytes: this.mediaSize, cloud: this.mediaCloud, valid: this.mediaValid,
-            refresh: this.renewMedia, download: this.downloading, folder: this.mediaFolder, onOriginal: this.downloadOriginal,
+            refresh: this.renewMedia, download: this.downloading, folder: this.mediaFolder,
+            onOriginal: this.downloadOriginal, document: this.mediaDocument,
             onBackReady: (handler: (() => boolean) | undefined) => { this.mediaBack = handler },
             onClose: () => this.routeBack('media') })
         }

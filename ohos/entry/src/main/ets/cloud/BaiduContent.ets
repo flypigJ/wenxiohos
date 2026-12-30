@@ -2,6 +2,7 @@
 // All redirects are resolved here. The player and transfer agent receive a
 // single checked HTTPS endpoint and must not forward credentials on redirect.
 import { rcp } from '@kit.RemoteCommunicationKit'
+import { BusinessError, deviceInfo } from '@kit.BasicServicesKit'
 import { baiduMedia } from './ContentLinks'
 import { DriveSource, exactLength } from './Files'
 
@@ -49,11 +50,24 @@ function baiduLocation(url: string, fields: rcp.ResponseHeaders): string {
 const baiduSample = 1024
 const badVideo = '百度未返回有效的原始视频，请刷新后重试'
 const badBaiduFile = '百度未返回有效的原文件，请刷新后重试'
+const baiduThrottle = '请求过于频繁，请稍后重试'
+
+interface BaiduReply {
+  statusCode: number
+  headers: rcp.ResponseHeaders
+}
+
+interface BaiduTrace {
+  status: number
+  headers?: rcp.ResponseHeaders
+  ambiguous: boolean
+}
 
 interface BaiduProbe {
-  reply: rcp.Response
+  reply: BaiduReply
   prefix: Uint8Array
   used: number
+  fullLength?: number
 }
 
 function baiduPrefix(probe: BaiduProbe): string {
@@ -64,6 +78,7 @@ function baiduPrefix(probe: BaiduProbe): string {
 }
 
 function baiduProbeLength(probe: BaiduProbe, expected: number): number {
+  if (probe.fullLength !== undefined && probe.fullLength === expected) return expected
   const status = probe.reply.statusCode
   const fields = probe.reply.headers
   const used = probe.used
@@ -82,6 +97,25 @@ function baiduProbeLength(probe: BaiduProbe, expected: number): number {
   return total
 }
 
+// A node may ignore Range. Only the complete, known original length and an
+// unambiguous HTTP 200 can certify a deliberately interrupted response.
+function checkedBaiduType(headers: rcp.ResponseHeaders, expected: number): string {
+  const type = responseField(headers, 'content-type').toLowerCase()
+  const mime = type.split(';')[0].trim()
+  const encoding = responseField(headers, 'content-encoding').toLowerCase()
+  const names = Object.keys(headers)
+  const office = /^application\/vnd\.openxmlformats-officedocument\.(?:wordprocessingml\.document|spreadsheetml\.sheet|presentationml\.presentation)$/.test(mime)
+  if (!Number.isSafeInteger(expected) || expected <= baiduSample ||
+    responseField(headers, 'content-length') !== String(expected) ||
+    (names.some((name: string) => name.toLowerCase() === 'content-encoding') && encoding !== 'identity') ||
+    !/^[a-z0-9.+_-]+\/[a-z0-9.+_-]+$/.test(mime) || (!office && /html|json|xml|mpegurl/.test(mime)) ||
+    names.some((name: string) =>
+      /^(?:content-range|transfer-encoding|location|content-location|refresh|retry-after|www-authenticate)$/i.test(name))) {
+    throw new Error(badBaiduFile)
+  }
+  return type
+}
+
 export class BaiduContent {
   private client?: rcp.Session
   private stopped: boolean = false
@@ -91,35 +125,83 @@ export class BaiduContent {
     try { this.client?.cancel() } catch {}
   }
 
-  private async peek(client: rcp.Session, url: string, headers: BaiduHeaders): Promise<BaiduProbe> {
+  private session(timeout: number, capture: boolean, trace: BaiduTrace): rcp.Session {
+    const events: rcp.HttpEventsHandler = {}
+    if (capture && deviceInfo.sdkApiVersion >= 20) {
+      events.onStatusCodeReceive = (status: number) => {
+        if (trace.status !== 0) trace.ambiguous = true
+        trace.status = status
+      }
+      events.onHeaderReceive = (fields: rcp.ResponseHeaders) => {
+        if (trace.headers) trace.ambiguous = true
+        trace.headers = fields
+      }
+    }
+    return rcp.createSession({ requestConfiguration: {
+      transfer: { autoRedirect: false, timeout: { connectMs: 8000, transferMs: timeout } },
+      tracing: { httpEventsHandler: events }
+    } })
+  }
+
+  private async peek(client: rcp.Session, url: string, headers: BaiduHeaders, trace: BaiduTrace,
+    expected: number): Promise<BaiduProbe> {
+    trace.status = 0
+    trace.headers = undefined
+    trace.ambiguous = false
     const fields: BaiduHeaders = { 'Range': 'bytes=0-' + (baiduSample - 1) }
     for (const name of Object.keys(headers)) fields[name] = headers[name]
     const request = new rcp.Request(url, 'GET', fields)
     const prefix = new Uint8Array(baiduSample)
-    let used = 0
+    let received = 0
+    let interrupted = false
+    let overflow = false
     request.destination = (chunk: ArrayBuffer): void => {
-      if (this.stopped || used > baiduSample) return
-      if (used + chunk.byteLength > baiduSample) {
-        used = baiduSample + 1
-        try { client.cancel(request) } catch {}
-        return
+      if (this.stopped || !chunk.byteLength) return
+      if (received < baiduSample) {
+        prefix.set(new Uint8Array(chunk, 0, Math.min(chunk.byteLength, baiduSample - received)), received)
       }
-      prefix.set(new Uint8Array(chunk), used)
-      used += chunk.byteLength
+      received += chunk.byteLength
+      if (received > baiduSample && !overflow) {
+        overflow = true
+        try {
+          client.cancel(request)
+          interrupted = true
+        } catch {
+          try { client.cancel() } catch {}
+        }
+      }
     }
-    const reply = await client.fetch(request)
+    let response: rcp.Response | undefined
+    try { response = await client.fetch(request) } catch (error) {
+      if (!interrupted || (error as BusinessError)?.code !== 1007900992) throw error as Error
+    }
     if (this.stopped) throw new Error('已停止')
-    if (used > baiduSample) throw new Error(badBaiduFile)
-    return { reply, prefix, used }
+    // The video node can throttle independently of the metadata endpoint.
+    // Preserve the batch stop reason even when its error page was truncated.
+    if (response?.statusCode === 429 || trace.status === 429) throw new Error(baiduThrottle)
+    if (received <= baiduSample && response) {
+      return { reply: { statusCode: response.statusCode, headers: response.headers }, prefix, used: received }
+    }
+    const observed = trace.headers
+    if (!interrupted || trace.ambiguous || trace.status !== 200 || !observed || received > expected) {
+      throw new Error(badBaiduFile)
+    }
+    const type = checkedBaiduType(observed, expected)
+    if (response && (response.statusCode !== 200 || received !== expected ||
+      checkedBaiduType(response.headers, expected) !== type)) throw new Error(badBaiduFile)
+    const result: BaiduProbe = { reply: { statusCode: 200, headers: observed }, prefix,
+      used: baiduSample, fullLength: expected }
+    const head = baiduPrefix(result)
+    if (!head || /^(?:[<\[{]|HTTP\/|#EXTM3U)/i.test(head)) throw new Error(badBaiduFile)
+    return result
   }
 
   async video(start: string, bytes: number, web: boolean, check: () => Promise<void>): Promise<DriveSource | undefined> {
     if (this.stopped || !baiduOriginal(start)) throw new Error(badVideo)
     const headers: BaiduHeaders = { 'User-Agent': web ? 'netdisk' :
       'com.android.chrome/131.0.6778.200 (Linux;Android 10) AndroidXMedia3/1.5.1', 'Accept-Encoding': 'identity' }
-    const client = rcp.createSession({ requestConfiguration: {
-      transfer: { autoRedirect: false, timeout: { connectMs: 8000, transferMs: 12000 } }
-    } })
+    const trace: BaiduTrace = { status: 0, ambiguous: false }
+    const client = this.session(12000, true, trace)
     this.client = client
     try {
       const seen = new Set<string>()
@@ -129,7 +211,7 @@ export class BaiduContent {
         await check()
         if (this.stopped) throw new Error('已停止')
         seen.add(url)
-        const probe = await this.peek(client, url, headers)
+        const probe = await this.peek(client, url, headers, trace, bytes)
         const reply = probe.reply
         if ([301, 302, 303, 307, 308].includes(reply.statusCode)) {
           url = baiduLocation(url, reply.headers)
@@ -156,9 +238,8 @@ export class BaiduContent {
   async resolve(start: string, bytes: number, headers: BaiduHeaders, name: string,
     check: () => Promise<void>, lengthKnown: boolean = bytes > 0, personal: boolean = false): Promise<string> {
     if (!baiduOriginal(start) || this.stopped) throw new Error('百度未提供可信的下载地址')
-    const client = rcp.createSession({ requestConfiguration: {
-      transfer: { autoRedirect: false, timeout: { connectMs: 8000, transferMs: 18000 } }
-    } })
+    const trace: BaiduTrace = { status: 0, ambiguous: false }
+    const client = this.session(18000, personal && lengthKnown && bytes > baiduSample, trace)
     this.client = client
     try {
       let url = start
@@ -170,7 +251,7 @@ export class BaiduContent {
         seen.add(url)
         // The signed PCS dispatcher serves GETs and may route HEAD differently.
         const dispatcher = /^https:\/\/(?:[a-z0-9.-]+\.)?(?:pcs\.baidu\.com|baidupcs\.com)(?::443)?\/(?:file\/|rest\/2\.0\/pcs\/file(?:\?|$))/i
-        const probe = personal && bytes > 0 && dispatcher.test(url) ? await this.peek(client, url, headers) : undefined
+        const probe = personal && bytes > 0 && dispatcher.test(url) ? await this.peek(client, url, headers, trace, bytes) : undefined
         const reply = probe ? probe.reply : await client.fetch(new rcp.Request(url, 'HEAD', headers))
         if (this.stopped) throw new Error('已停止')
         const status = reply.statusCode
@@ -179,7 +260,7 @@ export class BaiduContent {
           continue
         }
         if (status === 401) throw new Error('登录已过期，请重新登录')
-        if (status === 429) throw new Error('请求过于频繁，请稍后重试')
+        if (status === 429) throw new Error(baiduThrottle)
         // Some object stores explicitly disallow HEAD. An unredirected GET
         // is safe for the same, already validated download endpoint.
         if (!probe && (status === 405 || status === 501)) return url

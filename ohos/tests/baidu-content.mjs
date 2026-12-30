@@ -7,7 +7,7 @@ import { test } from 'node:test'
 const source = ['Files.ts','ContentLinks.ts','BaiduContent.ets','CookieDrive.ets']
   .map(name => readFileSync(new URL('../entry/src/main/ets/cloud/' + name, import.meta.url), 'utf8'))
   .join('\n').replace(/^import .+$/gm,'').replace(/^export /gm,'')
-const load = new Function('accountCookie','AccountStore','rcp','hash','util','WifiAccess',
+const load = new Function('accountCookie','AccountStore','rcp','hash','util','WifiAccess','deviceInfo',
   stripTypeScriptTypes(source, {mode:'transform'}) + '\nreturn CookieDrive')
 const id = '90071992547409937'
 const video = {fs_id:id,path:'/演示 + #1.mp4',server_filename:'演示 + #1.mp4',size:4096,isdir:0}
@@ -24,8 +24,8 @@ const sample = (total=4096) => ({
 const jpeg = () => ({...sample(),headers:{...sample().headers,'Content-Type':'image/jpeg'},
   chunks:[Buffer.concat([Buffer.from([255,216,255]),Buffer.alloc(1021)])]})
 
-function fixture(replies) {
-  const state = {version:0,calls:[],closed:0,cancelled:0}
+function fixture(replies, sdkApiVersion=26) {
+  const state = {version:0,calls:[],closed:0,cancelled:0,opened:0}
   const hash = {createHash(name) {
     const hash = createHash(name)
     return { update:data=>hash.update(Buffer.from(data)), digest:()=>hash.digest('hex') }
@@ -39,20 +39,34 @@ function fixture(replies) {
     Request:class { constructor(url,method,headers) { Object.assign(this,{url:new URL(url),method,headers}) } },
     createSession(config) {
       assert.equal(config.requestConfiguration.transfer.autoRedirect,false)
+      state.opened++
+      const events=config.requestConfiguration.tracing?.httpEventsHandler
+      let cancelled
       return {
-        close(){ state.closed++ }, cancel(){ state.cancelled++ },
+        close(){ state.closed++ }, cancel(request){ state.cancelled++; cancelled=request },
         async fetch(req) {
           assert.equal(req.url.protocol,'https:')
           state.calls.push(req)
           const next=replies.shift()
           const reply=typeof next==='function'?await next(state):next
           assert.ok(reply,'unexpected request')
-          for (const chunk of reply.chunks ?? []) req.destination?.(Uint8Array.from(chunk).buffer)
+          if(!reply.noStatus)events?.onStatusCodeReceive?.(reply.statusEvent??reply.http??200)
+          if(!reply.noHeaders)events?.onHeaderReceive?.(reply.headerEvent??reply.headers??{})
+          if(reply.extraStatus)events?.onStatusCodeReceive?.(reply.extraStatus)
+          if(reply.extraHeaders)events?.onHeaderReceive?.(reply.extraHeaders)
+          for (const chunk of reply.chunks ?? []) {
+            req.destination?.(Uint8Array.from(chunk).buffer)
+            if(cancelled===req) {
+              reply.afterCancel?.(state)
+              if(!reply.resolved)throw Object.assign(Error('interrupted'),{code:reply.failure??1007900992})
+              break
+            }
+          }
           return {statusCode:reply.http??200,headers:reply.headers??{},toString:()=>JSON.stringify(reply)}
         }
       }
     }
-  },hash,util,{unmetered:()=>!!state.wifi})
+  },hash,util,{unmetered:()=>!!state.wifi},{sdkApiVersion})
   state.drive=new CookieDrive('baidu',cookie)
   state.resolve=async(playback=false)=>{
     const [file]=await state.drive.list('0')
@@ -235,6 +249,81 @@ test('a video probe rejects a truncated body, HTML/JSON, badges, wrong range, do
   }
 })
 
+test('a 429 on the Baidu personal video probe stops both playback and download without another lookup',async()=>{
+  for(const playback of [true,false])for(const http of [401,403,429])for(const long of [false,true]){
+    const chunks=long?[...sample().chunks,Buffer.from('x')]:[]
+    const item=playback?video:{...video,size:999}
+    const state=fixture([listing(item),meta(item,cdn),{errno:0,dlink:dispatcher},{http,chunks}])
+    await assert.rejects(state.resolve(playback),error=>http===429 ? /过于频繁/.test(error.message) :
+      !/过于频繁|登录已过期/.test(error.message))
+    assert.equal(state.calls.length,4)
+    assert.deepEqual(state.drive.downloadHeaders(dispatcher),{})
+    assert.equal(state.opened,state.closed)
+  }
+})
+
+test('a personal original that ignores Range keeps only the checked 1 KiB prefix on API 20+',async()=>{
+  for(const api of [20,26])for(const item of [video,photo])for(const resolved of [true,false]) {
+    const media=item===video
+    const response=media?sample():jpeg()
+    const chunks=resolved?[Buffer.concat([...response.chunks,...response.chunks,...response.chunks,...response.chunks])]:
+      [...response.chunks,response.chunks[0]]
+    const state=fixture([listing(item),meta(item,cdn),...(media?[{errno:0,dlink:cdn}]:[]),
+      {http:200,headers:{'Content-Type':response.headers['Content-Type'],'Content-Length':[String(item.size)]},
+        chunks,resolved}],api)
+    const result=await state.resolve(media)
+    assert.equal(result.bytes,item.size)
+    assert.equal(result.url,cdn)
+    assert.equal(state.cancelled,1)
+    assert.equal(state.opened,state.closed)
+    assert.equal(state.calls.at(-1).headers.Range,'bytes=0-1023')
+    assert.equal(state.calls.length,media?4:3)
+  }
+})
+
+test('a bounded 200 is checked per redirect hop and an old device still accepts an exact 206',async()=>{
+  const original={http:200,headers:{'Content-Type':'video/mp4','Content-Length':'4096'},
+    chunks:[...sample().chunks,Buffer.from('x')]}
+  for(const response of [original,{...original,noHeaders:true},{...original,noStatus:true},sample()]){
+    const old=response.http===206
+    const state=fixture([listing(video),meta(video),{errno:0,dlink:dispatcher},
+      {http:302,headers:{Location:[cdn]}},response],old?19:26)
+    if(response.noHeaders||response.noStatus)await assert.rejects(state.resolve(true))
+    else assert.equal((await state.resolve(true)).url,cdn)
+    assert.equal(state.calls.length,5)
+    assert.equal(state.opened,state.closed)
+  }
+})
+
+test('a cancelled long response needs a single HTTP 200, exact identity, matching headers and a file prefix',async()=>{
+  for (const item of [video,photo]) {
+    const media=item===video
+    const response=media?sample():jpeg()
+    const headers={'Content-Type':response.headers['Content-Type'],'Content-Length':'4096'}
+    for (const change of [{api:19},{http:206},{http:302},{noStatus:true},{noHeaders:true},
+      {extraStatus:206},{extraHeaders:{'Content-Length':'4096'}},{failure:1007900028},{failure:1007900056},
+      {afterCancel:s=>s.drive.close()},{afterCancel:s=>s.version++},
+      {resolved:true,statusEvent:206},{resolved:true,headerEvent:{...headers,'Content-Length':'4095'}},
+      {chunks:[...response.chunks,...response.chunks,...response.chunks,...response.chunks,Buffer.from('extra')],joined:true},
+      ...['<html>login','{"error":"denied"}','#EXTM3U','\uFEFF  <!doctype html>'].map(prefix=>({
+        chunks:[Buffer.concat([Buffer.from(prefix),...response.chunks])]})),
+      ...[{'Content-Length':'4095'},{'Content-Length':'4097'},{'Content-Length':''},{'Content-Length':['4096','4096']},
+        {'Content-Encoding':''},{'Content-Type':['video/mp4','text/html']},{'Content-Type':'video/mp4, text/html'},
+        {'content-length':'4096'},{'Content-Encoding':'gzip'},{'Content-Range':'bytes 0-1023/4096'},
+        {'Transfer-Encoding':'chunked'},{Location:cdn},{'Content-Type':'text/html'},
+        {'Content-Type':'application/json'},{'Content-Type':'application/vnd.apple.mpegurl'}]
+        .map(h=>({headers:{...headers,...h}}))]){
+      const answer={http:200,headers,chunks:[...response.chunks,response.chunks[0]],...change}
+      if(answer.joined)answer.chunks=[Buffer.concat(answer.chunks)]
+      const state=fixture([listing(item),meta(item,cdn),...(media?[{errno:0,dlink:cdn}]:[]),answer],change.api)
+      await assert.rejects(state.resolve(media))
+      assert.deepEqual(state.drive.downloadHeaders(cdn),{})
+      assert.equal(state.opened,state.closed)
+      assert.equal(state.calls.length,media?4:3)
+    }
+  }
+})
+
 test('only the confirmed media API can supply a file after a playlist, the playlist itself never leaves the reader',async()=>{
   const manifest=Buffer.from('#EXTM3U\nhttps://invalid.example/media.ts')
   const state=fixture([listing(video),meta(video),{errno:0,dlink:dispatcher},
@@ -262,4 +351,25 @@ test('a closed drive cancels all pending probes and rejects late tickets before 
   await Promise.all([assert.rejects(first),assert.rejects(second)])
   assert.equal(state.cancelled,2)
   assert.deepEqual(state.drive.downloadHeaders(cdn),{})
+})
+
+test('Office Open XML originals survive ignored ranges without allowing XML or HTML error payloads', async()=>{
+  const types = {
+    docx: 'wordprocessingml.document',
+    xlsx: 'spreadsheetml.sheet',
+    pptx: 'presentationml.presentation'
+  }
+  for (const [ext, type] of Object.entries(types)) {
+    const item = {...photo, path: '/文档.'+ext, server_filename: '文档.'+ext}
+    const original = 'application/vnd.openxmlformats-officedocument.' + type
+    for (const mime of [original,'application/xml','application/problem+xml','text/html']) {
+      const chunks = [Buffer.from([80,75,3,4]),Buffer.from(source).subarray(0,1100)]
+      const state = fixture([listing(item),meta(item,cdn),
+        {http:200,headers:{'Content-Type':mime,'Content-Length':'4096'},chunks}])
+      if (mime === original) assert.equal((await state.resolve()).url,cdn)
+      else await assert.rejects(state.resolve())
+      assert.equal(state.cancelled,1)
+      assert.equal(state.opened,state.closed)
+    }
+  }
 })

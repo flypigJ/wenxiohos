@@ -43,12 +43,18 @@ export struct FileAction {
   @Prop icon: Resource = $r('sys.symbol.chevron_left')
   @Prop title: string = '返回'
   @Prop pill: boolean = false
+  @Prop stopping: boolean = false
   @Prop active: boolean = true
   action: () => void = () => {}
 
   build() {
     Button({ type: ButtonType.Capsule }) {
-      if (this.pill) {
+      if (this.stopping) {
+        Stack() {
+          LoadingProgress().width(34).height(34).color($r('app.color.link')).accessibilityLevel('no')
+          SymbolGlyph($r('sys.symbol.xmark')).fontSize(13).fontColor([$r('app.color.ink')])
+        }.width(40).height(40)
+      } else if (this.pill) {
         Text(this.title).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
           .maxLines(1).maxFontScale(1.25).padding({ left: 16, right: 16 })
       } else {

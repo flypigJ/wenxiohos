@@ -16,7 +16,7 @@ const method = name => {
 const code = ['core/Providers.ts','media/MediaFormat.ts','core/Links.ts','cloud/Files.ts','cloud/Capabilities.ts',
   'cloud/Personal.ets','cloud/Original.ets','cloud/PreviewDownload.ets'].map(read).join('\n')+
   '\nconst withCloudProgress = folder => folder\nclass Panel {\n'+['preview','previous'].map(method).join('\n')+'\n}'
-const create = new Function('CookieDrive','DriveLogin','AccountStore','ShareSession',
+const create = new Function('CookieDrive','DriveLogin','AccountStore','ShareSession','Queue',
   stripTypeScriptTypes(code,{mode:'transform'})+';return {Personal,Panel,originalFile,downloadRefresh,previewDownload}')
 
 const file = { id:'/offline.mp4',grant:'23456789012345678',bytes:64000,name:'offline.mp4',
@@ -37,10 +37,10 @@ function fixture() {
   class ShareSession {cancel(){} usesAccount(){return false}}
   const store={watching:()=>()=>s.active,ownerId:()=> 'local',downloadId:()=> 'local',expired:()=>false}
   const login={expired:()=>false}
-  const api=create(CookieDrive,login,store,ShareSession)
+  const api=create(CookieDrive,login,store,ShareSession,{document:(p,owner,hint)=>s.document?.(p,owner,hint)})
   const account=()=>new api.Personal('baidu',undefined,'fixture')
   login.open=async()=>Object.assign(account(),{connect:async()=>{}})
-  const panel=Object.assign(new api.Panel(),{link,stack:[],account:account(),drive:true,
+  const panel=Object.assign(new api.Panel(),{link,stack:[],account:account(),drive:true,openedDocuments:new WeakMap(),folderStamp:0,
     mediaFolder:()=>undefined,onMedia:(...args)=>s.events.push(args),failure:e=>s.failed.push(e.message)})
   return {api,s,panel}
 }
@@ -110,4 +110,60 @@ test('back during a Baidu opening cancels its request and keeps the browsing acc
   assert.deepEqual(s.failed,[])
   assert.deepEqual(s.events.map(e=>[e[1],e[2],e[0]]),[['report.pdf',true,'https://d.pcs.baidu.com/raw']])
   assert.equal(panel.pending,false)
+})
+
+test('a previously verified personal document opens the selected local original without requesting a new CDN link',async()=>{
+  const {s,panel}=fixture()
+  const row={...file,name:'report.pdf',id:'/report.pdf'}
+  s.document=(platform,owner,hint)=>{
+    assert.deepEqual([platform,owner,hint.file,hint.path],['baidu','local',row,[]])
+    return {read:()=>({state:'ready',path:'/app/selected-original.pdf',total:row.bytes})}
+  }
+  await panel.preview(row)
+  assert.equal(s.calls.length,0)
+  assert.equal(s.events.length,1)
+  // Only the live queue receipt may supply a path, including for external viewers.
+  assert.equal(s.events[0][0],'')
+  assert.equal(s.events[0][10].read().path,'/app/selected-original.pdf')
+  assert.equal(s.events[0][2],true)
+  assert.equal(s.events[0][9],undefined)
+})
+
+test('a large document opens its metadata before any ticket and follows only the current row in a share',async()=>{
+  for(const personal of [false,true]){
+    const {s,panel}=fixture()
+    const row={...file,name:'report.pdf',id:'/report.pdf',bytes:45*1024*1024}
+    panel.visible=[row]
+    if(!personal){
+      panel.drive=false
+      panel.account=undefined
+      panel.session={fork(){assert.fail('metadata must not start a transfer')}}
+    }
+    let saved=0
+    panel.downloadBatch=async (files,login,groups,chooseFolder,document)=>{
+      assert.equal(files[0],row)
+      assert.equal(chooseFolder,false)
+      saved++
+      document.read=()=>({state:'running',received:6,total:row.bytes})
+      return true
+    }
+    await panel.preview(row)
+    assert.equal(s.calls.length,0)
+    const turn=s.events[0],receipt=turn[10]
+    assert.equal(turn[0],'')
+    assert.equal(turn[4],row.bytes)
+    assert.equal(saved,0)
+    assert.equal(await turn[9](-1,receipt),true)
+    await panel.preview(row)
+    assert.equal(s.events[1][10],receipt)
+    assert.equal(s.events[1][9],undefined)
+    assert.equal(saved,1)
+    panel.folderStamp++
+    await panel.preview(row)
+    assert.notEqual(s.events[2][10],receipt)
+    assert.equal(await turn[9](-1,receipt),false)
+    await panel.preview({...row})
+    assert.notEqual(s.events[3][10],s.events[2][10])
+    assert.equal(s.calls.length+saved,1)
+  }
 })

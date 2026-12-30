@@ -51,11 +51,11 @@ import { DriveFile, fileKey, filterFiles, FileOrder, fileType, fileDate, changeD
 import { namePinyin } from './NameTransliterator'
 import { ShareSession } from './ShareSession'
 
-import { FolderPlaylist, MediaRefresh } from '../media/MediaFormat'
+import { DocumentReceipt, FolderPlaylist, INLINE_DOCUMENT_LIMIT, MediaRefresh, SaveOriginal, textDocumentName } from '../media/MediaFormat'
 import { folderPlaylist } from './FolderPlaylist'
 import { sharePlayback } from './SharePlayback'
 import { withCloudProgress } from './CloudProgress'
-import { previewDownload } from './PreviewDownload'
+import { PreviewOrigin, previewDownload } from './PreviewDownload'
 import { MAX_COPY_SELECTION } from './uploads/UploadFile'
 import { TemporaryCopies, TemporaryLease } from './TemporaryCopies'
 import { driveLength, MeasuredFile } from '../transfers/DriveLength'
@@ -63,6 +63,11 @@ import { downloadRefresh, mediaRefresh, originalFile } from './Original'
 import { canCopyDownload, copyableOriginal } from './DownloadLink'
 import { ucLabel, ucVideo } from './UcContent'
 import { UcPlayable } from './UcPlayable'
+
+interface OpenedDocument {
+  stamp: number
+  receipt: DocumentReceipt
+}
 
 interface FolderFrame { stamp: number, depth: number }
 
@@ -117,13 +122,14 @@ export struct CloudPanel {
   onDownload: (url: string, name: string) => void = () => {}
   onMedia: (url: string, name: string, preview: boolean, headers: Record<string, string>, bytes: number,
     valid: () => boolean, refresh?: MediaRefresh, folder?: FolderPlaylist, release?: () => void,
-    original?: (index: number) => Promise<boolean>) => void = () => {}
+    original?: SaveOriginal, document?: DocumentReceipt) => void = () => {}
   onCopy: (value: string, local?: boolean) => Promise<boolean> = () => Promise.resolve(false)
   @State private picking: boolean = false
   @State private chosen: string[] = []
   private pendingDownload: DriveFile[] = []
   private pendingGroups: DirectoryGroup[] = []
   private pendingPreview?: DriveFile
+  private openedDocuments: WeakMap<DriveFile, OpenedDocument> = new WeakMap<DriveFile, OpenedDocument>()
   private pendingRetry?: ShareRetry
   private shelf?: FileFavorites
   @State private savedFiles: FileFavorite[] = []
@@ -1592,7 +1598,7 @@ export struct CloudPanel {
   }
 
   private async downloadBatch(roots: DriveFile[], afterLogin: boolean = false,
-    groups: DirectoryGroup[] = [], chooseFolder: boolean = false): Promise<boolean> {
+    groups: DirectoryGroup[] = [], chooseFolder: boolean = false, document?: DocumentReceipt): Promise<boolean> {
     if (this.disposed || this.scanning || this.web || !roots.length) return false
     if (this.listingCurrent && !this.listingCurrent()) {
       this.toast('账号已变更，请重新打开网盘')
@@ -1605,6 +1611,21 @@ export struct CloudPanel {
     }
     const listing = roots.some((row: DriveFile) => row.folder)
     const single = roots.length === 1 && !listing
+    if (document && (!single || groups.length || chooseFolder)) return false
+    if (document && this.account) {
+      const prior = Queue.document(this.link.platform, AccountStore.downloadId(this.link.platform),
+        { file: roots[0], path: this.stack })
+      if (prior?.read) {
+        document.read = prior.read
+        return true
+      }
+    }
+    // Publish the in-flight handoff on the selected row before the first
+    // await. A preview opened while the queue commits must not restore again.
+    const track = single && !groups.length && kind(roots[0].name) === 'preview'
+    const previous = track ? this.openedDocuments.get(roots[0]) : undefined
+    if (previous && previous.stamp === this.folderStamp && previous.receipt.pending) return false
+    const receipt = document ?? (track ? {} as DocumentReceipt : undefined)
     const job = new FolderJob()
     const parent = this.session
     let session = parent?.fork() ?? new ShareSession(this.link)
@@ -1626,6 +1647,10 @@ export struct CloudPanel {
     let expired = false
     const title = roots.length === 1 ? roots[0].name : this.link.label + ' · ' + roots.length + ' 项'
     let destination: string | undefined = undefined
+    if (receipt) {
+      receipt.pending = true
+      this.openedDocuments.set(roots[0], { stamp: this.folderStamp, receipt })
+    }
     try {
       if (chooseFolder) {
         this.batchMessage = ''
@@ -1687,7 +1712,7 @@ export struct CloudPanel {
             if (drive) {
               owner = await AccountStore.downloadOwner(platform)
               if (!valid()) { job.cancel(); throw new Error('已停止') }
-              if (await Queue.planOriginal(platform, owner, { file: row, path }, single ? undefined : batch, valid, destination)) return
+              if (await Queue.planOriginal(platform, owner, { file: row, path }, single ? undefined : batch, valid, destination, receipt)) return
               if (!valid()) { job.cancel(); throw new Error('已停止') }
             }
             const issued = route ? await route.ticket(row, path) : undefined
@@ -1714,7 +1739,7 @@ export struct CloudPanel {
                 issued?.lease?.confirmed ? { file: issued.lease.item.file, path: issued.lease.item.path } : undefined
               await Queue.add(source.url, row.name, source.headers, single ? undefined : batch,
                 source.bytes ?? measured?.bytes ?? (row.exactBytes === false ? 0 : row.bytes), platform, owner, valid, refresh,
-                source.fast === true, issued?.lease?.id ?? '', source.fastReason ?? '', original, destination)
+                source.fast === true, issued?.lease?.id ?? '', source.fastReason ?? '', original, destination, receipt)
             } finally { issued?.lease?.release() }
           }, (n: number) => { if (listing && valid()) this.batchMessage = '已处理 ' + n + ' 个文件' }, valid,
           (error: Error) => {
@@ -1752,6 +1777,12 @@ export struct CloudPanel {
         promptLogin = !account && session.loginRequired && !afterLogin
       }
     } finally {
+      if (receipt) {
+        receipt.pending = false
+        if (!receipt.read && previous && this.openedDocuments.get(roots[0])?.receipt === receipt) {
+          this.openedDocuments.set(roots[0], previous)
+        }
+      }
       if (destination) {
         try { await Queue.closeFolder(destination) } catch { this.toast('未能释放下载目录授权') }
       }
@@ -2364,9 +2395,40 @@ export struct CloudPanel {
       this.toast('账号已变更，请重新打开网盘')
       return
     }
-    const session = this.session?.fork() ?? new ShareSession(this.link)
     const drive = this.account
     const active = AccountStore.watching(this.link.platform)
+    const listing = this.session
+    const entries = this.visible
+    const path = this.stack
+    const stamp = this.folderStamp
+    const action: PreviewOrigin = {
+      link: this.link, first: file, rows: entries, owner: '',
+      valid: (): boolean => !this.disposed && !this.web && active() && this.session === listing &&
+        this.account === drive && this.visible === entries && this.stack === path && this.folderStamp === stamp,
+      download: (row: DriveFile, receipt?: DocumentReceipt): Promise<boolean> =>
+        this.downloadBatch([row], afterLogin, [], false, receipt),
+      added: (): void => { touchFeedback(); this.toast('已加入下载列表') }
+    }
+    let document: DocumentReceipt | undefined = undefined
+    if (kind(file.name) === 'preview') {
+      const last = this.openedDocuments.get(file)
+      if (last && last.stamp === stamp && (last.receipt.pending || last.receipt.read?.())) document = last.receipt
+      if (!document && drive) {
+        document = Queue.document(this.link.platform, AccountStore.downloadId(this.link.platform), { file, path })
+      }
+      if (!document) document = last && last.stamp === stamp && !last.receipt.read ? last.receipt : {}
+      this.openedDocuments.set(file, { stamp, receipt: document })
+      const prior = document.read?.()
+      const large = file.exactBytes !== false && file.bytes > INLINE_DOCUMENT_LIMIT && !textDocumentName(file.name)
+      // A large document needs only its size until the user asks to
+      // download. Do not issue a link or create a temporary copy yet.
+      if (prior?.state === 'ready' || document.pending || large || (prior && !drive)) {
+        this.onMedia('', file.name, true, {}, prior?.total || file.bytes, active,
+          undefined, undefined, undefined, prior || document.pending ? undefined : previewDownload(action), document)
+        return
+      }
+    }
+    const session = this.session?.fork() ?? new ShareSession(this.link)
     this.reader = session
     this.pending = true
     this.batchMessage = '正在打开文件…'
@@ -2398,20 +2460,14 @@ export struct CloudPanel {
         issued?.refresh ?? (issued?.lease ? undefined : mediaRefresh(this.link, current, this.stack, drive, authenticated, active))
       const playable = kind(file.name) === 'media' ? withCloudProgress(folder, this.link, this.stack, this.visible,
         file, !!drive, authenticated, session.shareId) : folder
-      const listing = this.session
-      const entries = this.visible
-      const path = this.stack
-      const original = previewDownload({
-        link: this.link, first: file, rows: entries, folder: playable, player: playback,
-        owner: issued?.owner ?? '', lease: issued?.lease,
-        valid: (): boolean => !this.disposed && !this.web && active() && this.session === listing &&
-          this.account === drive && this.visible === entries && this.stack === path,
-        download: (row: DriveFile): Promise<boolean> => this.downloadBatch([row]),
-        added: (): void => { touchFeedback(); this.toast('已加入下载列表') }
-      })
+      action.folder = playable
+      action.player = playback
+      action.owner = issued?.owner ?? ''
+      action.lease = issued?.lease
+      const original = previewDownload(action)
       this.onMedia(source.url, file.name, kind(file.name) === 'preview', source.headers,
         source.bytes ?? (current.exactBytes === false ? 0 : current.bytes), active, renew, playable,
-        playback?.release ?? issued?.lease?.release, original)
+        playback?.release ?? issued?.lease?.release, original, document)
       handedOff = true
     } catch (err) {
       if (this.reader === session && !this.disposed) {
@@ -2922,8 +2978,8 @@ export struct CloudPanel {
   @Builder
   private header() {
     Row({ space: 8 }) {
-      FileAction({ title: this.picking ? '取消' : '返回',
-        icon: this.picking ? $r('sys.symbol.xmark') : $r('sys.symbol.chevron_left'),
+      FileAction({ title: this.scanning ? '停止添加' : this.picking ? '取消' : '返回',
+        stopping: this.scanning && !this.batchMessage, icon: this.picking ? $r('sys.symbol.xmark') : $r('sys.symbol.chevron_left'),
         action: () => { this.previous() } })
       Column() {
         Text(this.heading()).fontSize(20).fontWeight(FontWeight.Bold).maxLines(1)
@@ -2940,7 +2996,7 @@ export struct CloudPanel {
       } else if (this.picking) {
         FileAction({ title: this.chosen.length && this.chosen.length === this.selectionRows().length ? '取消全选' :
             this.pageState ? '选择已加载' : '全选',
-          pill: true, action: () => this.selectAll() })
+          pill: true, active: !this.scanning && !this.pending, action: () => this.selectAll() })
       } else if (this.fastShare()) {
         if (this.canSaveShare() && !this.error) { this.shareStar() }
       } else {

@@ -487,7 +487,7 @@ const ui = readFileSync(new URL('../entry/src/main/ets/media/Preview.ets', impor
   .split('  build() {')[0].replace(/^import .+$/gm, '').replace(/^export /gm, '')
   .replace(/@Component\s+struct /, 'class ').replace(/@(Prop|State) /g, '') + '\n}'
 const documentClass = new Function('OnlineReader', 'previewError', 'fs', 'fileUri', 'util', 'filePreview',
-  'pdfViewManager', 'pdfService', 'canIUse', stripTypeScriptTypes(formats + '\n' + ui, {mode:'transform'}) + '\nreturn DocumentPreview')
+  'pdfViewManager', 'pdfService', 'canIUse', stripTypeScriptTypes(formats + '\nconst displaySize=bytes=>String(bytes)\n' + ui, {mode:'transform'}) + '\nreturn DocumentPreview')
 
 test('native Office, PDF and image preview paths are local, bounded and cleaned up, including password retry', async () => {
   for (const ext of ['docx', 'pdf', 'png']) {
@@ -1007,4 +1007,149 @@ test('manual retry interrupted before ticket lookup resumes the same private see
   await p.onState(p.player,'prepared',p.generation)
   assert.deepEqual(actions,['release',23000,'play'])
   p.aboutToDisappear()
+})
+
+test('large remote PDFs wait for an explicit download, follow the exact queue receipt and use the local path for passwords',async()=>{
+  for(const outcome of ['done','back','background','removed','paused','failed','changed']){
+    const f=fixture(()=>assert.fail('a large file must not be read as one response'))
+    const calls=[]
+    const Doc=documentClass(f.OnlineReader,f.previewError,{}, {}, {}, {},{
+      PdfController:class{
+        async loadDocument(path,password){
+          calls.push([path,password])
+          return password==='valid'?0:1
+        }
+        releaseDocument(){}
+      }
+    },{ParseResult:{PARSE_SUCCESS:0,PARSE_ERROR_PASSWORD:1}},()=>true)
+    const doc=new Doc()
+    const total=50*1024*1024
+    let progress={state:'running',received:1024,total}
+    let adds=0
+    Object.assign(doc,{url:title,title:'report.pdf',headers:auth,cloud:true,bytes:total,canDownload:true,
+      onOriginal:async receipt=>{adds++;receipt.read=()=>progress;doc.added=true}})
+    doc.aboutToAppear()
+    await doc.load()
+    assert.equal(doc.nextAction,'open')
+    assert.equal(adds,0)
+    await doc.save(true)
+    assert.equal(doc.progress,1024)
+    assert.ok(doc.following)
+    await doc.save(true)
+    assert.equal(adds,1)
+    if(outcome==='back')doc.aboutToDisappear()
+    if(outcome==='background')doc.lifecycle.onApplicationBackground()
+    const local='/sandbox/downloads/selected.pdf'
+    progress=outcome==='removed'?undefined:['paused','failed'].includes(outcome)?
+      {state:outcome,total,received:1024}:{state:'ready',path:local,total,received:total}
+    doc.follow()
+    await flush()
+    if(outcome==='background'){
+      assert.deepEqual(calls,[])
+      doc.lifecycle.onApplicationForeground()
+      await flush()
+    }
+    if(['done','background','changed'].includes(outcome)){
+      assert.ok(doc.passwordRequired)
+      assert.equal(doc.pdfReady,false)
+      assert.deepEqual(calls,[[local,'']])
+      if(outcome==='changed')progress=undefined
+      doc.password='valid'
+      await doc.load()
+      if(outcome==='changed'){
+        assert.equal(calls.length,1)
+        assert.equal(doc.nextAction,'close')
+        assert.equal(doc.password,'')
+        assert.equal(doc.passwordRequired,false)
+      }else{
+        assert.deepEqual(calls,[[local,''],[local,'valid']])
+        assert.equal(doc.password,'')
+        assert.equal(doc.pdfReady,true)
+      }
+    }else{
+      assert.deepEqual(calls,[])
+      if(outcome!=='back')assert.equal(doc.nextAction,'close')
+    }
+    assert.equal(adds,1)
+    assert.equal(f.requests.length,0)
+    if(outcome!=='back')doc.aboutToDisappear()
+  }
+})
+
+test('renewed document tickets are released on success, rejection and abandoned preview',async()=>{
+  for(const outcome of ['ok','failed','back']){
+    const f=fixture(req=>outcome==='failed'?{statusCode:403,headers:{}}:range(req,new TextEncoder().encode('next')))
+    let releases=0
+    const doc=textPreview(f,async()=>{
+      if(outcome==='back')doc.aboutToDisappear()
+      return {...fresh,release:()=>{releases++}}
+    })
+    await doc.load(true)
+    assert.equal(releases,1)
+    assert.equal(f.requests.length,outcome==='back'?0:1)
+    if(outcome!=='back')doc.aboutToDisappear()
+    assert.equal(releases,1)
+  }
+})
+
+test('metadata-only preview does not start a write on entry, nor accept a stale path on encrypted document retry',async()=>{
+  const f=fixture(()=>assert.fail('a metadata page never requires a cloud fetch'))
+  const opened=[]
+  let current
+  const Doc=documentClass(f.OnlineReader,f.previewError,{}, {}, {}, {},{PdfController:class{
+    async loadDocument(path){opened.push(path);return 1}
+    releaseDocument(){}
+  }},{ParseResult:{PARSE_SUCCESS:0,PARSE_ERROR_PASSWORD:1}},()=>true)
+  const total=45*1024*1024,path='/sandbox/selected.pdf'
+  const info=new Doc()
+  Object.assign(info,{title:'report.pdf',url:'',bytes:total,cloud:true,document:{},canDownload:true,
+    onOriginal:async()=>assert.fail('no implicit download')})
+  info.aboutToAppear()
+  await info.load()
+  assert.equal(info.nextAction,'open')
+  assert.equal(info.following,false)
+  info.aboutToDisappear()
+  const reopened=new Doc()
+  current={state:'ready',total,received:total,path}
+  Object.assign(reopened,{title:'report.pdf',url:'',bytes:total,cloud:true,document:{read:()=>current}})
+  reopened.aboutToAppear()
+  assert.ok(reopened.following)
+  reopened.follow()
+  await flush()
+  assert.deepEqual(opened,[path])
+  assert.equal(reopened.passwordRequired,true)
+  current=undefined
+  reopened.password='local'
+  await reopened.load()
+  assert.equal(reopened.password,'')
+  assert.equal(reopened.passwordRequired,false)
+  assert.equal(reopened.nextAction,'close')
+  assert.deepEqual(opened,[path])
+  reopened.aboutToDisappear()
+  assert.equal(f.requests.length,0)
+})
+
+test('a document reopened during a queue commit waits for its receipt or stops on rollback',async()=>{
+  for (const committed of [false,true]) {
+    const f=fixture(()=>assert.fail('never reacquire the link'))
+    const opened=[]
+    const Doc=documentClass(f.OnlineReader,f.previewError,{}, {}, {}, {},{PdfController:class{
+      async loadDocument(path){opened.push(path);return 0}
+      releaseDocument(){}
+    }},{ParseResult:{PARSE_SUCCESS:0}},()=>true)
+    const receipt={pending:true},doc=new Doc(),path='/sandbox/selected.pdf'
+    Object.assign(doc,{url:'',title:'report.pdf',cloud:true,document:receipt})
+    doc.aboutToAppear()
+    doc.follow()
+    assert.ok(doc.following)
+    assert.deepEqual(opened,[])
+    if(committed)receipt.read=()=>({state:'ready',path,total:12,received:12})
+    receipt.pending=false
+    doc.follow()
+    await flush()
+    assert.equal(doc.following,false)
+    assert.deepEqual(opened,committed?[path]:[])
+    if(!committed)assert.equal(doc.nextAction,'close')
+    doc.aboutToDisappear()
+  }
 })

@@ -10,6 +10,24 @@ export interface DownloadPlayback {
   read: (offset: number, length: number, current: () => boolean) => Promise<ArrayBuffer>
 }
 
+// Only the queue may expose a completed local path. The preview observes
+// its exact task in memory without keeping a signed URL or a page listener.
+export const INLINE_DOCUMENT_LIMIT = 32 * 1024 * 1024
+
+export interface DocumentProgress {
+  state: 'running' | 'paused' | 'failed' | 'ready'
+  received: number
+  total: number
+  path?: string
+}
+
+export interface DocumentReceipt {
+  pending?: boolean
+  read?: () => DocumentProgress | undefined
+}
+
+export type SaveOriginal = (index: number, document?: DocumentReceipt) => Promise<boolean>
+
 // A ticket applies to just one attempt. Never merge it with an earlier
 // request's credentials or put it in a playlist or preferences.
 export interface MediaSourceTicket {

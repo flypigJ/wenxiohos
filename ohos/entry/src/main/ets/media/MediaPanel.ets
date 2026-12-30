@@ -18,7 +18,7 @@ import { common, ApplicationStateChangeCallback } from '@kit.AbilityKit'
 import { preferences } from '@kit.ArkData'
 import { PiPWindow, window, LengthMetrics } from '@kit.ArkUI'
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit'
-import { CloudMark, DownloadPlayback, FolderPlaylist, FolderSource, MediaItem, MediaRefresh, MediaSourceTicket, Caption, clock, extension, mimeOf, parseCaptions,
+import { CloudMark, DocumentReceipt, DownloadPlayback, SaveOriginal, FolderPlaylist, FolderSource, MediaItem, MediaRefresh, MediaSourceTicket, Caption, clock, extension, mimeOf, parseCaptions,
   captionAt } from './MediaFormat'
 import { DocumentPreview, online, openOutside, readBytes, decodeBytes } from './Preview'
 
@@ -52,7 +52,8 @@ export struct MediaPanel {
   download?: DownloadPlayback
   folder?: FolderPlaylist
   onCopyText: (content: string) => void = () => {}
-  onOriginal?: (index: number) => Promise<boolean>
+  onOriginal?: SaveOriginal
+  document?: DocumentReceipt
   @State private reservingOriginal: boolean = false
   @State private originalTasks: number[] = []
   appearance?: WindowAppearance
@@ -313,13 +314,13 @@ export struct MediaPanel {
     }
   }
 
-  private async saveOriginal(): Promise<void> {
+  private async saveOriginal(document?: DocumentReceipt): Promise<void> {
     const index = this.currentIndex
     if (!this.onOriginal || this.reservingOriginal || !this.cloud || this.download ||
       this.originalTasks.includes(index) || !this.authorized()) return
     this.reservingOriginal = true
     try {
-      const accepted = await this.onOriginal(index)
+      const accepted = await this.onOriginal(index, document)
       if (!this.gone && accepted) this.originalTasks = this.originalTasks.concat([index])
       else if (!accepted) this.tip('未能加入下载，请返回目录检查文件和账号')
     } catch { this.tip('未能获取原文件，请返回目录重试') }
@@ -1732,8 +1733,8 @@ export struct MediaPanel {
     if (this.preview && !this.download) {
       DocumentPreview({ title: this.title, url: this.url, headers: this.headers, bytes: this.bytes, cloud: this.cloud,
         valid: this.checkAccount, refresh: this.refresh, onClose: this.onClose, onCopyText: this.onCopyText,
-        canDownload: this.cloud && !!this.onOriginal, saving: this.reservingOriginal,
-        added: this.originalTasks.includes(-1), onOriginal: () => this.saveOriginal() })
+        canDownload: this.cloud && !!this.onOriginal, saving: this.reservingOriginal, document: this.document,
+        added: this.originalTasks.includes(-1), onOriginal: (document: DocumentReceipt) => this.saveOriginal(document) })
     } else {
       Row() {
         Column() {

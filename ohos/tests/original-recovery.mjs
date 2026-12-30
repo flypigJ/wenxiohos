@@ -9,7 +9,7 @@ import {readFileSync} from 'node:fs'
 const src=name=>readFileSync(new URL('../entry/src/main/ets/'+name,import.meta.url),'utf8')
   .replace(/^import .+$/gm,'').replace(/^export /gm,'')
 const code=['transfers/TransferModel.ts','transfers/DownloadSource.ets','transfers/RangeCheckpoint.ts',
-  'transfers/DriveRanges.ets','transfers/Queue.ets','cloud/OriginalRecovery.ets']
+  'transfers/DriveRanges.ets','transfers/OriginalFileCheck.ets','transfers/Queue.ets','cloud/OriginalRecovery.ets']
   .map(src).join('\n')
 const build=new Function('request','AccountStore','hash','util','fs','WifiAccess','TemporaryCopies',
   'originalStamp','validOriginalStamp','reopenOriginal','RangePool',
@@ -28,7 +28,7 @@ async function scenario({copy=false,original=true,range=false,expired=true,fast=
   const data=new Map([[root,'']])
   const fs={OpenMode:{},accessSync:key=>data.has(key),openSync:fd=>({fd}),fsyncSync(){},closeSync(){},
     writeSync(fd,b){if(s.fail)throw Error('storage');s.writes++;data.set(fd,Buffer.from(b).toString());return b.byteLength},
-    readTextSync:key=>data.get(key),statSync:key=>({size:data.get(key).length,ino:12n,mtimeNs:1n,ctimeNs:2n,isFile:()=>true}),
+    readTextSync:key=>data.get(key),statSync:key=>({size:data.get(key).length,ino:s.inode??12n,mtimeNs:1n,ctimeNs:2n,isFile:()=>true}),
     renameSync(a,b){data.set(b,data.get(a));data.delete(a)},
     async open(fd){return {fd}},async fsync(){},async close(){},async rename(a,b){this.renameSync(a,b)},
     unlinkSync:p=>{if(s.acceptNewSource&&p.endsWith('.part.ranges')){data.delete(p);return}throw Error('must not erase a partial')}}
@@ -107,6 +107,7 @@ async function scenario({copy=false,original=true,range=false,expired=true,fast=
     Object.assign(s,next,{item:next.Queue.all()[0]})
   }
   s.read=()=>data.get(filename)
+  s.complete=row=>data.set(root+'/'+row.file,{length:row.expectedSize})
   s.addCheckpoint=()=>data.set(root+'/'+s.initial.items[0].file+'.part.ranges','verified')
   s.partialRecord=async(tag='"original"')=>{
     await s.restart()
@@ -883,4 +884,62 @@ test('an expired range reservation resumes only the same resource after a verifi
       assert.ok(c.record(),mode)
     }
   }
+})
+
+test('document preview follows the exact committed original through OS handoff, completion and replacement',async()=>{
+  const s=await personalBatch(),q=s.Queue
+  const hint={file:{id:'first',name:'report.pdf',bytes:32*1024*1024,grant:'private-item'},path:[]}
+  const receipt={}
+  s.fail=true
+  await assert.rejects(q.planOriginal('quark',owner,hint,undefined,()=>true,undefined,receipt),/保存|空间/)
+  assert.equal(receipt.read,undefined)
+  s.fail=false
+  assert.equal(await q.planOriginal('quark',owner,hint,undefined,()=>true,undefined,receipt),true)
+  const row=q.all()[0]
+  assert.equal(receipt.read().state,'running')
+  assert.equal(q.document('quark',owner,hint).read().state,'running')
+  assert.equal(q.document('quark',owner,{...hint,file:{...hint.file,id:'second'}}),undefined)
+  assert.equal(q.document('quark',owner,{...hint,file:{...hint.file,downloadBlocked:true}}),undefined)
+  await q.tick()
+  await tick()
+  assert.equal(row.tid,'job0')
+  row.phase=s.Phase.Paused
+  assert.equal(receipt.read().state,'paused')
+  row.phase=s.Phase.Failed
+  assert.equal(receipt.read().state,'failed')
+  s.complete(row)
+  q.checkFile(row)
+  assert.equal(row.phase,s.Phase.Done)
+  assert.equal(receipt.read().path,q.path(row))
+  assert.equal(q.document('quark',owner,hint).read().path,q.path(row))
+  assert.equal(row.original,undefined)
+  assert.ok(q.save())
+  assert.ok(!s.read().includes(unchanged))
+  s.inode=21n
+  assert.equal(receipt.read(),undefined)
+  assert.equal(q.document('quark',owner,hint),undefined)
+  s.inode=12n
+  s.revision++
+  assert.equal(receipt.read(),undefined)
+  s.active='another'
+  assert.equal(q.document('quark',owner,hint),undefined)
+  assert.equal(s.requests,1)
+})
+
+test('a live document receipt never follows an unrelated row even if the replacement has the same name and size',async()=>{
+  const s=await personalBatch(),q=s.Queue,receipt={}
+  q.tick=async()=>{}
+  await q.add('https://cdn.quark.cn/file','report.pdf',{},undefined,bytes,'quark',owner,()=>true,
+    undefined,false,'','',undefined,undefined,receipt)
+  const row=q.all()[0]
+  assert.equal(receipt.read().state,'running')
+  s.complete(row)
+  q.checkFile(row)
+  assert.equal(receipt.read().state,'ready')
+  s.inode=29n
+  assert.equal(receipt.read(),undefined)
+  s.inode=12n
+  assert.equal(receipt.read().state,'ready')
+  q.index.items=[{...row}]
+  assert.equal(receipt.read(),undefined)
 })

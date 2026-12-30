@@ -1,3 +1,5 @@
+import { PdfControls } from './PdfControls'
+import { displaySize } from '../transfers/TransferModel'
 import { TextPreview } from './TextPreview'
 import { pressLight } from '../core/TouchLight'
 import { fileIo as fs, fileUri } from '@kit.CoreFileKit'
@@ -7,7 +9,7 @@ import { filePreview } from '@kit.PreviewKit'
 import { OnlineReader, privateSource, previewError } from './OnlineReader'
 import { util } from '@kit.ArkTS'
 import { pdfViewManager, PdfView, pdfService } from '@kit.PDFKit'
-import { MediaRefresh, MediaSourceTicket, mimeOf, extension, officeFormat, textDocumentName } from './MediaFormat'
+import { DocumentProgress, DocumentReceipt, INLINE_DOCUMENT_LIMIT, MediaRefresh, MediaSourceTicket, mimeOf, extension, officeFormat, textDocumentName } from './MediaFormat'
 
 export function online(path: string): boolean {
   return path.startsWith('https://') || path.startsWith('http://')
@@ -126,7 +128,18 @@ export struct DocumentPreview {
   @Prop canDownload: boolean = false
   @Prop saving: boolean = false
   @Prop added: boolean = false
-  onOriginal: () => void = () => {}
+  onOriginal: (document: DocumentReceipt) => Promise<void> = async () => {}
+  document?: DocumentReceipt
+  private receipt: DocumentReceipt = {}
+  @State private localPath: string = ''
+  private followTimer: number = -1
+  private foreground: boolean = true
+  private stopRenewal?: () => void
+  @State private following: boolean = false
+  @State private progress: number = 0
+  @State private total: number = 0
+  @State private nextAction: 'retry' | 'save' | 'open' | 'close' = 'retry'
+  @State private pdfReady: boolean = false
   @State private mime: string = ''
   @State private text: string = ''
   @State private encoding: string = ''
@@ -155,18 +168,32 @@ export struct DocumentPreview {
   private disposed: boolean = false
   private generation: number = 0
   private lifecycle: ApplicationStateChangeCallback = {
-    onApplicationForeground: () => {},
+    onApplicationForeground: () => {
+      this.foreground = true
+      if (this.following && !this.loading) this.follow()
+    },
     onApplicationBackground: () => {
+      this.foreground = false
+      clearTimeout(this.followTimer)
       this.generation++
+      this.cancelRenewal()
       this.reader?.cancel()
     }
+  }
+
+  private cancelRenewal(): void {
+    const cancel = this.stopRenewal
+    this.stopRenewal = undefined
+    try { cancel?.() } catch {}
   }
 
   aboutToAppear(): void {
     const ext = extension(this.title, this.url)
     this.mime = textDocumentName(this.title) ? 'text/plain' : mimeOf(ext)
     this.office = this.mime !== 'text/plain' && officeFormat(ext)
-    if (online(this.url)) {
+    if (this.document) this.receipt = this.document
+    if ((this.receipt.pending || this.receipt.read) && !online(this.url)) this.following = true
+    if (online(this.url) || this.document) {
       try { this.context().getApplicationContext().on('applicationStateChange', this.lifecycle) } catch {}
     }
   }
@@ -174,7 +201,10 @@ export struct DocumentPreview {
   aboutToDisappear(): void {
     this.disposed = true
     try { this.context().getApplicationContext().off('applicationStateChange', this.lifecycle) } catch {}
+    this.cancelRenewal()
     this.reader?.close()
+    clearTimeout(this.followTimer)
+    this.receipt = {}
     clearTimeout(this.officeTimer)
     this.password = ''
     if (this.officeOpen) filePreview.closePreview(this.context()).catch(() => {})
@@ -249,6 +279,8 @@ export struct DocumentPreview {
     const uri = displayUri(path)
     if (!await filePreview.canPreview(context, uri)) throw new Error('office')
     if (this.disposed || !this.valid()) return
+    if (!this.foreground) throw new Error('cancelled')
+    if (this.localPath && this.readReceipt()?.path !== path) throw new Error('changed')
     await filePreview.openPreview(context, { uri, title: this.title, mimeType: this.mime })
     if (this.disposed || !this.valid()) {
       await filePreview.closePreview(context).catch(() => {})
@@ -259,6 +291,7 @@ export struct DocumentPreview {
   }
 
   private async loadPdf(path: string): Promise<void> {
+    this.pdfReady = false
     const password = this.password
     this.password = ''
     this.passwordRequired = false
@@ -275,6 +308,7 @@ export struct DocumentPreview {
       this.passwordRequired = true
       this.status = password ? '密码不正确，请重试' : '请输入文档密码'
     } else if (result !== pdfService.ParseResult.PARSE_SUCCESS) this.status = '无法打开此 PDF'
+    else this.pdfReady = true
   }
 
   private showDocument(bytes: Uint8Array, partial: boolean): void {
@@ -282,6 +316,67 @@ export struct DocumentPreview {
     this.text = document.text
     this.encoding = document.encoding
     this.truncated = document.partial
+  }
+
+  private readReceipt(): DocumentProgress | undefined {
+    try { return this.receipt.read?.() } catch { return undefined }
+  }
+
+  // The transfer belongs to the queue. Leaving this page only ends the
+  // observation. Never start or resume a paused task from a timer.
+  private follow(): void {
+    clearTimeout(this.followTimer)
+    if (this.disposed || !this.foreground || !this.following || !this.valid()) return
+    const current = this.readReceipt()
+    if (current?.state === 'running' || !current && this.receipt.pending) {
+      this.progress = current?.received ?? 0
+      this.total = current?.total ?? 0
+      this.followTimer = setTimeout(() => this.follow(), 600)
+      return
+    }
+    this.following = false
+    if (current?.state === 'ready' && current.path) {
+      this.localPath = current.path
+      this.load()
+      return
+    }
+    this.nextAction = 'close'
+    this.status = current?.state === 'paused' ? '下载已暂停，可在传输页继续' :
+      current?.state === 'failed' ? '下载失败，可在传输页重试' : '文件或下载任务已变更'
+  }
+
+  private async save(open: boolean): Promise<void> {
+    if (this.disposed || !this.valid() || !this.canDownload || this.saving || this.following) return
+    if (!open && this.receipt.read) {
+      const progress = this.readReceipt()
+      const feedback = progress?.state === 'paused' ? '下载已暂停，可在传输页继续' :
+        progress?.state === 'failed' ? '下载失败，可在传输页重试' :
+          progress?.state === 'ready' ? '已下载，可在传输页打开' : progress ? '已加入下载列表' : '文件或下载任务已变更'
+      this.getUIContext().getPromptAction().showToast({ message: feedback })
+      return
+    }
+    if (!this.receipt.read && !this.added) {
+      try { await this.onOriginal(this.receipt) } catch { return }
+    }
+    if (this.disposed || !this.valid() || !this.receipt.read) return
+    if (open) {
+      this.status = ''
+      this.following = true
+      this.follow()
+    } else if (this.nextAction === 'save') this.nextAction = 'close'
+  }
+
+  private loadFailure(reason: string): void {
+    this.password = ''
+    this.passwordRequired = false
+    this.status = reason === 'cancelled' ? '预览已暂停' : previewError(reason)
+    const canFetch = this.canDownload && (online(this.url) || !this.url && this.cloud) && !this.localPath
+    if ((reason === 'limit' || reason === 'range') && canFetch) {
+      this.nextAction = this.added && !this.receipt.read ? 'close' : 'open'
+      this.status = this.bytes > 0 ? displaySize(this.bytes) : '请先下载完整文件'
+    } else if (['office', 'binary', 'archive', 'encoding', 'limit', 'range', 'changed'].includes(reason)) {
+      this.nextAction = canFetch && !this.added && reason !== 'changed' ? 'save' : 'close'
+    }
   }
 
   private async load(retry: boolean = false): Promise<void> {
@@ -292,22 +387,32 @@ export struct DocumentPreview {
     if (!asText && !asPdf && !asImage && !this.office) return
     this.loading = true
     this.status = ''
-    const limit = (asText ? 2 : 32) * 1024 * 1024
+    this.nextAction = 'retry'
+    let renewed: MediaSourceTicket | undefined = undefined
+    const limit = asText ? 2 * 1024 * 1024 : INLINE_DOCUMENT_LIMIT
     try {
       if (this.office && !canIUse('SystemCapability.FileManagement.FilePreview.Core')) throw new Error('office')
+      let path = this.localPath || this.url
+      if (!path) throw new Error('limit')
+      if (this.localPath && this.readReceipt()?.path !== path) throw new Error('changed')
       if (asPdf && this.passwordRequired) {
-        await this.loadPdf(this.tmp || this.url)
+        await this.loadPdf(this.tmp || path)
         return
       }
       this.clearTemporary()
-      let path = this.url
-      if (online(this.url)) {
+      if (online(path)) {
+        if (!asText && this.bytes > limit) throw new Error('limit')
         const serial = ++this.generation
         const current = (): boolean => !this.disposed && serial === this.generation && this.valid()
         let ticket: MediaSourceTicket = { url: this.url, headers: this.headers, bytes: this.bytes }
         if (retry && this.cloud && this.refresh) {
-          ticket = await OnlineReader.renew(this.refresh, current, this.bytes)
+          renewed = await OnlineReader.renew(this.refresh, current, this.bytes, (cancel: () => void) => {
+            if (current()) this.stopRenewal = cancel
+            else cancel()
+          })
+          this.stopRenewal = undefined
           if (!current()) throw new Error('cancelled')
+          ticket = renewed
         }
         const reader = new OnlineReader(ticket.url, ticket.headers, this.cloud, current)
         this.reader = reader
@@ -320,6 +425,7 @@ export struct DocumentPreview {
         }
         if (!block.data.byteLength) throw new Error('empty')
         path = await this.temporary(block.data)
+        if (!current()) { this.clearTemporary(); throw new Error('cancelled') }
       } else if (asText) {
         const bytes = await readBytes(path, limit + 1)
         if (!this.disposed && this.valid()) this.showDocument(bytes.subarray(0, limit), bytes.byteLength > limit)
@@ -330,12 +436,11 @@ export struct DocumentPreview {
       else if (asPdf) await this.loadPdf(path)
       else if (this.office) await this.openOffice(path)
     } catch (err) {
-      if (!this.disposed) {
-        const reason = (err as Error).message
-        this.status = reason === 'cancelled' ? '预览已暂停' : previewError(reason)
-      }
+      if (!this.disposed) this.loadFailure((err as Error).message)
     } finally {
+      this.stopRenewal = undefined
       this.reader?.close()
+      try { renewed?.release?.() } catch {}
       this.reader = undefined
       if (!this.disposed) this.loading = false
       else this.clearTemporary()
@@ -356,17 +461,22 @@ export struct DocumentPreview {
         IconAction({ action: () => this.onClose() })
         Text(this.title).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           .fontWeight(FontWeight.Bold).fontSize(20).fontColor($r('app.color.ink')).layoutWeight(1)
-        if (this.canDownload) {
+        if (this.canDownload && !this.following && this.nextAction !== 'open' && this.nextAction !== 'save') {
           IconAction({ glyph: this.added ? $r('sys.symbol.checkmark_circle') : $r('sys.symbol.arrow_down_circle'),
-            label: this.added ? '已加入下载' : '下载原件', action: () => this.onOriginal() })
+            label: this.added ? '已加入下载' : '下载原件', action: () => this.save(false) })
             .enabled(!this.saving && !this.added)
         }
-        if (!privateSource(this.url, this.headers, this.cloud) || !online(this.url)) {
+        if (this.localPath || (this.url && (!privateSource(this.url, this.headers, this.cloud) || !online(this.url)))) {
           IconAction({ glyph: $r('sys.symbol.share'), label: '其他应用', action: () => {
             this.getUIContext().showAlertDialog({ title: '允许其他应用读取此文件？', message: this.title,
               primaryButton: { value: '取消', action: () => {} },
               secondaryButton: { value: '打开', action: () => {
-                openOutside(this.getUIContext().getHostContext() as common.UIAbilityContext, this.url, this.mime)
+                if (this.disposed || !this.valid()) return
+                if (this.localPath && this.readReceipt()?.path !== this.localPath) {
+                  this.getUIContext().getPromptAction().showToast({ message: '文件或下载任务已变更' })
+                  return
+                }
+                openOutside(this.getUIContext().getHostContext() as common.UIAbilityContext, this.localPath || this.url, this.mime)
                   .catch(() => this.getUIContext().getPromptAction().showToast({ message: '未找到可打开该文件的应用' }))
               } } })
           } })
@@ -400,7 +510,18 @@ export struct DocumentPreview {
         } else if (!this.office && !this.mime.startsWith('image/')) {
           Text('该格式请用其他应用打开').fontColor($r('app.color.muted'))
         }
-        if (this.loading || (this.officeOpen && !this.status)) {
+        if (this.following) {
+          Column({ space: 12 }) {
+            if (this.total > 0) {
+              Progress({ value: this.progress, total: this.total, type: ProgressType.Linear })
+                .width('100%').color($r('app.color.link'))
+              Text(displaySize(this.progress) + ' / ' + displaySize(this.total))
+                .fontSize(14).fontColor($r('app.color.muted'))
+            } else {
+              LoadingProgress().width(38).height(38).color($r('app.color.link'))
+            }
+          }.width('80%').constraintSize({ maxWidth: 320 })
+        } else if (this.loading || (this.officeOpen && !this.status)) {
           LoadingProgress().width(38).height(38).color($r('app.color.link'))
         } else if (this.status.length > 0) {
           Column({ space: 12 }) {
@@ -410,13 +531,25 @@ export struct DocumentPreview {
                 .maxLength(512).enableAutoFill(false).onChange((text: string) => { this.password = text })
                 .onSubmit(() => { this.load() })
             }
-            Button(this.passwordRequired ? '打开' : '重试').attributeModifier(pressLight)
-              .onClick(() => { this.load(true) })
+            Button(this.passwordRequired ? '打开' : this.nextAction === 'open' ? '下载并预览' :
+              this.nextAction === 'save' ? '下载原件' : this.nextAction === 'close' ? '返回' : '重试')
+              .attributeModifier(pressLight).enabled(!this.saving)
+              .onClick(() => {
+                if (this.nextAction === 'open' || this.nextAction === 'save') this.save(this.nextAction === 'open')
+                else if (this.nextAction === 'close') this.onClose()
+                else this.load(true)
+              })
           }.padding(18).margin(16).constraintSize({ maxWidth: 400 })
             .backgroundColor($r('app.color.start_window_background')).borderRadius(16)
         }
       }.layoutWeight(1).width('100%').clip(true).backgroundColor($r('app.color.surface'))
+      if (this.pdfReady && !this.status) {
+        PdfControls({ controller: this.pdf, valid: () => !this.disposed && this.valid() })
+      }
     }.width('100%').height('100%').backgroundColor($r('app.color.start_window_background'))
-    .onAppear(() => { this.load() })
+    .onAppear(() => {
+      if (this.following) this.follow()
+      else this.load()
+    })
   }
 }
