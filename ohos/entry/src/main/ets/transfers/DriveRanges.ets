@@ -89,6 +89,7 @@ export class DriveRanges {
   private item: Download
   private lanes: number
   private systemLanes: number = 0
+  private reportedMismatch: boolean = false
   private probe: number = PROBE_SIZE
   private block: number
   private validator: string = ''
@@ -193,7 +194,7 @@ export class DriveRanges {
   }
 
   private chooseBlock(): void {
-    const preferred = this.pool || this.systemLanes > 8 ? this.streamingBlock() : BLOCK_SIZE
+    const preferred = (this.pool || this.systemLanes > 8) ? this.streamingBlock() : BLOCK_SIZE
     if (!this.done) {
       this.block = preferred
       return
@@ -208,8 +209,29 @@ export class DriveRanges {
   }
 
   private accepts(res: request.agent.HttpResponse, piece: ByteSlice): boolean {
-    return this.check(res.statusCode, headerValue(res, 'content-encoding'), headerValue(res, 'content-range'),
+    const range = headerValue(res, 'content-range')
+    const accepted = this.check(res.statusCode, headerValue(res, 'content-encoding'), range,
       headerValue(res, 'etag'), headerValue(res, 'last-modified'), headerValue(res, 'date'), piece)
+    if (!accepted && res.statusCode === 206 && !this.changed && piece.first > 0 &&
+      this.item.rangeReason === 'range-mismatch' && this.validator) {
+      // A partial reply is never written unless the entire requested
+      // interval was returned. Only a well-formed response for the same
+      // entity and same total may trigger one clean re-fetch.
+      const span = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(range)
+      if (!this.reportedMismatch) {
+        this.reportedMismatch = true
+        // Record only the relationship of the bounds. Never log URLs,
+        // headers, byte counts, filenames or task identifiers.
+        const start = !span ? 'unknown' : Number(span[1]) === piece.first ? 'same' :
+          Number(span[1]) < piece.first ? 'earlier' : 'later'
+        const end = !span ? 'unknown' : Number(span[2]) === piece.last ? 'same' :
+          Number(span[2]) < piece.last ? 'earlier' : 'later'
+        console.warn('WenxiRange rejected start=' + start + ' end=' + end)
+      }
+      if (span && Number(span[3]) === this.item.total && Number(span[1]) <= Number(span[2]) &&
+        Number(span[2]) < this.item.total) throw new Error('wrong-interval')
+    }
+    return accepted
   }
 
   private check(status: number, coding: string, range: string, tag: string, modified: string,
@@ -299,7 +321,12 @@ export class DriveRanges {
       task.on('response', (response: request.agent.HttpResponse) => {
         if (settled) return
         if (piece.first === 0) this.probeResult(response.statusCode, response.version)
-        try { accepted = this.accepts(response, piece) } catch { accepted = false }
+        try {
+          accepted = this.accepts(response, piece)
+        } catch (error) {
+          finish(false, (error as Error).message === 'wrong-interval' ? 'wrong-interval' : 'invalid')
+          return
+        }
         if (!accepted) {
           const code = response.statusCode
           let limited = code === 429
@@ -358,8 +385,22 @@ export class DriveRanges {
     const pool = this.pool
     if (!this.retry) throw new Error('cancelled')
     try {
-      await this.retry.request<void>(index, () => pool ? this.pooled(fd, index, piece, pool) :
-        this.scheduledRange(fd, index, piece))
+      let repeated = false
+      const previous = this.item.rangeReason
+      await this.retry.request<void>(index, async (): Promise<void> => {
+        if (pool) return this.pooled(fd, index, piece, pool)
+        try {
+          await this.scheduledRange(fd, index, piece)
+        } catch (err) {
+          if ((err as Error).message !== 'wrong-interval') throw err as Error
+          if (repeated || !this.item.retryLimit || this.changed || this.stopped || this.failed) throw new Error('invalid')
+          repeated = true
+          throw new Error('transient')
+        }
+      })
+      if (repeated && !this.failed && !this.changed && this.item.rangeReason === 'range-mismatch') {
+        this.item.rangeReason = previous === 'range-mismatch' ? '' : previous
+      }
     } catch (error) {
       if (pool?.disconnected) {
         this.networkLost = true
@@ -379,9 +420,6 @@ export class DriveRanges {
     }
   }
 
-  // Keep a small checkpoint unit for high-concurrency agents. Coalesce
-  // adjacent gaps for throughput, then shorten requests near the end so
-  // the last active connection cannot monopolize a large remaining tail.
   private agentLimit(cap: number): number {
     // Small jobs fit in one legacy wave. Avoid a large task-creation
     // cost for a file already covered by at most eight requests.
@@ -389,6 +427,8 @@ export class DriveRanges {
     return Math.min(cap, SystemRangeBudget.limit, Math.floor(this.item.total / (4 * 1024 * 1024)))
   }
 
+  // Coalesce adjacent gaps, shortening the last wave so a single
+  // connection cannot monopolize a large tail.
   private systemSpan(remaining: number): number {
     if (this.systemLanes <= 8) return BLOCK_SIZE
     const budget = Math.floor(SystemRangeBudget.scratch / this.systemLanes)

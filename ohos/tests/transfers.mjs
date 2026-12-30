@@ -429,6 +429,38 @@ function wifiNetwork() {
     async setAppNet(net){state.pins.push(net.netId);state.id=net.netId} }
 }
 
+test('system scheduling reissues one refused interval only for the same confirmed entity',async()=>{
+  for(const mode of ['offset','persistent','tag','total','encoding','disabled','malformed','status']) {
+    const {DriveRanges,Download,RangeRetries}=load()
+    const state=new Download()
+    state.total=state.expectedSize=500000
+    state.retryLimit=mode==='disabled'?0:4
+    const job=new DriveRanges(null,{},state,64)
+    job.validator='"same"'
+    job.retry=new RangeRetries(state,()=>job.done)
+    let calls=0
+    const piece={first:1000,last:1999}
+    job.scheduledRange=async (_fd,index,span)=>{
+      assert.equal(index,5)
+      assert.deepEqual(span,piece)
+      const correct=++calls>1&&mode!=='persistent'
+      const interval=mode==='malformed'?'invalid':correct?'bytes 1000-1999/500000':
+        mode==='total'?'bytes 1100-1999/400000':'bytes 1100-1999/500000'
+      const reply={statusCode:mode==='status'?200:206,headers:new Map([
+        ['content-range',[interval]],['etag',[mode==='tag'?'"new"':'"same"']],
+        ['content-encoding',[mode==='encoding'?'gzip':'identity']]])}
+      if(!job.accepts(reply,span))throw Error('invalid')
+    }
+    if(mode==='offset')await job.fetch(0,5,piece)
+    else await assert.rejects(job.fetch(0,5,piece),/invalid/,mode)
+    const retry=mode==='offset'||mode==='persistent'
+    assert.equal(calls,retry?2:1,mode)
+    assert.equal(state.retries,retry?1:0,mode)
+    assert.equal(state.received,0)
+    assert.equal(job.complete.size,0)
+  }
+})
+
 test('system scheduling respects shared capacity, cancellation and FIFO admission', async()=>{
   const {SystemRangeBudget: budget}=load()
   const first={},waiting={},last={}
