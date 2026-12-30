@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
+import { filterFiles } from '../entry/src/main/ets/cloud/Files.ts'
 
 const src = ['DirectoryTrail.ets', 'DirectoryRows.ets'].map(n =>
   readFileSync(new URL('../entry/src/main/ets/cloud/' + n, import.meta.url), 'utf8')
@@ -12,6 +13,97 @@ const { DirectoryTrail, DirectoryRows } = new Function('Date', stripTypeScriptTy
 const dir = id => ({ folder: true, name: id, id })
 const grant = () => ({ calls: 0, cancel() { this.calls++ } })
 const good = () => true
+
+const files = names => names.map((name,index)=>({name,id:String(index),folder:false,bytes:0,download:''}))
+const namesOf = rows => rows.map(row=>row.name)
+
+test('name fallback uses Chinese collation even under a non-Chinese system locale',()=>{
+  const rows=files(['资料.txt','假期.txt','阿里.txt','工作.txt','北京.txt'])
+  const expected=['阿里.txt','北京.txt','工作.txt','假期.txt','资料.txt']
+  assert.deepEqual(namesOf(filterFiles(rows,'','名称',false)),expected)
+  assert.deepEqual(namesOf(filterFiles(rows,'','名称',true)),expected.toReversed())
+  // Mixing binary comparisons for Latin pairs with locale comparisons for
+  // pairs containing Han produces a cycle when punctuation or emoji is present.
+  for(const mixed of [['A','😀','中文'],['10','１s','2']]){
+    const permutations=[mixed,[mixed[1],mixed[2],mixed[0]],[mixed[2],mixed[0],mixed[1]]]
+    const sorted=permutations.map(list=>namesOf(filterFiles(files(list),'','名称',false)))
+    assert.deepEqual(sorted[0],sorted[1])
+    assert.deepEqual(sorted[0],sorted[2])
+  }
+})
+
+test('folder priority and stable equivalent names survive case folding, zero padding and very long multi-part numbers',()=>{
+  const huge='1'+'0'.repeat(310)
+  const rows=files(['S02E01.mkv','s01e02.MKV','S01E1.mkv','s1e001.MKV','S01E10.mkv',
+    'S1E'+huge+'.mkv','S1E'+'9'.repeat(310)+'.mkv','S2E000','S0002E0'])
+  rows.push(dir('folder10'),dir('folder2'))
+  const before=namesOf(rows)
+  const sorted=reverse=>namesOf(filterFiles(rows,'','名称',reverse))
+  assert.deepEqual(sorted(false),[10,9,2,3,1,4,6,5,7,8,0].map(i=>before[i]))
+  assert.deepEqual(sorted(true),[9,10,0,7,8,5,6,4,1,2,3].map(i=>before[i]))
+  assert.deepEqual(namesOf(rows),before)
+})
+
+test('Chinese episode numbers sort as entire numbers across seasons and scripts',()=>{
+  const rows=files(['第十季第一集','第一季第一百零二集','第一季第十二集','第一季第 〇二 集',
+    '第两季第一集','第一季第一集','第一季第10集'])
+  const expected=['第一季第一集','第一季第 〇二 集','第一季第10集','第一季第十二集','第一季第一百零二集','第两季第一集','第十季第一集']
+  assert.deepEqual(namesOf(filterFiles(rows,'','名称',false)),expected)
+  assert.deepEqual(namesOf(filterFiles(rows,'','名称',true)),expected.toReversed())
+})
+
+test('pinyin compares whole phrases alongside Latin text, preserving punctuation and unmapped characters',()=>{
+  const values=new Map(Object.entries({报告:'bao gao',重庆:'chong qing',重慶:'chong qing',音乐:'yin yue',
+    音樂:'yin yue',银行:'yin hang',阿波:'a bo',安康:'an kang',安宁:'an ning',阿姨:'a yi',
+    文件第:'wen jian di',集:'ji',同:'tong',童:'tong',完:'wan'}))
+  const pinyin=text=>values.get(text)??text
+  const sorted=names=>namesOf(filterFiles(files(names),'','名称',false,pinyin))
+  assert.deepEqual(sorted(['安宁','阿姨','阿波','安康']),['阿波','安康','安宁','阿姨'])
+  assert.deepEqual(sorted(['BAOGAO10.txt','报告02.txt','报告12.txt','baogao1.txt']),
+    ['baogao1.txt','报告02.txt','BAOGAO10.txt','报告12.txt'])
+  for(const [left,right] of [['重庆02.mp4','chongqing2.mp4'],['重慶02.mp4','chongqing2.mp4'],
+    ['音乐10.mp3','yinyue10.mp3'],['音樂10.mp3','yinyue10.mp3'],['银行01.pdf','yinhang1.pdf'],
+    ['文件第十二集.MKV','wenjiandi12ji.mkv'],['同01集.mp4','童1集.mp4'],
+    ['😀重庆-报告2（完）.mkv','😀chongqing-baogao02（wan）.mkv'],['报告\u{2ee5d}2.txt','baogao\u{2ee5d}02.txt']]){
+    assert.deepEqual(sorted([left,right]),[left,right])
+    assert.deepEqual(sorted([right,left]),[right,left])
+  }
+})
+
+test('pinyin is lazy, cached for the directory rows and invalidated on rename',()=>{
+  const calls=[]
+  const rows=files(['北京','重庆','报告','ASCII'])
+  rows.forEach((row,i)=>row.modified=i+1)
+  const convert=text=>{calls.push(text);return text}
+  filterFiles(rows,'','时间',false,convert)
+  assert.deepEqual(calls,[])
+  filterFiles(rows,'','名称',false,convert)
+  filterFiles(rows,'','名称',true,convert)
+  assert.deepEqual(calls.sort(),['北京','重庆','报告'].sort())
+  rows[1].name='广州'
+  filterFiles(rows,'','名称',false,convert)
+  assert.equal(calls.length,4)
+  assert.equal(calls.at(-1),'广州')
+})
+
+test('the native name adapter initializes once and has a local fallback if a transliterator is unavailable',()=>{
+  const source=readFileSync(new URL('../entry/src/main/ets/cloud/NameTransliterator.ets',import.meta.url),'utf8')
+    .replace(/^import .+$/gm,'').replace(/^export /gm,'')
+  const load=new Function('i18n',stripTypeScriptTypes(source,{mode:'transform'})+'\nreturn namePinyin')
+  for(const available of [0,1,2]){
+    const ids=[]
+    const convert=load({Transliterator:{getInstance(id){
+      ids.push(id)
+      if(ids.length!==available)throw Error('not installed')
+      return {transform:han=>han==='报告'?'bao gao':han}
+    }}})
+    assert.deepEqual(ids,[])
+    const sorted=filterFiles(files(['报告01','baogao2']),'','名称',false,convert)
+    if(available)assert.deepEqual(namesOf(sorted),['报告01','baogao2'])
+    assert.equal(convert('报告'),available?'bao gao':'报告')
+    assert.deepEqual(ids,['Hant-Hans;Han-Latin;Latin-ASCII','Any-Latn;Latin-Ascii'].slice(0,available||2))
+  }
+})
 
 test('breadcrumb jump restores that parent and offset, disposing intervening grants exactly once', () => {
   const h = new DirectoryTrail()
@@ -109,4 +201,17 @@ test('animating the old folder out freezes its list, including while the next fo
   child.changed()
   assert.equal(child.data.getData(0).id,'child')
   assert.equal(restored.data.getData(0).id,'original')
+})
+
+test('date uses the selected direction for missing dates while ties keep source order', () => {
+  const original = ['第10集','第2集','第5集']
+  const valid = files(original).map(row => ({ ...row, modified: 12000 }))
+  const missing = files(['E10','E2','E5'])
+  const rows = [...missing, ...valid]
+  const unnecessary = () => assert.fail('valid dates and equal sizes need no pinyin')
+  for (const desc of [false,true]) {
+    assert.deepEqual(namesOf(filterFiles(rows, '', '时间', desc, unnecessary)),
+      [...original, ...(desc ? ['E10','E5','E2'] : ['E2','E5','E10'])])
+    assert.deepEqual(namesOf(filterFiles(rows, '', '大小', desc, unnecessary)), namesOf(rows))
+  }
 })

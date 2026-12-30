@@ -66,23 +66,71 @@ export function contentMd5(value: string): string {
   return typeof value === 'string' && /^[a-f0-9]{32}$/i.test(value) ? value.toLowerCase() : ''
 }
 
-// Compare digit runs as strings so long sequence numbers retain precision.
-function compareName(left: string, right: string): number {
-  const a = left.match(/\d+|\D+/g) ?? []
-  const b = right.match(/\d+|\D+/g) ?? []
-  for (let i = 0; i < Math.min(a.length, b.length); i++) {
-    if (a[i] === b[i]) continue
-    if (/^\d/.test(a[i]) && /^\d/.test(b[i])) {
-      const x = a[i].replace(/^0+(?=\d)/, '')
-      const y = b[i].replace(/^0+(?=\d)/, '')
-      if (x.length !== y.length) return x.length - y.length
-      if (x !== y) return x < y ? -1 : 1
-    } else {
-      const order = a[i].localeCompare(b[i])
-      if (order !== 0) return order
-    }
+// Match lib/core/natural_name.dart. Keep the display name unchanged and
+// release each key with its row, including when a directory leaves history.
+type Romanize = (han: string) => string
+interface NameParts {
+  source: string
+  romanize?: Romanize
+  parts: string[]
+}
+const nameParts: WeakMap<DriveFile, NameParts> = new WeakMap()
+let nameCollator: Intl.Collator | undefined = undefined
+
+function episodeNumber(value: string): string {
+  const digits = value.replace(/[零〇一二两三四五六七八九]/g, (c: string) =>
+    c === '〇' ? '0' : c === '两' ? '2' : String('零一二三四五六七八九'.indexOf(c)))
+  if (!/[十百千]/.test(digits)) return digits
+  let total = 0
+  let part = 0
+  for (const c of digits) {
+    const unit = c === '十' ? 10 : c === '百' ? 100 : c === '千' ? 1000 : 0
+    if (unit) {
+      total += (part || 1) * unit
+      part = 0
+    } else part = part * 10 + Number(c)
   }
-  return a.length - b.length || left.localeCompare(right)
+  return Number.isSafeInteger(total + part) ? String(total + part) : value
+}
+
+function naturalName(file: DriveFile, romanize?: Romanize): NameParts {
+  const cached = nameParts.get(file)
+  if (cached && cached.source === file.name && cached.romanize === romanize) return cached
+  let key = file.name.toLowerCase().replace(/第\s*([零〇一二两三四五六七八九十百千]+)\s*([集话章期部季])/g,
+    (_match: string, digits: string, suffix: string) => '第' + episodeNumber(digits) + suffix)
+  if (romanize) {
+    // Convert complete runs for polyphonic phrases. Preserve all punctuation,
+    // whitespace outside Han runs, emoji and non-Chinese scripts.
+    key = key.replace(/[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+/g, (han: string) =>
+      romanize(han).replace(/\s+/g, '').toLowerCase() || han)
+  }
+  const parts = (key.match(/\d+|\D+/g) ?? []).map((part: string) => part.replace(/^0+(?=\d)/, ''))
+  const result: NameParts = { source: file.name, romanize, parts }
+  nameParts.set(file, result)
+  return result
+}
+
+function compareName(left: DriveFile, right: DriveFile, romanize?: Romanize): number {
+  const a = naturalName(left, romanize).parts
+  const b = naturalName(right, romanize).parts
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    const x = a[i]
+    const y = b[i]
+    if (x === y) continue
+    const leftNumber = x[0] >= '0' && x[0] <= '9'
+    const rightNumber = y[0] >= '0' && y[0] <= '9'
+    if (leftNumber && rightNumber) {
+      // Compare digit runs as strings so long sequence numbers retain precision.
+      return x.length - y.length || (x < y ? -1 : 1)
+    }
+    // Keep numeric runs together even when the locale would interleave
+    // full-width characters or punctuation with individual ASCII digits.
+    const l = leftNumber ? '0' : x
+    const r = rightNumber ? '0' : y
+    if (!nameCollator) nameCollator = new Intl.Collator('zh-Hans-CN-u-co-pinyin')
+    return nameCollator.compare(l, r) || (l < r ? -1 : 1)
+  }
+  return a.length - b.length
 }
 
 export type FileOrder = '名称' | '类型' | '时间' | '大小'
@@ -115,18 +163,20 @@ export function fileDate(ms?: number): string {
     ' ' + two(date.getHours()) + ':' + two(date.getMinutes())
 }
 
-export function filterFiles(files: DriveFile[], query: string, order: FileOrder, reverse: boolean): DriveFile[] {
+export function filterFiles(files: DriveFile[], query: string, order: FileOrder, reverse: boolean,
+  romanize?: Romanize): DriveFile[] {
   const word = query.toLowerCase().trim()
   return files.filter((f: DriveFile) => f.name.toLowerCase().includes(word)).sort((a: DriveFile, b: DriveFile) => {
     if (a.folder !== b.folder) return a.folder ? -1 : 1
     let diff = 0
     if (order === '时间') {
       if (!!a.modified !== !!b.modified) return a.modified ? -1 : 1
-      diff = (a.modified ?? 0) - (b.modified ?? 0)
+      diff = a.modified && b.modified ? a.modified - b.modified : compareName(a, b, romanize)
     } else if (order === '大小') diff = a.bytes - b.bytes
     else if (order === '类型' && !a.folder) diff = fileType(a.name).localeCompare(fileType(b.name))
-    else if (order === '名称') diff = compareName(a.name, b.name)
-    return diff ? (reverse ? -diff : diff) : compareName(a.name, b.name)
+    else if (order === '名称') diff = compareName(a, b, romanize)
+    if (order === '类型' && !diff) return compareName(a, b, romanize)
+    return reverse ? -diff : diff
   })
 }
 

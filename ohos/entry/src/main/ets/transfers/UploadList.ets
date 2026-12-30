@@ -1,3 +1,4 @@
+import { cardEffect } from '../core/BackdropLayer'
 import { AccountStore } from '../cloud/AccountStore'
 import { UploadQueue, UploadRow } from '../cloud/uploads/UploadQueue'
 import { FileGlyph } from '../cloud/FileIcons'
@@ -8,6 +9,8 @@ import { displaySize } from './TransferModel'
 
 @Component
 struct UploadLine {
+  @Prop tint: string = ''
+  @Prop frosted: boolean = false
   @Prop item: UploadRow
 
   private caption(): string {
@@ -66,12 +69,14 @@ struct UploadLine {
       }
       IconAction({ glyph: $r('sys.symbol.trash'), label: this.item.copying ? '移除复制' : '移除上传', action: () => this.remove() })
     }.width('100%').padding({ left: 16, top: 16, bottom: 16, right: 10 }).borderRadius(20)
-      .backgroundColor($r('app.color.surface'))
+      .backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
   }
 }
 
 @Component
 export struct UploadList {
+  @Prop tint: string = ''
+  @Prop frosted: boolean = false
   @Prop @Watch('sync') filter: number = 0
   @Prop @Watch('sync') active: boolean = false
   @Prop inset: number = 8
@@ -100,7 +105,7 @@ export struct UploadList {
         }
       }
       ForEach(this.rows, (item: UploadRow, i: number) => {
-        ListItem() { UploadLine({ item: this.rows[i] }) }
+        ListItem() { UploadLine({ item: this.rows[i], tint: this.tint, frosted: this.frosted }) }
       }, (item: UploadRow, i: number) => item.id + ':' + i)
     }.width('100%').height('100%').scrollBar(BarState.Off).contentEndOffset(this.inset)
   }

@@ -40,6 +40,7 @@ import { displaySize } from '../transfers/TransferModel'
 import { driveIcon } from '../core/DriveIcons'
 import { Link, hostOf, leaf, kind, libraryLink, correctShareCode, aliyunShareRoute } from '../core/Links'
 import { DriveFile, fileKey, filterFiles, FileOrder, fileType, fileDate, changeDirection } from './Files'
+import { namePinyin } from './NameTransliterator'
 import { ShareSession } from './ShareSession'
 
 import { MediaRefresh } from '../media/MediaFormat'
@@ -433,7 +434,7 @@ export struct CloudPanel {
   }
 
   private filter(): void {
-    this.visible = filterFiles(this.items, '', this.order, this.reverse)
+    this.visible = filterFiles(this.items, '', this.order, this.reverse, namePinyin)
   }
 
   private stopSearch(): void { this.searching = false }

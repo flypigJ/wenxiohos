@@ -229,6 +229,14 @@ export class Library {
     return device
   }
   option(key: string, fallback: boolean): boolean { return this.db.getSync(key, fallback) as boolean }
+  background(): string {
+    const value = this.db.getSync('homeBackground', '')
+    if (typeof value !== 'string') throw new Error('无法读取本机背景')
+    return value
+  }
+  saveBackground(value: string): void {
+    this.write([{ key: 'homeBackground', value }])
+  }
   driveLayout(): string {
     const saved = this.db.getSync('driveLayout', '')
     return typeof saved === 'string' ? saved : ''

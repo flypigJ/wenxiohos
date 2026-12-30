@@ -2,6 +2,7 @@ import { pressLight } from '../core/TouchLight'
 import { driveIcon } from '../core/DriveIcons'
 import { touchFeedback } from '../core/Feedback'
 import { DriveFile, destinationIssue, fileDate, filterFiles, sameFile } from './Files'
+import { namePinyin } from './NameTransliterator'
 import { FileAction, NameDialog, fileMaterial, selectionSize } from './FileControls'
 import { FileGlyph } from './FileIcons'
 import { Personal } from './Personal'
@@ -91,7 +92,7 @@ export struct Destination {
       this.spaces = path.some((f: DriveFile) => f.readOnly) || entries.some((f: DriveFile) => f.space)
       this.issue = destinationIssue(this.selection, this.source, path, entries, this.wholePackage, this.copying)
       const children = entries.filter((f: DriveFile) => f.folder)
-      this.levels = this.levels.slice(0, path.length).concat([filterFiles(children, '', '名称', false)])
+      this.levels = this.levels.slice(0, path.length).concat([filterFiles(children, '', '名称', false, namePinyin)])
       const result: Line[] = []
       this.flatten(0, result)
       this.rows = result

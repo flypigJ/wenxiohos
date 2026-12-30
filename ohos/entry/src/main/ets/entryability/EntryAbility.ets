@@ -24,6 +24,7 @@ export default class EntryAbility extends UIAbility {
 
   private updateBars(config: Configuration): void {
     const dark = config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK
+    AppStorage.setOrCreate('nightMode', dark)
     this.insets()
     try { this.main?.setWindowBackgroundColor(dark ? '#000000' : '#F1F3F5') } catch {}
     const foreground = dark ? '#FFFFFF' : '#000000'

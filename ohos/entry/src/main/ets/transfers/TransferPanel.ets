@@ -1,3 +1,4 @@
+import { cardEffect } from '../core/BackdropLayer'
 import { SymbolGlyphModifier } from '@kit.ArkUI'
 import { pressLight } from '../core/TouchLight'
 import { touchFeedback } from '../core/Feedback'
@@ -33,6 +34,8 @@ struct TransferChoice {
 
 @Component
 export struct TransferPanel {
+  @Prop tint: string = ''
+  @Prop frosted: boolean = false
   @Prop @Watch('syncTimer') activeTab: boolean = false
   @Prop bottomInset: number = 8
   @Prop @Watch('refresh') revision: number = 0
@@ -443,7 +446,7 @@ export struct TransferPanel {
         }.alignItems(HorizontalAlign.Start).width('100%').padding({ right: 6 })
       }
     }.padding({ top: 12, bottom: 12, left: 16, right: 10 }).width('100%').borderRadius(20)
-      .backgroundColor($r('app.color.surface'))
+      .backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
       .onClick(() => {
         if (this.selected.length) this.toggle(view.item.tid)
         else if (view.item.phase === Phase.Done) this.open(view.item, kind(view.item.name) === 'file')
@@ -507,7 +510,7 @@ export struct TransferPanel {
       Column() {
         if (!this.selected.length && this.exportable(view.group)) {
           Column() { this.groupHeader({ group: view.group }) }.width('100%').borderRadius(20)
-            .backgroundColor($r('app.color.surface'))
+            .backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
             .bindContextMenu(this.groupMenu(view.group), ResponseType.LongPress, {
               preview: MenuPreviewMode.IMAGE, hapticFeedbackMode: HapticFeedbackMode.AUTO
             })
@@ -521,7 +524,7 @@ export struct TransferPanel {
             this.task({ item: view.group.items[index] })
           }, (item: Download, index: number) => item.tid + ':' + index)
         }
-      }.borderRadius(20).alignItems(HorizontalAlign.Start).width('100%').backgroundColor($r('app.color.surface'))
+      }.borderRadius(20).alignItems(HorizontalAlign.Start).width('100%').backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
     } else {
       this.task({ item: view.group.items[0] })
     }
@@ -542,7 +545,7 @@ export struct TransferPanel {
               Text(this.uploads ? '下载任务' : '上传任务').fontColor($r('app.color.ink')).fontSize(14)
                 .maxLines(1).maxFontScale(1.3)
             }
-          }.attributeModifier(pressLight).height(40).backgroundColor($r('app.color.surface'))
+          }.attributeModifier(pressLight).height(40).backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
             .padding({ left: 14, right: 14 }).margin({ right: this.uploads ? 0 : 8 })
             .onClick(() => {
               this.getUIContext().animateTo({ duration: 190, curve: Curve.EaseOut }, () => {
@@ -566,11 +569,11 @@ export struct TransferPanel {
         Sections({ labels: ['全部', '未完成', '已完成'], selected: this.tab, choose: (i: number) => { this.tab = i } })
       }
       if (this.uploads) {
-        UploadList({ active: this.activeTab, filter: this.tab, inset: this.bottomInset }).layoutWeight(1)
+        UploadList({ tint: this.tint, frosted: this.frosted, active: this.activeTab, filter: this.tab, inset: this.bottomInset }).layoutWeight(1)
       } else {
         this.downloads()
       }
-    }.width('100%').height('100%').backgroundColor($r('app.color.start_window_background'))
+    }.width('100%').height('100%').backgroundColor(Color.Transparent)
       .padding({ left: 16, right: 16, top: 16 })
       .bindSheet($$this.settings, this.preferences(), { height: SheetSize.FIT_CONTENT,
         title: { title: '下载设置' }, showClose: true })

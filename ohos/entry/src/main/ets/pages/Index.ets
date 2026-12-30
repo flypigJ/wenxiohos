@@ -1,4 +1,8 @@
 import { pressLight } from '../core/TouchLight'
+import { Backdrop, backdropOf, cardTint, WallAsset, wallAssets } from '../core/Backdrop'
+import { BackdropLayer, cardEffect } from '../core/BackdropLayer'
+import { BackdropEditor } from '../core/BackdropEditor'
+import { WallpaperFile } from '../core/WallpaperFile'
 import { IconAction, Sections, EmptyList, FavoriteNameDialog } from '../core/Controls'
 import { mobileCommand, ThunderCommand } from '../cloud/Commands'
 import { localCloudCommand } from '../cloud/QuarkCommand'
@@ -48,6 +52,12 @@ struct Index {
   @StorageProp('edgeBottom') private edgeBottom: number = 0
   @StorageProp('edgeLeft') private edgeLeft: number = 0
   @StorageProp('edgeRight') private edgeRight: number = 0
+  @StorageProp('nightMode') private nightMode: boolean = false
+  @State private backdrop: Backdrop = backdropOf()
+  @State private dayImage: string = ''
+  @State private nightImage: string = ''
+  @State private screenWidth: number = 360
+  @State private screenHeight: number = 780
   @State private tab: number = 0
   @State private page: string = ''
   @State private raw: string = ''
@@ -160,16 +170,20 @@ struct Index {
   }
 
   private async start(): Promise<void> {
+    let seen: string[] = []
     try {
-      this.library = new Library(this.context())
+      const library = new Library(this.context())
+      // The appearance editor can open before account discovery completes.
+      this.showBackground(WallpaperFile.restore(this.context(), library.background()))
+      this.library = library
       this.layout = readLayout(providers, this.library.driveLayout())
-      try { await AccountStore.init(this.context()) } catch { this.toast('未能打开本机账号库，请稍后重试') }
-      const seen = providers.filter((p: Provider) => this.library?.option('signedIn.' + p.id, false))
-      this.loginState.reset(seen.map((p: Provider) => p.id))
-      this.makeGroups()
-      if (this.tab === 1) this.refreshAccounts()
+      seen = providers.filter((p: Provider) => library.option('signedIn.' + p.id, false)).map((p: Provider) => p.id)
       this.reload()
     } catch { this.toast('未能读取本地收藏和偏好') }
+    try { await AccountStore.init(this.context()) } catch { this.toast('未能打开本机账号库，请稍后重试') }
+    this.loginState.reset(seen)
+    this.makeGroups()
+    if (this.tab === 1) this.refreshAccounts()
     try {
       DriveCopy.cleanup(this.context()).catch(() => this.toast('复制缓存未能清理'))
       await Queue.init(this.context())
@@ -198,6 +212,50 @@ struct Index {
     this.accent = this.library.color()
     this.changeMode(this.library.appearance(), false)
   }
+
+  private showBackground(value: Backdrop): void {
+    const context = this.context()
+    this.dayImage = value.day.image ? WallpaperFile.uri(context, value.day.image) : ''
+    this.nightImage = value.night.image ? WallpaperFile.uri(context, value.night.image) : ''
+    this.backdrop = value
+  }
+
+  private saveBackground(value: Backdrop): boolean {
+    if (!this.library || this.page !== 'background' || !this.routes.getAllPathName().includes('background')) return false
+    const context = this.context()
+    const assets = wallAssets(value)
+    const previous = wallAssets(this.backdrop)
+    if (assets.some((file: WallAsset) => !WallpaperFile.uri(context, file))) {
+      this.toast('请更换或移除不可用的背景')
+      return false
+    }
+    try { this.library.saveBackground(JSON.stringify(value)) } catch {
+      this.toast('无法保存背景，请检查剩余空间')
+      return false
+    }
+    this.showBackground(value)
+    for (const file of previous) {
+      if (!assets.some((asset: WallAsset) => file.name === asset.name)) WallpaperFile.remove(context, file)
+    }
+    return true
+  }
+
+  private night(): boolean {
+    return this.appearance === '深色' || (this.appearance === '跟随系统' && this.nightMode)
+  }
+
+  private backgroundUri(): string { return this.night() ? this.nightImage : this.dayImage }
+
+  private frosted(): boolean { return this.backdrop.material === 1 && this.backdrop.opacity < 100 }
+
+  private tint(): string {
+    if (this.backdrop.material === 2 || !this.backgroundUri() && !this.frosted()) return ''
+    return cardTint(this.night(), this.backdrop.opacity)
+  }
+
+  private headingColor(): Resource { return this.backgroundUri() ? ink : sub }
+
+  private surface(): ResourceColor { return this.tint() || $r('app.color.surface') }
 
   private changeMode(label: string, save: boolean): void {
     try {
@@ -256,7 +314,8 @@ struct Index {
       this.downloading = undefined
       this.playlist = []
     }
-    const page = names.includes('cloud') ? 'cloud' : names.includes('search') ? 'search' : ''
+    const page = names.includes('cloud') ? 'cloud' : names.includes('search') ? 'search' :
+      names.includes('background') ? 'background' : ''
     if (page !== this.page) this.openRevision++
     this.page = page
     if (!this.page && !this.mediaUrl && this.tab === 1) this.refreshAccounts()
@@ -659,7 +718,7 @@ struct Index {
         }
       }
     }.padding({ left: 14, right: 6, top: this.compact ? 6 : 11, bottom: this.compact ? 6 : 11 })
-      .backgroundColor($r('app.color.surface')).borderRadius(18).width('100%')
+      .backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted())).borderRadius(18).width('100%')
       .attributeModifier(pressLight).onClick(() => this.open(item))
   }
 
@@ -673,70 +732,97 @@ struct Index {
 
   @Builder
   private groupTitle(label: string) {
-    Text(label).fontSize(15).fontWeight(FontWeight.Medium).fontColor(sub).margin({ left: 12, top: 6 })
+    Text(label).fontSize(15).fontWeight(FontWeight.Medium).fontColor(this.headingColor()).margin({ left: 12, top: 6 })
+  }
+
+  @Builder
+  private shareInput() {
+    Column({ space: 12 }) {
+      TextArea({ text: this.raw, placeholder: '输入或粘贴分享链接、提取码或口令' })
+        .height(this.wide ? Math.max(88, Math.min(this.screenHeight - 224, 208)) : 120).backgroundColor(Color.Transparent).fontSize(16).fontColor(ink)
+        .maxLength(32768).padding(4).onChange((v: string) => this.fill(v))
+      Row({ space: 8 }) {
+        PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
+          .height(40).fontSize(16).backgroundColor(this.accent)
+          .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+            if (result === PasteButtonOnClickResult.SUCCESS) this.paste()
+          })
+        Blank()
+        if (this.raw) {
+          IconAction({ glyph: $r('sys.symbol.xmark'), label: '清空', action: () => this.fill('') })
+        }
+      }.width('100%')
+    }.padding(16).width('100%').borderRadius(20).backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted()))
+  }
+
+  @Builder
+  private shareResults() {
+    if (this.links.length > 0) {
+      Row() {
+        Text('已识别 ' + this.links.length + ' 条').fontColor(this.headingColor()).fontSize(14)
+        Blank()
+        if (this.links.filter((l: Link) => l.platform === 'direct').length > 1) {
+          this.action('下载全部直链', () => { this.batch() })
+        }
+      }.width('100%')
+      // Bind the state directly. A by-value @Builder argument would keep the
+      // first card and its click handler on the next same-length share.
+      ForEach(this.links, (item: Link) => { this.linkCard(item) },
+        (_item: Link, i: number) => 'parse:' + this.parseRevision + ':' + i)
+    } else if (this.raw.trim().length > 0) {
+      if (this.resolving) {
+        this.action('取消解析', () => this.stopCommand())
+      } else {
+        Row({ space: 8 }) {
+          if (this.raw.trim().length <= 80 && !/[\r\n]/.test(this.raw.trim())) {
+            this.shortcut($r('sys.symbol.magnifyingglass'), '资源搜索', () => this.go('search'))
+          }
+          this.shortcut($r('sys.symbol.doc_text_badge_magnifyingglass'), '解析口令', () => this.chooseCommand())
+        }.width('100%').backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted())).borderRadius(20)
+      }
+    } else {
+      Row() {
+        this.shortcut($r('sys.symbol.magnifyingglass'), '资源搜索', () => this.go('search'))
+        this.shortcut($r('sys.symbol.folder'), '本地文件', () => { this.openLocal() })
+      }.width('100%').backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted())).borderRadius(20)
+      if (this.history.length > 0) {
+        Row() {
+          Text('最近打开').fontWeight(FontWeight.Bold).fontColor(ink).fontSize(18)
+          Blank()
+          IconAction({ glyph: $r('sys.symbol.trash'), label: '清除记录', action: () => this.clearRecent() })
+        }.width('100%').margin({ top: 10 })
+        ForEach(this.history, (item: Link) => { this.linkCard(item) }, (item: Link) => item.url)
+      }
+    }
   }
 
   @Builder
   private parsePage() {
-    Scroll() {
-      Column({ space: 12 }) {
-        this.title('解析')
+    if (this.wide) {
+      Row({ space: 16 }) {
+        Scroll() {
+          Column({ space: 12 }) {
+            this.title('解析')
+            this.shareInput()
+          }.alignItems(HorizontalAlign.Start).width('100%').padding({ top: 16, bottom: 20 })
+        }.layoutWeight(1).height('100%').align(Alignment.Top)
+        Scroll() {
+          Column({ space: 12 }) {
+            this.shareResults()
+          }.alignItems(HorizontalAlign.Start).width('100%').padding({ top: 16, bottom: 20 })
+        }.layoutWeight(1).height('100%').align(Alignment.Top)
+      }.width('100%').height('100%').constraintSize({ maxWidth: 1080 }).padding({ left: 16, right: 16 })
+    } else {
+      Scroll() {
         Column({ space: 12 }) {
-          TextArea({ text: this.raw, placeholder: '输入或粘贴分享链接、提取码或口令' })
-            .height(this.wide ? 156 : 120).backgroundColor(Color.Transparent).fontSize(16).fontColor(ink)
-            .maxLength(32768).padding(4).onChange((v: string) => this.fill(v))
-          Row({ space: 8 }) {
-            PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
-              .height(40).fontSize(16).backgroundColor(this.accent)
-              .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
-                if (result === PasteButtonOnClickResult.SUCCESS) this.paste()
-              })
-            Blank()
-            if (this.raw) {
-              IconAction({ glyph: $r('sys.symbol.xmark'), label: '清空', action: () => this.fill('') })
-            }
-          }.width('100%')
-        }.padding(16).width('100%').borderRadius(20).backgroundColor($r('app.color.surface'))
-        if (this.links.length > 0) {
-          Row() {
-            Text('已识别 ' + this.links.length + ' 条').fontColor(sub).fontSize(14)
-            Blank()
-            if (this.links.filter((l: Link) => l.platform === 'direct').length > 1) {
-              this.action('下载全部直链', () => { this.batch() })
-            }
-          }.width('100%')
-          // Bind the state directly. A by-value @Builder argument would keep the
-          // first card and its click handler on the next same-length share.
-          ForEach(this.links, (item: Link) => { this.linkCard(item) },
-            (_item: Link, i: number) => 'parse:' + this.parseRevision + ':' + i)
-        } else if (this.raw.trim().length > 0) {
-          if (this.resolving) {
-            this.action('取消解析', () => this.stopCommand())
-          } else {
-            Row({ space: 8 }) {
-              if (this.raw.trim().length <= 80 && !/[\r\n]/.test(this.raw.trim())) {
-                this.shortcut($r('sys.symbol.magnifyingglass'), '资源搜索', () => this.go('search'))
-              }
-              this.shortcut($r('sys.symbol.doc_text_badge_magnifyingglass'), '解析口令', () => this.chooseCommand())
-            }.width('100%').backgroundColor($r('app.color.surface')).borderRadius(20)
-          }
-        } else {
-          Row() {
-            this.shortcut($r('sys.symbol.magnifyingglass'), '资源搜索', () => this.go('search'))
-            this.shortcut($r('sys.symbol.folder'), '本地文件', () => { this.openLocal() })
-          }.width('100%').backgroundColor($r('app.color.surface')).borderRadius(20)
-          if (this.history.length > 0) {
-            Row() {
-              Text('最近打开').fontWeight(FontWeight.Bold).fontColor(ink).fontSize(18)
-              Blank()
-              IconAction({ glyph: $r('sys.symbol.trash'), label: '清除记录', action: () => this.clearRecent() })
-            }.width('100%').margin({ top: 10 })
-            ForEach(this.history, (item: Link) => { this.linkCard(item) }, (item: Link) => item.url)
-          }
-        }
-      }.alignItems(HorizontalAlign.Start).padding({ top: 16, left: 16, right: 16, bottom: this.floating() ? 92 + this.edgeBottom : 20 })
-      .width('100%').constraintSize({ maxWidth: 850 })
-    }.width('100%').height('100%').align(Alignment.Top)
+          this.title('解析')
+          this.shareInput()
+          this.shareResults()
+        }.alignItems(HorizontalAlign.Start)
+          .padding({ top: 16, left: 16, right: 16, bottom: this.floating() ? 92 + this.edgeBottom : 20 })
+          .width('100%')
+      }.width('100%').height('100%').align(Alignment.Top)
+    }
   }
 
   @Builder
@@ -785,9 +871,9 @@ struct Index {
 
   @Builder
   private groupHeading(title: string) {
-    Text(title).fontSize(14).fontWeight(FontWeight.Medium).fontColor(sub).width('100%')
+    Text(title).fontSize(14).fontWeight(FontWeight.Medium).fontColor(this.headingColor()).width('100%')
       .padding({ top: 10, bottom: 8, left: 12 }).textAlign(TextAlign.Start)
-      .backgroundColor(paper).accessibilityLevel('yes')
+      .accessibilityLevel('yes')
   }
 
   private setCapacity(id: string, used: number, total: number): void {
@@ -830,7 +916,7 @@ struct Index {
           .accessibilityLevel('no')
       }.width('100%').constraintSize({ minHeight: this.compact ? 54 : 66 })
         .padding({ left: 16, right: 16, top: 8, bottom: 8 })
-    }.backgroundColor($r('app.color.surface')).borderRadius({
+    }.backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted())).borderRadius({
       topLeft: first ? 20 : 0, topRight: first ? 20 : 0, bottomLeft: last ? 20 : 0, bottomRight: last ? 20 : 0
     }).attributeModifier(pressLight).accessibilityGroup(true).accessibilityText(p.label + ' ' + this.usageText(p.id))
       .onClick(() => this.chooseDrive(p))
@@ -843,7 +929,7 @@ struct Index {
   private drives() {
     Column({ space: 10 }) {
       this.title('网盘')
-      Search({ value: this.filter, placeholder: '搜索网盘' }).height(40).backgroundColor($r('app.color.surface'))
+      Search({ value: this.filter, placeholder: '搜索网盘' }).height(40).backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted()))
         .onChange((value: string) => { this.filter = value })
       Refresh({ refreshing: $$this.pullingAccounts }) {
         this.providerList()
@@ -926,11 +1012,15 @@ struct Index {
           }.width('100%').justifyContent(FlexAlign.SpaceAround).margin({ bottom: 8 })
           Sections({ labels: ['跟随系统', '浅色', '深色'], selected: ['跟随系统', '浅色', '深色'].indexOf(this.appearance),
             choose: (i: number) => this.changeMode(['跟随系统', '浅色', '深色'][i], true) })
+          this.option('背景与材质', () => {
+            if (!this.library) { this.toast('本机偏好不可用'); return }
+            this.go('background')
+          })
           this.setting('紧凑列表', () => this.compact, (v: boolean) => {
             this.compact = v
             this.library?.setOption('compact', v)
           })
-        }.width('100%').backgroundColor($r('app.color.surface')).padding(16).borderRadius(20)
+        }.width('100%').backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted())).padding(16).borderRadius(20)
         this.groupTitle('数据与隐私')
         Column() {
           this.setting('保留分享访问历史', () => this.remember, (v: boolean) => {
@@ -944,9 +1034,8 @@ struct Index {
           this.option('导出备份', () => { this.backup(true) })
           this.option('导入备份', () => { this.backup(false) })
           this.option('退出所有网盘账号', () => this.clearAccounts())
-        }.width('100%').backgroundColor($r('app.color.surface')).padding({ left: 16, right: 16 }).borderRadius(20)
-        Text('我的收藏  ' + this.favorites.length).fontSize(15).fontWeight(FontWeight.Medium).fontColor(sub)
-          .margin({ left: 12, top: 6 })
+        }.width('100%').backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted())).padding({ left: 16, right: 16 }).borderRadius(20)
+        this.groupTitle('我的收藏  ' + this.favorites.length)
         if (this.favorites.length === 0) {
           EmptyList({ glyph: $r('sys.symbol.star'), label: '暂无收藏' })
         }
@@ -989,6 +1078,7 @@ struct Index {
     TabContent() {
       if (this.ready) {
         TransferPanel({ revision: this.revision, activeTab: this.tab === 2 && !this.page,
+          tint: this.tint(), frosted: this.frosted(),
           bottomInset: this.floating() ? 92 + this.edgeBottom : 8,
           onPlay: (url: string, name: string) => this.play(url, name, false),
           onPlayDuringDownload: (item: Download) => this.playDuringDownload(item),
@@ -1007,14 +1097,15 @@ struct Index {
         this.content()
       }.barPosition(BarPosition.End).barOverlap(true).barHeight(60)
         .barFloatingStyle({ barSideMargin: 16, barBottomMargin: this.edgeBottom + 8, lightColor: this.accent,
-          systemMaterialEffect: { materialType: hdsMaterial.MaterialType.IMMERSIVE,
+          systemMaterialEffect: { materialType: this.backdrop.material === 2 ? hdsMaterial.MaterialType.NONE :
+              this.backdrop.material === 1 ? hdsMaterial.MaterialType.ADAPTIVE : hdsMaterial.MaterialType.IMMERSIVE,
             materialLevel: hdsMaterial.MaterialLevel.ADAPTIVE } })
         .animationDuration(240).onChange((index: number) => this.switchTab(index))
     } else {
       Tabs({ index: this.tab, barPosition: this.wide ? BarPosition.Start : BarPosition.End }) {
         this.content()
       }.vertical(this.wide).barWidth(this.wide ? 88 : '100%').barHeight(this.wide ? '100%' : 60)
-        .barBackgroundBlurStyle(BlurStyle.COMPONENT_THICK).animationDuration(240)
+        .barBackgroundBlurStyle(this.backdrop.material === 2 ? BlurStyle.NONE : BlurStyle.COMPONENT_THICK).animationDuration(240)
         .onChange((index: number) => this.switchTab(index))
     }
   }
@@ -1040,6 +1131,10 @@ struct Index {
             onDownload: (url: string, title: string) => { this.add(url, title) },
             onMedia: (url: string, title: string, preview: boolean, headers: Record<string, string>, bytes: number,
               valid: () => boolean, refresh: MediaRefresh) => this.play(url, title, preview, headers, bytes, valid, refresh) })
+        } else if (name === 'background') {
+          BackdropEditor({ initial: this.backdrop, initialDark: this.night(), screenWidth: this.screenWidth,
+            screenHeight: this.screenHeight, close: () => this.routeBack('background'),
+            apply: (value: Backdrop) => this.saveBackground(value) })
         } else if (name === 'search') {
           SearchPanel({ initialTerm: this.raw.trim().slice(0, 80), onClose: () => this.routeBack('search'), onLink: (value: string) => this.searchResult(value),
             onBackReady: (handler: (() => boolean) | undefined) => { this.searchBack = handler } })
@@ -1061,12 +1156,24 @@ struct Index {
 
   build() {
     Navigation(this.routes) {
-      Stack() { this.navigation() }
-        .width('100%').height('100%').backgroundColor(paper)
-        .padding({ top: this.edgeTop, bottom: this.floating() ? 0 : this.edgeBottom,
-          left: this.edgeLeft, right: this.edgeRight })
+      Stack() {
+        if (this.backgroundUri()) {
+          BackdropLayer({ scene: this.night() ? this.backdrop.night : this.backdrop.day, dark: this.night(),
+            wide: this.wide, uri: this.backgroundUri(), failed: (uri: string) => {
+              if (this.dayImage === uri) this.dayImage = ''
+              if (this.nightImage === uri) this.nightImage = ''
+            } })
+        }
+        Stack() { this.navigation() }.width('100%').height('100%')
+          .padding({ top: this.edgeTop, bottom: this.floating() ? 0 : this.edgeBottom,
+            left: this.edgeLeft, right: this.edgeRight })
+      }.width('100%').height('100%').backgroundColor(paper)
     }.mode(NavigationMode.Stack).hideTitleBar(true).hideToolBar(true).navDestination(this.destination)
       .backgroundColor(paper).width('100%').height('100%')
-      .onAreaChange((_old: Area, area: Area) => { this.wide = Number(area.width) >= 720 })
+      .onAreaChange((_old: Area, area: Area) => {
+        this.screenWidth = Number(area.width)
+        this.screenHeight = Number(area.height)
+        this.wide = this.screenWidth >= 720
+      })
   }
 }
