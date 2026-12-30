@@ -79,7 +79,7 @@ export default class EntryAbility extends UIAbility {
       this.insets()
       this.main.on('avoidAreaChange', this.insets)
     } catch {}
-    await stage.loadContent('pages/Index')
     this.updateBars(this.context.config)
+    await stage.loadContent('pages/Index')
   }
 }

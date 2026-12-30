@@ -1,10 +1,20 @@
 import { touchFeedback } from '../core/Feedback'
 import { accessibility } from '@kit.AccessibilityKit'
 import { WindowAppearance } from '../core/WindowAppearance'
-import { PlayerChip, PlayerIcon } from './PlayerControls'
+import { PlayerChip, PlayerIcon, PlayerLabel } from './PlayerControls'
+import { VideoControls } from './purapily/components/VideoControls'
+import { HeaderGlassControl } from './purapily/components/HeaderGlassControl'
+import { PlayerLevelBar } from './purapily/components/PlayerLevelBar'
+import type { PlaybackPlayer } from './purapily/services/PlaybackPlayer'
+import { PlaybackSleepTimer } from './purapily/services/PlaybackSleepTimer'
+import { PlaybackObservation, PlaybackObservationSample } from './purapily/services/PlaybackObservation'
+import { PlaybackSeekQueue, seekPlaybackTrack } from './purapily/services/PlaybackSeek'
+import { PlayerSurface, PlayerSurfaceHost } from './purapily/services/PlayerSurfaceNode'
+import { playbackDragAxis, playbackSeekSpan } from './purapily/utils/PlaybackGesture'
+import { VideoFrame, fitVideo } from './purapily/utils/PlaybackViewport'
 import { BoostControl, RateQueue, FIXED_RATES, PLAYER_RATES, boostDefaults, orderedEpisodes,
   preferredRate, resumeAt } from './PlaybackModel'
-import { pressLight } from '../core/TouchLight'
+import { pressLight, fixedLight, supportsPressLight } from '../core/TouchLight'
 import { CloudPlayback } from './CloudPlayback'
 import { FolderCaptions, MAX_CAPTION_BYTES } from './FolderCaptions'
 import { OnlineReader, privateSource, previewError } from './OnlineReader'
@@ -43,6 +53,10 @@ export struct MediaPanel {
   @Prop url: string
   @Prop title: string
   @Prop preview: boolean
+  @Prop safeTop: number = 0
+  @Prop safeBottom: number = 0
+  @Prop safeLeft: number = 0
+  @Prop safeRight: number = 0
   @Prop playlist: MediaItem[] = []
   headers: Record<string, string> = {}
   bytes: number = 0
@@ -59,8 +73,8 @@ export struct MediaPanel {
   appearance?: WindowAppearance
   private displayId: number = 0
   private controlsTimer: number = -1
-  private videoWidth: number = 0
-  private videoHeight: number = 0
+  @State private videoWidth: number = 0
+  @State private videoHeight: number = 0
   @State private autoRotate: boolean = true
   private stopRenewal?: () => void
   private ticketState: 'idle' | 'requesting' | 'deferred' = 'idle'
@@ -121,6 +135,14 @@ export struct MediaPanel {
   private holding: boolean = false
   private fingerX: number = 0
   private fingerY: number = 0
+  private originX: number = 0
+  private drag: string = ''
+  private levelStart: number = 0
+  private levelTimer: number = -1
+  private volume: number = 1
+  @State private levelKind: string = ''
+  @State private levelValue: number = 0
+  @State private adjustingLevel: boolean = false
   private trackChange: number = 0
   @State private intro: number = 0
   @State private outro: number = 0
@@ -131,8 +153,17 @@ export struct MediaPanel {
   @State private subtitleDelay: number = 0
   @State private subtitleBottom: number = 4
   @State private screenHeight: number = 0
+  @State private screenWidth: number = 0
+  @State private frame: VideoFrame = { width: 0, height: 0 }
+  @State private barHeight: number = 0
+  @State private bufferedUntil: number = 0
+  @State private inlineSurface: boolean = false
+  private surfaceHost?: PlayerSurfaceHost
+  private surfaceStarted: boolean = false
   @State private audioTracks: Track[] = []
   @State private subTracks: Track[] = []
+  @State private screenLocked: boolean = false
+  @State private fillScreen: boolean = false
   @State private zoom: number = 1
   @State private showControls: boolean = true
   @State private pipActive: boolean = false
@@ -152,7 +183,12 @@ export struct MediaPanel {
   private retryAt: number = 0
   private gone: boolean = false
   private savedAt: number = 0
-  private timer: number = -1
+  private sleepTimer?: PlaybackSleepTimer
+  private seekQueue?: PlaybackSeekQueue
+  private seeking: number = -1
+  private seekTimer: number = -1
+  private observation?: PlaybackObservation
+  @State private playbackDelayed: boolean = false
   private startZoom: number = 1
   private startTime: number = 0
   private foreground: boolean = true
@@ -165,6 +201,7 @@ export struct MediaPanel {
     },
     onApplicationForeground: () => {
       this.foreground = true
+      this.sleepTimer?.check()
       this.resumeVisible()
     }
   }
@@ -193,7 +230,9 @@ export struct MediaPanel {
       this.generation++
     }
     this.cancelRequests()
+    this.resetSeek()
     this.clearBoost()
+    this.finishSurface(true)
     this.cancelScrub()
     if (this.playing || (!this.ready && !this.error)) this.resumeOnShow = true
     this.stream?.suspend()
@@ -244,7 +283,7 @@ export struct MediaPanel {
       return
     }
     this.displayId = this.appearance?.enter() ?? 0
-    this.onBackReady(() => this.closePanel())
+    this.onBackReady(() => this.backFromPlayer())
     try { this.context().getApplicationContext().on('applicationStateChange', this.lifecycle) } catch {}
     try {
       this.prefs = preferences.getPreferencesSync(this.context(), { name: 'wenxi_media' })
@@ -293,7 +332,7 @@ export struct MediaPanel {
     this.generation++
     this.persist(this.playhead)
     this.keepOn(false)
-    clearTimeout(this.timer)
+    this.sleepTimer?.cancel()
     if (this.pip !== undefined) {
       this.pip.off('stateChange')
       this.pip.off('controlPanelActionEvent')
@@ -329,10 +368,10 @@ export struct MediaPanel {
 
   private autoHideControls(): void {
     clearTimeout(this.controlsTimer)
-    if (!this.playing || !this.ready || this.isAudio || this.panel || !this.showControls || this.hidden() ||
+    if ((!this.playing && !this.screenLocked) || !this.ready || this.isAudio || this.panel || !this.showControls || this.hidden() ||
       this.gone || this.error || this.pipActive || this.pipStarting) return
     this.controlsTimer = setTimeout(() => {
-      if (!this.playing || !this.ready || this.panel || this.error || this.gone || this.hidden() ||
+      if ((!this.playing && !this.screenLocked) || !this.ready || this.panel || this.error || this.gone || this.hidden() ||
         this.fingerDown || this.holding || this.scrubbing || this.pipActive || this.pipStarting) return
       try {
         if (canIUse('SystemCapability.BarrierFree.Accessibility.Vision') && accessibility.isScreenReaderOpenSync()) return
@@ -343,20 +382,63 @@ export struct MediaPanel {
 
   private setControls(visible: boolean): void {
     this.showControls = visible
-    this.appearance?.controls(this.displayId, visible)
+    this.appearance?.controls(this.displayId, visible && !this.screenLocked)
     this.autoHideControls()
+  }
+
+  private host(): PlayerSurfaceHost {
+    if (!this.surfaceHost) this.surfaceHost = new PlayerSurfaceHost(new PlayerSurface(this.surface))
+    return this.surfaceHost
+  }
+
+  private async startSurface(): Promise<void> {
+    if (this.surfaceStarted || this.gone) return
+    this.surfaceStarted = true
+    const host = this.host()
+    const id = await host.waitSurface((): boolean => !this.gone && host === this.surfaceHost)
+    if (this.gone || host !== this.surfaceHost) return
+    if (!id || id === '0') {
+      // PuraPily's inline player can also host the SDK surface directly.
+      this.surfaceHost = undefined
+      this.surface = new XComponentController()
+      this.inlineSurface = true
+      return
+    }
+    await this.load(this.currentUrl, this.currentTitle)
+  }
+
+  private fitSurface(): void {
+    if (!this.screenWidth || !this.screenHeight || !this.videoWidth || !this.videoHeight) return
+    const next = fitVideo(this.screenWidth, this.screenHeight, this.videoWidth, this.videoHeight, this.fillScreen)
+    if (next.width !== this.frame.width || next.height !== this.frame.height) this.frame = next
+  }
+
+  private configureVideo(player: PlaybackPlayer): void {
+    if (deviceInfo.sdkApiVersion >= 20) {
+      try {
+        const aspect = media.VideoScaleType.VIDEO_SCALE_TYPE_SCALED_ASPECT
+        if (player.videoScaleType !== aspect) player.videoScaleType = aspect
+      } catch {}
+    }
+    try { this.videoSize(player.width, player.height) } catch {}
   }
 
   private videoSize(width: number, height: number): void {
     if (width > 0 && height > 0) {
       this.videoWidth = width
       this.videoHeight = height
+      this.fitSurface()
     }
     this.appearance?.video(this.displayId, this.autoRotate && !this.isAudio, this.videoWidth, this.videoHeight)
   }
 
   private keepOn(enabled: boolean): void {
-    if (!enabled && this.error && !this.gone) this.setControls(true)
+    if (!enabled && this.error && !this.gone) {
+      this.screenLocked = false
+      this.endObservation()
+      this.resetSeek()
+      this.setControls(true)
+    }
     this.activeWindow?.setWindowKeepScreenOn(enabled).catch(() => {})
   }
 
@@ -562,7 +644,10 @@ export struct MediaPanel {
   }
 
   private release(): Promise<void> {
+    this.endObservation()
+    this.resetSeek()
     this.cancelRequests()
+    this.finishSurface(true)
     clearTimeout(this.controlsTimer)
     clearTimeout(this.rateTimer)
     clearTimeout(this.hintTimer)
@@ -590,8 +675,31 @@ export struct MediaPanel {
     return this.releasing
   }
 
+  private endObservation(): void {
+    this.observation?.cancelFirstFrame()
+    this.observation?.stopSampling()
+    this.observation = undefined
+    this.playbackDelayed = false
+  }
+
+  private observePlayback(serial: number): void {
+    if (!this.surfaceStarted || this.gone) return
+    const observation = new PlaybackObservation()
+    this.observation = observation
+    const current = (): boolean => this.observation === observation && serial === this.generation &&
+      !this.gone && !this.error
+    const delayed = (): void => {
+      if (current() && !this.hidden() && (!this.ready || this.playing)) this.playbackDelayed = true
+    }
+    observation.start(this.playhead, delayed, (): PlaybackObservationSample | null => {
+      if (!current()) return null
+      return { position: this.playhead, bufferedEnd: this.bufferedUntil,
+        checkStall: this.playing && !this.hidden() && !this.scrubbing && this.seeking < 0 }
+    }, delayed)
+  }
+
   private async load(path: string, name: string, retry: boolean = false): Promise<void> {
-    if (retry && ((!this.error && this.ticketState !== 'deferred') || !this.retryAllowed)) return
+    if (retry && ((!this.error && !this.playbackDelayed && this.ticketState !== 'deferred') || !this.retryAllowed)) return
     if (!this.authorized()) return
     // The empty URL is an unplayable placeholder. Only an authorized resolver
     // for the selected row can supply its content, including on retry.
@@ -618,10 +726,14 @@ export struct MediaPanel {
     this.isAudio = mimeOf(extension(name, path)).startsWith('audio/')
     this.videoWidth = 0
     this.videoHeight = 0
+    this.frame = { width: 0, height: 0 }
+    this.bufferedUntil = 0
     if (this.isAudio) this.videoSize(0, 0)
     this.playhead = 0
     this.duration = 0
     this.zoom = 1
+    this.screenLocked = false
+    this.fillScreen = false
     this.savedAt = 0
     this.error = ''
     this.retryAllowed = true
@@ -647,6 +759,7 @@ export struct MediaPanel {
     if (serial !== this.generation || this.ticketState === 'deferred' || !this.authorized()) {
       return
     }
+    this.observePlayback(serial)
     try {
       let ticket: MediaSourceTicket
       if (refresh) {
@@ -673,16 +786,17 @@ export struct MediaPanel {
         return
       }
       this.player = p
+      const current = (): boolean => !this.gone && serial === this.generation && this.player === p
       if (deviceInfo.sdkApiVersion >= 20) {
-        p.on('playbackRateDone', (rate: number) => { this.acknowledgeRate(serial, rate) })
+        p.on('playbackRateDone', (rate: number) => { if (current()) this.acknowledgeRate(serial, rate) })
       } else {
         p.on('speedDone', (speed: number) => {
           const index = SPEEDS.indexOf(speed as media.PlaybackSpeed)
-          if (index >= 0) this.acknowledgeRate(serial, FIXED_RATES[index])
+          if (current() && index >= 0) this.acknowledgeRate(serial, FIXED_RATES[index])
         })
       }
       p.on('error', (e: BusinessError) => {
-        if (serial === this.generation) {
+        if (current()) {
           if (!this.error) this.error = this.protectedMedia() ? '播放失败，请重新打开文件或检查媒体格式' :
             '无法播放，请检查链接和格式（' + e.code.toString() + '）'
           this.stream?.close()
@@ -692,9 +806,9 @@ export struct MediaPanel {
         }
       })
       p.on('stateChange', (state: media.AVPlayerState) => {
-        if (serial === this.generation && !this.error) {
+        if (current() && !this.error) {
           this.onState(p, state, serial).catch(() => {
-            if (serial === this.generation) {
+            if (current()) {
               if (!this.error) this.error = '无法准备媒体，请重试'
               this.stream?.close()
               this.playing = false
@@ -705,11 +819,37 @@ export struct MediaPanel {
         }
       })
       p.on('videoSizeChange', (width: number, height: number) => {
-        if (serial === this.generation && !this.error && !this.isAudio) this.videoSize(width, height)
+        if (current() && !this.error && !this.isAudio) this.videoSize(width, height)
+      })
+      p.on('durationUpdate', (ms: number) => {
+        if (!current() || this.error || !(ms > 0) || !Number.isFinite(ms)) return
+        const late = this.ready && !this.duration
+        this.duration = ms
+        if (late && this.playhead < 2000 && !this.scrubbing && this.seeking < 0 && this.authorized()) {
+          this.restorePosition()
+        }
+      })
+      p.on('startRenderFrame', () => {
+        if (!current()) return
+        this.observation?.cancelFirstFrame()
+        this.playbackDelayed = false
+      })
+      p.on('bufferingUpdate', (kind: media.BufferingInfoType, value: number) => {
+        if (!current() || this.error) return
+        if (kind === media.BufferingInfoType.BUFFERING_START) this.observation?.setBuffering(true)
+        if (kind === media.BufferingInfoType.BUFFERING_END) this.observation?.setBuffering(false)
+        if (this.scrubbing || !this.ready || kind !== media.BufferingInfoType.CACHED_DURATION ||
+          !Number.isFinite(value) || value < 0) return
+        this.bufferedUntil = Math.min(this.duration, this.playhead + value)
       })
       p.on('timeUpdate', (ms: number) => {
-        if (serial !== this.generation || this.scrubbing || !this.ready || !this.authorized()) {
+        if (!current() || !Number.isFinite(ms) || ms < 0 || this.scrubbing || this.seeking >= 0 ||
+          !this.ready || !this.authorized()) {
           return
+        }
+        if (ms > this.playhead) {
+          this.observation?.cancelFirstFrame()
+          this.playbackDelayed = false
         }
         this.playhead = Math.max(0, ms)
         if (this.captions.length > 0) {
@@ -725,7 +865,8 @@ export struct MediaPanel {
         }
       })
       p.on('seekDone', (ms: number) => {
-        if (serial !== this.generation) return
+        if (!current() || this.seeking < 0 || this.error) return
+        if (this.completeSeek()) return
         if (p.state === 'paused') this.stream?.suspend()
         if (this.scrubbing || !this.ready || ms < 0 || !Number.isFinite(ms)) return
         if (this.restoringMark > 0 && ms === this.restoringMark) this.showHint('已续播至 ' + clock(ms))
@@ -736,14 +877,14 @@ export struct MediaPanel {
         this.persist(ms)
       })
       p.on('subtitleUpdate', (item: media.SubtitleInfo) => {
-        if (serial === this.generation && this.integratedSubtitles) {
+        if (current() && this.integratedSubtitles) {
           this.caption = item.text ?? ''
         }
       })
       if (download || this.protectedMedia()) {
         const stream = new CloudPlayback(ticket.url, ticket.headers, ticket.bytes, extension(name, path),
           (reason: string, retryable: boolean = true) => {
-            if (serial === this.generation) {
+            if (current()) {
               this.error = reason
               this.retryAllowed = retryable
               this.ready = false
@@ -768,6 +909,7 @@ export struct MediaPanel {
     } catch (error) {
       if (serial === this.generation) {
         this.stream?.close()
+        this.endObservation()
         if (!this.error) this.error = download ? '暂时无法播放，请稍后重试' :
           this.protectedMedia() ? previewError((error as Error).message) :
           '媒体无法打开，请检查文件或访问权限'
@@ -789,6 +931,22 @@ export struct MediaPanel {
     }
   }
 
+  private restorePosition(): void {
+    if (!(this.duration > 0)) return
+    const saved = !this.resumeEnabled ? 0 : this.protectedMedia() ?
+      this.activeMark?.read(this.duration) ?? 0 : resumeAt(Number(this.prefs?.getSync(this.progressKey(), 0) ?? 0), this.duration)
+    const start = Math.max(this.intro * 1000, saved)
+    if (((this.activeMark && saved > 0) || this.hidden()) && !this.retryAt && start > 0 && start < this.duration - 2000) {
+      // restoreRetry also handles a player prepared while backgrounded.
+      this.retryAt = start
+    }
+    if (this.activeMark && this.retryAt > 0 && this.retryAt < this.duration) this.restoringMark = this.retryAt
+    if (this.retryAt) this.restoreRetry()
+    else if (start > 0 && start < this.duration - 2000) {
+      if (this.seek(start) && saved === start) this.showHint('已续播至 ' + clock(saved))
+    }
+  }
+
   private async onState(p: media.AVPlayer, state: media.AVPlayerState, serial: number): Promise<void> {
     if (state === 'initialized') {
       if (!this.isAudio) {
@@ -796,24 +954,14 @@ export struct MediaPanel {
       }
       await p.prepare()
     } else if (state === 'prepared') {
-      this.duration = Math.max(0, p.duration)
+      if (Number.isFinite(p.duration) && p.duration > 0) this.duration = p.duration
       this.ready = true
       if (!this.authorized()) return
-      if (!this.isAudio) {
-        try { this.videoSize(p.width, p.height) } catch {}
+      if (!this.isAudio) this.configureVideo(p)
+      if (this.volume !== 1) {
+        try { p.setVolume(this.volume) } catch {}
       }
-      const saved = !this.resumeEnabled ? 0 : this.protectedMedia() ?
-        this.activeMark?.read(this.duration) ?? 0 : resumeAt(Number(this.prefs?.getSync(this.progressKey(), 0) ?? 0), this.duration)
-      const start = Math.max(this.intro * 1000, saved)
-      if (this.activeMark && saved && !this.retryAt && start < this.duration - 2000) {
-        // restoreRetry also handles a player prepared while backgrounded.
-        this.retryAt = start
-      }
-      if (this.activeMark && this.retryAt > 0 && this.retryAt < this.duration) this.restoringMark = this.retryAt
-      if (this.retryAt) this.restoreRetry()
-      else if (start > 0 && start < this.duration - 2000) {
-        if (this.seek(start) && saved === start) this.showHint('已续播至 ' + clock(saved))
-      }
+      this.restorePosition()
       this.readTracks(p, serial)
       this.bindSession(serial)
       if (this.hidden()) {
@@ -825,6 +973,10 @@ export struct MediaPanel {
       }
     } else if (state === 'playing' || state === 'paused' || state === 'completed') {
       this.playing = state === 'playing'
+      if (!this.playing || this.isAudio) {
+        this.observation?.cancelFirstFrame()
+        this.playbackDelayed = false
+      }
       if (this.hidden() && this.playing) {
         this.pauseHidden()
         return
@@ -908,6 +1060,8 @@ export struct MediaPanel {
   private finish(): void {
     this.cancelScrub()
     this.clearBoost()
+    this.screenLocked = false
+    this.resetSeek()
     this.restoringMark = 0
     this.playhead = 0
     this.persist(0)
@@ -943,12 +1097,52 @@ export struct MediaPanel {
     } else this.playCurrent()
   }
 
+  private resetSeek(): void {
+    clearTimeout(this.seekTimer)
+    this.seeking = -1
+    this.seekQueue?.take()
+  }
+
+  // Keep the newest requested position visible while the decoder finishes its
+  // previous seek. Never dispatch a queued seek to the next episode.
+  private completeSeek(): boolean {
+    if (this.seeking < 0) return false
+    clearTimeout(this.seekTimer)
+    const previous = this.seeking
+    this.seeking = -1
+    const next = this.seekQueue?.take()
+    return !!next && next.target !== previous && this.seek(next.target)
+  }
+
   private seek(ms: number): boolean {
-    if (!this.player || this.duration <= 0 || !this.ready || this.hidden() || !this.authorized()) return false
-    this.stream?.resume()
+    const player = this.player
+    if (!player || this.duration <= 0 || !this.ready || this.hidden() || !this.authorized() ||
+      !Number.isFinite(ms)) return false
     const target = Math.max(0, Math.min(this.duration, Math.floor(ms)))
-    try { this.player.seek(target) } catch (_) { this.tip('当前媒体不支持跳转'); return false }
+    if (this.seeking >= 0) {
+      if (!this.seekQueue) this.seekQueue = new PlaybackSeekQueue()
+      this.seekQueue.replace(target, true, false)
+      this.playhead = target
+      this.bufferedUntil = 0
+      return true
+    }
+    this.stream?.resume()
+    const previous = this.playhead
+    const serial = this.generation
     this.playhead = target
+    this.seeking = target
+    this.bufferedUntil = 0
+    this.seekTimer = setTimeout(() => {
+      if (serial === this.generation && this.seeking === target && !this.completeSeek() &&
+        player.state === 'paused') this.stream?.suspend()
+    }, 1500)
+    try { seekPlaybackTrack(player, target, true) } catch (_) {
+      this.resetSeek()
+      this.playhead = previous
+      if (player.state === 'paused') this.stream?.suspend()
+      this.tip('当前媒体不支持跳转')
+      return false
+    }
     this.syncSession()
     return true
   }
@@ -1032,7 +1226,7 @@ export struct MediaPanel {
   }
 
   private beginHold(): void {
-    if (!this.fingerDown || !this.playing || !this.ready || this.hidden() || this.scrubbing ||
+    if (this.screenLocked || !this.fingerDown || this.drag || this.panel || !this.playing || !this.ready || this.hidden() || this.scrubbing ||
       this.pipActive || this.error.length || !this.authorized()) return
     this.holding = true
     this.boost.begin(this.fingerX, this.fingerY, this.holdRate, PRECISE)
@@ -1043,6 +1237,7 @@ export struct MediaPanel {
   }
 
   private endHold(cancelled: boolean): void {
+    this.holding = false
     if (!this.boost.active) return
     this.boost.release(cancelled)
     this.updateRate()
@@ -1055,6 +1250,7 @@ export struct MediaPanel {
     if (event.type === TouchType.Cancel || event.touches.length > 1) {
       this.fingerDown = false
       this.endHold(true)
+      this.finishSurface(true)
       this.cancelScrub()
       return
     }
@@ -1066,6 +1262,7 @@ export struct MediaPanel {
     if (event.type === TouchType.Down) {
       this.fingerDown = true
       this.holding = false
+      this.originX = event.touches[0].x ?? event.touches[0].windowX
     }
     if (!this.fingerDown) return
     this.fingerX = event.touches[0].windowX
@@ -1240,16 +1437,13 @@ export struct MediaPanel {
   }
 
   private schedule(minutes: number): void {
-    clearTimeout(this.timer)
+    if (!this.sleepTimer) this.sleepTimer = new PlaybackSleepTimer()
     this.nap = minutes
-    if (minutes > 0) {
-      this.timer = setTimeout(() => {
-        if (this.playing) {
-          this.toggle()
-        }
-        this.nap = 0
-      }, minutes * 60000)
-    }
+    this.sleepTimer.start(minutes, () => {
+      this.nap = 0
+      this.resumeOnShow = false
+      if (this.playing && !this.gone) this.toggle()
+    })
     this.tip(minutes > 0 ? minutes.toString() + ' 分钟后暂停' : '定时已关闭')
   }
 
@@ -1267,132 +1461,248 @@ export struct MediaPanel {
   }
 
   private resizePlayer(area: Area): void {
-    const width = Number(area.width)
-    const height = Number(area.height)
-    if (!(width > 0 && height > 0)) return
+    const width = parseFloat(area.width.toString())
+    const height = parseFloat(area.height.toString())
+    if (!(width > 0 && height > 0 && Number.isFinite(width) && Number.isFinite(height))) return
+    this.screenWidth = width
+    this.screenHeight = height
+    this.fitSurface()
     this.shortPlayer = height < 520
     this.sideWidth = width >= 640 && (width > height || width >= 840) ?
       Math.min(384, Math.max(292, Math.round(width * 0.41))) : 0
   }
 
-  @Builder
-  private timeline() {
-    Row({ space: 10 }) {
-      Text(clock(this.playhead)).fontSize(12).fontColor('#D6D6DA')
-      Slider({ value: this.playhead, min: 0, max: Math.max(1, this.duration), step: 1 }).layoutWeight(1)
-        .selectedColor('#82A8FF').trackColor('#434348').blockColor('#FFFFFF').blockSize({ width: 14, height: 14 })
-        .enabled(this.duration > 0 && this.ready)
-        .onChange((value: number, mode: SliderChangeMode) => {
-          if (!this.scrubbing) this.startTime = this.playhead
-          this.scrubbing = mode === SliderChangeMode.Begin || mode === SliderChangeMode.Moving
-          this.playhead = value
-          if (!this.scrubbing) this.seek(value)
-        })
-      Text(clock(this.duration)).fontSize(12).fontColor('#D6D6DA')
-    }.width('100%')
-  }
-
-  @Builder
-  private transport() {
-    Row({ space: 10 }) {
-      if (this.hasEpisodes()) {
-        PlayerIcon({ label: '上一集', glyph: $r('sys.symbol.backward_end_fill'),
-          available: this.adjacent(-1) >= 0, action: () => this.stepEpisode(-1) })
-      }
-      PlayerIcon({ label: '后退 10 秒', glyph: $r('sys.symbol.gobackward_10'),
-        available: this.duration > 0, action: () => { this.seek(this.playhead - 10000) } })
-      Button({ type: ButtonType.Circle }) {
-        SymbolGlyph(this.playing ? $r('sys.symbol.pause') : $r('sys.symbol.play_fill')).fontSize(24).fontColor([Color.Black])
-      }.attributeModifier(pressLight).height(52).width(52).backgroundColor(Color.White)
-        .accessibilityText(this.playing ? '暂停' : '播放').onClick(() => this.toggle())
-      PlayerIcon({ label: '前进 10 秒', glyph: $r('sys.symbol.goforward_10'),
-        available: this.duration > 0, action: () => { this.seek(this.playhead + 10000) } })
-      if (this.hasEpisodes()) {
-        PlayerIcon({ label: '下一集', glyph: $r('sys.symbol.forward_end_fill'),
-          available: this.adjacent(1) >= 0, action: () => this.stepEpisode(1) })
-      }
-    }.justifyContent(FlexAlign.Center).enabled(this.ready)
-  }
-
-  @Builder
-  private toolsRow() {
-    Scroll() {
-      Row({ space: 6 }) {
-        PlayerChip({ label: this.activeRate + '×', selected: this.panel === '速度' || this.locked,
-          action: () => this.flip('速度') })
-        if (this.hasEpisodes()) {
-          PlayerIcon({ label: '选集', glyph: $r('sys.symbol.list_bullet'),
-            selected: this.panel === '选集', action: () => this.flip('选集') })
-        }
-        if (this.cloud && !this.download && this.onOriginal) {
-          PlayerIcon({ label: this.originalTasks.includes(this.currentIndex) ? '已加入下载' : '下载原件',
-            glyph: this.originalTasks.includes(this.currentIndex) ? $r('sys.symbol.checkmark_circle') :
-              $r('sys.symbol.arrow_down_circle'),
-            available: !this.reservingOriginal && !this.originalTasks.includes(this.currentIndex),
-            action: () => this.saveOriginal() })
-        }
-        PlayerIcon({ label: '音轨与字幕', glyph: $r('sys.symbol.speaker_wave_2'),
-          selected: this.panel === '字幕', action: () => this.flip('字幕') })
-        if (online(this.currentUrl) && !this.protectedMedia()) {
-          PlayerIcon({ label: '投屏', glyph: $r('sys.symbol.waveform_tv'),
-            selected: this.panel === '投屏', action: () => this.flip('投屏') })
-        }
-        PlayerIcon({ label: '设置', glyph: $r('sys.symbol.gearshape'),
-          selected: this.panel === '设置', action: () => this.flip('设置') })
-        if (!this.isAudio && this.ready) {
-          if (!this.protectedMedia() && !online(this.currentUrl)) {
-            PlayerIcon({ label: '截图', glyph: $r('sys.symbol.camera'), action: () => { this.captureFrame() } })
-          }
-          PlayerIcon({ label: this.pipActive ? '回到应用' : '画中画', glyph: $r('sys.symbol.rectangle_on_rectangle'),
-            selected: this.pipActive, action: () => { this.pictureInPicture() } })
-        }
-      }
-    }.scrollable(ScrollDirection.Horizontal).align(Alignment.Center).constraintSize({ maxWidth: this.sideWidth > 0 && this.shortPlayer ? '60%' : '100%' })
-    .scrollBar(BarState.Off)
-  }
-
-  @Builder
-  private playerHeader() {
-    Row({ space: 10 }) {
-      Button({ type: ButtonType.Circle }) {
-        SymbolGlyph($r('sys.symbol.chevron_left')).fontColor([Color.White]).fontSize(20)
-      }.attributeModifier(pressLight).backgroundColor('#6638383C').width(40).height(40).accessibilityText('返回')
-        .onClick(() => { if (!this.closePanel()) this.onClose() })
-      Text(this.currentTitle).layoutWeight(1).fontSize(15).fontWeight(FontWeight.Medium)
-        .fontColor(Color.White).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-      if (this.shortPlayer && this.sideWidth > 0 && !this.panel) {
-        this.toolsRow()
-      }
-      if (!this.protectedMedia()) {
-        PlayerIcon({ label: '外部播放', glyph: $r('sys.symbol.share'), action: () => {
-          if (this.protectedMedia() || !this.authorized()) return
-          this.clearBoost()
-          openOutside(this.context(), this.currentUrl, mimeOf(extension(this.currentTitle, this.currentUrl)))
-            .then(() => { if (this.playing) this.toggle() })
-            .catch(() => this.tip('没有可打开该地址的播放器'))
-        } })
-      }
-    }.width('100%').padding({ left: 12, right: 12, top: this.shortPlayer ? 4 : 12, bottom: this.shortPlayer ? 4 : 12 })
-  }
-
-  @Builder
-  private bar() {
-    if (this.shortPlayer && this.sideWidth > 0 && !this.panel) {
-      Row({ space: 20 }) {
-        this.transport()
-        Column() {
-          this.timeline()
-        }.layoutWeight(1)
-      }.width('100%').padding({ left: 12, right: 12, top: 4, bottom: 4 })
-    } else {
-      Column({ space: this.shortPlayer ? 2 : 8 }) {
-        this.timeline()
-        this.transport()
-        if (!this.shortPlayer || this.sideWidth === 0) {
-          this.toolsRow()
-        }
-      }.width('100%').padding({ top: this.shortPlayer ? 0 : 8, left: 12, right: 12, bottom: this.shortPlayer ? 4 : 12 })
+  private sliderChange(dragging: boolean, value: number): void {
+    if (this.drag || this.gone || !this.ready || this.error || this.hidden() || this.duration <= 0) {
+      if (!this.drag) this.cancelScrub()
+      return
     }
+    if (!this.scrubbing) this.startTime = this.playhead
+    this.scrubbing = dragging
+    if (dragging) this.playhead = value
+    else if (!this.seek(value)) this.playhead = this.startTime
+  }
+
+  private adjustLevel(value: number): boolean {
+    if (this.drag === 'sun') return this.appearance?.setBrightness(this.displayId, value) ?? false
+    const player = this.player
+    if (!player || (player.state !== 'playing' && player.state !== 'paused' &&
+      player.state !== 'prepared' && player.state !== 'completed')) return false
+    try {
+      player.setVolume(value)
+      this.volume = value
+      return true
+    } catch { return false }
+  }
+
+  // Keep the dead zone centred on the original contact when a drag reverses.
+  private dragDistance(offset: number, threshold: number): number {
+    return Math.sign(offset) * Math.max(0, Math.abs(offset) - threshold)
+  }
+
+  private moveSurface(dx: number, dy: number): void {
+    if (this.screenLocked || this.holding || !this.fingerDown || !this.player || !this.ready || this.panel || this.pipActive ||
+      this.pipStarting || this.gone || this.error || this.hidden() || !this.screenWidth || !this.screenHeight ||
+      !Number.isFinite(dx) || !Number.isFinite(dy)) return
+    if (!this.drag) {
+      if (this.scrubbing || !this.authorized()) return
+      const axis = playbackDragAxis(dx, dy)
+      if (!axis) return
+      clearTimeout(this.levelTimer)
+      this.levelKind = ''
+      if (axis === 'seek') {
+        if (this.duration <= 0) return
+        this.drag = 'seek'
+        this.startTime = this.playhead
+        this.scrubbing = true
+      } else {
+        const left = this.originX < this.screenWidth / 2
+        const start = left ? this.appearance?.brightness(this.displayId) : this.volume
+        if (start === undefined) return
+        this.drag = left ? 'sun' : 'volume'
+        this.levelStart = start
+      }
+      touchFeedback()
+    }
+    if (this.drag === 'seek') {
+      const span = playbackSeekSpan(this.duration / 1000) * 1000
+      const delta = this.dragDistance(dx, 24) / this.screenWidth * span
+      this.playhead = Math.min(this.duration, Math.max(0, this.startTime + delta))
+      return
+    }
+    const next = this.levelStart - this.dragDistance(dy, 12) / (this.screenHeight * 0.7)
+    const level = next === this.levelStart ? this.levelStart : Math.max(this.drag === 'sun' ? 0.01 : 0, Math.min(1, next))
+    if (level !== (this.adjustingLevel ? this.levelValue : this.levelStart) && !this.adjustLevel(level)) return
+    this.levelKind = this.drag
+    this.levelValue = level
+    this.adjustingLevel = true
+  }
+
+  private finishSurface(cancelled: boolean): void {
+    const drag = this.drag
+    this.drag = ''
+    if (drag === 'seek' && this.scrubbing) {
+      const commit = !cancelled && !this.gone && !this.error && !this.hidden()
+      this.scrubbing = false
+      if (!commit || this.playhead === this.startTime || !this.seek(this.playhead)) this.playhead = this.startTime
+    }
+    if (cancelled || this.adjustingLevel) {
+      clearTimeout(this.levelTimer)
+      this.adjustingLevel = false
+      if (cancelled) this.levelKind = ''
+      else this.levelTimer = setTimeout(() => { this.levelKind = '' }, 650)
+    }
+    if (drag && !cancelled) this.autoHideControls()
+  }
+
+  private backFromPlayer(): boolean {
+    if (!this.screenLocked) return this.closePanel()
+    this.toggleScreenLock()
+    return true
+  }
+
+  private toggleScreenLock(): void {
+    if (!this.screenLocked && (this.isAudio || !this.ready || this.gone || this.error || this.panel || this.pipActive)) return
+    this.finishSurface(true)
+    this.cancelScrub()
+    this.endHold(true)
+    this.fingerDown = false
+    this.screenLocked = !this.screenLocked
+    touchFeedback()
+    this.setControls(!this.screenLocked)
+  }
+
+  private tapSurface(twice: boolean): void {
+    if (this.closePanel() || this.error || this.gone || !this.ready) return
+    if (this.screenLocked) {
+      this.setControls(!this.showControls)
+      return
+    }
+    if (twice) this.toggle()
+    else if (!this.isAudio) this.setControls(!this.showControls)
+  }
+
+  private setFrameMode(fill: boolean): void {
+    this.fillScreen = fill
+    this.zoom = 1
+    this.fitSurface()
+    this.closePanel()
+  }
+
+  private sourceLabel(): string {
+    const lines = Math.round(Math.min(this.videoWidth, this.videoHeight))
+    if (!Number.isFinite(lines) || lines <= 0 || this.screenWidth < 360) return '画面'
+    return lines + 'P'
+  }
+
+  private openExternal(): void {
+    if (this.protectedMedia() || !this.authorized()) return
+    this.clearBoost()
+    openOutside(this.context(), this.currentUrl, mimeOf(extension(this.currentTitle, this.currentUrl)))
+      .then(() => { if (this.playing) this.toggle() })
+      .catch(() => this.tip('没有可打开该地址的播放器'))
+  }
+
+  private dockHeight(): Length {
+    if (this.sideWidth > 0) return '100%'
+    const max = Math.round(this.screenHeight * (this.shortPlayer ? 0.86 : 0.72))
+    let height = max
+    if (this.panel === '画面') height = 184
+    if (this.panel === '速度') height = 468
+    if (this.panel === '字幕' && !this.sidecarNames.length && !this.autoAvailable) {
+      const rows = Math.ceil((this.audioTracks.length + this.subTracks.length) / 3)
+      height = 248 + 50 * rows + (this.localSubtitle || this.sidecar >= 0 ? 58 : 0)
+    }
+    return Math.min(max, height + this.safeBottom)
+  }
+
+  @LocalBuilder
+  private transport() {
+    Row({ space: this.sideWidth > 0 ? 4 : 0 }) {
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph(this.playing ? $r('sys.symbol.pause_fill') : $r('sys.symbol.play_fill'))
+          .fontSize(24).fontColor([Color.White])
+      }.id('landscape-play-pause').attributeModifier(supportsPressLight() ? fixedLight : pressLight)
+        .height(44).width(44).backgroundColor(Color.Transparent)
+        .accessibilityText(this.playing ? '暂停' : '播放').onClick(() => this.toggle())
+      if (this.hasEpisodes()) {
+        if (this.sideWidth > 0 && this.adjacent(-1) >= 0) {
+          PlayerIcon({ fixed: true, label: '上一集', glyph: $r('sys.symbol.backward_end_fill'),
+            action: () => this.stepEpisode(-1) })
+        }
+        if (this.adjacent(1) >= 0 && this.screenWidth >= 320) {
+          PlayerIcon({ fixed: true, label: '下一集', glyph: $r('sys.symbol.forward_end_fill'),
+            action: () => this.stepEpisode(1) })
+        }
+        PlayerIcon({ fixed: true, label: '选集', glyph: $r('sys.symbol.list_bullet'),
+          action: () => this.flip('选集') })
+      }
+    }.alignItems(VerticalAlign.Center).enabled(this.ready)
+  }
+
+  @LocalBuilder
+  private toolsRow() {
+    Row({ space: this.sideWidth > 0 ? 10 : 0 }) {
+      PlayerLabel({ label: this.isAudio ? '音轨' : '字幕', action: () => this.flip('字幕') })
+      PlayerLabel({ label: this.activeRate === 1 ? '倍速' : this.activeRate + '×',
+        action: () => this.flip('速度') })
+      if (!this.isAudio && this.screenWidth >= 292) {
+        PlayerLabel({ label: this.sourceLabel(), action: () => this.flip('画面') })
+      }
+    }.alignItems(VerticalAlign.Center)
+  }
+
+  @LocalBuilder
+  private headerActions() {
+    Row({ space: this.sideWidth > 0 ? 14 : 8 }) {
+      if (this.cloud && !this.download && this.onOriginal && this.screenWidth >= 320) {
+        HeaderGlassControl({ label: this.originalTasks.includes(this.currentIndex) ? '已加入下载' : '下载原件',
+          glyph: this.originalTasks.includes(this.currentIndex) ? $r('sys.symbol.checkmark') :
+            $r('sys.symbol.arrow_down'), selected: this.originalTasks.includes(this.currentIndex),
+          action: () => { if (!this.reservingOriginal) this.saveOriginal() } })
+      }
+      if (!this.isAudio && this.ready && this.screenWidth >= 340) {
+        HeaderGlassControl({ label: this.pipActive ? '回到应用' : '画中画',
+          glyph: $r('sys.symbol.rectangle_on_rectangle'), selected: this.pipActive,
+          action: () => { this.pictureInPicture() } })
+      }
+      if (online(this.currentUrl) && !this.protectedMedia() && this.screenWidth >= 360) {
+        HeaderGlassControl({ label: '投屏', glyph: $r('sys.symbol.waveform_tv'), action: () => this.flip('投屏') })
+      }
+      if (!this.protectedMedia() && this.sideWidth > 0) {
+        HeaderGlassControl({ label: '外部播放', glyph: $r('sys.symbol.share'), action: () => this.openExternal() })
+      }
+      HeaderGlassControl({ label: '更多', glyph: $r('sys.symbol.more'), action: () => this.flip('设置') })
+    }.alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
+  private extraActions() {
+    Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(10), cross: LengthMetrics.vp(8) } }) {
+      if (this.duration > 0 && this.ready) {
+        PlayerChip({ label: '后退 10 秒', action: () => { this.seek(this.playhead - 10000); this.closePanel() } })
+        PlayerChip({ label: '前进 10 秒', action: () => { this.seek(this.playhead + 10000); this.closePanel() } })
+      }
+      if (!this.isAudio && this.ready) {
+        PlayerChip({ label: '画面', action: () => this.flip('画面') })
+        if (!this.protectedMedia() && !online(this.currentUrl)) {
+          PlayerChip({ label: '截图', action: () => { this.captureFrame() } })
+        }
+        if (this.screenWidth < 340) {
+          PlayerChip({ label: '画中画', action: () => { this.closePanel(); this.pictureInPicture() } })
+        }
+      }
+      if (!this.protectedMedia() && !this.sideWidth) {
+        PlayerChip({ label: '外部播放', action: () => this.openExternal() })
+      }
+      if (online(this.currentUrl) && !this.protectedMedia() && this.screenWidth < 360) {
+        PlayerChip({ label: '投屏', action: () => this.flip('投屏') })
+      }
+      if (this.cloud && !this.download && this.onOriginal && this.screenWidth < 320) {
+        PlayerChip({ label: this.originalTasks.includes(this.currentIndex) ? '已加入下载' : '下载原件',
+          action: () => { this.saveOriginal() } })
+      }
+    }.width('100%')
   }
 
   @Builder
@@ -1411,7 +1721,13 @@ export struct MediaPanel {
         }
       }.layoutWeight(1).width('100%')
     }.width(this.sideWidth > 0 ? this.sideWidth : '100%')
-    .height(this.sideWidth > 0 ? '100%' : '72%').backgroundColor('#1C1C1F')
+    .height(this.dockHeight())
+    .borderRadius({ topLeft: this.sideWidth > 0 ? 0 : 24, topRight: this.sideWidth > 0 ? 0 : 24 }).clip(true)
+      .padding({ top: this.sideWidth > 0 ? this.safeTop : 0, bottom: this.safeBottom,
+        right: this.safeRight, left: this.sideWidth > 0 ? 0 : this.safeLeft })
+      .backgroundColor('#F51C1C1F').onTouch(() => {})
+    .transition(TransitionEffect.move(this.sideWidth > 0 ? TransitionEdge.END : TransitionEdge.BOTTOM)
+      .combine(TransitionEffect.OPACITY).animation({ duration: 190 }))
   }
 
   @Builder
@@ -1459,7 +1775,7 @@ export struct MediaPanel {
       } else {
         Text('没有匹配的选集').fontColor('#AEAEBA').fontSize(14).layoutWeight(1)
       }
-    }.height(this.sideWidth || this.shortPlayer ? '100%' : '36%').padding({ left: 12, right: 12, top: 12 }).width('100%').backgroundColor('#1C1C1F')
+    }.height('100%').padding({ left: 12, right: 12, top: 12 }).width('100%').backgroundColor('#1C1C1F')
   }
 
   @Builder
@@ -1492,7 +1808,19 @@ export struct MediaPanel {
             })
           }
           Text('长按时横滑调速，上滑锁定，下滑恢复。').fontColor('#BCBCC3').fontSize(14)
+        } else if (this.panel === '画面') {
+          if (this.videoWidth > 0 && this.videoHeight > 0) {
+            Text('视频分辨率  ' + this.videoWidth + ' × ' + this.videoHeight)
+              .fontSize(15).fontColor(Color.White)
+          }
+          Row({ space: 10 }) {
+            PlayerChip({ label: '适应屏幕', selected: !this.fillScreen && this.zoom === 1,
+              action: () => this.setFrameMode(false) })
+            PlayerChip({ label: '填满屏幕', selected: this.fillScreen && this.zoom === 1,
+              action: () => this.setFrameMode(true) })
+          }
         } else if (this.panel === '设置') {
+          this.extraActions()
           if (!this.isAudio && deviceInfo.deviceType === 'phone') {
             Row() {
               Text('随视频方向旋转').layoutWeight(1).fontColor(Color.White)
@@ -1531,8 +1859,6 @@ export struct MediaPanel {
               PlayerChip({ label: v === 0 ? '关闭' : v + ' 分', selected: this.nap === v, action: () => this.schedule(v) })
             })
           }
-          Text('双击暂停或继续，横滑调整进度，双指缩放画面。')
-            .fontSize(14).fontColor('#BCBCC3').width('100%')
         } else if (this.panel === '字幕') {
           Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
             ForEach(this.audioTracks, (t: Track) => {
@@ -1627,12 +1953,38 @@ export struct MediaPanel {
           }
         }
       }.padding(16).width('100%').alignItems(HorizontalAlign.Start)
-    }.constraintSize({ maxHeight: this.sideWidth || this.shortPlayer ? '100%' : '32%' }).width('100%').backgroundColor('#1C1C1F')
+    }.height('100%').width('100%').align(Alignment.TopStart)
+  }
+
+  @Builder
+  private levelOverlay() {
+    Row() {
+      if (this.levelKind === 'volume') { Blank() }
+      Column({ space: 8 }) {
+        if (deviceInfo.sdkApiVersion >= 26 && this.screenHeight >= 260 &&
+          (!this.showControls || this.screenHeight - this.safeTop - this.barHeight >= 200)) {
+          PlayerLevelBar({ progress: this.levelValue, kind: this.levelKind, adjusting: this.adjustingLevel })
+            .translate({ y: this.showControls ? Math.min(0, (this.safeTop + 54 - this.barHeight) / 2) : 0 })
+        } else {
+          SymbolGlyph(this.levelKind === 'sun' ? $r('sys.symbol.sun_max_fill') : $r('sys.symbol.speaker_wave_2_fill'))
+            .fontColor([Color.White]).fontSize(20)
+          Progress({ value: this.levelValue * 100, total: 100, type: ProgressType.Linear })
+            .width(68).color(Color.White).backgroundColor('#55FFFFFF')
+          Text(Math.round(this.levelValue * 100) + '%').fontSize(14).fontWeight(FontWeight.Medium)
+            .fontColor(Color.White).padding({ left: 10, right: 10, top: 4, bottom: 4 })
+            .borderRadius(14).backgroundColor('#99000000')
+        }
+      }
+      if (this.levelKind === 'sun') { Blank() }
+    }.width('100%').padding({ left: 36 + this.safeLeft, right: 36 + this.safeRight })
+      .hitTestBehavior(HitTestMode.None)
   }
 
   @Builder
   private playbackOverlay() {
-    if (this.scrubbing) {
+    if (this.levelKind) {
+      this.levelOverlay()
+    } else if (this.scrubbing) {
       Column({ space: 4 }) {
         Text(clock(this.playhead) + ' / ' + clock(this.duration)).fontSize(20).fontColor(Color.White)
         Text((this.playhead >= this.startTime ? '+' : '−') + clock(Math.abs(this.playhead - this.startTime)))
@@ -1651,7 +2003,7 @@ export struct MediaPanel {
         Text(this.hint).fontColor(Color.White).fontSize(14)
       }.padding(16).backgroundColor('#CC1C1C1F').borderRadius(20).hitTestBehavior(HitTestMode.None)
     }
-    if (this.locked && !this.scrubbing) {
+    if (this.locked && !this.screenLocked && !this.scrubbing && !this.levelKind && !this.panel) {
       Column() {
         Button() {
           Row({ space: 4 }) {
@@ -1660,17 +2012,26 @@ export struct MediaPanel {
           }
         }.attributeModifier(pressLight).height(40).backgroundColor('#AD303033').padding({ left: 14, right: 14 })
           .accessibilityText('取消倍速锁定').onClick(() => { this.clearBoost() })
-      }.alignItems(HorizontalAlign.End).width('100%').height('100%').padding(12)
-        .hitTestBehavior(HitTestMode.Transparent)
+      }.alignItems(HorizontalAlign.End).width('100%').height('100%')
+        .padding({ top: this.safeTop + (this.showControls || this.isAudio ? 60 : 12), right: this.safeRight + 12 })
+        .hitTestBehavior(HitTestMode.None)
     }
   }
 
   @Builder
   private screen() {
     Stack() {
-      XComponent({ type: XComponentType.SURFACE, id: 'wenxi-screen', controller: this.surface })
-        .height('100%').width('100%').scale({ x: this.zoom, y: this.zoom })
-        .onLoad(() => { this.load(this.currentUrl, this.currentTitle) })
+      if (this.inlineSurface) {
+        XComponent({ type: XComponentType.SURFACE, id: 'wenxi-screen', controller: this.surface })
+          .width(this.frame.width || '100%').height(this.frame.height || '100%')
+          .scale({ x: this.zoom, y: this.zoom })
+          .onLoad(() => { if (!this.gone) this.load(this.currentUrl, this.currentTitle) })
+      } else {
+        NodeContainer(this.host()).id('player-surface')
+          .width(this.frame.width || '100%').height(this.frame.height || '100%')
+          .scale({ x: this.zoom, y: this.zoom })
+          .onAppear(() => { this.startSurface() })
+      }
       if (this.isAudio && this.ready) {
         Text(this.currentTitle).fontSize(24).fontWeight(FontWeight.Bold).textAlign(TextAlign.Center)
           .fontColor('#DAE6FF').maxLines(3).padding(20)
@@ -1679,7 +2040,8 @@ export struct MediaPanel {
         Column() {
           Text(this.caption).fontColor(Color.White).fontSize(this.subtitleSize).padding(5)
             .backgroundColor('#99000000').textAlign(TextAlign.Center)
-            .margin({ bottom: Math.round(this.screenHeight * this.subtitleBottom / 100) })
+            .margin({ bottom: Math.max(Math.round(this.screenHeight * this.subtitleBottom / 100),
+            this.showControls && !this.screenLocked && !this.panel ? Math.max(0, this.barHeight - 10) : 0) })
         }.width('100%').height('100%').justifyContent(FlexAlign.End)
       }
       if (this.error.length > 0) {
@@ -1691,41 +2053,32 @@ export struct MediaPanel {
             PlayerChip({ label: '返回传输', selected: true, action: () => this.onClose() })
           }
         }.padding(15)
+      } else if (this.playbackDelayed && !this.screenLocked) {
+        PlayerChip({ label: '重试', selected: true, action: () => { this.load(this.currentUrl, this.currentTitle, true) } })
       } else if (!this.ready) {
         LoadingProgress().color('#97B9FF').width(44).height(44)
       }
       if (this.ready) {
         this.playbackOverlay()
       }
-    }.layoutWeight(1).width('100%').backgroundColor(Color.Black).clip(true)
-    .onAreaChange((_old: Area, area: Area) => {
-      const height = Number(area.height)
-      if (height > 0) this.screenHeight = height
-    })
+    }.height('100%').width('100%').backgroundColor(Color.Black).clip(true)
     .onTouch((event: TouchEvent) => this.screenTouch(event))
     .gesture(GestureGroup(GestureMode.Exclusive,
       PinchGesture().onActionStart(() => { this.startZoom = this.zoom })
         .onActionUpdate((event: GestureEvent) => {
-          this.zoom = Math.max(1, Math.min(4, event.scale * this.startZoom))
+          if (!this.screenLocked && !this.panel && !this.isAudio && this.ready) {
+            this.zoom = Math.max(1, Math.min(4, event.scale * this.startZoom))
+          }
         }),
-      PanGesture({ direction: PanDirection.Horizontal }).onActionStart(() => {
-        if (this.holding || !this.fingerDown || !this.ready || this.duration <= 0) return
-        this.startTime = this.playhead
-        this.scrubbing = true
-      }).onActionUpdate((event: GestureEvent) => {
-        if (!this.scrubbing || this.holding) return
-        this.playhead = Math.max(0, Math.min(this.duration, this.startTime + event.offsetX * 300))
-      }).onActionEnd(() => {
-        if (!this.scrubbing) return
-        this.scrubbing = false
-        this.seek(this.playhead)
-      }).onActionCancel(() => { this.cancelScrub() }),
+      PanGesture({ fingers: 1, direction: PanDirection.All, distance: 8 })
+        .onActionStart((event: GestureEvent) => { this.moveSurface(event.offsetX, event.offsetY) })
+        .onActionUpdate((event: GestureEvent) => { this.moveSurface(event.offsetX, event.offsetY) })
+        .onActionEnd(() => { this.finishSurface(false) })
+        .onActionCancel(() => { this.finishSurface(true) }),
       LongPressGesture({ duration: 500 }).onAction(() => { this.beginHold() })
         .onActionEnd(() => this.endHold(false)).onActionCancel(() => this.endHold(true)),
-      TapGesture({ count: 2 }).onAction(() => { this.toggle() }),
-      TapGesture().onAction(() => {
-        if (!this.closePanel()) this.setControls(!this.showControls)
-      })
+      TapGesture({ count: 2 }).onAction(() => { this.tapSurface(true) }),
+      TapGesture().onAction(() => { this.tapSurface(false) })
     ))
   }
 
@@ -1736,29 +2089,24 @@ export struct MediaPanel {
         canDownload: this.cloud && !!this.onOriginal, saving: this.reservingOriginal, document: this.document,
         added: this.originalTasks.includes(-1), onOriginal: (document: DocumentReceipt) => this.saveOriginal(document) })
     } else {
-      Row() {
-        Column() {
-          if (this.showControls || this.error.length > 0) {
-            this.playerHeader()
-          }
-          this.screen()
-          if (this.showControls || this.error.length > 0) {
-            if (!this.sideWidth && this.panel && this.shortPlayer) {
-              this.dock()
-            } else {
-              if (!this.sideWidth && this.panel === '选集') {
-                this.episodes()
-              } else if (!this.sideWidth && this.panel) {
-                this.options()
-              }
-              this.bar()
-            }
-          }
-        }.layoutWeight(1).height('100%')
-        if (this.sideWidth > 0 && this.panel && (this.showControls || this.error.length > 0)) {
+      Stack({ alignContent: Alignment.BottomEnd }) {
+        this.screen()
+        if (this.panel) {
           this.dock()
+        } else if (this.showControls || this.error.length > 0 || this.isAudio) {
+          VideoControls({ title: this.currentTitle, currentTime: this.playhead, duration: this.duration,
+            bufferedUntil: this.bufferedUntil, ready: this.ready && !this.error,
+            wide: this.sideWidth > 0, safeLeft: this.safeLeft, safeTop: this.safeTop,
+            safeRight: this.safeRight, safeBottom: this.safeBottom,
+            onClose: () => this.onClose(), transport: this.transport,
+            tools: this.toolsRow, headerActions: this.headerActions, locked: this.screenLocked,
+            lockable: this.ready && !this.isAudio && !this.error, onToggleLock: () => this.toggleScreenLock(),
+            onSeekBarInteract: (active: boolean, value: number) => this.sliderChange(active, value),
+            onSeekCancel: () => this.cancelScrub(),
+            onBarHeight: (height: number) => { if (height > 0) this.barHeight = height }
+          })
         }
-      }.width('100%').height('100%').backgroundColor('#101011')
+      }.width('100%').height('100%').backgroundColor(Color.Black)
       .onAreaChange((_old: Area, area: Area) => this.resizePlayer(area))
       .onTouch((event: TouchEvent) => {
         if (event.type === TouchType.Down) clearTimeout(this.controlsTimer)

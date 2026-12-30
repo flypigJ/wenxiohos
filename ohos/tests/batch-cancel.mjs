@@ -8,7 +8,7 @@ import { test } from 'node:test'
 const source = path => readFileSync(new URL('../entry/src/main/ets/' + path, import.meta.url), 'utf8')
   .replace(/^import .+$/gm, '').replace(/^export /gm, '')
 const page = source('cloud/CloudPanel.ets')
-const panel = ['stopBatch', 'finishScan', 'downloadBatch', 'favoriteLocation', 'savedKeys', 'locateFavorite'].map(name => {
+const panel = ['previous', 'stopBatch', 'finishScan', 'downloadBatch', 'favoriteLocation', 'savedKeys', 'locateFavorite'].map(name => {
   const index = page.search(new RegExp('^  private (?:async )?' + name + '\\(', 'm'))
   assert.ok(index >= 0, name)
   return page.slice(index, page.indexOf('\n  }', index) + 4)
@@ -149,9 +149,9 @@ test('stop interrupts personal pagination immediately and never closes the brows
   }
   const pending = model.downloadBatch([dir])
   await started.wait
-  model.stopBatch()
+  assert.equal(model.previous(false), true)
   assert.equal(model.scanning, false)
-  assert.equal(model.batchMessage, '')
+  assert.equal(model.job, undefined)
   assert.equal(state.reads[0].closed, 0)
   assert.equal(state.reads[1].closed, 1)
   next.open()
@@ -180,11 +180,11 @@ test('a late share listing cannot dismiss a replacement scan or prompt for login
   const old = model.downloadBatch([dir])
   model.stopBatch()
   const fresh = model.downloadBatch([file])
-  const message = model.batchMessage
+  const secondJob = model.job
   first.open()
   await old
   assert.equal(model.scanning, true)
-  assert.equal(model.batchMessage, message)
+  assert.equal(model.job, secondJob)
   assert.deepEqual(state.sessions.map(s => s.closed), [0, 1, 0])
   assert.deepEqual(state.effects, [])
   second.open()
@@ -203,10 +203,9 @@ test('stop before reservation discards the late ticket, stop after commit keeps 
     const pending = model.downloadBatch([dir])
     await started.wait
     model.stopBatch()
-    model.batchMessage = 'new'
     next.open()
     await pending
-    assert.equal(model.batchMessage, 'new')
+    assert.equal(model.job, undefined)
     assert.equal(state.tasks.length, stage === 'tick' ? 1 : 0)
     assert.equal(state.summaries.length, state.tasks.length)
     if (state.tasks.length) {
@@ -414,7 +413,7 @@ for(const share of [false,true]) test((share?'share':'drive')+' search hits use 
   await model.downloadBatch([file,file],false,groups)
   assert.deepEqual(paths,[share?'':'0','a',share?'':'0','b'])
   assert.deepEqual(seen,['live-a','live-b'])
-  assert.equal(state.tasks.length,2,model.batchMessage)
+  assert.equal(state.tasks.length,2,JSON.stringify(state.effects))
   assert.equal(state.tasks[0].batch.id,state.tasks[1].batch.id)
   assert.notEqual(state.tasks[0].batch.path,state.tasks[1].batch.path)
   assert.equal(state.summaries.length,1)
@@ -434,7 +433,7 @@ test('a changed Baidu search folder is refused before a child request, without m
   const groups=[a,b].map(x=>({path:[x],files:[row],parent:x.id,relative:x.name}))
   await model.downloadBatch([row,row],false,groups)
   assert.deepEqual(reads,['0','0','/b'])
-  assert.equal(state.tasks.length,1,model.batchMessage)
+  assert.equal(state.tasks.length,1,JSON.stringify(state.effects))
   assert.equal(state.summaries[0].failed,1)
   assert.equal(state.summaries[0].added,1)
 })
@@ -531,7 +530,8 @@ test('personal batch never falls through after a rejected plan or reports rolled
     }
     assert.equal(await model.downloadBatch([dir]), false, mode)
     assert.equal(requested, 0, mode)
-    if (mode === 'storage full') assert.match(model.batchMessage, /已加入 0 个文件.*未能保存/)
+    if (mode === 'storage full') assert.match(state.effects.at(-1), /未能保存/)
+    assert.equal(state.effects.length,mode==='session changed'?0:1)
   }
 })
 
@@ -542,12 +542,12 @@ test('selection shows no address banner and acknowledges single and batch downlo
     state.direct = async () => { await wait.wait; return 'https://invalid.test/item' }
     const job = model.downloadBatch(selected)
     await new Promise(done => setImmediate(done))
-    assert.equal(model.batchMessage, '')
+    assert.equal(model.scanning,true)
     assert.deepEqual(state.effects, [])
     wait.open()
     assert.equal(await job, true)
     assert.deepEqual(state.effects, ['haptic','已加入下载列表'])
-    assert.equal(model.batchMessage, '')
+    assert.equal(model.scanning,false)
     assert.equal(model.picking, false)
     assert.deepEqual(model.chosen, [])
   }
@@ -560,9 +560,10 @@ test('failed reservations never toast success and partial results keep a reason'
     return 'https://invalid.test/item'
   }
   assert.equal(await model.downloadBatch([file]), false)
-  assert.ok(model.batchMessage)
+  assert.deepEqual(state.effects, ['文件不存在'])
   assert.equal(await model.downloadBatch([file, {...file,id:'other',name:'other.bin'}]), true)
-  assert.match(model.batchMessage, /1 项未加入/)
+  assert.match(state.effects.at(-1), /1 项未加入.*文件不存在/)
+  assert.equal(state.effects.length,3)
   assert.ok(!state.effects.includes('已加入下载列表'))
 })
 
@@ -611,7 +612,7 @@ test('empty selected folders follow the verified destination without placeholder
     assert.equal(created,['empty','mixed'].includes(mode)?1:0)
     if(mode==='mixed')assert.deepEqual(state.effects,['haptic','已加入下载列表'])
     else if(mode==='empty')assert.deepEqual(state.effects,['haptic','已保存 1 个空文件夹'])
+    else if(mode==='denied')assert.deepEqual(state.effects,['空文件夹未全部保存，请检查下载目录'])
     else assert.deepEqual(state.effects,[])
-    if(mode==='denied')assert.match(model.batchMessage,/空文件夹/)
   }
 })

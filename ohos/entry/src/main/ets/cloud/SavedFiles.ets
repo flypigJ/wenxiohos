@@ -1,4 +1,4 @@
-import { pressLight } from '../core/TouchLight'
+import { pressLight, rowPress } from '../core/TouchLight'
 import { EmptyList } from '../core/Controls'
 import { FileAction, FILE_MENU_WIDTH, fileCommandIcon, fileMenuOptions } from './FileControls'
 import { DriveFile } from './Files'
@@ -211,7 +211,7 @@ export struct SavedFiles {
   @Builder
   private fileRow(item: FileFavorite) {
     Row({ space: 6 }) {
-      Row() { this.entry(item) }.layoutWeight(1).borderRadius(14).attributeModifier(pressLight)
+      Row() { this.entry(item) }.layoutWeight(1).borderRadius(14).attributeModifier(rowPress)
         .onClick(() => this.locate(item.id))
         .bindContextMenu(this.entryMenu(item), ResponseType.LongPress,
           fileMenuOptions())
@@ -312,7 +312,7 @@ export struct SavedFiles {
         if (id === (this.page === 'folders' ? this.filter : this.destination)) {
           SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([$r('app.color.link')])
         }
-      }.layoutWeight(1).constraintSize({ minHeight: 52 }).borderRadius(12).attributeModifier(pressLight)
+      }.layoutWeight(1).constraintSize({ minHeight: 52 }).borderRadius(12).attributeModifier(rowPress)
         .accessibilityGroup(true).onClick(() => { this.selectFolder(id) })
       if (folder && this.page === 'folders') {
         Button({ type: ButtonType.Circle }) {
@@ -354,7 +354,7 @@ export struct SavedFiles {
           .fontColor($r('app.color.muted')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(15).fontColor([$r('app.color.muted')])
       }.width('100%').height(52).padding({ left: 14, right: 14 }).backgroundColor($r('app.color.surface'))
-        .borderRadius(16).attributeModifier(pressLight).accessibilityGroup(true).onClick(() => { this.page = 'choose' })
+        .borderRadius(16).attributeModifier(rowPress).accessibilityGroup(true).onClick(() => { this.page = 'choose' })
     }
   }
 

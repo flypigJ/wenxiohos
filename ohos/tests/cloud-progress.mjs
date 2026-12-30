@@ -168,7 +168,7 @@ test('evict least recently written rows in memory and SQLite, including after a 
 // Isolate directory order and player state from file types and native media.
 const list = new Function('kind', 'extension', 'mimeOf', js(body('media/FolderCaptions.ets') + '\n' + body('cloud/FolderPlaylist.ets')) +
   '\nreturn folderPlaylist')(() => 'media', () => '', () => 'video/')
-const panel = source('media/MediaPanel.ets').split('  @Builder')[0]
+const panel = source('media/MediaPanel.ets').split(/  @(?:Local)?Builder/)[0]
   .replace(/^export \{ MediaItem \}/m, '').replace(/@Component\s+export struct /, 'class ')
   .replace(/@(Prop|State) /g, '') + '\n}'
 const Panel = new Function('deviceInfo', 'media', 'Scroller', 'XComponentController', 'online',

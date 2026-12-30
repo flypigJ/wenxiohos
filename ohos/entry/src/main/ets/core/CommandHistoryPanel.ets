@@ -1,9 +1,10 @@
+import { longPressMenu } from './SystemMaterial'
 import { common } from '@kit.AbilityKit'
 import { CommandHistory, CommandRecord } from './CommandHistory'
 import { EmptyList, IconAction } from './Controls'
 import { driveIcon } from './DriveIcons'
 import { Provider, providers } from './Providers'
-import { pressLight } from './TouchLight'
+import { pressLight, rowPress } from './TouchLight'
 
 @Component
 export struct CommandHistoryPanel {
@@ -122,9 +123,9 @@ export struct CommandHistoryPanel {
                       .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
                     Text(new Date(item.created).toLocaleString()).fontSize(12).fontColor($r('app.color.muted'))
                   }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-                }.layoutWeight(1).accessibilityGroup(true).attributeModifier(pressLight)
+                }.layoutWeight(1).accessibilityGroup(true).attributeModifier(rowPress)
                   .onClick(() => { if (this.current(item)) this.use(item) })
-                  .bindContextMenu(this.menu(item), ResponseType.LongPress)
+                  .bindContextMenu(this.menu(item), ResponseType.LongPress, longPressMenu())
                 IconAction({ glyph: $r('sys.symbol.doc_text_on_doc_text'), label: '复制口令',
                   action: () => { if (this.current(item)) this.copyToClipboard(item.text) } })
                 IconAction({ glyph: $r('sys.symbol.xmark'), label: '删除这条口令', action: () => this.confirmRemoval(item) })

@@ -108,7 +108,7 @@ function finderView(platform,rows,reader,path=[],session,recent=new DirectoryHis
     'private readHistory','private showHistory','private saveHistory','private chooseHistory','private async changeHistory',
     'private async rememberTerm','private scope','private removeTerm','private useTerm',
     'private identified','private eligible','private restorable','private copyable','private locationBelowShortcuts','private splitSelection','private selectFor','private allowed',
-    'private endSelection','private begin','private toggle','private open','private apply','aboutToDisappear'].map(prefix=>{
+    'private endSelection','private cancelAction','private begin','private toggle','private open','private apply','aboutToDisappear'].map(prefix=>{
     const start=finder.indexOf('  '+prefix+'(')
     assert.ok(start>=0,prefix)
     return finder.slice(start,finder.indexOf('\n  }',start)+4)
@@ -117,7 +117,7 @@ function finderView(platform,rows,reader,path=[],session,recent=new DirectoryHis
     stripTypeScriptTypes('class Finder {\n'+methods.join('\n')+'\n}',{mode:'transform'})+
     '\nreturn Finder')(DirectorySearch,DirectoryCache,matchesDirectory,class {close(){}},()=>{},directorySelection,restorableHit,copySelection,shareCopySelection,compareFiles,undefined)
   const ui=Object.assign(new Finder(),{platform,rows,path,word:'name',type:'全部',everywhere:true,order:'名称',reverse:false,scroller:{scrollToIndex(){}},
-    owner:reader,session,errors:[],actions:[],hits:[],recent,historyRound:0,onBackReady(){},
+    owner:reader,session,errors:[],actions:[],hits:[],recent,historyRound:0,onBackReady(back){this.back=back},
     data:{replace(hits){ui.hits=hits},getData(i){return ui.hits[i]},totalCount(){return ui.hits.length}},
     choose:name=>ui.actions.push(name),batch:name=>ui.actions.push(name),onError:err=>ui.errors.push(err),
     getUIContext:()=>({getFocusController:()=>({clearFocus(){}})})})
@@ -918,6 +918,59 @@ test('share search can save a no-download selection while protecting blocked anc
   ui.canRestore=false
   ui.open('转存',ui.hits[0])
   assert.deepEqual(ui.actions,['转存'])
+})
+
+test('the search stop action cancels only the pending download and ignores stale commands until it settles',()=>{
+  for(const multi of [true,false]){
+    const ui=finderView('quark',[file('a','name-a'),file('b','name-b')],{})
+    ui.downloadable=true
+    ui.picking=false
+    ui.chosen=[]
+    const hits=ui.hits
+    ui.close=()=>ui.actions.push('close')
+    ui.stopAdding=()=>ui.actions.push('stop')
+    if(multi)ui.begin(0)
+    ui.adding=true
+    ui.selectFor('全选')
+    ui.toggle(1,hits[1])
+    ui.apply('下载')
+    ui.apply('转存')
+    ui.apply('复制到')
+    ui.begin(1)
+    ui.open('下载',hits[1])
+    ui.cancelAction()
+    assert.deepEqual(ui.actions,['stop'])
+    assert.equal(ui.errors.length,0)
+    assert.equal(ui.hits,hits)
+    assert.equal(ui.word,'name')
+    assert.deepEqual(ui.chosen,multi?[0]:[])
+    ui.adding=false
+    ui.cancelAction()
+    assert.equal(ui.picking,false)
+    assert.deepEqual(ui.actions,multi?['stop']:['stop','close'])
+  }
+})
+
+test('stopping an active search leaves existing hits and ignores its late result',async()=>{
+  for(const back of [false,true]){
+    let reply
+    const ui=finderView('quark',[folder('d')],{list:()=>new Promise(resolve=>{reply=resolve})})
+    ui.close=()=>ui.actions.push('close')
+    const search=ui.submit()
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.ok(ui.running)
+    const hits=ui.hits
+    if(back)assert.equal(ui.back(),true)
+    else ui.cancelAction()
+    assert.equal(ui.running,false)
+    assert.equal(ui.back(),false)
+    assert.deepEqual(ui.actions,[])
+    reply([file('r','late-name.txt')])
+    await search
+    assert.deepEqual(ui.actions,[])
+    assert.deepEqual(ui.errors,[])
+    assert.equal(ui.hits,hits)
+  }
 })
 
 test('accepted search downloads clear just the submitted selection without losing the query or results',()=>{

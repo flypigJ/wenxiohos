@@ -1,10 +1,106 @@
-import { window } from '@kit.ArkUI'
+import { display, window } from '@kit.ArkUI'
 import { deviceInfo } from '@kit.BasicServicesKit'
+
+interface BrightnessOrigin {
+  setting: number
+  level: number
+}
+
+// One serial writer per Stage. Never send an old window's restore to a new
+// Stage or block its brightness gestures behind an old, unresolved request.
+class WindowLight {
+  private readonly main: window.Window
+  private origin?: BrightnessOrigin
+  private requested?: number
+  private applied?: number
+  private restoring: boolean = false
+  private writing: boolean = false
+  private timer: number = -1
+
+  constructor(main: window.Window) { this.main = main }
+
+  private active(): boolean {
+    try { return this.main.isWindowShowing() && this.main.isFocused() } catch { return false }
+  }
+
+  private read(): BrightnessOrigin | undefined {
+    try {
+      const props = this.main.getWindowProperties()
+      const setting = props.brightness
+      if (Number.isFinite(setting) && setting >= 0 && setting <= 1) return { setting, level: setting }
+      if (setting !== -1) return undefined
+      // Only API 26 exposes the slider position. Nits are not a slider value.
+      if (deviceInfo.sdkApiVersion >= 26) {
+        try {
+          const level = display.getBrightnessInfo(props.displayId ?? 0).brightnessPosition
+          if (level !== undefined && level >= 0 && level <= 1) return { setting, level }
+        } catch {}
+      }
+      return { setting, level: 0.5 }
+    } catch { return undefined }
+  }
+
+  level(): number | undefined {
+    if (!this.active()) return undefined
+    return this.requested ?? this.applied ?? this.origin?.level ?? this.read()?.level
+  }
+
+  request(value: number): boolean {
+    if (!Number.isFinite(value) || value < 0 || value > 1 || !this.active()) return false
+    if (!this.origin) this.origin = this.read()
+    if (!this.origin) return false
+    this.requested = value
+    this.apply()
+    return true
+  }
+
+  restore(): void {
+    if (!this.origin) return
+    clearTimeout(this.timer)
+    this.timer = -1
+    this.requested = undefined
+    this.applied = undefined
+    this.restoring = true
+    this.apply()
+  }
+
+  private async apply(): Promise<void> {
+    if (this.writing || !this.origin || this.timer !== -1) return
+    const reset = this.restoring
+    const value = reset ? this.origin.setting : this.requested
+    if (value === undefined || (!reset && value === this.applied)) return
+    if (!reset) {
+      if (!this.active()) { this.requested = undefined; return }
+      this.timer = setTimeout(() => { this.timer = -1; this.apply() }, 60)
+    }
+    this.writing = true
+    let success = false
+    for (let attempt = 0; attempt < (reset ? 2 : 1); attempt++) {
+      try {
+        await this.main.setWindowBrightness(value)
+        success = true
+        break
+      } catch {}
+    }
+    this.writing = false
+    // Restoring the exact setting (including -1) precedes any new player's
+    // first adjustment. A late completion cannot reinstate the old value.
+    if (reset) {
+      this.restoring = false
+      if (success && this.requested === undefined) this.origin = undefined
+    } else if (!this.restoring) {
+      if (success) this.applied = value
+      else if (value === this.requested) this.requested = undefined
+    }
+    this.apply()
+  }
+}
 
 // EntryAbility owns one main window. Keep changes ordered so a late hide or
 // rotation cannot override the restore when a player is popped immediately.
 export class WindowAppearance {
   private main?: window.Window
+  private light?: WindowLight
   private night: boolean = false
   private serial: number = 0
   private player: number = 0
@@ -19,6 +115,8 @@ export class WindowAppearance {
 
   attach(main: window.Window): void {
     if (main === this.main) return
+    this.light?.restore()
+    this.light = new WindowLight(main)
     // Do not queue a new Stage behind an unresolved operation on the old one.
     this.pending = Promise.resolve()
     this.main = main
@@ -34,6 +132,8 @@ export class WindowAppearance {
 
   detach(main?: window.Window): void {
     if (this.main !== main) return
+    this.light?.restore()
+    this.light = undefined
     this.main = undefined
     this.player = 0
   }
@@ -47,6 +147,7 @@ export class WindowAppearance {
   enter(): number {
     const main = this.main
     if (!main) return 0
+    this.light?.restore()
     if (!this.player && this.prior === undefined && deviceInfo.deviceType === 'phone') {
       try {
         this.prior = main.getPreferredOrientation()
@@ -58,6 +159,16 @@ export class WindowAppearance {
     this.desired = this.prior
     this.update()
     return this.player
+  }
+
+  brightness(player: number): number | undefined {
+    if (!player || player !== this.player) return undefined
+    return this.light?.level()
+  }
+
+  setBrightness(player: number, value: number): boolean {
+    if (!player || player !== this.player) return false
+    return this.light?.request(value) ?? false
   }
 
   controls(player: number, visible: boolean): void {
@@ -80,6 +191,7 @@ export class WindowAppearance {
 
   leave(player: number): void {
     if (!player || player !== this.player) return
+    this.light?.restore()
     this.player = 0
     this.hidden = false
     this.desired = this.prior

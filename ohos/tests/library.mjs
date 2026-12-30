@@ -7,8 +7,30 @@ import { stripTypeScriptTypes } from 'node:module'
 const source=['Providers.ts','Links.ts','Library.ets'].map(file=>
   readFileSync(new URL('../entry/src/main/ets/core/'+file,import.meta.url),'utf8')
     .replace(/^import .+$/gm,'').replace(/^export /gm,'')).join('\n')
-const load=new Function('fs','picker','preferences','hash','util','Secrets',stripTypeScriptTypes(source,{mode:'transform'})+
-  '\nreturn {Library,parseLinks,libraryLink}')
+const load=new Function('fs','picker','preferences','hash','util','Secrets','$r',stripTypeScriptTypes(source,{mode:'transform'})+
+  '\nreturn {Library,parseLinks,libraryLink,colors,tabForeground}')
+test('tab labels remain legible on light and dark navigation surfaces for every saved accent', () => {
+  const {colors,tabForeground}=load(null,null,null,null,null,null,key=>key)
+  const icons=colors.map(color=>tabForeground(color))
+  assert.equal(new Set(icons).size,5)
+  assert.equal(tabForeground('unknown'),icons[0])
+  const luminance=hex=>hex.slice(1).match(/../g).reduce((total,channel,i)=>{
+    const c=parseInt(channel,16)/255
+    return total+[.2126,.7152,.0722][i]*(c<=.04045?c/12.92:((c+.055)/1.055)**2.4)
+  },0)
+  for (const dark of [false,true]) {
+    const path='../entry/src/main/resources/'+(dark?'dark':'base')+'/element/color.json'
+    const palette=JSON.parse(readFileSync(new URL(path,import.meta.url),'utf8')).color
+    const surface=luminance(dark?'#303134':'#F1F3F5')
+    for (const color of icons) {
+      const value=palette.find(row=>'app.color.'+row.name===color)?.value
+      assert.match(value,/^#[\da-f]{6}$/i)
+      const symbol=luminance(value)
+      const ratio=(Math.max(symbol,surface)+.05)/(Math.min(symbol,surface)+.05)
+      assert.ok(ratio>=4.5, color+' contrast '+ratio)
+    }
+  }
+})
 const digest=text=>createHash('sha256').update(text).digest('hex')
 const link=id=>'https://pan.quark.cn/s/'+id
 const item=(id,passcode='Ab23',customName='')=>({isShareLink:true,customName,session:{

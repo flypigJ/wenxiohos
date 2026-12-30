@@ -1,5 +1,7 @@
+import { longPressMenu, sheetMaterial } from '../core/SystemMaterial'
 import { deviceInfo } from '@kit.BasicServicesKit'
-import { cardEffect } from '../core/BackdropLayer'
+import { CardSurface } from '../core/Backdrop'
+import { cardEffect, cardLight } from '../core/BackdropLayer'
 import { AccountStore } from '../cloud/AccountStore'
 import { UploadQueue, UploadRow, UploadDetail, UploadDetails } from '../cloud/uploads/UploadQueue'
 import { FileGlyph } from '../cloud/FileIcons'
@@ -129,8 +131,7 @@ struct UploadSummary {
 
 @Component
 export struct UploadList {
-  @Prop tint: string = ''
-  @Prop frosted: boolean = false
+  @Prop cards: CardSurface = { tint: '', frosted: false, light: false, adjustable: false }
   @Prop @Watch('sync') filter: number = 0
   @Prop @Watch('sync') active: boolean = false
   @Prop inset: number = 8
@@ -462,7 +463,7 @@ export struct UploadList {
             }.width('100%')
           }, (entry: UploadDetail, i: number) => view.key + ':' + i + ':' + detailKey(entry))
         }.width('100%').padding({ left: 16, right: 16 }).borderRadius(16)
-        .backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
+        .cardStyle()
       }.width('100%').alignItems(HorizontalAlign.Start)
     }
   }
@@ -482,12 +483,19 @@ export struct UploadList {
               }.width('100%').constraintSize({ minHeight: 40 })
             }
           }.width('100%').padding(16).borderRadius(16)
-            .backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
+            .cardStyle()
           this.detailActions(this.detail)
           this.resultArea(this.detail)
         }
       }.width('100%').padding({ top: 8, left: 16, right: 16, bottom: 24 })
     }.width('100%').scrollBar(BarState.Auto)
+  }
+
+  @Styles
+  cardStyle() {
+    .backgroundColor(this.cards.tint || $r('app.color.surface'))
+    .backgroundEffect(cardEffect(this.cards.frosted))
+    .linearGradient(cardLight(this.cards.light))
   }
 
   build() {
@@ -532,14 +540,12 @@ export struct UploadList {
             IconAction({ glyph: $r('sys.symbol.trash'), label: view.item.copying ? '移除复制' : '移除上传',
               action: () => this.remove(view) }).enabled(!this.continuing)
           }.width('100%').padding({ right: 10 }).borderRadius(20)
-            .backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
-            .bindContextMenu(this.menu(view), ResponseType.LongPress, {
-              preview: MenuPreviewMode.IMAGE, hapticFeedbackMode: HapticFeedbackMode.AUTO
-            })
+            .cardStyle()
+            .bindContextMenu(this.menu(view), ResponseType.LongPress, longPressMenu())
         }
       }, (view: UploadView, i: number) => view.key + ':' + i)
     }.width('100%').height('100%').scrollBar(BarState.Off).contentEndOffset(this.inset)
-      .bindSheet($$this.inspecting, this.details(), { height: this.results ? '86%' : SheetSize.FIT_CONTENT,
+      .bindSheet($$this.inspecting, this.details(), { systemMaterial: sheetMaterial(), height: this.results ? '86%' : SheetSize.FIT_CONTENT,
         title: { title: this.detail?.item.copying ? '复制详情' : '上传详情' },
         showClose: true, onDisappear: () => this.dismissed() })
   }

@@ -1,0 +1,43 @@
+PuraPily player components for Wenxi on HarmonyOS
+
+Copyright (C) 2026 本项目作者 (PuraPily contributors)
+SPDX-License-Identifier: GPL-3.0-only
+Upstream source: https://github.com/aryue/PuraPily/tree/da6cedceb1937bf0603ef1deb164baf1e2642994/entry/src/main/ets
+Upstream license: PuraPily-LICENSE.txt
+Upstream third-party notices, preserved verbatim: PuraPily-THIRD-PARTY-NOTICES.txt
+
+On 2026-12-31 the Wenxi HarmonyOS port integrated parts of the native AVPlayer
+path under entry/src/main/ets/media/purapily. The screen uses the existing
+Wenxi MediaKit source, file checks, account lifecycle and progress storage.
+
+Unmodified:
+  services/PlaybackPlayer.ts
+  services/PlaybackObservation.ets
+  services/PlaybackSleepTimer.ets
+  utils/PlaybackGesture.ets
+  utils/BufferedTrack.ets
+  utils/PlaybackStallMonitor.ets
+  controlcenter/model/PressController.ets
+  controlcenter/material/ProgressFill.ets
+  controlcenter/material/LiquidSurfaceLight.ets
+
+Adapted:
+  services/PlayerSurfaceNode.ets: page-owned controller, cancellable mounting
+  services/PlaybackSeek.ets: merge seeks for a single native player
+  pages/VideoPlayerPage.ets: viewport sizing in utils/PlaybackViewport.ts
+  components/VideoControls.ets: native seek bar, header, lock and transport,
+    with safe-area handling and cloud actions
+  components/HeaderGlassControl.ets, components/NativeGlassSurface.ets,
+    utils/GlassMaterial.ets: glass button in components/HeaderGlassControl.ets
+  components/PlayerLevelBar.ets, controlcenter/components/NativeSlider.ets,
+    controlcenter/material/ImmersiveShellMaterial.ets: public ArkUI effects,
+    system symbols and display-only brightness/volume feedback
+
+No PuraPily accounts, site APIs, images, sounds, IJK/FFmpeg/SDL binaries or
+private system resources are included. Other listed projects in the original
+upstream notices describe the full upstream product.
+
+Source and build instructions for this port:
+https://github.com/flypigJ/wenxiohos/tree/codex/ohos-parity-260/ohos
+Wenxi's own code remains under the GNU AGPL version 3. The files listed
+above retain the GNU GPL version 3. See section 13 of the two licenses.

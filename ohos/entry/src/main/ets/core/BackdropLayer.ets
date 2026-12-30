@@ -6,6 +6,16 @@ export function cardEffect(frosted: boolean): BackgroundEffectOptions | undefine
     adaptiveColor: AdaptiveColor.DEFAULT }
 }
 
+// A subtle horizontal edge remains continuous across stacked file groups.
+// This is a content fill, independent of the system material on menus and tabs.
+export function cardLight(enabled: boolean, previewDark?: boolean): LinearGradientOptions | undefined {
+  if (!enabled) return undefined
+  const tone: ResourceColor = previewDark === undefined ? $r('app.color.card_light') :
+    (previewDark ? '#14FFFFFF' : '#0A29557C')
+  return { direction: GradientDirection.Right, colors: [[tone, 0], [Color.Transparent, 0.28],
+    [Color.Transparent, 0.76], [tone, 1]] }
+}
+
 @Component
 export struct BackdropLayer {
   @Prop scene: WallScene = sceneOf()

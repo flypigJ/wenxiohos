@@ -597,10 +597,11 @@ test('preview renewal discards stale callbacks and never falls back to the origi
 })
 
 const playerSource = readFileSync(new URL('../entry/src/main/ets/media/MediaPanel.ets', import.meta.url), 'utf8')
-  .split('  @Builder')[0].replace(/^import [^']*'[^']*'\s*$/gm, '').replace(/^export \{ MediaItem \}/m, '')
+  .split(/  @(?:Local)?Builder/)[0].replace(/^import [^']*'[^']*'\s*$/gm, '').replace(/^export \{ MediaItem \}/m, '')
   .replace(/@Component\s+export struct /, 'class ').replace(/@(Prop|State) /g, '') + '\n}'
-const playback = readFileSync(new URL('../entry/src/main/ets/media/PlaybackModel.ts', import.meta.url), 'utf8')
-  .replace(/^export /gm, '')
+const playback = ['PlaybackModel.ts', 'purapily/services/PlaybackSeek.ets'].map(file =>
+  readFileSync(new URL('../entry/src/main/ets/media/' + file, import.meta.url), 'utf8')
+    .replace(/^import .+$/gm,'').replace(/^export /gm, '')).join('\n')
 const sidecarCode = readFileSync(new URL('../entry/src/main/ets/media/FolderCaptions.ets', import.meta.url), 'utf8')
   .replace(/^import .+$/gm, '').replace(/^export /gm, '')
 const playerClass = new Function('media', 'deviceInfo', 'Scroller', 'XComponentController', 'CloudPlayback',
@@ -610,9 +611,11 @@ const playerClass = new Function('media', 'deviceInfo', 'Scroller', 'XComponentC
 function playerFixture(f) {
   const actions = []
   const Panel = playerClass({
-    PlaybackSpeed: {}, async createAVPlayer() {
+    PlaybackSpeed: {}, SeekMode: { SEEK_CLOSEST: 2 },
+    BufferingInfoType: { BUFFERING_START: 1, BUFFERING_END: 2, CACHED_DURATION: 4 },
+    async createAVPlayer() {
       return {
-        duration: 120000, on() {}, seek(ms) { actions.push(ms) }, async play() { actions.push('play') },
+        duration: 120000, events: {}, on(type,cb) {this.events[type]=cb}, seek(ms) { actions.push(ms) }, async play() { actions.push('play') },
         async release() { actions.push('release') }, async setMediaSource(source) { this.source = source }
       }
     }
@@ -1240,4 +1243,45 @@ test('revocation inside the header or data callback stops before any further dec
     assert.equal(f.requests.length,1)
     assert.equal(f.closed(),2)
   }
+})
+
+test('native callbacks ignore superseded streams, update late durations, and merge repeated cloud seeks', async () => {
+  const {p,actions} = playerFixture(fixture())
+  try {
+    await p.load(p.url,p.title)
+    const first=p.player
+    first.duration=0
+    await p.onState(first,'prepared',p.generation)
+    first.events.durationUpdate(60000)
+    assert.equal(p.duration,60000)
+    first.events.timeUpdate(12000)
+    first.events.bufferingUpdate(4,8500)
+    assert.equal(p.bufferedUntil,20500)
+    first.events.bufferingUpdate(3,50)
+    assert.equal(p.bufferedUntil,20500)
+    p.seek(3000)
+    p.seek(34000)
+    p.seek(50000)
+    first.events.timeUpdate(3100)
+    assert.equal(p.playhead,50000)
+    first.events.seekDone(3000)
+    assert.equal(p.playhead,50000)
+    first.events.seekDone(50000)
+    assert.equal(p.seeking,-1)
+    assert.deepEqual(actions,['play',3000,50000])
+    await p.load(p.url,p.title)
+    first.events.durationUpdate(40000)
+    first.events.timeUpdate(11500)
+    first.events.seekDone(3000)
+    first.events.error({code:30})
+    first.events.subtitleUpdate({text:'old'})
+    first.events.videoSizeChange(1080,1920)
+    assert.deepEqual([p.duration,p.playhead,p.videoWidth,p.caption,p.error],[0,0,0,'',''])
+    const second=p.player
+    await p.release()
+    second.events.durationUpdate(30)
+    second.events.error({code:90})
+    second.events.videoSizeChange(1080,1920)
+    assert.deepEqual([p.duration,p.videoWidth,p.error],[0,0,''])
+  } finally { p.aboutToDisappear() }
 })

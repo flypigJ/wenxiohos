@@ -1,6 +1,6 @@
 import { EmptyList } from '../core/Controls'
 import { driveIcon } from '../core/DriveIcons'
-import { pressLight } from '../core/TouchLight'
+import { pressLight, rowPress } from '../core/TouchLight'
 import { DirectoryRows } from './DirectoryRows'
 import { FileAction, FILE_MENU_WIDTH, fileCommandIcon, fileMenuOptions } from './FileControls'
 import { FavoriteChange, FavoriteCollection, FavoriteEntry, FavoriteFolder, FavoriteSort, FileFavorite, FileFavorites } from './FileFavorites'
@@ -281,7 +281,7 @@ export struct SharedFavoritesPanel {
         }.width('100%')
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
     }.layoutWeight(1).constraintSize({ minHeight: 68 }).padding({ top: 8, bottom: 8 })
-    .borderRadius(14).attributeModifier(pressLight).accessibilityGroup(true)
+    .borderRadius(14).attributeModifier(rowPress).accessibilityGroup(true)
     .accessibilityDescription('点按打开，长按可整理或取消收藏')
     .onClick(() => { if (this.current(item)) this.use(item) })
     .bindContextMenu(this.menu(item), ResponseType.LongPress, fileMenuOptions())
@@ -301,7 +301,7 @@ export struct SharedFavoritesPanel {
       if (this.category === name) {
         SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([$r('app.color.link')])
       }
-    }.width('100%').constraintSize({ minHeight: 52 }).borderRadius(12).attributeModifier(pressLight)
+    }.width('100%').constraintSize({ minHeight: 52 }).borderRadius(12).attributeModifier(rowPress)
       .accessibilityGroup(true).onClick(() => this.chooseCategory(name))
   }
 

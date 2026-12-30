@@ -98,11 +98,11 @@ test('back during a Baidu opening cancels its request and keeps the browsing acc
   const old=panel.preview(file)
   await new Promise(r=>setImmediate(r))
   assert.equal(panel.pending,true)
-  assert.ok(panel.batchMessage)
+  assert.equal(panel.batchMessage,undefined)
   assert.equal(panel.previous(),true)
   assert.equal(s.clients[0].closed,undefined)
   assert.equal(s.clients[1].closed,true)
-  assert.equal(panel.batchMessage,'')
+  assert.equal(panel.batchMessage,undefined)
   s.wait=undefined
   await panel.preview({...file,name:'report.pdf',id:'/report.pdf'})
   resume()
@@ -110,6 +110,85 @@ test('back during a Baidu opening cancels its request and keeps the browsing acc
   assert.deepEqual(s.failed,[])
   assert.deepEqual(s.events.map(e=>[e[1],e[2],e[0]]),[['report.pdf',true,'https://d.pcs.baidu.com/raw']])
   assert.equal(panel.pending,false)
+})
+
+// Drive the actual NavDestination callbacks and the panel's provider resolver.
+// Merely tapping a file cannot begin a network request before onShown.
+function routed() {
+  const fixtureState = fixture()
+  const { panel } = fixtureState
+  const source = read('pages/Index.ets')
+  const home = ['prepareFile','loadFile','play','go','shown','syncRoute','routeBack'].map(name => {
+    const start = source.search(new RegExp('^  private (?:async )?' + name + '\\(', 'm'))
+    assert.notEqual(start, -1, name)
+    return source.slice(start, source.indexOf('\n  }', start)+4)
+  }).join('\n')
+  const Page = new Function(stripTypeScriptTypes('class Page {\n' + home + '\n}', {mode:'transform'})+';return Page')()
+  const names = ['cloud']
+  const index = Object.assign(new Page(), { page:'cloud', mediaUrl:'', openRevision:1,
+    routes:{ getAllPathName:()=>names.slice(), pushPathByName:name=>names.push(name), pop:()=>names.pop() } })
+  panel.onPrepareMedia=(...args)=>index.prepareFile(...args)
+  panel.onMedia=(url,title,preview,headers,bytes,valid,refresh,folder,release,original,receipt)=>{
+    index.play(url,title,preview,headers,bytes,valid,refresh,undefined,folder,release,original,receipt)
+  }
+  return { ...fixtureState,index,names }
+}
+
+test('tap routes immediately, resolver runs once on the destination, retry stays on it', async () => {
+  const {s,panel,index,names}=routed()
+  const opened=panel.preview(file)
+  assert.deepEqual(names,['cloud','media'])
+  assert.equal(index.mediaTitle,file.name)
+  assert.equal(index.preparingMedia,true)
+  assert.equal(panel.pending,undefined)
+  assert.equal(s.calls.length,0)
+  await opened
+  s.wait={then:(_resolve,reject)=>reject(new Error('private provider response'))}
+  index.shown('media')
+  index.shown('media')
+  await new Promise(r=>setImmediate(r))
+  assert.equal(s.calls.length,1)
+  assert.ok(index.openProblem)
+  assert.doesNotMatch(index.openProblem,/private/)
+  assert.equal(index.preparingMedia,true)
+  assert.deepEqual(s.failed,[])
+  s.wait=undefined
+  await index.loadFile()
+  assert.equal(s.calls.length,2)
+  assert.equal(index.mediaUrl,'https://d.pcs.baidu.com/movie')
+  assert.equal(index.preparingMedia,false)
+  assert.deepEqual(names,['cloud','media'])
+})
+
+test('back before first frame and during resolve both invalidate the previous cloud route', async () => {
+  const {s,panel,index,names}=routed()
+  await panel.preview(file)
+  index.routeBack('media')
+  index.syncRoute()
+  index.shown('media')
+  assert.equal(s.calls.length,0)
+  let resume
+  s.wait=new Promise(resolve=>{resume=resolve})
+  await panel.preview(file)
+  index.shown('media')
+  await new Promise(r=>setImmediate(r))
+  assert.equal(s.calls.length,1)
+  index.routeBack('media')
+  assert.equal(s.clients[1].closed,true)
+  assert.equal(s.clients[0].closed,undefined)
+  index.syncRoute()
+  s.wait=undefined
+  await panel.preview({...file,name:'report.pdf',id:'/report.pdf'})
+  assert.equal(index.preview,true)
+  assert.equal(s.calls.length,1)
+  index.shown('media')
+  await new Promise(r=>setImmediate(r))
+  resume()
+  await new Promise(r=>setImmediate(r))
+  assert.equal(index.mediaTitle,'report.pdf')
+  assert.equal(index.mediaUrl,'https://d.pcs.baidu.com/raw')
+  assert.equal(index.openProblem,'')
+  assert.deepEqual(names,['cloud','media'])
 })
 
 test('a previously verified personal document opens the selected local original without requesting a new CDN link',async()=>{

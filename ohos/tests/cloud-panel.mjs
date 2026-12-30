@@ -35,11 +35,11 @@ test('multi-select download follows the selected rows, independent of unselected
     }
   }
 })
-function panel() {
+function panel(kind=()=> 'file') {
   const names = ['showWeb','beginAccounts','changeAccount','finishAccounts','chooseAccount','mutate','expired','loadDrive','loginContext','parent','presentSheet','closeSheet','checkedWrite<T>','finishSheet','clearSelection','clearFavorites','continueExpiry','restorePath',
     'load','nextPage','previous','stopSearch','finishVisit','returnToSearch','setDirection','folderFrame','refreshFolder','folderAction','liveFile','reloadHit','canShare','canManageHit','openHit','searchBatch',
     'action','copyNames','selected','selectedWritable','selectable','selectionRows','selectAll','favoriteLocation','hitFavorite','showFavorites','updateFavorite','showFavoriteRows',
-    'destination','beginSelection','submitDestination','chooseSpace','switchWorkspace','spaceId','readOnly','remove','movable','webEdit']
+    'destination','beginSelection','submitDestination','chooseSpace','switchWorkspace','spaceId','readOnly','remove','movable','webEdit','stopEdit']
   const owner = { close() {}, async list() { throw new Error('expired') } }
   const events = []
   const store = {
@@ -59,7 +59,7 @@ function panel() {
   const source = [trail,direction,key,searchModel,restore,shares,browseOnly,'class Panel {',...names.map(method),'}'].join('\n')
   const {Panel, DirectoryTrail} = new Function('AccountStore','DriveLogin','touchFeedback','Presence','webview','$r','kind',
     stripTypeScriptTypes(source, {mode:'transform'})+'; return {Panel,DirectoryTrail}')(store,
-      {expired: e => e.message === 'expired'},()=>{},{Check:'check',Off:'off'}, { WebviewController:class{} },key=>key,()=> 'file')
+    {expired: e => e.message === 'expired'},()=>{},{Check:'check',Off:'off'}, { WebviewController:class{} },key=>key,kind)
   const model = Object.assign(new Panel(),{
     link:{platform:'quark'}, owner, account:owner, drive:true, info:'ready', pending:false, web:false,
     driveRead:0, webRevision:0, busy:false, disposed:false, stack:[{id:'here'}], items:[{id:'old'}], error:'',
@@ -108,10 +108,11 @@ test('Lanzou allows a multiple-file move but not a mixed selection and retires a
     assert.equal(parent,target.id)
     assert.deepEqual(edit.source,model.stack)
     assert.deepEqual(edit.destination,[target])
-    assert.equal(model.sheetVisible,false)
+    assert.equal(model.sheetVisible,true)
+    assert.equal(model.mode,'移动文件')
     assert.equal(model.editingWeb,edit)
     edit.progress(1,2)
-    assert.equal(model.batchMessage,'已移动 1 / 2 项')
+    assert.deepEqual([model.editDone,model.editCount],[1,2])
     edit.submitted=2
     edit.confirmed=1
     throw Error('result unknown')
@@ -122,7 +123,7 @@ test('Lanzou allows a multiple-file move but not a mixed selection and retires a
   await model.submitDestination(target.id,target,[target])
   assert.equal(model.sheetVisible,false)
   assert.equal(model.editingWeb,undefined)
-  assert.equal(model.batchMessage,'')
+  assert.equal(model.pending,false)
   assert.equal(model.picking,false)
   assert.deepEqual(model.chosen,[])
   assert.match(events[0],/已提交 2 项.*已确认 1 项/)
@@ -144,10 +145,11 @@ test('CTFile move carries both paths and retires one uncertain batch before refr
     assert.equal(parent,'0')
     assert.deepEqual(edit.source,model.stack)
     assert.deepEqual(edit.destination,[target])
-    assert.equal(model.sheetVisible,false)
+    assert.equal(model.sheetVisible,true)
+    assert.equal(model.mode,'移动文件')
     assert.equal(edit.current(),true)
     assert.equal(model.editingWeb,edit)
-    assert.match(model.batchMessage,/城通/)
+    assert.equal(model.editCount,0)
     edit.submitted=1
     throw Error('result unknown')
   }
@@ -160,6 +162,44 @@ test('CTFile move carries both paths and retires one uncertain batch before refr
   assert.deepEqual(events.slice(1),['refresh'])
 })
 
+test('stopping a move waits for the current receipt, refuses another submit and reports only confirmed changes',async()=>{
+  const {model,owner,events}=panel()
+  model.link.platform='lanzou'
+  model.listingCurrent=()=>true
+  model.items=[{id:'f:123',folder:false},{id:'f:124',folder:false}]
+  model.toast=message=>events.push(message)
+  model.loadDrive=async()=>events.push('refresh')
+  const target={id:'d:9',folder:true}
+  let resume
+  const receipt=new Promise(resolve=>{resume=resolve})
+  owner.move=async(_items,_parent,_grant,edit)=>{
+    events.push('submit')
+    edit.submitted=1
+    edit.progress(0,2)
+    await receipt
+    edit.confirmed=1
+    edit.progress(1,2)
+    if(edit.cancelled)throw Error('已停止操作')
+    events.push('second submit')
+  }
+  await model.destination(model.items)
+  const move=model.submitDestination(target.id,target,[target])
+  assert.equal(model.previous(false),true)
+  assert.equal(model.editingWeb.cancelled,undefined)
+  model.stopEdit()
+  model.stopEdit()
+  assert.equal(model.sheetVisible,true)
+  assert.equal(model.editStopping,true)
+  assert.equal(model.pending,true)
+  await model.submitDestination(target.id,target,[target])
+  assert.deepEqual(events,['submit'])
+  resume()
+  await move
+  assert.equal(model.sheetVisible,false)
+  assert.equal(model.pending,false)
+  assert.deepEqual(events,['submit','已提交 1 项，已确认 1 项，其余已停止','refresh'])
+})
+
 test('Lanzou confirms all descendants before deletion and ignores a stale account callback',async()=>{
   for(const stale of [true,false]){
     const {model,owner,events}=panel()
@@ -169,7 +209,11 @@ test('Lanzou confirms all descendants before deletion and ignores a stale accoun
     model.getUIContext=()=>({showAlertDialog:options=>{dialog=options}})
     model.toast=text=>events.push(text)
     model.items=[{id:'d:123',folder:true,name:'folder'}]
-    owner.remove=async(_items,edit)=>{events.push('submit');edit.submitted=3;edit.confirmed=3;edit.consumed=true}
+    owner.remove=async(_items,edit)=>{
+      assert.equal(model.sheetVisible,true)
+      assert.equal(model.mode,'删除文件')
+      events.push('submit');edit.submitted=3;edit.confirmed=3;edit.consumed=true
+    }
     model.loadDrive=async()=>events.push('refresh')
     model.remove(model.items)
     assert.match(dialog.message,/文件夹.*全部/)
@@ -1058,8 +1102,8 @@ test('an authenticated Baidu folder without fs_id opens in place but never autho
   assert.ok(model.sheetVisible)
 })
 
-function searchVisit() {
-  const {model,events,owner,store}=panel()
+function searchVisit(kind) {
+  const {model,events,owner,store}=panel(kind)
   const initial=[{id:'start',name:'Start',folder:true}]
   const rows=[{id:'one',name:'1',folder:true}]
   const parent={id:'p',name:'Photos',folder:true}, dir={id:'d',name:'Files',folder:true}
@@ -1074,6 +1118,154 @@ function searchVisit() {
     listingCurrent:()=>true,highlight:'',reveal(){},failure(err){events.push(err.message)}})
   return {model,events,owner,store,parent,file,dir,subdir,visits,initial,rows,back,tree}
 }
+
+function mediaHit(video=false){
+  const view=searchVisit(()=>video?'media':'preview')
+  const {model,events,owner,file,tree,store}=view
+  if(video)file.name='movie.mp4'
+  const state={active:true,requests:[],closed:[],attempts:[],read:async id=>tree[id]}
+  store.watching=()=>()=>state.active
+  owner.forkReader=()=>{
+    const visitor={forkReader:owner.forkReader,close:()=>state.closed.push(visitor),
+      list:async id=>{state.requests.push(id);return state.read(id)}}
+    return visitor
+  }
+  model.downloadable=()=>true
+  model.onPrepareMedia=(title,preview,load)=>{
+    assert.equal(title,file.name)
+    assert.equal(preview,!video)
+    events.push('page')
+    state.load=load
+  }
+  model.preview=async(row,login,attempt)=>{
+    assert.equal(login,false)
+    assert.equal(attempt,state.attempts.at(-1))
+    assert.equal(row.id,file.id)
+    events.push('media')
+  }
+  state.start=()=>{
+    const attempt={current:()=>!attempt.gone,dismiss:()=>{attempt.gone=true;events.push('dismiss')}}
+    state.attempts.push(attempt)
+    return state.load(attempt)
+  }
+  return {...view,state}
+}
+
+test('search taps enter the destination before re-reading the path and retry there with fresh rows',async()=>{
+  for(const action of ['打开','预览','播放']){
+    const {model,owner,events,parent,file,tree,state}=mediaHit(action==='播放')
+    await model.openHit(action,[parent],file)
+    assert.deepEqual(events,['page'])
+    assert.deepEqual(state.requests,[])
+    assert.equal(model.busy,false)
+    state.read=async id=>{if(id==='p')throw Error('private // URL');return tree[id]}
+    await state.start()
+    assert.ok(state.attempts[0].problem)
+    assert.doesNotMatch(state.attempts[0].problem,/private/)
+    assert.deepEqual(events,['page'])
+    assert.equal(model.account,owner)
+    state.read=async id=>tree[id]
+    await state.start()
+    assert.deepEqual(state.requests,['0','p','0','p'])
+    assert.deepEqual(events,['page','media'])
+    assert.equal(model.searching,true)
+    assert.equal(model.searchOrigin.owner,owner)
+    model.previous(false)
+    assert.equal(model.account,owner)
+    assert.equal(state.closed.length,2)
+  }
+})
+
+test('back during search revalidation releases only the pending reader and blocks stale replies and account changes',async()=>{
+  const {model,parent,file,owner,events,state,tree,initial}=mediaHit()
+  await model.openHit('预览',[parent],file)
+  let resume
+  state.read=()=>new Promise(resolve=>{resume=resolve})
+  const old=state.start()
+  const attempt=state.attempts[0]
+  attempt.gone=true
+  attempt.cancel()
+  assert.equal(model.busy,false)
+  assert.equal(model.stack,initial)
+  assert.equal(state.closed.length,1)
+  state.read=async id=>tree[id]
+  await model.openHit('预览',[parent],file)
+  await state.start()
+  resume(tree[0])
+  await old
+  assert.deepEqual(events,['page','page','media'])
+  assert.deepEqual(state.requests,['0','0','p'])
+  assert.equal(model.searchOrigin.owner,owner)
+  state.active=false
+  await state.start()
+  assert.deepEqual(events,['page','page','media','dismiss'])
+  assert.equal(state.requests.length,3)
+})
+
+test('an expired search read returns to the original finder before login and a changed file never reaches the player',async()=>{
+  for(const reason of ['expired','blocked','replaced']){
+    const {model,events,parent,file,tree,state}=mediaHit()
+    state.read=async id=>{
+      if(id==='0')return tree[id]
+      if(reason==='expired')throw Error('expired')
+      return [{...file,downloadBlocked:reason==='blocked',bytes:reason==='replaced'?file.bytes+1:file.bytes}]
+    }
+    await model.openHit('预览',[parent],file)
+    await state.start()
+    assert.deepEqual(events,reason==='expired'?['page','dismiss','expired']:['page'])
+    assert.equal(model.busy,false)
+    assert.equal(state.closed.length,1)
+  }
+})
+
+test('a cancelled search preview or stale account cannot expire the current owner when the old ticket fails',async()=>{
+  for(const reason of ['back','switch','expired']){
+    const {model,events,owner,parent,file,initial,state,store}=mediaHit(true)
+    let fail,enter
+    const started=new Promise(resolve=>{enter=resolve})
+    const delayed=new Promise((_,reject)=>{fail=reject})
+    class Session {cancel(){}}
+    model.preview=new Function('AccountStore','DriveLogin','kind','ShareSession','originalFile',
+      stripTypeScriptTypes('class View {\n'+method('preview')+'\n}',{mode:'transform'})+
+      ';return View.prototype.preview')(store,{expired:err=>err.message==='expired'},()=> 'media',Session,
+        async()=>{enter();return delayed})
+    await model.openHit('播放',[parent],file)
+    const pending=state.start()
+    await started
+    if(reason==='back'){
+      state.attempts[0].gone=true
+      state.attempts[0].cancel()
+      assert.equal(model.account,owner)
+      assert.equal(model.stack,initial)
+      assert.equal(state.closed.length,1)
+    }
+    if(reason==='switch')state.active=false
+    fail(Error('expired'))
+    await pending
+    assert.equal(model.pending,false)
+    assert.deepEqual(events,reason==='expired'?['page','dismiss','expired']:reason==='back'?['page']:['page','dismiss'])
+  }
+})
+
+test('a share login challenge waits for the finder to reappear and cannot reopen login after another back',async()=>{
+  for(const leave of [false,true]){
+    const {model,parent,file,state,events}=mediaHit()
+    let resume
+    const wait=new Promise(resolve=>{resume=resolve})
+    const session={fork:()=>({loginRequired:true,list:async()=>{throw Error('expired')},cancel(){}})}
+    Object.assign(model,{drive:false,account:undefined,session,nativeDrive:()=>true,
+      whenVisible:()=>wait,requestLogin:()=>events.push('login')})
+    await model.openHit('预览',[parent],file)
+    const pending=state.start()
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.deepEqual(events,['page','dismiss'])
+    if(leave)model.previous(false)
+    resume(true)
+    await pending
+    assert.equal(model.busy,false)
+    assert.deepEqual(events,leave?['page','dismiss']:['page','dismiss','login'])
+  }
+})
 
 test('preview, then locate, keeps one finder and restores its original folder and offset without relisting', async()=>{
   const {model,events,parent,file,initial,rows,back,visits}=searchVisit()
@@ -1331,7 +1523,6 @@ test('a search download reports failures where the user is, toasts once on succe
     assert.equal(added,['success','partial'].includes(outcome))
     if(outcome==='partial')assert.match(events[0],/加入 1 个文件.*1 项未加入.*网盘请求失败/)
     else assert.deepEqual(events,outcome==='success'?['已加入下载列表']:outcome==='error'?['网盘请求失败']:[])
-    assert.equal(model.batchMessage,'')
     assert.equal(model.scanning,false)
     assert.equal(model.searching,true)
   }

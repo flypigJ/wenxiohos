@@ -1,10 +1,11 @@
 import { SymbolGlyphModifier } from '@kit.ArkUI'
-import { pressLight } from '../core/TouchLight'
+import { longPressMenu } from '../core/SystemMaterial'
+import { fixedLight, pressLight, supportsPressLight } from '../core/TouchLight'
 import { DriveFile, fileDate } from './Files'
 import { displaySize } from '../transfers/TransferModel'
 
-// A tint and a fine rim keep the control distinct even when the system
-// reduces blur. Custom file controls sit outside the system title and tab bars.
+// Custom controls outside a system title or tab bar get a single tint through
+// the blur effect. An opaque fill or a painted border would hide the light.
 export function fileMaterial(): BackgroundEffectOptions {
   return { radius: 18, saturation: 1.08, brightness: 1.02,
     color: $r('app.color.files_glass'), adaptiveColor: AdaptiveColor.DEFAULT }
@@ -30,9 +31,10 @@ export const FILE_MENU_WIDTH: number = 224
 // The system captures the touched row or grid tile in its own render context.
 // Deferring a free @Builder through an options callback loses that context.
 export function fileMenuOptions(): ContextMenuOptions {
-  return { preview: MenuPreviewMode.IMAGE, placement: Placement.BottomLeft, layoutRegionMargin: { top: 12, bottom: 12, left: 26, right: 26 },
-    backgroundColor: $r('app.color.files_glass'), backgroundEffect: fileMaterial(),
-    previewAnimationOptions: { scale: [0.94, 1] }, hapticFeedbackMode: HapticFeedbackMode.AUTO }
+  const options = longPressMenu(Placement.BottomLeft, fileMaterial)
+  options.layoutRegionMargin = { top: 12, bottom: 12, left: 26, right: 26 }
+  options.previewAnimationOptions = { scale: [0.94, 1] }
+  return options
 }
 
 export function selectionSize(items: DriveFile[]): string {
@@ -52,7 +54,7 @@ export struct FileAction {
   action: () => void = () => {}
 
   build() {
-    Button({ type: ButtonType.Capsule }) {
+    Button({ stateEffect: !supportsPressLight(), type: ButtonType.Capsule }) {
       if (this.stopping) {
         Stack() {
           LoadingProgress().width(34).height(34).color($r('app.color.link')).accessibilityLevel('no')
@@ -64,9 +66,9 @@ export struct FileAction {
       } else {
         SymbolGlyph(this.icon).fontSize(24).fontColor([$r('app.color.ink')])
       }
-    }.attributeModifier(pressLight).constraintSize({ minWidth: this.pill ? 60 : 40 }).height(40).padding(0)
-      .backgroundColor($r('app.color.files_glass')).backgroundEffect(fileMaterial())
-      .border({ width: 0.5, radius: 20, color: $r('app.color.files_edge') })
+    }.attributeModifier(fixedLight).constraintSize({ minWidth: this.pill ? 60 : 40 }).height(40).padding(0)
+      .backgroundColor(Color.Transparent).backgroundEffect(fileMaterial())
+      .borderRadius(20).shadow(ShadowStyle.OUTER_DEFAULT_XS)
       .accessibilityText(this.title).enabled(this.active).onClick(() => this.action())
   }
 }

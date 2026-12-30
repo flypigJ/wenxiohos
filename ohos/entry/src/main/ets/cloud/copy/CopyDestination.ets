@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit'
-import { pressLight } from '../../core/TouchLight'
+import { rowPress } from '../../core/TouchLight'
 import { touchFeedback } from '../../core/Feedback'
 import { driveIcon } from '../../core/DriveIcons'
 import { providers } from '../../core/Providers'
@@ -349,7 +349,7 @@ export struct CopyDestination {
                     SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(16).fontColor([$r('app.color.files_chevron')])
                   }
                 }.width('100%').height(68).padding({ left: 12, right: 12 }).borderRadius(16)
-                  .attributeModifier(pressLight).accessibilityGroup(true).onClick(() => this.choose(row))
+                  .attributeModifier(rowPress).accessibilityGroup(true).onClick(() => this.choose(row))
               }
             }, (row: TargetAccount) => row.platform + ':' + row.id)
           }.width('100%').layoutWeight(1).enabled(!this.opening)

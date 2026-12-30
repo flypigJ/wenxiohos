@@ -42,7 +42,7 @@ function host(tab = 1) {
     routes: {getAllPathName:()=>paths.slice(), size:()=>paths.length, pop:()=>paths.pop(),
       pushPathByName:name=>{paths.push(name); visits.push(name)}},
     toast:message=>events.alerts.push(message), drive:(...args)=>events.drives.push(args),
-    refreshAccounts:()=>{events.reads++}, tint:()=>'', frosted:()=>false, floating:()=>false
+    refreshAccounts:()=>{events.reads++}, cards:nested=>({nested}), floating:()=>false
   })
   function update(view) {
     page.transferPage(view.nested)

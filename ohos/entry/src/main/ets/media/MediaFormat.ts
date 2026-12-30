@@ -3,6 +3,17 @@ export interface MediaItem {
   title: string
 }
 
+// The destination owns the attempt. Back can cancel an outstanding provider
+// request before it supplies a URL. Only the current attempt can publish it.
+export interface MediaOpening {
+  current: () => boolean
+  dismiss: () => void
+  cancel?: () => void
+  problem?: string
+}
+
+export type PrepareMedia = (attempt: MediaOpening) => Promise<void>
+
 // Only the transfer queue can identify which local bytes are safe to decode.
 export interface DownloadPlayback {
   bytes: number

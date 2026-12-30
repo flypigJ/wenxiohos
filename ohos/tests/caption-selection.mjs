@@ -7,7 +7,7 @@ import { test } from 'node:test'
 
 const source = file => readFileSync(new URL('../entry/src/main/ets/media/' + file, import.meta.url), 'utf8')
   .replace(/^import [^']*'[^']*'\s*$/gm, '')
-const controller = source('MediaPanel.ets').split('  @Builder')[0]
+const controller = source('MediaPanel.ets').split(/  @(?:Local)?Builder/)[0]
   .replace(/^export \{ MediaItem \}/m, '').replace(/@Component\s+export struct /, 'class ')
   .replace(/@(Prop|State) /g, '') + '\n}'
 const loaders = ['PlaybackModel.ts', 'MediaFormat.ts'].map(name => source(name).replace(/^export /gm, ''))

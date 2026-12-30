@@ -1,6 +1,6 @@
 import { common } from '@kit.AbilityKit'
-import { Backdrop, backdropOf, cardTint, Crop, cropOf, dragCrop, sceneOf, WallAsset, wallAssets, wallFrame, WallScene, zoomCrop } from './Backdrop'
-import { BackdropLayer, cardEffect } from './BackdropLayer'
+import { Backdrop, backdropOf, CardSurface, cardSurface, Crop, cropOf, dragCrop, sceneOf, WallAsset, wallAssets, wallFrame, WallScene, zoomCrop } from './Backdrop'
+import { BackdropLayer, cardEffect, cardLight } from './BackdropLayer'
 import { WallpaperFile } from './WallpaperFile'
 import { IconAction, Sections } from './Controls'
 import { pressLight } from './TouchLight'
@@ -136,8 +136,8 @@ export struct BackdropEditor {
     this.draft = { day: this.draft.day, night: this.draft.night, opacity: Math.round(value), material }
   }
 
-  private translucent(): boolean {
-    return this.draft.material === 1 || (this.draft.material === 0 && !!this.source && !this.failed)
+  private cards(): CardSurface {
+    return cardSurface(this.draft, this.dark, !!this.source && !this.failed, true)
   }
 
   private aspect(): number {
@@ -156,8 +156,8 @@ export struct BackdropEditor {
           SymbolGlyph($r('sys.symbol.folder')).fontSize(18).fontColor([this.dark ? '#8DB7FF' : '#0A59F7'])
           Text('我的资源').fontSize(12).maxLines(1).fontColor(this.dark ? '#F1F3F5' : '#191919')
         }.width('100%').height(40).padding({ left: 10, right: 6 }).borderRadius(12)
-          .backgroundColor(cardTint(this.dark, this.translucent() ? this.draft.opacity : 100))
-          .backgroundEffect(cardEffect(this.draft.material === 1 && this.draft.opacity < 100))
+          .backgroundColor(this.cards().tint).backgroundEffect(cardEffect(this.cards().frosted))
+          .linearGradient(cardLight(this.cards().light, this.dark))
       }.alignItems(HorizontalAlign.Start).width('100%').padding(10).hitTestBehavior(HitTestMode.None)
       if (this.choosing) { LoadingProgress().width(32).height(32).margin({ bottom: 96 }) }
     }.width(Math.min(266 * this.aspect(), 300)).aspectRatio(this.aspect())
@@ -235,7 +235,7 @@ export struct BackdropEditor {
             Text('卡片材质').fontColor($r('app.color.ink')).fontSize(16).fontWeight(FontWeight.Medium)
             Sections({ labels: ['光感', '磨砂', '实色'], selected: this.draft.material,
               choose: (i: number) => this.controls(this.draft.opacity, i) })
-            if (this.translucent()) {
+            if (this.cards().adjustable) {
               this.slider('不透明度', () => this.draft.opacity, 55, 100, '%', (v: number) => this.controls(v, this.draft.material))
             }
           }.alignItems(HorizontalAlign.Start).backgroundColor($r('app.color.surface')).borderRadius(20).padding(16).width('100%')

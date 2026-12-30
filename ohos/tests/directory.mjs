@@ -231,13 +231,61 @@ test('date uses the selected direction for missing dates while ties keep source 
   }
 })
 
+function nativeMenus(version, supported = true) {
+  const load = file => readFileSync(new URL('../entry/src/main/ets/' + file + '.ets', import.meta.url), 'utf8')
+  const controls = load('cloud/FileControls')
+  const material = load('core/SystemMaterial').replace(/^import .*$/gm, '')
+  const code = (material + '\n' + controls.match(/^export function fileMenuOptions\([^]*?^\}/m)[0])
+    .replace(/^export /gm, '')
+  const sdk = { sdkApiVersion: version }
+  if (version >= 26) sdk.apiAvailable = target => target === '26.0.0'
+  const ui = {
+    ImmersiveStyle: { THICK: 3, ULTRA_THICK: 4 },
+    isImmersiveMaterialSupported() {
+      if (supported instanceof Error) throw supported
+      return supported
+    },
+    ImmersiveMaterial: class { constructor(options) { Object.assign(this, options) } }
+  }
+  return new Function('MenuPreviewMode', 'Placement', 'HapticFeedbackMode', 'fileMaterial', '$r', 'deviceInfo', 'uiMaterial',
+    stripTypeScriptTypes(code, { mode: 'transform' }) + '\nreturn { fileMenuOptions, longPressMenu, sheetMaterial }')(
+    { IMAGE: 1 }, { BottomLeft: 2 }, { AUTO: 0 }, () => ({ radius: 18, color: 'app.color.files_glass' }), k => k, sdk, version >= 26 ? ui : undefined)
+}
+
 test('long press previews the touched native row without executing a detached builder', () => {
-  const controls = readFileSync(new URL('../entry/src/main/ets/cloud/FileControls.ets', import.meta.url), 'utf8')
-  const code = controls.match(/^export function fileMenuOptions\([^]*?^\}/m)[0].replace(/^export /, '')
-  const options = new Function('MenuPreviewMode', 'Placement', 'HapticFeedbackMode', 'fileMaterial', '$r',
-    stripTypeScriptTypes(code, { mode: 'transform' }) + '\nreturn fileMenuOptions')(
-      { IMAGE: 1 }, { BottomLeft: 2 }, { AUTO: 0 }, () => ({}), k => k)
-  const preview = options(() => { throw new Error('no render owner') }).preview
-  assert.equal(preview, 1)
-  assert.equal(options().preview, preview)
+  for (const version of [18, 26]) {
+    const { fileMenuOptions } = nativeMenus(version)
+    const menu = fileMenuOptions(() => { throw new Error('no render owner') })
+    assert.equal(menu.preview, 1)
+    assert.equal(menu.placement, 2)
+    assert.equal(menu.hapticFeedbackMode, 0)
+    assert.deepEqual(menu.previewAnimationOptions.scale, [0.94, 1])
+    assert.notEqual(fileMenuOptions(), menu)
+  }
+})
+
+test('supported context menus use interactive system light with no custom background painted over it', () => {
+  const { fileMenuOptions, longPressMenu, sheetMaterial } = nativeMenus(26)
+  const menu = fileMenuOptions()
+  assert.equal(menu.systemMaterial.style, 3)
+  assert.equal(menu.systemMaterial.interactive, true)
+  assert.ok(menu.systemMaterial.lightEffect)
+  assert.equal(menu.backgroundEffect, undefined)
+  assert.equal(menu.backgroundColor, undefined)
+  assert.equal(longPressMenu().placement, undefined)
+  assert.equal(longPressMenu(7).placement, 7)
+  assert.equal(longPressMenu().systemMaterial, menu.systemMaterial)
+  assert.equal(sheetMaterial().style, 4)
+  assert.equal(sheetMaterial(), sheetMaterial())
+})
+
+test('file menus keep their original tint and blur on older or unsupported devices', () => {
+  for (const menus of [nativeMenus(18), nativeMenus(25), nativeMenus(26, false), nativeMenus(26, new Error('unavailable'))]) {
+    const menu = menus.fileMenuOptions()
+    assert.equal(menu.systemMaterial, undefined)
+    assert.equal(menu.backgroundColor, 'app.color.files_glass')
+    assert.equal(menu.backgroundEffect.radius, 18)
+    assert.equal(menus.sheetMaterial(), undefined)
+    assert.equal(menus.longPressMenu().systemMaterial, undefined)
+  }
 })

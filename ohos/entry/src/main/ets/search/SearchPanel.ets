@@ -1,9 +1,10 @@
+import { longPressMenu } from '../core/SystemMaterial'
 import { driveIcon } from '../core/DriveIcons'
 import { classify, hostOf } from '../core/Links'
 import { offlineCatalog } from './BuiltIn'
 import { touchFeedback } from '../core/Feedback'
 import { SearchFlow, SearchJob, SearchRow, searchTerm, sourcesFor } from './SearchFlow'
-import { pressLight } from '../core/TouchLight'
+import { pressLight, rowPress } from '../core/TouchLight'
 import { IconAction, Sections } from '../core/Controls'
 import { preferences } from '@kit.ArkData'
 import { common } from '@kit.AbilityKit'
@@ -541,9 +542,8 @@ export struct SearchPanel {
             Text(hit.info).fontSize(13).fontColor($r('app.color.muted')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           }
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      }.layoutWeight(1).attributeModifier(pressLight)
-        .onClick(() => this.choose(hit)).bindContextMenu(this.resultActions(hit), ResponseType.LongPress,
-          { preview: MenuPreviewMode.IMAGE, hapticFeedbackMode: HapticFeedbackMode.AUTO })
+      }.layoutWeight(1).attributeModifier(rowPress)
+        .onClick(() => this.choose(hit)).bindContextMenu(this.resultActions(hit), ResponseType.LongPress, longPressMenu())
       IconAction({ glyph: $r('sys.symbol.doc_text_on_doc_text'), label: '复制链接', action: () => { this.copy(hit) } })
     }.padding({ left: 16, right: 8, top: 12, bottom: 12 }).borderRadius(18)
       .backgroundColor($r('app.color.surface')).width('100%')

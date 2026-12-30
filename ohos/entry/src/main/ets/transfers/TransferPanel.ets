@@ -1,6 +1,8 @@
-import { cardEffect } from '../core/BackdropLayer'
+import { longPressMenu, sheetMaterial } from '../core/SystemMaterial'
+import { CardSurface } from '../core/Backdrop'
+import { cardEffect, cardLight } from '../core/BackdropLayer'
 import { SymbolGlyphModifier } from '@kit.ArkUI'
-import { pressLight } from '../core/TouchLight'
+import { pressLight, rowPress } from '../core/TouchLight'
 import { touchFeedback } from '../core/Feedback'
 import { kind } from '../core/Links'
 import { TemporaryCopies, TemporaryReview } from '../cloud/TemporaryCopies'
@@ -217,8 +219,7 @@ struct TransferChoice {
 
 @Component
 export struct TransferPanel {
-  @Prop tint: string = ''
-  @Prop frosted: boolean = false
+  @Prop cards: CardSurface = { tint: '', frosted: false, light: false, adjustable: false }
   @Prop @Watch('syncTimer') activeTab: boolean = false
   @Prop @Watch('syncTimer') foreground: boolean = true
   @Prop nested: boolean = false
@@ -736,7 +737,7 @@ export struct TransferPanel {
       }.layoutWeight(1).constraintSize({ minHeight: 72 }).padding({ top: 6, bottom: 6 })
         .enabled(canSelectFolder() && !this.choosingFolder).accessibilityGroup(true)
         .accessibilityText((canSelectFolder() ? '更改下载目录，' : '下载目录，') + (this.folderLabel || SYSTEM_DOWNLOAD_LABEL))
-        .onClick(() => { this.changeFolder(false) }).attributeModifier(pressLight)
+        .onClick(() => { this.changeFolder(false) }).attributeModifier(rowPress)
       if (this.folderLabel || this.rows.some((row: Download) => !!row.folderId && !terminal(row.phase))) {
         Button('恢复默认').fontSize(14).height(40).fontColor($r('app.color.link'))
           .backgroundColor(Color.Transparent).enabled(!this.choosingFolder).attributeModifier(pressLight)
@@ -846,7 +847,7 @@ export struct TransferPanel {
         this.divider()
         this.connections()
       }.width('100%').padding({ left: 12, right: 12 }).borderRadius(16)
-        .backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
+        .cardStyle()
       Text('下载方式').fontSize(14).fontColor($r('app.color.muted')).padding({ left: 12 })
       Column() {
         this.settingSwitch('夸克快传', '仅用于夸克个人网盘文件', () => this.quarkFast, (value: boolean) => {
@@ -868,7 +869,7 @@ export struct TransferPanel {
           this.update(this.concurrent, this.wifi, this.limit, value, this.retries)
         })
       }.width('100%').padding({ left: 12, right: 12 }).borderRadius(16)
-        .backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
+        .cardStyle()
       if (this.reviews.length > 0) {
         Column() {
           Text('待核对的临时副本').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
@@ -877,7 +878,7 @@ export struct TransferPanel {
             this.retained(row)
           }, (row: TemporaryReview) => row.id + String(row.ready))
         }.alignItems(HorizontalAlign.Start).width('100%').padding({ left: 12, right: 12 }).borderRadius(16)
-          .backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
+          .cardStyle()
       }
       Text('下载完成后另存到下载目录，应用内保留原件。' +
         '调低同时下载数会暂停超额任务。网络、分片、限速和重试设置对新任务生效。').fontSize(12).fontColor($r('app.color.muted'))
@@ -899,7 +900,7 @@ export struct TransferPanel {
             }.width('100%').constraintSize({ minHeight: 48 }).padding({ top: 6, bottom: 6 })
           }, (fact: TransferFact, index: number) => index + ':' + fact.title + ':' + fact.value)
         }.padding({ left: 12, right: 12 }).width('100%').borderRadius(16)
-          .backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
+          .cardStyle()
         TransferChoice({ title: '多选', tap: () => {
           this.inspecting = false
           this.toggle(this.inspectedId)
@@ -924,9 +925,7 @@ export struct TransferPanel {
   private task(view: TaskView) {
     if (!this.selected.length && view.item.phase === Phase.Done) {
       Column() { this.taskRow({ item: view.item }) }.width('100%').borderRadius(20)
-        .bindContextMenu(this.fileMenu(view.item), ResponseType.LongPress, {
-          preview: MenuPreviewMode.IMAGE, hapticFeedbackMode: HapticFeedbackMode.AUTO
-        })
+        .bindContextMenu(this.fileMenu(view.item), ResponseType.LongPress, longPressMenu())
     } else {
       Column() { this.taskRow({ item: view.item }) }.width('100%')
         .accessibilityDescription(this.selected.length ? '长按切换选中状态' : '长按查看下载详情')
@@ -998,13 +997,13 @@ export struct TransferPanel {
         }.alignItems(HorizontalAlign.Start).width('100%').padding({ right: 6 })
       }
     }.padding({ top: 12, bottom: 12, left: 16, right: 10 }).width('100%').borderRadius(20)
-      .backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
+      .cardStyle()
       .onClick(() => {
         if (this.selected.length) this.toggle(view.item.tid)
         else if (view.item.phase === Phase.Done) this.open(view.item, kind(view.item.name) === 'file')
         else if (this.playable(view.item)) this.onPlayDuringDownload(view.item)
       })
-      .attributeModifier(pressLight)
+      .attributeModifier(rowPress)
   }
 
   @Builder
@@ -1054,7 +1053,7 @@ export struct TransferPanel {
         this.transferActions(() => view.group.items)
       }
     }.padding({ top: 16, bottom: 16, left: 16, right: 10 }).width('100%').borderRadius(20)
-      .attributeModifier(pressLight).onClick(() => this.expand(view.group.id))
+      .attributeModifier(rowPress).onClick(() => this.expand(view.group.id))
       .accessibilityDescription((this.expanded.includes(view.group.id) ? '收起' : '展开') +
         (this.exportable(view.group) ? '，长按导出或多选' : '，长按多选'))
   }
@@ -1065,10 +1064,8 @@ export struct TransferPanel {
       Column() {
         if (!this.selected.length && this.exportable(view.group)) {
           Column() { this.groupHeader({ group: view.group }) }.width('100%').borderRadius(20)
-            .backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
-            .bindContextMenu(this.groupMenu(view.group), ResponseType.LongPress, {
-              preview: MenuPreviewMode.IMAGE, hapticFeedbackMode: HapticFeedbackMode.AUTO
-            })
+            .cardStyle()
+            .bindContextMenu(this.groupMenu(view.group), ResponseType.LongPress, longPressMenu())
         } else {
           Column() { this.groupHeader({ group: view.group }) }.width('100%')
             .gesture(LongPressGesture().onAction(() => { touchFeedback(); this.selectGroup(view.group) }))
@@ -1079,10 +1076,17 @@ export struct TransferPanel {
             this.task({ item: view.group.items[index] })
           }, (item: Download, index: number) => item.tid + ':' + index)
         }
-      }.borderRadius(20).alignItems(HorizontalAlign.Start).width('100%').backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
+      }.borderRadius(20).alignItems(HorizontalAlign.Start).width('100%').cardStyle()
     } else {
       this.task({ item: view.group.items[0] })
     }
+  }
+
+  @Styles
+  cardStyle() {
+    .backgroundColor(this.cards.tint || $r('app.color.surface'))
+    .backgroundEffect(cardEffect(this.cards.frosted))
+    .linearGradient(cardLight(this.cards.light))
   }
 
   build() {
@@ -1108,7 +1112,7 @@ export struct TransferPanel {
               Text(this.uploads ? '下载任务' : '上传任务').fontColor($r('app.color.ink')).fontSize(14)
                 .maxLines(1).maxFontScale(1.3)
             }
-          }.attributeModifier(pressLight).height(40).backgroundColor(this.tint || $r('app.color.surface')).backgroundEffect(cardEffect(this.frosted))
+          }.attributeModifier(pressLight).height(40).cardStyle()
             .padding({ left: 14, right: 14 }).margin({ right: this.uploads ? 0 : 8 })
             .onClick(() => {
               this.getUIContext().animateTo({ duration: 190, curve: Curve.EaseOut }, () => {
@@ -1121,7 +1125,7 @@ export struct TransferPanel {
             label: this.settings ? '收起' : '传输设置', action: () => { this.toggleSettings() } })
         }
       }.width('100%').height(48)
-        .bindSheet($$this.settings, this.preferences(), { height: SheetSize.LARGE,
+        .bindSheet($$this.settings, this.preferences(), { systemMaterial: sheetMaterial(), height: SheetSize.LARGE,
           title: { title: '传输设置' }, showClose: true, onDisappear: () => {
             this.folderRevision++
             this.choosingFolder = false
@@ -1142,14 +1146,14 @@ export struct TransferPanel {
         Sections({ labels: ['全部', '未完成', '已完成'], selected: this.tab, choose: (i: number) => this.chooseTab(i) })
       }
       if (this.uploads) {
-        UploadList({ tint: this.tint, frosted: this.frosted, active: this.activeTab && !this.leaving, filter: this.uploadFilter,
+        UploadList({ cards: this.cards, active: this.activeTab && !this.leaving, filter: this.uploadFilter,
           inset: this.bottomInset, allowOpen: !this.nested, onOpen: this.onOpen, onCopy: this.onCopy }).layoutWeight(1)
       } else {
         this.downloads()
       }
     }.width('100%').height('100%').backgroundColor(Color.Transparent).enabled(!this.operating && !this.leaving)
       .padding({ left: 16, right: 16, top: 16 })
-      .bindSheet($$this.inspecting, this.diagnostics(), { height: SheetSize.FIT_CONTENT,
+      .bindSheet($$this.inspecting, this.diagnostics(), { systemMaterial: sheetMaterial(), height: SheetSize.FIT_CONTENT,
         title: { title: '下载详情' }, showClose: true })
   }
 
@@ -1161,7 +1165,7 @@ export struct TransferPanel {
           .selected(downloadFilters(this.tab).indexOf(this.statusFilter)).value(this.statusFilter)
           .font({ size: 14, weight: FontWeight.Medium }).fontColor(this.statusFilter === DownloadFilter.All ?
             $r('app.color.ink') : $r('app.color.link')).selectedOptionFontColor($r('app.color.link'))
-          .backgroundColor(this.tint || $r('app.color.surface')).height(36)
+          .backgroundColor(this.cards.tint || $r('app.color.surface')).height(36)
           .accessibilityText('筛选下载任务，' + this.statusFilter)
           .onSelect((i: number) => this.chooseStatus(i))
         Text(this.visibleCount + ' 项').fontSize(13).fontColor($r('app.color.muted')).maxLines(1)

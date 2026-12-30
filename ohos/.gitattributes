@@ -2,3 +2,7 @@ entry/src/main/ets/cloud/drives/vendor/secp256k1.js -text linguist-vendored
 
 # Preserve the original upstream notice, including Markdown line endings.
 entry/src/main/resources/rawfile/115driver.txt whitespace=-blank-at-eol
+
+# Preserve player sources and notices on Windows checkouts.
+entry/src/main/ets/media/purapily/** text eol=lf
+entry/src/main/resources/rawfile/PuraPily-*.txt text eol=lf

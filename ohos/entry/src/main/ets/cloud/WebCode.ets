@@ -1,3 +1,4 @@
+import { sheetMaterial } from '../core/SystemMaterial'
 import { pressLight } from '../core/TouchLight'
 import { webview } from '@kit.ArkWeb'
 import { util } from '@kit.ArkTS'
@@ -269,7 +270,7 @@ export struct WebCode {
       }
     }.attributeModifier(pressLight).backgroundColor($r('app.color.surface')).height(40).enabled(!this.reading && !this.saving)
       .onClick(() => this.extract())
-      .bindSheet($$this.visible, this.preview(), { height: SheetSize.FIT_CONTENT, showClose: true,
+      .bindSheet($$this.visible, this.preview(), { systemMaterial: sheetMaterial(), height: SheetSize.FIT_CONTENT, showClose: true,
         onDisappear: () => this.dismiss() })
   }
 }

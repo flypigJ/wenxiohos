@@ -107,7 +107,27 @@ export function wallAssets(value: Backdrop): WallAsset[] {
   return assets
 }
 
-export function cardTint(dark: boolean, opacity: number): string {
+export interface CardSurface {
+  tint: string
+  frosted: boolean
+  light: boolean
+  adjustable: boolean
+}
+
+// An empty tint selects the live theme resource. The editor can preview the
+// opposite mode, so it always resolves its own draft palette.
+export function cardSurface(value: Backdrop, dark: boolean, wallpaper: boolean, preview: boolean = false): CardSurface {
+  const adjustable = value.material === 1 || (value.material === 0 && wallpaper)
+  const opacity = adjustable ? value.opacity : 100
+  return {
+    tint: preview || opacity < 100 ? cardTint(dark, opacity) : '',
+    frosted: value.material === 1 && opacity < 100,
+    light: value.material === 0,
+    adjustable
+  }
+}
+
+function cardTint(dark: boolean, opacity: number): string {
   const alpha = Math.round(bounded(opacity, 55, 100, 100) * 2.55).toString(16).padStart(2, '0')
   return '#' + alpha + (dark ? '1C1C1E' : 'FFFFFF')
 }

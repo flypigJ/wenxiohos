@@ -1,5 +1,13 @@
 # 鸿蒙端第三方资源
 
+## 播放器
+
+鸿蒙端复用 [PuraPily 的原生播放器代码](https://github.com/aryue/PuraPily/tree/da6cedceb1937bf0603ef1deb164baf1e2642994/entry/src/main/ets)，版本固定在 `da6cedceb1937bf0603ef1deb164baf1e2642994`。版权归原作者，许可为 `GPL-3.0-only`。原样保留和调整过的文件列在[移植说明](../entry/src/main/resources/rawfile/PuraPily-NOTICE.txt)。[GPL 原文](../entry/src/main/resources/rawfile/PuraPily-LICENSE.txt)和[原项目第三方声明](../entry/src/main/resources/rawfile/PuraPily-THIRD-PARTY-NOTICES.txt)随 HAP 一起分发。发布构建时还需提供对应提交的完整源码及构建说明。
+
+- [播放器代码](../entry/src/main/ets/media/purapily)包含画面节点、原生进度条、横屏控制栏、手势判定、音量与亮度浮层、定时暂停、跳转队列和卡顿监测。横屏工具栏改为网盘操作，图标使用鸿蒙系统符号。
+- [MediaPanel](../entry/src/main/ets/media/MediaPanel.ets)负责把这些组件接到鸿蒙 AVPlayer、网盘按需取流、下载中读取、字幕和画中画。单文件走原生播放路径，未打包 PuraPily 的站内功能、图像资源或 IJK 依赖。
+- [SweetVideo](https://github.com/Yebingiscn/SweetVideo/tree/e7b15e25c2f43a395aa69959bdfe0bf776b9c1f0/entry/src/main/ets/controller) 仅用来对照异步播放器的生命周期管理。这里继续由已有的网盘读取器校验账号和源文件，未引入其原生库或源码。
+
 ## 应用图标
 
 应用与入口使用 [上游 Android 启动图标](../../android/app/src/main/res/drawable-nodpi/app_icon_legacy.png)。运行 `python3 tools/providers.py` 可将其原样同步到 [AppScope](../AppScope/resources/base/media/icon.png)。`--check` 会同时核对应用图标和下方的服务图标。

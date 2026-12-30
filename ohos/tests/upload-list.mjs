@@ -6,7 +6,7 @@ import { stripTypeScriptTypes } from 'node:module'
 const source = name => readFileSync(new URL('../entry/src/main/ets/transfers/' + name, import.meta.url), 'utf8')
 const size = source('TransferModel.ts').match(/function displaySize\([\s\S]*?\n\}/)[0]
 const logic = source('UploadList.ets').replace(/^import .+$/gm, '')
-  .replace(/^  (?:@Builder\r?\n  private \w+\([^\n]*\)|build\(\)) \{[\s\S]*?^  \}\r?$/gm, '')
+  .replace(/^  (?:@Styles\r?\n  cardStyle\(\)|@Builder\r?\n  private \w+\([^\n]*\)|build\(\)) \{[\s\S]*?^  \}\r?$/gm, '')
   .replace(/@Component\s+(?:export )?struct /g, 'class ')
   .replace(/@(Prop|State)\s+(?:@Watch\('sync'\)\s+)?/g, '')
 const load = new Function('UploadQueue', 'AccountStore', 'touchFeedback', '$r',

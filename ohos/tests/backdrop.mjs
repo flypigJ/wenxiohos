@@ -2,7 +2,33 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
-import { backdropOf, cropOf, dragCrop, readBackdrop, wallFrame, zoomCrop } from '../entry/src/main/ets/core/Backdrop.ts'
+import { backdropOf, cardSurface, cropOf, dragCrop, readBackdrop, wallFrame, zoomCrop } from '../entry/src/main/ets/core/Backdrop.ts'
+
+test('opaque cards defer to live resources while translucent cards and editor drafts choose their own tint', () => {
+  for (const dark of [false, true]) {
+    const prefs = backdropOf()
+    const solid = cardSurface({...prefs, material:2}, dark, true)
+    assert.equal(solid.tint, '')
+    assert.deepEqual([solid.light, solid.adjustable, solid.frosted], [false, false, false])
+    const light = cardSurface(prefs, dark, false)
+    assert.equal(light.tint, solid.tint)
+    assert.equal(light.light, true)
+    assert.equal(light.adjustable, false)
+    const preview = cardSurface(prefs, dark, false, true)
+    assert.equal(preview.tint, dark ? '#ff1C1C1E' : '#ffFFFFFF')
+    const photo = cardSurface(prefs, dark, true)
+    assert.equal(photo.adjustable, true)
+    assert.notEqual(photo.tint, solid.tint)
+    assert.equal(photo.tint, dark ? '#db1C1C1E' : '#dbFFFFFF')
+    assert.equal(cardSurface(prefs, dark, true, true).tint, photo.tint)
+    assert.equal(photo.light, light.light)
+    const frost = cardSurface({...prefs, material:1}, dark, false)
+    assert.equal(frost.tint, photo.tint)
+    assert.deepEqual([frost.frosted, frost.light], [true, false])
+    const opaque = cardSurface({...prefs, material:1, opacity:100}, dark, true)
+    assert.deepEqual([opaque.frosted, opaque.tint], [false, ''])
+  }
+})
 
 const image = (c, width = 1200, height = 900) =>
   ({ name: 'w-' + c.repeat(32) + '-' + width + 'x' + height + '.jpg', width, height })
@@ -47,6 +73,35 @@ test('portrait, square and wide previews match the saved framing at every edge a
 
 // Run the ArkUI lifecycle methods against a delayed account store and picker.
 const read = path => readFileSync(new URL('../entry/src/main/ets/' + path, import.meta.url), 'utf8')
+test('live gradient follows the palette and preview renders the chosen day or night palette independently', () => {
+  const source = read('core/BackdropLayer.ets').split('@Component')[0].replace(/^import .+$/gm, '').replace(/^export /gm, '')
+  const light = new Function('$r', 'Color', 'GradientDirection',
+    stripTypeScriptTypes(source, {mode:'transform'}) + '\nreturn cardLight')(key=>key, {Transparent:0}, {Right:1})
+  assert.equal(light(false), undefined)
+  const key = light(true).colors[0][0]
+  assert.equal(key, 'app.color.card_light')
+  for (const dark of [false,true]) {
+    const palette = JSON.parse(read('../resources/' + (dark ? 'dark' : 'base') + '/element/color.json')).color
+    const expected = palette.find(c => 'app.color.' + c.name === key).value
+    assert.equal(light(true, dark).colors[0][0], expected)
+    assert.notEqual(light(true, !dark).colors[0][0], expected)
+  }
+})
+
+test('the initial frame knows the dark system mode before loading the first page', async () => {
+  const source = read('entryability/EntryAbility.ets').replace(/^import .+$/gm, '').replace('export default class', 'class')
+  const themes = new Map()
+  const Entry = new Function('UIAbility', 'AppStorage', 'ConfigurationConstant', 'windowAppearance',
+    stripTypeScriptTypes(source, {mode:'transform'}) + '\nreturn EntryAbility')(
+    class {}, {setOrCreate:(key,value)=>themes.set(key,value)}, {ColorMode:{COLOR_MODE_DARK:1}}, {attach(){},theme(){}})
+  const entry = new Entry()
+  entry.context = {config:{colorMode:1}}
+  await entry.onWindowStageCreate({getMainWindowSync:()=>({setWindowLayoutFullScreen(){},on(){}}),
+    loadContent(){assert.equal(themes.get('nightMode'), true)}})
+  entry.onConfigurationUpdate({colorMode:0})
+  assert.equal(themes.get('nightMode'), false)
+})
+
 const editor = read('core/BackdropEditor.ets')
 const index = read('pages/Index.ets')
 const storage = read('core/Library.ets')

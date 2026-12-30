@@ -1,5 +1,5 @@
 import { driveIcon } from '../core/DriveIcons'
-import { pressLight } from '../core/TouchLight'
+import { pressLight, rowPress } from '../core/TouchLight'
 import { FileAction } from './FileControls'
 import { DriveFile } from './Files'
 import { Personal } from './Personal'
@@ -65,7 +65,7 @@ export struct SpaceChooser {
                   SymbolGlyph($r('sys.symbol.checkmark')).fontSize(22).fontColor([$r('app.color.link')])
                 }
               }.padding({ left: 12, right: 12 }).height(60).width('100%').borderRadius(16)
-                .attributeModifier(pressLight).accessibilityGroup(true).accessibilitySelected(space.id === this.selected)
+                .attributeModifier(rowPress).accessibilityGroup(true).accessibilitySelected(space.id === this.selected)
                 .onClick(() => { if (!this.disposed) this.onSelect(space) })
             }
           }, (space: DriveFile) => space.id)

@@ -1,7 +1,8 @@
+import { longPressMenu, sheetMaterial } from '../core/SystemMaterial'
 import { copySelection } from './copy/CopyPolicy'
 import { shareCopySelection } from './copy/ShareCopy'
 import { touchFeedback } from '../core/Feedback'
-import { pressLight } from '../core/TouchLight'
+import { fixedLight, pressLight, rowPress, supportsPressLight } from '../core/TouchLight'
 import { EmptyList } from '../core/Controls'
 import { DirectoryGroup, DirectoryHistory, DirectoryHit, DirectoryIssue, DirectoryProgress, directorySelection, directoryTypes, matchesDirectory, restorableHit } from './DirectorySearchModel'
 import { DirectoryCache, DirectorySearch } from './DirectorySearch'
@@ -34,6 +35,8 @@ export struct DirectoryFinder {
   manageAction: (name: string, path: DriveFile[], file: DriveFile) => boolean = () => false
   favoriteAction: (path: DriveFile[], file: DriveFile) => string = () => ''
   close: () => void = () => {}
+  @Prop adding: boolean = false
+  stopAdding: () => void = () => {}
   choose: (action: string, path: DriveFile[], file: DriveFile) => void = () => {}
   batch: (action: string, groups: DirectoryGroup[], accepted: () => void) => void = () => {}
   onBackReady: (handler: () => boolean) => void = () => {}
@@ -82,6 +85,7 @@ export struct DirectoryFinder {
     }
     this.onBackReady(() => {
       if (this.issuesOpen) { this.issuesOpen = false; return true }
+      if (this.running || this.adding) { this.cancelAction(); return true }
       return this.endSelection()
     })
     this.readHistory()
@@ -103,7 +107,15 @@ export struct DirectoryFinder {
   private stop(): void {
     this.task?.cancel()
     this.task = undefined
+    if (this.running && !this.closed) this.status = '已停止 · ' + this.total + ' 项'
     this.running = false
+  }
+
+  private cancelAction(): void {
+    if (this.closed) return
+    if (this.adding) this.stopAdding()
+    else if (this.running) this.stop()
+    else if (!this.endSelection()) this.close()
   }
 
   private filter(readCurrent: boolean = false): void {
@@ -133,7 +145,7 @@ export struct DirectoryFinder {
   }
 
   private sortBy(order: FileOrder): void {
-    if (this.running || this.picking || this.closed || !this.cache?.valid() || this.task && !this.task.valid()) return
+    if (this.adding || this.running || this.picking || this.closed || !this.cache?.valid() || this.task && !this.task.valid()) return
     this.reverse = this.order === order ? !this.reverse : order === '时间' || order === '大小'
     this.order = order
     const rows: DirectoryHit[] = []
@@ -159,7 +171,7 @@ export struct DirectoryFinder {
   }
 
   private async submit(refresh: boolean = false, localOnly: boolean = false): Promise<void> {
-    if (this.running || this.closed || this.picking || (!localOnly && !this.word.trim() && this.type === '全部')) return
+    if (this.adding || this.running || this.closed || this.picking || (!localOnly && !this.word.trim() && this.type === '全部')) return
     this.stop()
     if (refresh) this.cache?.clear()
     this.refreshLocal = false
@@ -173,7 +185,7 @@ export struct DirectoryFinder {
     this.issueCount = 0
     this.data.replace([])
     this.total = 0
-    this.status = '正在搜索'
+    this.status = ''
     this.getUIContext().getFocusController().clearFocus()
     try {
       const result = await task.start(this.path, this.rows, this.word, this.type, (progress: DirectoryProgress) => {
@@ -222,7 +234,7 @@ export struct DirectoryFinder {
   }
 
   private selectFor(name: string): void {
-    if (!this.picking || this.closed || !this.cache?.valid()) return
+    if (this.adding || !this.picking || this.closed || !this.cache?.valid()) return
     if (name === '全选') this.chosen = this.chosen.length === this.selectable.length ? [] : this.selectable.slice()
     else if (name === '清空') this.chosen = []
     else if (name === '下载') this.chosen = this.downloads.slice()
@@ -242,7 +254,7 @@ export struct DirectoryFinder {
   }
 
   private begin(index: number = -1, selected?: DirectoryHit): void {
-    if (this.picking || this.closed || !this.cache?.valid() || (this.task && !this.task.valid())) return
+    if (this.adding || this.picking || this.closed || !this.cache?.valid() || (this.task && !this.task.valid())) return
     const available: number[] = []
     const downloads: number[] = []
     const restores: number[] = []
@@ -268,9 +280,7 @@ export struct DirectoryFinder {
       this.onError(new Error('没有可操作的文件'))
       return
     }
-    const active = this.running
     this.stop()
-    if (active) this.status = '已停止 · ' + this.total + ' 项'
     touchFeedback()
     this.getUIContext().getFocusController().clearFocus()
     this.selectable = available
@@ -282,7 +292,7 @@ export struct DirectoryFinder {
   }
 
   private toggle(index: number, hit: DirectoryHit): void {
-    if (this.closed || !this.picking || !this.selectable.includes(index)) return
+    if (this.adding || this.closed || !this.picking || !this.selectable.includes(index)) return
     // Streamed appends keep the ListItem but rebuild its DirectoryHit wrapper.
     const current = this.data.getData(index)
     if (!current || current.file !== hit.file || current.path !== hit.path) return
@@ -291,7 +301,7 @@ export struct DirectoryFinder {
   }
 
   private apply(name: string): void {
-    if (!this.picking || !this.chosen.length || this.closed) return
+    if (this.adding || !this.picking || !this.chosen.length || this.closed) return
     try {
       if (!this.cache?.valid()) throw new Error('账号已变更，请重新搜索')
       const hits = this.chosen.map((i: number) => this.data.getData(i))
@@ -309,7 +319,7 @@ export struct DirectoryFinder {
   }
 
   private open(name: string, hit: DirectoryHit): void {
-    if (this.closed || this.picking || !this.cache?.valid() || (this.task && !this.task.valid())) return
+    if (this.adding || this.closed || this.picking || !this.cache?.valid() || (this.task && !this.task.valid())) return
     if (['下载', '下载到…', '转存', '复制到'].includes(name) && !this.allowed(name, hit)) return
     if (['移动', '分享', '重命名', '删除'].includes(name) &&
       (!this.owner || !this.manageAction(name, hit.path, hit.file))) return
@@ -524,7 +534,7 @@ export struct DirectoryFinder {
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(16).fontColor([$r('app.color.files_chevron')])
       }
     }.padding({ top: 9, bottom: 9, left: 16, right: 16 }).width('100%').constraintSize({ minHeight: 60 })
-      .attributeModifier(pressLight).accessibilityChecked(this.picking ? this.chosen.includes(index) : undefined)
+      .attributeModifier(rowPress).accessibilityChecked(this.picking ? this.chosen.includes(index) : undefined)
       .onClick(() => this.picking ? this.toggle(index, hit) : this.open('打开', hit))
   }
 
@@ -566,22 +576,23 @@ export struct DirectoryFinder {
   @Builder
   private selectionHeader() {
     Row({ space: 10 }) {
-      FileAction({ title: '取消多选', icon: $r('sys.symbol.xmark'), action: () => { this.endSelection() } })
+      FileAction({ title: this.adding ? '停止添加' : '取消多选', stopping: this.adding,
+        icon: $r('sys.symbol.xmark'), action: () => this.cancelAction() })
       Text('已选择 ' + this.chosen.length + ' 项').layoutWeight(1).fontSize(18).fontWeight(FontWeight.Medium)
         .fontColor($r('app.color.ink')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
       if (this.splitSelection()) {
-        Button({ type: ButtonType.Capsule }) {
+        Button({ stateEffect: !supportsPressLight(), type: ButtonType.Capsule }) {
           Row({ space: 4 }) {
             Text('全选').fontSize(14).fontWeight(FontWeight.Medium).maxFontScale(1.25).fontColor($r('app.color.ink'))
             SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(12).fontColor([$r('app.color.ink')])
           }
-        }.attributeModifier(pressLight).height(40).padding({ left: 16, right: 16 })
-          .backgroundColor($r('app.color.files_glass')).backgroundEffect(fileMaterial())
-          .border({ width: 0.5, radius: 20, color: $r('app.color.files_edge') })
-          .accessibilityText('按操作全选').bindMenu(this.selectionMenu())
+        }.attributeModifier(fixedLight).height(40).padding({ left: 16, right: 16 })
+          .backgroundColor(Color.Transparent).backgroundEffect(fileMaterial())
+          .borderRadius(20).shadow(ShadowStyle.OUTER_DEFAULT_XS)
+          .enabled(!this.adding).accessibilityText('按操作全选').bindMenu(this.selectionMenu())
       } else {
         FileAction({ title: this.chosen.length === this.selectable.length ? '取消全选' : '全选', pill: true,
-          action: () => this.selectFor('全选') })
+          active: !this.adding, action: () => this.selectFor('全选') })
       }
     }.height(56).padding({ left: 16, right: 16 }).width('100%')
   }
@@ -640,21 +651,24 @@ export struct DirectoryFinder {
   @Builder
   private searchHeader() {
     Row({ space: 8 }) {
-      FileAction({ title: '取消', icon: $r('sys.symbol.xmark'), action: () => this.close() })
+      FileAction({ title: this.adding ? '停止添加' : this.running ? '停止搜索' : '取消',
+        icon: $r('sys.symbol.xmark'), stopping: this.adding || this.running, action: () => this.cancelAction() })
       Search({ placeholder: this.everywhere ? '搜索全部文件' : '搜索当前文件夹', value: this.word }).height(40).layoutWeight(1).defaultFocus(true)
-        .maxLength(120).backgroundColor($r('app.color.files_glass'))
+        .maxLength(120).backgroundColor($r('app.color.files_glass')).enabled(!this.adding)
         .onChange((v: string) => { this.word = v; this.filter() }).onSubmit(() => { this.submit() })
       if (!this.running && this.total > 1) {
-        Button({ type: ButtonType.Circle }) {
+        Button({ stateEffect: !supportsPressLight(), type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.sort')).fontSize(22).fontColor([$r('app.color.ink')])
             .rotate({ angle: this.reverse ? 0 : 180 })
-        }.attributeModifier(pressLight).width(40).height(40).backgroundColor($r('app.color.files_glass'))
-          .accessibilityText('排序，' + this.order + (this.reverse ? '降序' : '升序')).bindMenu(this.orderMenu())
+        }.attributeModifier(fixedLight).width(40).height(40)
+          .backgroundColor(Color.Transparent).backgroundEffect(fileMaterial()).borderRadius(20).shadow(ShadowStyle.OUTER_DEFAULT_XS)
+          .enabled(!this.adding).accessibilityText('排序，' + this.order + (this.reverse ? '降序' : '升序')).bindMenu(this.orderMenu())
       }
-      Button({ type: ButtonType.Circle }) {
+      Button({ stateEffect: !supportsPressLight(), type: ButtonType.Circle }) {
         SymbolGlyph($r('sys.symbol.clock')).fontSize(22).fontColor([$r('app.color.ink')])
-      }.attributeModifier(pressLight).width(40).height(40).backgroundColor($r('app.color.files_glass'))
-        .enabled(!this.historyBusy).accessibilityText('搜索记录，' + this.historyMode).bindMenu(this.historyMenu())
+      }.attributeModifier(fixedLight).width(40).height(40)
+        .backgroundColor(Color.Transparent).backgroundEffect(fileMaterial()).borderRadius(20).shadow(ShadowStyle.OUTER_DEFAULT_XS)
+        .enabled(!this.adding && !this.historyBusy).accessibilityText('搜索记录，' + this.historyMode).bindMenu(this.historyMenu())
     }.height(56).padding({ left: 16, right: 16 }).width('100%')
     Scroll() {
       Row({ space: 8 }) {
@@ -675,23 +689,23 @@ export struct DirectoryFinder {
         })
       }.padding({ left: 16, right: 16 })
     }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%').height(48).align(Alignment.Start)
-    if (!this.word && this.terms.length && !this.status) {
+      .enabled(!this.adding)
+    if (!this.running && !this.word && this.terms.length && !this.status) {
       Scroll() {
         Row({ space: 8 }) {
           ForEach(this.terms, (term: string) => {
             Button(term).fontSize(14).height(36).fontColor($r('app.color.link')).backgroundColor($r('app.color.soft'))
               .constraintSize({ maxWidth: 200 }).attributeModifier(pressLight)
               .accessibilityDescription('长按删除此条搜索记录').onClick(() => this.useTerm(term))
-              .bindContextMenu(this.termMenu(term), ResponseType.LongPress,
-                { preview: MenuPreviewMode.IMAGE, hapticFeedbackMode: HapticFeedbackMode.AUTO })
+              .bindContextMenu(this.termMenu(term), ResponseType.LongPress, longPressMenu())
           })
         }.padding({ left: 16, right: 16 })
       }.height(44).scrollable(ScrollDirection.Horizontal).width('100%').align(Alignment.Start).scrollBar(BarState.Off)
+        .enabled(!this.adding)
     }
-    if (this.word.trim() || this.type !== '全部' || this.refreshLocal || this.running) {
+    if (!this.running && (this.word.trim() || this.type !== '全部' || this.refreshLocal || this.status)) {
       Row({ space: 8 }) {
-        if (this.running) { LoadingProgress().width(20).height(20) }
-        if (!this.running && this.issueCount) {
+        if (this.issueCount) {
           Button() {
             Row({ space: 4 }) {
               Text(this.total + ' 项 · ' + this.issueCount + ' 个问题').fontSize(13).fontColor($r('app.color.link'))
@@ -708,22 +722,21 @@ export struct DirectoryFinder {
         }
         if (this.refreshLocal) {
           FileAction({ title: '刷新本目录', icon: $r('sys.symbol.arrow_clockwise'), action: () => this.filter(true) })
-        } else if (!this.running && this.status) {
+        } else if (this.status) {
           FileAction({ title: '刷新搜索结果', icon: $r('sys.symbol.arrow_clockwise'), action: () => this.submit(true, this.localResult) })
         }
         if (this.total) {
           FileAction({ title: '多选', icon: $r('sys.symbol.checkmark_circle'), action: () => this.begin() })
         }
-        if (this.word.trim() || this.type !== '全部' || this.running) {
-          Button(this.running ? '停止搜索' : this.status ? '仅看本目录' : this.everywhere ? '搜索全部' : '搜索子目录')
+        if (this.word.trim() || this.type !== '全部') {
+          Button(this.status ? '仅看本目录' : this.everywhere ? '搜索全部' : '搜索子目录')
             .attributeModifier(pressLight).height(36).fontSize(14).fontColor($r('app.color.link'))
             .backgroundColor(Color.Transparent).onClick(() => {
-              if (this.running) { this.stop(); this.status = '已停止 · ' + this.total + ' 项' }
-              else if (this.status) this.filter(true)
+              if (this.status) this.filter(true)
               else this.submit()
             })
         }
-      }.width('100%').padding({ left: 16, right: 8 }).height(44)
+      }.width('100%').padding({ left: 16, right: 8 }).height(44).enabled(!this.adding)
     }
   }
 
@@ -749,15 +762,14 @@ export struct DirectoryFinder {
           }
         }, (_hit: DirectoryHit, index: number) => this.data.key(index))
       }.width('100%').layoutWeight(1).divider({ strokeWidth: 0.5, color: $r('app.color.files_divider'),
-        startMargin: 66, endMargin: 16 }).contentEndOffset(16)
+        startMargin: 66, endMargin: 16 }).contentEndOffset(16).enabled(!this.adding)
       if (this.picking) {
         Row({ space: 32 }) {
           if (canSelectFolder()) {
             FileAction({ title: '下载', icon: $r('sys.symbol.arrow_down_circle'), active: !!this.chosen.length && !!this.downloads.length,
               action: () => this.apply('下载') })
               .accessibilityDescription('长按选择下载位置')
-              .bindContextMenu(this.downloadMenu(), ResponseType.LongPress,
-                { placement: Placement.Top, preview: MenuPreviewMode.IMAGE, hapticFeedbackMode: HapticFeedbackMode.AUTO })
+              .bindContextMenu(this.downloadMenu(), ResponseType.LongPress, longPressMenu(Placement.Top))
           } else {
             FileAction({ title: '下载', icon: $r('sys.symbol.arrow_down_circle'), active: !!this.chosen.length && !!this.downloads.length,
               action: () => this.apply('下载') })
@@ -770,10 +782,10 @@ export struct DirectoryFinder {
             FileAction({ title: '复制到', icon: $r('sys.symbol.plus_square_on_square'), active: !!this.chosen.length && !!this.copies.length,
               action: () => this.apply('复制到') })
           }
-        }.width('100%').height(64).justifyContent(FlexAlign.Center)
+        }.width('100%').height(64).justifyContent(FlexAlign.Center).enabled(!this.adding)
       }
     }.width('100%').height('100%')
-      .bindSheet($$this.issuesOpen, this.issueList(), { height: '65%', detents: ['65%', SheetSize.LARGE],
+      .bindSheet($$this.issuesOpen, this.issueList(), { systemMaterial: sheetMaterial(), height: '65%', detents: ['65%', SheetSize.LARGE],
         title: { title: '搜索问题' }, showClose: true })
   }
 }

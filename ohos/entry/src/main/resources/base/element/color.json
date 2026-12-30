@@ -57,6 +57,30 @@
       "value": "#E6F5F5F5"
     },
     {
+      "name": "card_light",
+      "value": "#0A29557C"
+    },
+    {
+      "name": "tab_teal",
+      "value": "#00776E"
+    },
+    {
+      "name": "tab_purple",
+      "value": "#6D4CC5"
+    },
+    {
+      "name": "tab_orange",
+      "value": "#B74C33"
+    },
+    {
+      "name": "tab_slate",
+      "value": "#36435E"
+    },
+    {
+      "name": "touch_tint",
+      "value": "#13000000"
+    },
+    {
       "name": "files_edge",
       "value": "#10000000"
     },

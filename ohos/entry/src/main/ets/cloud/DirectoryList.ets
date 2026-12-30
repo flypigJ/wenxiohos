@@ -1,4 +1,4 @@
-import { pressLight } from '../core/TouchLight'
+import { pressLight, rowPress } from '../core/TouchLight'
 import { DriveFile, fileKey } from './Files'
 import { copySelection } from './copy/CopyPolicy'
 import { shareCopySelection } from './copy/ShareCopy'
@@ -234,7 +234,7 @@ export struct DirectoryList {
     Column() {
       if (this.grid) { this.tile(item) }
       else { this.line(item) }
-    }.width('100%').borderRadius(16).attributeModifier(pressLight).accessibilityGroup(this.picking)
+    }.width('100%').borderRadius(16).attributeModifier(rowPress).accessibilityGroup(this.picking)
       .backgroundColor(this.highlight === fileKey(item) ? $r('app.color.files_target') : Color.Transparent)
       .accessibilitySelected(this.picking && this.chosen.includes(fileKey(item)))
       .enabled(!this.picking || !browseOnlyEntry(this.platform, this.drive, item))

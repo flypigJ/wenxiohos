@@ -7,10 +7,13 @@ import { BoostControl, FIXED_RATES, RateQueue, orderedEpisodes, preferredRate, r
   from '../entry/src/main/ets/media/PlaybackModel.ts'
 
 const source = file => readFileSync(new URL('../entry/src/main/ets/media/' + file, import.meta.url), 'utf8')
-const panel = source('MediaPanel.ets').split('  @Builder')[0]
+const panel = source('MediaPanel.ets').split(/  @(?:Local)?Builder/)[0]
   .replace(/^import [^']*'[^']*'\s*$/gm, '').replace(/^export \{ MediaItem \}/m, '')
   .replace(/@Component\s+export struct /, 'class ').replace(/@(Prop|State) /g, '') + '\n}'
-const model = source('PlaybackModel.ts').replace(/^export /gm, '')
+const model = ['PlaybackModel.ts','purapily/utils/PlaybackGesture.ets','purapily/utils/PlaybackViewport.ts',
+  'purapily/services/PlaybackSeek.ets','purapily/services/PlaybackSleepTimer.ets',
+  'purapily/utils/PlaybackStallMonitor.ets','purapily/services/PlaybackObservation.ets']
+  .map(file => source(file).replace(/^import .+$/gm,'').replace(/^export /gm, '')).join('\n')
 const privateSource = source('OnlineReader.ets').split('export function previewError')[0]
   .replace(/^import .+$/gm, '').replace(/^export /gm, '')
 const clock = source('MediaFormat.ts').replace(/^export /gm, '')
@@ -21,7 +24,7 @@ function setup(version = 26) {
   const speeds = [], saved = new Map(), actions = [], loads = []
   const PlaybackSpeed = Object.fromEntries(FIXED_RATES.map((value, i) =>
     ['SPEED_FORWARD_' + value.toFixed(2).replace('.', '_') + '_X', i]))
-  const Panel = build({ sdkApiVersion: version }, { PlaybackSpeed }, { Down: 0, Move: 1, Up: 2, Cancel: 3 },
+  const Panel = build({ sdkApiVersion: version }, { PlaybackSpeed, SeekMode: { SEEK_CLOSEST: 2 }, VideoScaleType: { VIDEO_SCALE_TYPE_SCALED_ASPECT: 2 } }, { Down: 0, Move: 1, Up: 2, Cancel: 3 },
     class {}, class {}, () => {}, url => /^https?:/.test(url))
   const p = new Panel()
   p.player = {
@@ -301,4 +304,304 @@ test('player keeps its surface in portrait, wide and narrow split layouts while 
     assert.equal(p.surface,surface)
   }
   await dispose()
+})
+
+test('PuraPily fits the stream to the viewport, without using header, timeline, safe area or drawer heights', async () => {
+  for (const version of [18, 20, 26]) {
+    const {p,dispose} = setup(version)
+    try {
+      p.player.width = 1920
+      p.player.height = 1080
+      p.configureVideo(p.player)
+      assert.equal(p.player.videoScaleType,version >= 20 ? 2 : undefined)
+      p.resizePlayer({width:'2848vp', height:'1276vp'})
+      const surface = p.surface, frame = p.frame
+      assert.equal(frame.height,1276)
+      assert.equal(frame.width,1276*16/9)
+      for(const visible of [false,true,false,true]){
+        p.setControls(visible)
+        p.safeLeft = visible ? 76 : 0
+        p.safeTop = visible ? 133 : 0
+        p.barHeight = visible ? 210 : 0
+        p.flip('速度')
+        p.resizePlayer({width:2848,height:1276})
+        assert.equal(p.surface,surface)
+        assert.equal(p.frame,frame)
+        p.closePanel()
+      }
+      p.resizePlayer({width:2772,height:1045})
+      assert.equal(p.frame.height,1045)
+      p.videoSize(720,1280)
+      assert.equal(p.frame.width,1045*9/16)
+      p.resizePlayer({width:360,height:820})
+      assert.deepEqual(p.frame,{width:360,height:640})
+      p.resizePlayer({width:0,height:0})
+      assert.deepEqual(p.frame,{width:360,height:640})
+    } finally { await dispose() }
+  }
+})
+
+test('vertical drag locks to the initial half of the playback area and never seeks or changes global sound', async t => {
+  t.mock.timers.enable({apis:['setTimeout']})
+  const {p,touch,actions,dispose} = setup()
+  const brightness = [], volumes = []
+  try {
+    p.displayId = 11
+    p.appearance = {brightness: id => id === 11 ? 0.4 : undefined,
+      setBrightness: (id, value) => {brightness.push([id,value]); return true}}
+    p.player.setVolume = value => volumes.push(value)
+    p.resizePlayer({width:800,height:400})
+    p.screenTouch({type:0,touches:[{x:160,windowX:490,windowY:160}]})
+    p.moveSurface(9,-9)
+    assert.equal(p.levelKind,'')
+    p.moveSurface(3,-82)
+    assert.equal(p.levelKind,'sun')
+    assert.equal(p.levelValue,0.65)
+    p.moveSurface(450,-500)
+    assert.deepEqual(brightness,[[11,0.65],[11,1]])
+    assert.deepEqual(volumes,[])
+    p.moveSurface(0,0)
+    assert.equal(p.levelValue,0.4)
+    touch(2)
+    p.finishSurface(false)
+    assert.equal(p.adjustingLevel,false)
+    t.mock.timers.tick(680)
+    assert.equal(p.levelKind,'')
+    touch(0,401,24)
+    p.moveSurface(0,152)
+    assert.equal(p.levelKind,'volume')
+    p.moveSurface(-600,520)
+    p.moveSurface(0,0)
+    assert.deepEqual(volumes,[0.5,0,1])
+    p.screenTouch({type:1,touches:[{},{}]})
+    p.moveSurface(0,-250)
+    assert.equal(p.levelKind,'')
+    assert.equal(p.drag,'')
+    assert.deepEqual(actions,[])
+    assert.equal(brightness.length,3)
+  } finally { await dispose() }
+})
+
+test('one-finger seek ignores diagonal jitter, reverses cleanly and commits at most one target on release', async () => {
+  const {p,touch,actions,dispose} = setup()
+  try {
+    p.resizePlayer({width:365,height:814})
+    p.duration=7200000
+    p.playhead=3600000
+    for(const direction of [1,-1]){
+      touch(0,90,80)
+      p.moveSurface(direction*30,30)
+      assert.equal(p.drag,'')
+      p.moveSurface(direction*50,3)
+      assert.equal(p.drag,'seek')
+      p.beginHold()
+      assert.equal(p.holding,false)
+      p.moveSurface(0,0)
+      touch(2)
+      p.finishSurface(false)
+      assert.equal(p.playhead,3600000)
+    }
+    touch(0,110,80)
+    p.moveSurface(140,20)
+    touch(3)
+    p.finishSurface(false)
+    assert.equal(p.playhead,3600000)
+    assert.deepEqual(actions,[])
+    touch(0,92,80)
+    p.moveSurface(24+365/2,10)
+    p.moveSurface(24+365/2,380)
+    touch(2)
+    p.finishSurface(false)
+    p.finishSurface(false)
+    assert.deepEqual(actions,[4032000])
+    p.sliderChange(true,6000)
+    p.cancelScrub()
+    assert.equal(p.playhead,4032000)
+  } finally { await dispose() }
+})
+
+test('foreground restores the position of a local player prepared offscreen before playing it', async () => {
+  const {p,actions,saved,dispose} = setup()
+  try {
+    p.foreground=false
+    p.playing=false
+    p.player.duration=120000
+    saved.set(p.progressKey(),43000)
+    p.readTracks=p.bindSession=p.showHint=()=>{}
+    await p.onState(p.player,'prepared',0)
+    assert.deepEqual(actions,[])
+    p.lifecycle.onApplicationForeground()
+    assert.deepEqual(actions,[43000,'play'])
+    p.lifecycle.onApplicationForeground()
+    assert.deepEqual(actions,[43000,'play'])
+  } finally { await dispose() }
+})
+
+test('screen lock only exposes unlock, blocks accidental touches and is distinct from a locked rate', async t => {
+  t.mock.timers.enable({apis:['setTimeout']})
+  const {p, actions, touch, dispose} = setup()
+  try {
+    p.resizePlayer({width:814,height:365})
+    p.toggleScreenLock()
+    assert.equal(p.screenLocked,true)
+    assert.equal(p.showControls,false)
+    assert.equal(p.locked,false)
+    touch(0,600,110)
+    p.moveSurface(180,10)
+    p.beginHold()
+    touch(2)
+    p.finishSurface(false)
+    p.tapSurface(true)
+    assert.equal(p.showControls,true)
+    assert.equal(p.holding,false)
+    assert.deepEqual(actions,[])
+    assert.equal(p.playhead,0)
+    t.mock.timers.tick(3001)
+    assert.equal(p.showControls,false)
+    p.tapSurface(false)
+    assert.equal(p.showControls,true)
+    assert.equal(p.backFromPlayer(),true)
+    assert.equal(p.screenLocked,false)
+    assert.equal(p.showControls,true)
+    assert.equal(p.backFromPlayer(),false)
+    p.tapSurface(true)
+    assert.deepEqual(actions,['pause'])
+  } finally { await dispose() }
+})
+
+test('filling the window crops symmetrically, never stretches, and restores fit on request', async () => {
+  const {p,dispose}=setup()
+  try {
+    p.resizePlayer({width:812,height:364})
+    p.videoSize(1920,1080)
+    const fit=p.frame
+    p.flip('画面')
+    p.setFrameMode(true)
+    assert.equal(p.frame.width,812)
+    assert.ok(p.frame.height>364)
+    assert.equal(p.frame.height/812,9/16)
+    p.zoom=2
+    p.setFrameMode(false)
+    assert.deepEqual(p.frame,fit)
+    assert.equal(p.zoom,1)
+    assert.equal(p.sourceLabel(),'1080P')
+    p.resizePlayer({width:360,height:810})
+    p.videoSize(1080,1920)
+    assert.equal(p.sourceLabel(),'1080P')
+    p.setFrameMode(true)
+    assert.equal(p.frame.height,810)
+    assert.equal(p.frame.width/810,9/16)
+  } finally { await dispose() }
+})
+
+test('repeated seeks keep the last position and cannot issue new commands to another episode',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const {p,actions,dispose}=setup()
+  try {
+    for (const target of [3000,6000,30000]) assert.ok(p.seek(target))
+    assert.deepEqual(actions,[3000])
+    assert.equal(p.playhead,30000)
+    assert.equal(p.completeSeek(),true)
+    assert.deepEqual(actions,[3000,30000])
+    assert.equal(p.completeSeek(),false)
+    p.seek(12000)
+    p.seek(23000)
+    t.mock.timers.tick(1501)
+    assert.deepEqual(actions,[3000,30000,12000,23000])
+    p.seek(46000)
+    p.generation++
+    await dispose()
+    t.mock.timers.tick(2000)
+    assert.equal(actions.includes(46000),false)
+    assert.equal(p.seekQueue.hasPending(),false)
+  } finally { await dispose() }
+})
+
+test('stall observation ignores a growing buffer and pauses, and releases all callbacks on exit',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','setInterval','Date'],now:50000})
+  const {p,dispose}=setup()
+  p.surfaceStarted=true
+  try {
+    p.observePlayback(0)
+    p.observation.cancelFirstFrame()
+    p.observation.setBuffering(true)
+    for(let i=0;i<12;i++){
+      p.bufferedUntil+=800
+      t.mock.timers.tick(1000)
+    }
+    assert.equal(p.playbackDelayed,false)
+    p.playing=false
+    t.mock.timers.tick(9000)
+    assert.equal(p.playbackDelayed,false)
+    p.playing=true
+    t.mock.timers.tick(9000)
+    assert.equal(p.playbackDelayed,true)
+    await dispose()
+    t.mock.timers.tick(40000)
+    assert.equal(p.observation,undefined)
+    assert.equal(p.playbackDelayed,false)
+  } finally { await dispose() }
+})
+
+test('expired sleep timer cancels an automatic foreground resume and does not affect the next page',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','setInterval','Date'],now:50000})
+  const {p,actions,dispose}=setup()
+  try {
+    p.tip=()=>{}
+    p.schedule(15)
+    p.playing=false
+    p.resumeOnShow=true
+    p.foreground=false
+    t.mock.timers.setTime(50000+15*60000+1)
+    p.lifecycle.onApplicationForeground()
+    assert.deepEqual(actions,[])
+    assert.equal(p.nap,0)
+    p.schedule(30)
+    p.schedule(0)
+    p.playing=true
+    t.mock.timers.tick(31*60000)
+    assert.deepEqual(actions,[])
+  } finally { await dispose() }
+})
+
+test('the PuraPily surface stays mounted through resize, waits past a zero id and stops after cancellation',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','Date'],now:5000})
+  const nodes=[]
+  const typeNode={createNode(_ui,kind,params) {
+    const attribute={width(value) {this.w=value;return this},height(value){this.h=value;return this}}
+    const node={kind,attribute,controller:params?.controller,appendChild(child){this.child=child}}
+    nodes.push(node)
+    return node
+  }}
+  const buildNodes=new Function('NodeController','XComponentType','typeNode',
+    stripTypeScriptTypes(source('purapily/services/PlayerSurfaceNode.ets').replace(/^import .+$/gm,'')
+      .replace(/^export /gm,''),{mode:'transform'})+'\nreturn {PlayerSurface,PlayerSurfaceHost}')
+  const {PlayerSurface,PlayerSurfaceHost}=buildNodes(class {},{SURFACE:0},typeNode)
+  let id='0'
+  const controller={getXComponentSurfaceId:()=>id}
+  const host=new PlayerSurfaceHost(new PlayerSurface(controller))
+  const root=host.makeNode({})
+  assert.equal(root.child.controller,controller)
+  const waiting=host.waitSurface(()=>true)
+  t.mock.timers.tick(32)
+  id='550001'
+  t.mock.timers.tick(16)
+  assert.equal(await waiting,id)
+  for(const [width,height] of [[365,814],[648,365],[814,458],[648,365]]){
+    host.aboutToResize({width,height})
+    assert.deepEqual([root.child.attribute.w,root.child.attribute.h],[width,height])
+    assert.equal(root.child.controller,controller)
+  }
+  assert.equal(nodes.length,2)
+  id=''
+  let active=true
+  const cancelled=host.waitSurface(()=>active)
+  active=false
+  id='550002'
+  t.mock.timers.tick(16)
+  assert.equal(await cancelled,'')
+  typeNode.createNode=()=>{throw Error('no UI context')}
+  const fallback=new PlayerSurfaceHost(new PlayerSurface(controller))
+  assert.equal(fallback.makeNode({}),null)
+  assert.equal(await fallback.waitSurface(()=>true),'')
 })

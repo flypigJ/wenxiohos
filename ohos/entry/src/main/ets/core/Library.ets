@@ -56,6 +56,18 @@ class Snapshot {
 }
 export const colors: string[] = ['#0A59F7', '#007E74', '#6D4CC5', '#B74C33', '#36435E']
 
+// The persisted palette is also used for solid buttons with white labels.
+// Tab symbols and their small labels need separate foreground tones.
+export function tabForeground(accent: string): Resource {
+  switch (colors.indexOf(accent)) {
+    case 1: return $r('app.color.tab_teal')
+    case 2: return $r('app.color.tab_purple')
+    case 3: return $r('app.color.tab_orange')
+    case 4: return $r('app.color.tab_slate')
+    default: return $r('app.color.link')
+  }
+}
+
 function labelFor(value?: string): string {
   const name = typeof value === 'string' ? value.trim() : ''
   if (name.length > 80 || /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]|https?:\/\/|(?:授权码|提取码|密码|口令|bearer|cookie|token|passcode|pwd|bduss)\s*[:：=\s]/i.test(name)) {

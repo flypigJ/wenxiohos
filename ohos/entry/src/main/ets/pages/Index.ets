@@ -1,6 +1,7 @@
-import { pressLight } from '../core/TouchLight'
-import { Backdrop, backdropOf, cardTint, WallAsset, wallAssets } from '../core/Backdrop'
-import { BackdropLayer, cardEffect } from '../core/BackdropLayer'
+import { longPressMenu, sheetMaterial } from '../core/SystemMaterial'
+import { pressLight, rowPress } from '../core/TouchLight'
+import { Backdrop, backdropOf, CardSurface, cardSurface, WallAsset, wallAssets } from '../core/Backdrop'
+import { BackdropLayer, cardEffect, cardLight } from '../core/BackdropLayer'
 import { BackdropEditor } from '../core/BackdropEditor'
 import { WallpaperFile } from '../core/WallpaperFile'
 import { IconAction, Sections, EmptyList, FavoriteNameDialog, ShareCodeDialog } from '../core/Controls'
@@ -32,10 +33,11 @@ import { scanBarcode } from '@kit.ScanKit'
 import { webview } from '@kit.ArkWeb'
 import { Link, parseLinks, kind, libraryLink, displayUrl, correctShareCode, retainShareCodes } from '../core/Links'
 import { Provider, providers } from '../core/Providers'
-import { Library, colors } from '../core/Library'
+import { Library, colors, tabForeground } from '../core/Library'
 import { CloudPanel } from '../cloud/CloudPanel'
-import { DocumentReceipt, DownloadPlayback, FolderPlaylist, MediaRefresh, SaveOriginal } from '../media/MediaFormat'
+import { DocumentReceipt, DownloadPlayback, FolderPlaylist, MediaOpening, MediaRefresh, PrepareMedia, SaveOriginal } from '../media/MediaFormat'
 import { MediaPanel, MediaItem } from '../media/MediaPanel'
+import { VideoControls } from '../media/purapily/components/VideoControls'
 import { windowAppearance } from '../core/WindowAppearance'
 import { TransferPanel } from '../transfers/TransferPanel'
 import { Queue } from '../transfers/Queue'
@@ -88,6 +90,10 @@ struct Index {
   private sharedBack?: () => boolean
   @State private sharedSheet: boolean = false
   @State private web: boolean = false
+  @State private preparingMedia: boolean = false
+  @State private openProblem: string = ''
+  private mediaLoad?: PrepareMedia
+  private openAttempt?: MediaOpening
   @State private mediaUrl: string = ''
   private mediaHeaders: Record<string, string> = {}
   private mediaSize: number = 0
@@ -169,6 +175,9 @@ struct Index {
     this.commandSheet = false
     this.favoriteDialog?.close()
     this.codeDialog?.close()
+    this.openAttempt?.cancel?.()
+    this.openAttempt = undefined
+    this.mediaLoad = undefined
     this.releaseMedia?.()
     this.releaseMedia = undefined
   }
@@ -373,16 +382,12 @@ struct Index {
 
   private backgroundUri(): string { return this.night() ? this.nightImage : this.dayImage }
 
-  private frosted(): boolean { return this.backdrop.material === 1 && this.backdrop.opacity < 100 }
-
-  private tint(): string {
-    if (this.backdrop.material === 2 || !this.backgroundUri() && !this.frosted()) return ''
-    return cardTint(this.night(), this.backdrop.opacity)
+  private cards(nested: boolean = false): CardSurface {
+    if (nested) return { tint: '', frosted: false, light: false, adjustable: false }
+    return cardSurface(this.backdrop, this.night(), !!this.backgroundUri())
   }
 
   private headingColor(): Resource { return this.backgroundUri() ? ink : sub }
-
-  private surface(): ResourceColor { return this.tint() || $r('app.color.surface') }
 
   private changeMode(label: string, save: boolean): void {
     try {
@@ -430,6 +435,11 @@ struct Index {
     const names = this.routes.getAllPathName()
     if (names[names.length - 1] !== name) return
     if (name === 'transfers') this.transferBack = undefined
+    if (name === 'media' && this.openAttempt) {
+      const attempt = this.openAttempt
+      this.openAttempt = undefined
+      attempt.cancel?.()
+    }
     if (name === 'cloud') {
       this.cloudBack = undefined
       this.waitingCloud?.(false)
@@ -480,6 +490,10 @@ struct Index {
   private shown(name: string): void {
     this.syncRoute()
     const names = this.routes.getAllPathName()
+    if (name === 'media' && this.preparingMedia && !this.openProblem) {
+      this.loadFile()
+      return
+    }
     if (name !== 'cloud' || names[names.length - 1] !== name) return
     this.shownCloud = this.cloudBack
     this.resumeCloud()
@@ -555,6 +569,13 @@ struct Index {
       this.sharedTarget = ''
     }
     if (!names.includes('media')) {
+      const attempt = this.openAttempt
+      this.openAttempt = undefined
+      this.mediaLoad = undefined
+      this.preparingMedia = false
+      this.openProblem = ''
+      this.mediaBack = undefined
+      attempt?.cancel?.()
       this.releaseMedia?.()
       this.releaseMedia = undefined
       this.mediaUrl = ''
@@ -722,6 +743,44 @@ struct Index {
     else this.toast('暂时无法播放，请稍后重试')
   }
 
+  private prepareFile(title: string, preview: boolean, load: PrepareMedia): void {
+    const names = this.routes.getAllPathName()
+    if (this.page !== 'cloud' || names[names.length - 1] !== 'cloud' || this.preparingMedia ||
+      this.mediaUrl || this.mediaDocument) return
+    this.mediaTitle = title
+    this.preview = preview
+    this.mediaLoad = load
+    this.openProblem = ''
+    this.preparingMedia = true
+    this.go('media')
+  }
+
+  // Starting here keeps the directory interactive until navigation. A quick
+  // Back during the transition never needs to resolve a link or make a copy.
+  private async loadFile(): Promise<void> {
+    const load = this.mediaLoad
+    if (!load || this.openAttempt || !this.preparingMedia) return
+    const top = (): boolean => {
+      const names = this.routes.getAllPathName()
+      return names[names.length - 1] === 'media'
+    }
+    if (!top()) return
+    const attempt: MediaOpening = {
+      current: (): boolean => this.openAttempt === attempt && this.mediaLoad === load && top(),
+      dismiss: (): void => {
+        if (!attempt.current()) return
+        this.openAttempt = undefined
+        this.routeBack('media')
+      }
+    }
+    this.openAttempt = attempt
+    this.openProblem = ''
+    try { await load(attempt) } catch {}
+    if (!attempt.current()) return
+    this.openAttempt = undefined
+    this.openProblem = attempt.problem || '无法打开此文件，请重试或返回目录'
+  }
+
   private play(url: string, title: string, preview: boolean, headers?: Record<string, string>, bytes: number = 0,
     valid: () => boolean = () => true, refresh?: MediaRefresh, download?: DownloadPlayback,
     folder?: FolderPlaylist, release?: () => void, original?: SaveOriginal,
@@ -755,6 +814,10 @@ struct Index {
     this.mediaTitle = title
     this.preview = preview
     this.mediaUrl = url
+    this.openAttempt = undefined
+    this.mediaLoad = undefined
+    this.preparingMedia = false
+    this.openProblem = ''
     this.go('media')
   }
 
@@ -1068,6 +1131,7 @@ struct Index {
           IconAction({ glyph: $r('sys.symbol.slider_horizontal_2'), label: '网盘排序与隐藏',
             action: () => { this.layoutSheet = true } }).margin({ left: 8 })
             .bindSheet($$this.layoutSheet, this.layoutEditor(), {
+              systemMaterial: sheetMaterial(),
               height: SheetSize.LARGE, showClose: false, dragBar: false })
         }
       }
@@ -1078,6 +1142,7 @@ struct Index {
             this.stopCommand()
             this.commandSheet = true
           } }).margin({ right: 8 }).bindSheet($$this.commandSheet, this.commandHistory(), {
+            systemMaterial: sheetMaterial(),
             height: SheetSize.LARGE, showClose: false, dragBar: false })
         }
         IconAction({ glyph: $r('sys.symbol.barcode_viewfinder'), label: '扫码', action: () => { this.scan() } })
@@ -1174,8 +1239,8 @@ struct Index {
         }
       }
     }.padding({ left: 14, right: 6, top: this.compact ? 6 : 11, bottom: this.compact ? 6 : 11 })
-      .backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted())).borderRadius(18).width('100%')
-      .attributeModifier(pressLight).onClick(() => this.open(item))
+      .cardStyle().borderRadius(18).width('100%')
+      .attributeModifier(rowPress).onClick(() => this.open(item))
   }
 
   @Builder
@@ -1183,7 +1248,7 @@ struct Index {
     Column({ space: 8 }) {
       SymbolGlyph(icon).fontSize(26).fontColor([$r('app.color.link')])
       Text(label).fontSize(14).fontColor(ink).maxLines(1).minFontSize(12).maxFontSize(14)
-    }.layoutWeight(1).padding({ top: 16, bottom: 16 }).accessibilityGroup(true).attributeModifier(pressLight).onClick(action)
+    }.layoutWeight(1).padding({ top: 16, bottom: 16 }).accessibilityGroup(true).attributeModifier(rowPress).onClick(action)
   }
 
   @Builder
@@ -1209,7 +1274,7 @@ struct Index {
           IconAction({ glyph: $r('sys.symbol.xmark'), label: '清空', action: () => this.fill('') })
         }
       }.width('100%')
-    }.padding(16).width('100%').borderRadius(20).backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted()))
+    }.padding(16).width('100%').borderRadius(20).cardStyle()
   }
 
   @Builder
@@ -1243,14 +1308,14 @@ struct Index {
             this.shortcut($r('sys.symbol.magnifyingglass'), '资源搜索', () => this.go('search'))
           }
           this.shortcut($r('sys.symbol.doc_text_badge_magnifyingglass'), '解析口令', () => this.chooseCommand())
-        }.width('100%').backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted())).borderRadius(20)
+        }.width('100%').cardStyle().borderRadius(20)
       }
     } else {
       Row() {
         this.shortcut($r('sys.symbol.magnifyingglass'), '资源搜索', () => this.go('search'))
         this.shortcut($r('sys.symbol.star'), '文件收藏', () => this.showFiles())
         this.shortcut($r('sys.symbol.folder'), '本地文件', () => { this.openLocal() })
-      }.width('100%').backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted())).borderRadius(20)
+      }.width('100%').cardStyle().borderRadius(20)
       if (this.history.length > 0) {
         Row() {
           Text('最近打开').fontWeight(FontWeight.Bold).fontColor(ink).fontSize(18)
@@ -1473,7 +1538,7 @@ struct Index {
             .margin({ right: 8 }).accessibilityLevel('no')
         }
       }.layoutWeight(1).constraintSize({ minHeight: this.compact ? 54 : 66 })
-        .padding({ top: 8, bottom: 8 }).attributeModifier(pressLight)
+        .padding({ top: 8, bottom: 8 }).attributeModifier(rowPress)
         .accessibilityGroup(true).accessibilityText(p.label + ' ' + this.profileText(p.id) + ' ' + this.quotaText(p.id))
         .accessibilityDescription('长按管理账号').onClick(() => this.chooseDrive(p))
         .gesture(LongPressGesture().onAction(() => {
@@ -1504,7 +1569,7 @@ struct Index {
         this.driveSummary(p)
         if (this.managing && this.profiles.get(p.id)?.length) { this.driveProfiles(p) }
       }.width('100%')
-    }.backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted())).borderRadius({
+    }.cardStyle().borderRadius({
       topLeft: first ? 20 : 0, topRight: first ? 20 : 0, bottomLeft: last ? 20 : 0, bottomRight: last ? 20 : 0
     })
   }
@@ -1513,7 +1578,7 @@ struct Index {
   private drives() {
     Column({ space: 10 }) {
       this.title('网盘')
-      Search({ value: this.filter, placeholder: '搜索网盘' }).height(40).backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted()))
+      Search({ value: this.filter, placeholder: '搜索网盘' }).height(40).cardStyle()
         .onChange((value: string) => { this.filter = value })
       Refresh({ refreshing: $$this.pullingAccounts }) {
         this.providerList()
@@ -1521,7 +1586,7 @@ struct Index {
         .onRefreshing(() => { this.refreshAccounts(true).finally(() => { this.pullingAccounts = false }) })
     }.alignItems(HorizontalAlign.Start).padding({ left: 16, right: 16, top: 16 })
       .height('100%').width('100%').constraintSize({ maxWidth: 900 })
-      .bindSheet($$this.accountSheet, this.accountChooser(), { height: SheetSize.FIT_CONTENT, showClose: false,
+      .bindSheet($$this.accountSheet, this.accountChooser(), { systemMaterial: sheetMaterial(), height: SheetSize.FIT_CONTENT, showClose: false,
         dragBar: true, onDisappear: () => {
           const next = this.afterSheet
           this.afterSheet = undefined
@@ -1557,7 +1622,7 @@ struct Index {
     Row() {
       Text(label).fontSize(16).fontColor(ink).layoutWeight(1)
       SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(15).fontColor([sub])
-    }.width('100%').constraintSize({ minHeight: 52 }).accessibilityGroup(true).attributeModifier(pressLight).onClick(action)
+    }.width('100%').constraintSize({ minHeight: 52 }).accessibilityGroup(true).attributeModifier(rowPress).onClick(action)
   }
 
   @Builder
@@ -1599,18 +1664,18 @@ struct Index {
             this.compact = v
             this.library?.setOption('compact', v)
           })
-        }.width('100%').backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted())).padding(16).borderRadius(20)
+        }.width('100%').cardStyle().padding(16).borderRadius(20)
         this.groupTitle('数据与隐私')
         Column() {
           this.setting('保留分享和口令历史', () => this.remember, (v: boolean) => this.changeHistory(v))
           this.option('导出备份', () => { this.backup(true) })
           this.option('导入备份', () => { this.backup(false) })
           this.option('退出所有网盘账号', () => this.clearAccounts())
-        }.width('100%').backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted())).padding({ left: 16, right: 16 }).borderRadius(20)
+        }.width('100%').cardStyle().padding({ left: 16, right: 16 }).borderRadius(20)
         this.groupTitle('我的收藏')
         Column() {
           this.option('文件收藏', () => this.showFiles())
-        }.width('100%').backgroundColor(this.surface()).backgroundEffect(cardEffect(this.frosted()))
+        }.width('100%').cardStyle()
         .padding({ left: 16, right: 16 }).borderRadius(20)
         this.groupTitle('收藏链接  ' + this.favorites.length)
         if (this.favorites.length === 0) {
@@ -1618,8 +1683,7 @@ struct Index {
         }
         ForEach(this.favorites, (item: Link) => {
           Column() { this.linkCard(item, -1, false) }.width('100%').borderRadius(18)
-            .bindContextMenu(this.favoriteMenu(item), ResponseType.LongPress, { preview: MenuPreviewMode.IMAGE,
-              hapticFeedbackMode: HapticFeedbackMode.AUTO })
+            .bindContextMenu(this.favoriteMenu(item), ResponseType.LongPress, longPressMenu())
         }, (_item: Link, i: number) => 'favorite:' + this.favoriteRevision + ':' + i)
       }.alignItems(HorizontalAlign.Start).width('100%')
         .padding({ top: 16, left: 16, right: 16, bottom: this.floating() ? 92 + this.edgeBottom : 16 }).constraintSize({ maxWidth: 850 })
@@ -1631,7 +1695,7 @@ struct Index {
   }
 
   private tabStyle(i: number): BottomTabBarStyle {
-    const active: ResourceColor = this.accent === colors[0] ? $r('app.color.link') : this.accent
+    const active = tabForeground(this.accent)
     return new BottomTabBarStyle({
       normal: new SymbolGlyphModifier(symbols[i]).fontColor([sub]),
       selected: new SymbolGlyphModifier(symbols[i]).fontColor([active])
@@ -1655,7 +1719,7 @@ struct Index {
   private transferPage(nested: boolean) {
     TransferPanel({ revision: this.revision, nested: nested, foreground: this.foreground,
       activeTab: !this.mediaUrl && (nested ? this.page === 'transfers' : this.tab === 2 && !this.page),
-      tint: nested ? '' : this.tint(), frosted: !nested && this.frosted(),
+      cards: this.cards(nested),
       bottomInset: !nested && this.floating() ? 92 + this.edgeBottom : 8,
       onBackReady: (handler: () => boolean) => this.bindTransferBack(handler),
       onBack: (handler: () => boolean) => { if (this.transferBack === handler) this.systemTransferBack() },
@@ -1704,7 +1768,7 @@ struct Index {
       HdsTabs({ index: this.tab }) {
         this.content()
       }.barPosition(BarPosition.End).barOverlap(true).barHeight(60)
-        .barFloatingStyle({ barSideMargin: 16, barBottomMargin: this.edgeBottom + 8, lightColor: this.accent,
+        .barFloatingStyle({ barSideMargin: 16, barBottomMargin: this.edgeBottom + 8, lightColor: tabForeground(this.accent),
           systemMaterialEffect: { materialType: this.backdrop.material === 2 ? hdsMaterial.MaterialType.NONE :
               this.backdrop.material === 1 ? hdsMaterial.MaterialType.ADAPTIVE : hdsMaterial.MaterialType.IMMERSIVE,
             materialLevel: hdsMaterial.MaterialLevel.ADAPTIVE } })
@@ -1724,8 +1788,39 @@ struct Index {
     else this.fill(value)
   }
 
+  @Builder
+  private openingFile() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      Column({ space: 18 }) {
+        if (this.openProblem) {
+          Text(this.openProblem).fontSize(16).textAlign(TextAlign.Center)
+            .fontColor(this.preview ? ink : Color.White)
+          Button('重试').fontSize(16).height(40).onClick(() => { this.loadFile() })
+        } else {
+          LoadingProgress().width(42).height(42).color(this.preview ? $r('app.color.link') : '#97B9FF')
+            .accessibilityText(this.preview ? '正在载入预览' : '正在载入媒体')
+        }
+      }.padding(24).width('100%').height('100%').justifyContent(FlexAlign.Center)
+      if (this.preview) {
+        Row({ space: 12 }) {
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(22).fontColor([ink])
+          }.width(40).height(40).backgroundColor($r('app.color.surface'))
+            .accessibilityText('返回').onClick(() => this.routeBack('media'))
+          Text(this.mediaTitle).fontSize(16).fontWeight(FontWeight.Medium).maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor(ink).layoutWeight(1)
+        }.padding({ left: 16, right: 16, top: 8, bottom: 8 }).width('100%')
+      } else {
+        VideoControls({ title: this.mediaTitle, currentTime: 0, duration: 0, bufferedUntil: 0,
+          ready: false, wide: this.screenWidth >= 640 && (this.screenWidth > this.screenHeight || this.screenWidth >= 840),
+          safeTop: this.edgeTop, safeBottom: this.edgeBottom, safeLeft: this.edgeLeft, safeRight: this.edgeRight,
+          onClose: () => this.routeBack('media') })
+      }
+    }.width('100%').height('100%')
+  }
+
   private destinationColor(name: string): ResourceColor {
-    if (name === 'media' && !this.preview) return '#101011'
+    if (name === 'media' && !this.preview) return Color.Black
     return name === 'cloud' ? $r('app.color.files_background') : paper
   }
 
@@ -1751,6 +1846,7 @@ struct Index {
             onCopy: (value: string, local?: boolean) =>
               this.copy(value, local === true || this.parsedCommand?.matches(this.selected) === true),
             onDownload: (url: string, title: string) => { this.add(url, title) },
+            onPrepareMedia: (title: string, preview: boolean, load: PrepareMedia) => this.prepareFile(title, preview, load),
             onMedia: (url: string, title: string, preview: boolean, headers: Record<string, string>, bytes: number,
               valid: () => boolean, refresh?: MediaRefresh, folder?: FolderPlaylist, release?: () => void,
               original?: SaveOriginal, document?: DocumentReceipt) => {
@@ -1766,8 +1862,11 @@ struct Index {
         } else if (name === 'search') {
           SearchPanel({ initialTerm: this.raw.trim().slice(0, 80), onClose: () => this.routeBack('search'), onLink: (value: string) => this.searchResult(value),
             onBackReady: (handler: (() => boolean) | undefined) => { this.searchBack = handler } })
-        } else if (name === 'media') {
+        } else if (name === 'media' && this.preparingMedia) {
+          this.openingFile()
+        } else if (name === 'media' && (this.mediaUrl || this.mediaDocument)) {
           MediaPanel({ url: this.mediaUrl, title: this.mediaTitle, preview: this.preview, playlist: this.playlist,
+            safeTop: this.edgeTop, safeBottom: this.edgeBottom, safeLeft: this.edgeLeft, safeRight: this.edgeRight,
             appearance: windowAppearance, onCopyText: (content: string) => { this.copy(content, true) },
             headers: this.mediaHeaders, bytes: this.mediaSize, cloud: this.mediaCloud, valid: this.mediaValid,
             refresh: this.renewMedia, download: this.downloading, folder: this.mediaFolder,
@@ -1776,18 +1875,27 @@ struct Index {
             onClose: () => this.routeBack('media') })
         }
       }.width('100%').height('100%')
-        .padding({ top: this.edgeTop, bottom: this.edgeBottom, left: this.edgeLeft, right: this.edgeRight })
+        .padding(name === 'media' && (!this.preview || this.downloading) ? 0 :
+          { top: this.edgeTop, bottom: this.edgeBottom, left: this.edgeLeft, right: this.edgeRight })
         .backgroundColor(this.destinationColor(name))
     }.hideTitleBar(true).backgroundColor(this.destinationColor(name))
       .onBackPressed(() => {
         if (name === 'cloud') { this.systemCloudBack(); return true }
         if (name === 'transfers') { this.systemTransferBack(); return true }
         if (name === 'search') return this.searchBack?.() ?? false
+        if (name === 'media' && this.preparingMedia) { this.routeBack('media'); return true }
         if (name === 'media') return this.mediaBack?.() ?? false
         return false
       })
       .onShown(() => this.shown(name))
       .onWillDisappear(() => this.syncRoute())
+  }
+
+  @Styles
+  cardStyle() {
+    .backgroundColor(this.cards().tint || $r('app.color.surface'))
+    .backgroundEffect(cardEffect(this.cards().frosted))
+    .linearGradient(cardLight(this.cards().light))
   }
 
   build() {
@@ -1805,6 +1913,7 @@ struct Index {
             left: this.edgeLeft, right: this.edgeRight })
       }.width('100%').height('100%').backgroundColor(paper)
       .bindSheet($$this.sharedSheet, this.sharedFavorites(), {
+        systemMaterial: sheetMaterial(),
         height: SheetSize.LARGE, showClose: false, dragBar: false,
         onWillDismiss: (event: DismissSheetAction) => { if (!this.sharedBack?.()) event.dismiss() },
         onDisappear: () => { this.openShared() }

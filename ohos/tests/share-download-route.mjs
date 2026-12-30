@@ -166,7 +166,7 @@ test('one Quark tap relists, restores one file, uses the confirmed private fid f
   const s=await environment()
   await s.run()
   const [row]=s.Queue.all()
-  assert.ok(row,JSON.stringify([s.panel.batchMessage,s.events]))
+  assert.ok(row,JSON.stringify([s.toasts,s.events]))
   assert.equal(row.rangeLanes,64)
   assert.equal(row.fast,true)
   assert.equal(row.platform,'quark')
@@ -210,7 +210,7 @@ test('public Quark and UC files start in one tap without reading the selected br
     else settings.quarkGuest=signed
     await s.run()
     const rows=s.Queue.all()
-    assert.equal(rows.length,1,JSON.stringify([platform,signed,s.panel.batchMessage,s.events]))
+    assert.equal(rows.length,1,JSON.stringify([platform,signed,s.toasts,s.events]))
     assert.equal(s.login,false)
     assert.equal(rows[0].owner??'','')
     assert.equal(s.guestHeader,undefined)
@@ -326,7 +326,7 @@ test('reservation write failure releases only the confirmed copy and does not le
   await s.run()
   assert.equal(s.Queue.all().length,0)
   await s.sweep()
-  assert.deepEqual(s.removed,['private','created2'],JSON.stringify([s.panel.batchMessage,s.events]))
+  assert.deepEqual(s.removed,['private','created2'],JSON.stringify([s.toasts,s.events]))
   assert.equal(s.events.includes('remove-task'),true)
 })
 
@@ -573,7 +573,7 @@ test('a long press download and a prompt preview of the same shared document bin
     const adding=model.downloadBatch([row],false,[],choose)
     await model.preview(row)
     const displayed=s.opened
-    assert.equal(await adding,true,model.batchMessage)
+    assert.equal(await adding,true,JSON.stringify(s.toasts))
     assert.ok(displayed)
     assert.equal(displayed[0],'')
     assert.equal(displayed[9],undefined)

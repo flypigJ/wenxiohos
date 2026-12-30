@@ -1,20 +1,44 @@
 import { hdsEffect } from '@kit.UIDesignKit'
 import { deviceInfo } from '@kit.BasicServicesKit'
 
-// ArkUI's pressed state handles release, gesture cancellation and nested scroll.
-class TouchLight implements AttributeModifier<CommonAttribute> {
-  private apply(target: CommonAttribute, pressed: boolean): void {
-    if (deviceInfo.sdkApiVersion < 20 || !canIUse('SystemCapability.UIDesign.HDSComponent.Core')) return
-    target.visualEffect(new hdsEffect.HdsEffectBuilder()
-      .pressShadow(pressed ? hdsEffect.PressShadowType.BLEND_WHITE : hdsEffect.PressShadowType.NONE)
-      .pointLight({
-        sourceType: pressed ? hdsEffect.PointLightSourceType.BRIGHT : hdsEffect.PointLightSourceType.NONE,
-        illuminatedType: hdsEffect.PointLightIlluminatedType.DEFAULT_FEATHERING_BORDER
-      }).buildEffect())
-  }
-
-  applyNormalAttribute(target: CommonAttribute): void { this.apply(target, false) }
-  applyPressedAttribute(target: CommonAttribute): void { this.apply(target, true) }
+export function supportsPressLight(): boolean {
+  return deviceInfo.sdkApiVersion >= 20 && deviceInfo.distributionOSApiVersion >= 60000 &&
+    canIUse('SystemCapability.UIDesign.HDSComponent.Core')
 }
 
-export const pressLight: AttributeModifier<CommonAttribute> = new TouchLight()
+// Keep the literal HarmonyOS 6 guard around the HDS symbols. A receiver
+// accepts light from nearby fixed controls without becoming a source itself.
+function illuminate(target: CommonAttribute, button: boolean, pressed: boolean = false): void {
+  if (deviceInfo.distributionOSApiVersion >= 60000) {
+    if (!supportsPressLight()) return
+    const effect = new hdsEffect.HdsEffectBuilder()
+    const light: hdsEffect.PointLightEffect = {
+      illuminatedType: hdsEffect.PointLightIlluminatedType.DEFAULT_FEATHERING_BORDER
+    }
+    if (button) {
+      effect.pressShadow(pressed ? hdsEffect.PressShadowType.BLEND_GRADIENT : hdsEffect.PressShadowType.NONE)
+      light.sourceType = pressed ? hdsEffect.PointLightSourceType.BRIGHT : hdsEffect.PointLightSourceType.NONE
+    }
+    target.visualEffect(effect.pointLight(light).buildEffect())
+  }
+}
+
+class FixedLight implements AttributeModifier<CommonAttribute> {
+  applyNormalAttribute(target: CommonAttribute): void { illuminate(target, true) }
+  applyPressedAttribute(target: CommonAttribute): void { illuminate(target, true, true) }
+}
+
+class LightReceiver implements AttributeModifier<CommonAttribute> {
+  applyNormalAttribute(target: CommonAttribute): void { illuminate(target, false) }
+}
+
+// Buttons and rows that scroll need local feedback even without a receiver.
+class LocalPress implements AttributeModifier<CommonAttribute> {
+  applyNormalAttribute(target: CommonAttribute): void { target.colorBlend(Color.Transparent) }
+  applyPressedAttribute(target: CommonAttribute): void { target.colorBlend($r('app.color.touch_tint')) }
+}
+
+export const pressLight: AttributeModifier<CommonAttribute> = new LocalPress()
+export const rowPress: AttributeModifier<CommonAttribute> = pressLight
+export const fixedLight: AttributeModifier<CommonAttribute> = new FixedLight()
+export const receiveLight: AttributeModifier<CommonAttribute> = new LightReceiver()

@@ -1,4 +1,4 @@
-import { pressLight } from '../core/TouchLight'
+import { fixedLight, pressLight, receiveLight, rowPress, supportsPressLight } from '../core/TouchLight'
 import { driveIcon } from '../core/DriveIcons'
 import { touchFeedback } from '../core/Feedback'
 import { DriveFile, FileOrder, destinationIssue, fileDate, filterFiles, sameFile } from './Files'
@@ -373,15 +373,15 @@ export struct Destination {
         .onChange((value: string) => this.search(value))
         .onFocus(() => { this.typing = true }).onBlur(() => { this.typing = false })
         .onSubmit(() => { this.getUIContext().getFocusController().clearFocus() })
-      Button() {
+      Button({ stateEffect: !supportsPressLight() }) {
         Row({ space: 4 }) {
           Text('按' + this.order + '排序').fontSize(14).maxFontScale(1.2).fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.ink')).maxLines(1)
           SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(12).fontColor([$r('app.color.ink')])
         }
-      }.attributeModifier(pressLight).height(40).padding({ left: 14, right: 14 })
-        .backgroundColor($r('app.color.files_glass')).backgroundEffect(fileMaterial())
-        .border({ width: 0.5, radius: 20, color: $r('app.color.files_edge') })
+      }.attributeModifier(fixedLight).height(40).padding({ left: 14, right: 14 })
+        .backgroundColor(Color.Transparent).backgroundEffect(fileMaterial())
+        .borderRadius(20).shadow(ShadowStyle.OUTER_DEFAULT_XS)
         .accessibilityText('按' + this.order + (this.reverse ? '降序' : '升序') + '排序')
         .bindMenu(this.orderMenu(), { placement: Placement.Bottom })
     }.width('100%').height(52).enabled(!this.busy && !this.saving && !this.error)
@@ -406,7 +406,7 @@ export struct Destination {
         .fontColor([line.selected ? $r('app.color.link') : $r('app.color.files_chevron')]).fontSize(16)
     }.padding({ left: 12 + Math.min(line.depth, 6) * 12, right: 12 }).height(56).width('100%')
       .borderRadius(16).backgroundColor(line.selected ? $r('app.color.files_target') : Color.Transparent)
-      .attributeModifier(pressLight).opacity(line.disabled ? 0.38 : 1).enabled(!line.disabled).accessibilityGroup(true)
+      .attributeModifier(rowPress).opacity(line.disabled ? 0.38 : 1).enabled(!line.disabled).accessibilityGroup(true)
       .accessibilityDescription(line.selected ? '当前目标目录' : line.expanded ? '折叠目录' : '进入目录')
       .onClick(() => {
         if (this.typing) this.getUIContext().getFocusController().clearFocus()
@@ -465,7 +465,7 @@ export struct Destination {
       }.padding({ left: 12, right: 12, top: 6, bottom: 6 }).width('100%').constraintSize({ minHeight: 56 }).borderRadius(16)
         .backgroundColor(!this.path.length ? $r('app.color.files_target') : Color.Transparent)
         .accessibilityGroup(true).accessibilityDescription('返回全部文件')
-        .attributeModifier(pressLight).onClick(() => { this.open([]) })
+        .attributeModifier(rowPress).onClick(() => { this.open([]) })
       if (this.error) {
         Text(this.error).fontSize(14).fontColor($r('app.color.muted')).margin(16)
         Button('重新加载').attributeModifier(pressLight).onClick(() => {
@@ -502,8 +502,8 @@ export struct Destination {
               .fontColor($r('app.color.muted')).maxLines(1)
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         }.height(60).padding({ left: 16, right: 16 }).width('100%').borderRadius(30)
-          .backgroundColor($r('app.color.files_glass')).backgroundEffect(fileMaterial())
-          .border({ width: 0.5, radius: 30, color: $r('app.color.files_edge') })
+          .backgroundColor(Color.Transparent).backgroundEffect(fileMaterial())
+          .shadow(ShadowStyle.OUTER_DEFAULT_XS).attributeModifier(receiveLight)
           .margin({ top: 8, bottom: 16 })
       }
     }.width('100%').height('100%').padding({ left: 16, right: 16 })
